@@ -691,37 +691,85 @@ async fn test_download_flatten() -> anyhow::Result<()> {
 //
 
 async fn s3_server_and_client() -> (ContainerAsync<GenericImage>, u16, Client) {
-    // versitygw's posix backend serves every directory under its root as a
-    // bucket, so give it a fresh empty one.
-    let versitygw = GenericImage::new("versity/versitygw", "v1.8.0")
-        .with_exposed_port(7070.tcp())
-        .with_wait_for(WaitFor::message_on_stdout("Admin/S3 service listening on"))
-        .with_entrypoint("sh")
-        .with_env_var("ROOT_ACCESS_KEY", ACCESS_KEY)
-        .with_env_var("ROOT_SECRET_KEY", SECRET_KEY)
-        .with_cmd([
-            "-c",
-            "mkdir -p /tmp/vgw && exec versitygw --port :7070 posix /tmp/vgw",
-        ])
-        .with_log_consumer(LogPrinter::new());
-    let node = match versitygw.start().await {
-        Ok(node) => node,
-        Err(e) => {
-            panic!("can't start versitygw: {}", e);
-        }
-    };
-    let port = node.get_host_port_ipv4(7070).await.expect("can get port");
+    // Docker Desktop on macOS occasionally fails to set up the
+    // 127.0.0.1:<port> forward for a particular container — the server
+    // process inside logs its ready banner (which is what testcontainers
+    // waits on) but the host-side proxy never starts accepting connections.
+    // This happens more often after lots of container churn (later tests in
+    // a long run). Detect that case by polling list_buckets, and on timeout
+    // drop the container and retry with a fresh one rather than failing the
+    // test. Use several short attempts rather than one long one, because the
+    // pathology is a stuck container — fresher attempts have a higher chance
+    // of getting a working port forward.
+    const ATTEMPTS: u32 = 5;
+    const PER_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+    let mut last_err: Option<String> = None;
+    for attempt in 1..=ATTEMPTS {
+        // versitygw's posix backend serves every directory under its root as a
+        // bucket, so give it a fresh empty one.
+        let node = GenericImage::new("versity/versitygw", "v1.8.0")
+            .with_exposed_port(7070.tcp())
+            .with_wait_for(WaitFor::message_on_stdout("Admin/S3 service listening on"))
+            .with_entrypoint("sh")
+            .with_env_var("ROOT_ACCESS_KEY", ACCESS_KEY)
+            .with_env_var("ROOT_SECRET_KEY", SECRET_KEY)
+            .with_cmd([
+                "-c",
+                "mkdir -p /tmp/vgw && exec versitygw --port :7070 posix /tmp/vgw",
+            ])
+            .with_log_consumer(LogPrinter::new())
+            .start()
+            .await
+            .unwrap_or_else(|e| panic!("can't start versitygw (attempt {attempt}): {e}"));
+        let port = node.get_host_port_ipv4(7070).await.expect("can get port");
+        let client = build_s3_client(port);
+
+        match try_wait_for_s3_ready(&client, PER_ATTEMPT_TIMEOUT).await {
+            Ok(()) => return (node, port, client),
+            Err(e) => {
+                eprintln!(
+                    "versitygw attempt {attempt} on port {port} did not become reachable: {e} — restarting container"
+                );
+                last_err = Some(e);
+                drop(node);
+            }
+        }
+    }
+    panic!(
+        "versitygw container never became reachable after {ATTEMPTS} attempts (last error: {})",
+        last_err.unwrap_or_default()
+    );
+}
+
+fn build_s3_client(port: u16) -> Client {
     let config = aws_sdk_s3::Config::builder()
         .behavior_version(BehaviorVersion::latest())
         .region(Region::new("us-east-1"))
         .endpoint_url(format!("http://127.0.0.1:{}", port))
         .credentials_provider(Credentials::new(ACCESS_KEY, SECRET_KEY, None, None, "test"))
         .build();
+    Client::from_conf(config)
+}
 
-    let client = Client::from_conf(config);
-
-    (node, port, client)
+async fn try_wait_for_s3_ready(
+    client: &Client,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let start = std::time::Instant::now();
+    let mut delay = std::time::Duration::from_millis(25);
+    loop {
+        match client.list_buckets().send().await {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                if start.elapsed() >= timeout {
+                    return Err(format!("timed out after {timeout:?}: {e}"));
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_millis(500));
+            }
+        }
+    }
 }
 
 async fn create_object(client: &Client, bucket: &str, key: &str) -> anyhow::Result<()> {

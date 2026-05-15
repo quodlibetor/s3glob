@@ -12,17 +12,29 @@ git-cliff = "latest"
 [tasks.test]
 description = "Run the full test suite (unit + integration)"
 env = { CLICOLOR = "1" }
-run = "cargo nextest run --no-fail-fast"
+run = '''
+flags=()
+if [ "$(uname)" = "Darwin" ]; then
+  flags+=(--profile=macos)
+fi
+cargo nextest run "${flags[@]}" --no-fail-fast "$@"
+'''
 
 [tasks.test-unit]
 description = "Run unit tests only (excludes the integration binary)"
 env = { CLICOLOR = "1" }
-run = "cargo nextest run --no-fail-fast -E 'not binary(integration)'"
+run = '''cargo nextest run --no-fail-fast -E 'not binary(integration)' "$@"'''
 
 [tasks.test-int]
 description = "Run integration tests only (requires Docker for MinIO)"
 env = { CLICOLOR = "1" }
-run = "cargo nextest run --no-fail-fast -E 'binary(integration)'"
+run = '''
+flags=()
+if [ "$(uname)" = "Darwin" ]; then
+  flags+=(--profile=macos)
+fi
+cargo nextest run "${flags[@]}" --no-fail-fast -E 'binary(integration)' "$@"
+'''
 
 [tasks.cov-proptest]
 description = """
@@ -47,11 +59,15 @@ description = """
 Coverage of unit + integration tests (requires Docker for MinIO).
 """
 env = { CLICOLOR = "1" }
-run = """
-cargo llvm-cov nextest --no-fail-fast --show-missing-lines --ignore-filename-regex 'tests/'
+run = '''
+flags=()
+if [ "$(uname)" = "Darwin" ]; then
+  flags+=(--profile=macos)
+fi
+cargo llvm-cov nextest "${flags[@]}" --no-fail-fast --show-missing-lines --ignore-filename-regex 'tests/'
 cargo llvm-cov report --color=always
 cargo llvm-cov report --html
-"""
+'''
 
 [tasks.proptest-fetch-seeds]
 description = """

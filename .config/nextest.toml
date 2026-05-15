@@ -1,2 +1,16 @@
 [profile.default]
 slow-timeout = { period = "20s", terminate-after = 3 }
+
+# Integration tests each start a MinIO container via testcontainers. Docker
+# Desktop on macOS sets up the 127.0.0.1:<port> forward asynchronously after
+# the container reports ready, and under heavy concurrent container starts
+# (one per CPU by default) the first SDK call can race the port forward and
+# get `Connection refused`. Linux Docker doesn't have this issue, so the
+# default profile leaves integration tests at full parallelism. mise tasks
+# select the `macos` profile on Darwin to apply the cap there.
+[test-groups]
+minio = { max-threads = 4 }
+
+[[profile.macos.overrides]]
+filter = 'binary(integration)'
+test-group = 'minio'
