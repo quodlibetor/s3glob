@@ -7,6 +7,7 @@ use aws_sdk_s3::types::Object;
 use num_format::{Locale, ToFormattedString as _};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace};
 
 #[cfg(test)]
@@ -61,6 +62,11 @@ pub trait Engine: Send + Sync + 'static {
     /// Already-matched objects in `presult.objects` are filtered through
     /// `matcher` and emitted as Objects. Used when the pattern is
     /// "complete" (no `**`).
+    ///
+    /// `cancel` is `None` for one-shot CLI calls; when `Some(_)`, each
+    /// spawned per-prefix task races against `token.cancelled()` and
+    /// exits without emitting further results once the token fires.
+    #[allow(clippy::too_many_arguments)]
     async fn get_exact(
         &self,
         presult: PrefixSearchResult,
@@ -69,11 +75,17 @@ pub trait Engine: Send + Sync + 'static {
         matcher: &regex::Regex,
         tx: &UnboundedSender<MatchBatch>,
         permit: Arc<Semaphore>,
+        cancel: Option<CancellationToken>,
     ) -> Result<()>;
 
     /// List all objects under each `presult` prefix which match matcher.
     ///
     ///  Used when the pattern contains `**`.
+    ///
+    /// `cancel` follows the same semantics as in
+    /// [`Engine::get_exact`] — `None` preserves the original CLI
+    /// behavior; `Some(_)` lets the caller abort the per-prefix
+    /// listings promptly.
     async fn get_all_children(
         &self,
         presult: PrefixSearchResult,
@@ -81,6 +93,7 @@ pub trait Engine: Send + Sync + 'static {
         status: &LiveStatus,
         tx: &UnboundedSender<MatchBatch>,
         permit: Arc<Semaphore>,
+        cancel: Option<CancellationToken>,
     ) -> Result<()>;
 }
 
@@ -315,16 +328,24 @@ impl Engine for S3Engine {
         matcher: &regex::Regex,
         tx: &UnboundedSender<MatchBatch>,
         permit: Arc<Semaphore>,
+        cancel: Option<CancellationToken>,
     ) -> Result<()> {
         for prefix in &presult.prefixes {
             if prefix.is_empty() {
                 continue;
+            }
+            if let Some(token) = &cancel
+                && token.is_cancelled()
+            {
+                debug!("get_exact cancelled before spawning further tasks");
+                break;
             }
             // just get the object info for each prefix
             let permit = permit.clone().acquire_owned().await;
             let engine = self.clone();
             let prefix = prefix.clone();
             let tx = tx.clone();
+            let task_cancel = cancel.clone();
 
             status.total_objects.fetch_add(1, Ordering::Relaxed);
             tokio::spawn(async move {
@@ -340,12 +361,21 @@ impl Engine for S3Engine {
                 // also a directory.
                 // simple_append's loose verification can produce phantom
                 // prefixes which are neither.
-                let head = engine.bucket.head_object(&prefix).await;
-                let directory_form = format!("{prefix}{delimiter}");
-                let dir_check = engine
-                    .bucket
-                    .list_first_page(&directory_form, None, Some(1))
-                    .await;
+                let work = async {
+                    let head = engine.bucket.head_object(&prefix).await;
+                    let directory_form = format!("{prefix}{delimiter}");
+                    let dir_check = engine
+                        .bucket
+                        .list_first_page(&directory_form, None, Some(1))
+                        .await;
+                    (head, dir_check, directory_form)
+                };
+                let Some((head, dir_check, directory_form)) =
+                    super::race_cancel(task_cancel.as_ref(), work).await
+                else {
+                    drop(permit);
+                    return;
+                };
                 drop(permit);
                 let bucket = &engine.bucket;
 
@@ -406,18 +436,31 @@ impl Engine for S3Engine {
         status: &LiveStatus,
         tx: &UnboundedSender<MatchBatch>,
         permit: Arc<Semaphore>,
+        cancel: Option<CancellationToken>,
     ) -> Result<()> {
         for prefix in presult.prefixes {
+            if let Some(token) = &cancel
+                && token.is_cancelled()
+            {
+                debug!("get_all_children cancelled before spawning further tasks");
+                break;
+            }
             let engine = self.clone();
             let total_objects = Arc::clone(&status.total_objects);
             let seen_prefixes = Arc::clone(&status.seen_prefixes);
             let matcher = matcher.clone();
             let tx = tx.clone();
             let permit = permit.clone().acquire_owned().await;
+            let task_cancel = cancel.clone();
 
             tokio::spawn(async move {
-                let result =
-                    list_matching_objects(engine, prefix, matcher, total_objects, tx.clone()).await;
+                let listing =
+                    list_matching_objects(engine, prefix, matcher, total_objects, tx.clone());
+                let Some(result) = super::race_cancel(task_cancel.as_ref(), listing).await
+                else {
+                    drop(permit);
+                    return;
+                };
                 drop(permit);
                 add_atomic(&seen_prefixes, 1);
                 if let Err(e) = result {
@@ -453,6 +496,10 @@ pub(super) struct MockS3Engine {
     /// Prefixes for which every engine call fails, as if S3 kept
     /// rejecting requests for them.
     pub fail_prefixes: Arc<BTreeSet<String>>,
+    /// If set, every `scan_prefixes` / `probe_prefix` call sleeps for
+    /// this duration before returning. Used by the cancellation test
+    /// to simulate a long-running engine.
+    pub call_delay: Option<std::time::Duration>,
 }
 
 #[cfg(test)]
@@ -469,6 +516,9 @@ impl Engine for MockS3Engine {
             .unwrap()
             .push((prefix.to_string(), delimiter.to_string()));
         self.check_failure(prefix)?;
+        if let Some(delay) = self.call_delay {
+            tokio::time::sleep(delay).await;
+        }
         if self.force_truncate_prefixes.contains(prefix) {
             // Simulate the real engine's flat-dense page-budget guard:
             // empty sub-prefix list with `truncated=true`.
@@ -499,6 +549,9 @@ impl Engine for MockS3Engine {
             .unwrap()
             .push((prefix.to_string(), max_keys));
         self.check_failure(prefix)?;
+        if let Some(delay) = self.call_delay {
+            tokio::time::sleep(delay).await;
+        }
         let max = max_keys as usize;
         let mut matched: Vec<&String> = self
             .paths
@@ -552,6 +605,7 @@ impl Engine for MockS3Engine {
         matcher: &regex::Regex,
         tx: &UnboundedSender<MatchBatch>,
         _permit: Arc<Semaphore>,
+        _cancel: Option<CancellationToken>,
     ) -> Result<()> {
         for prefix in &presult.prefixes {
             if prefix.is_empty() {
@@ -597,6 +651,7 @@ impl Engine for MockS3Engine {
         _status: &LiveStatus,
         tx: &UnboundedSender<MatchBatch>,
         _permit: Arc<Semaphore>,
+        _cancel: Option<CancellationToken>,
     ) -> Result<()> {
         for prefix in &presult.prefixes {
             let matching: Vec<PrefixResult> = self
@@ -626,6 +681,7 @@ impl MockS3Engine {
             probe_calls: Arc::new(Mutex::new(Vec::new())),
             force_truncate_prefixes: Arc::new(BTreeSet::new()),
             fail_prefixes: Arc::new(BTreeSet::new()),
+            call_delay: None,
         }
     }
 
@@ -655,6 +711,14 @@ impl MockS3Engine {
         I::Item: Into<String>,
     {
         self.force_truncate_prefixes = Arc::new(prefixes.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Make every `scan_prefixes` / `probe_prefix` call sleep for
+    /// `delay` before returning. Used to simulate a long-running engine
+    /// in cancellation tests.
+    pub fn with_call_delay(mut self, delay: std::time::Duration) -> Self {
+        self.call_delay = Some(delay);
         self
     }
 
