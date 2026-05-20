@@ -20,6 +20,7 @@ use tokio::runtime::Runtime;
 use tracing::debug;
 
 mod bucket;
+mod cache;
 mod download;
 mod glob_matcher;
 mod messaging;
