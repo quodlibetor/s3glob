@@ -21,6 +21,7 @@ use tracing::debug;
 
 mod bucket;
 mod cache;
+mod cached_engine;
 mod download;
 mod glob_matcher;
 mod messaging;

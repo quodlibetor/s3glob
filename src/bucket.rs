@@ -47,11 +47,22 @@ impl Bucket {
     /// Every page under `prefix`, each retried on its own so a throttled
     /// page doesn't restart the listing.
     pub(crate) fn list_pages(&self, prefix: &str, delimiter: Option<&str>) -> Pages {
+        self.list_pages_from(prefix, delimiter, None)
+    }
+
+    /// Like [`Self::list_pages`], but resuming from a continuation token
+    /// returned by an earlier, interrupted listing.
+    pub(crate) fn list_pages_from(
+        &self,
+        prefix: &str,
+        delimiter: Option<&str>,
+        continuation: Option<String>,
+    ) -> Pages {
         Pages {
             bucket: self.clone(),
             prefix: prefix.to_owned(),
             delimiter: delimiter.map(str::to_owned),
-            cursor: Cursor::More(None),
+            cursor: Cursor::More(continuation),
         }
     }
 
@@ -160,5 +171,14 @@ impl Pages {
     /// True if [`Self::next`] may return more pages.
     pub(crate) fn has_more(&self) -> bool {
         !matches!(self.cursor, Cursor::Done)
+    }
+
+    /// The continuation token the next page would be fetched with, for
+    /// resuming this listing later via [`Bucket::list_pages_from`].
+    pub(crate) fn continuation_token(&self) -> Option<String> {
+        match &self.cursor {
+            Cursor::More(token) => token.clone(),
+            Cursor::Stuck | Cursor::Done => None,
+        }
     }
 }

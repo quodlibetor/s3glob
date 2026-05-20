@@ -15,8 +15,10 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
-mod engine;
+pub(crate) mod engine;
 pub use engine::{Engine, S3Engine};
+#[cfg(test)]
+pub(crate) use engine::MockS3Engine;
 
 use crate::progress;
 use crate::{S3Object, progressln};
@@ -362,7 +364,8 @@ impl S3GlobMatcher {
                                     )))
                                     .expect("send to unbounded channel always works");
                                 }
-                                let scan = engine.scan_prefixes(&client_prefix, &delimiter, None);
+                                let scan =
+                                    engine.scan_prefixes(&client_prefix, &delimiter, None, None);
                                 let Some(outcome) = race_cancel(cancel.as_ref(), scan).await
                                 else {
                                     drop(permit);
@@ -895,7 +898,7 @@ impl S3GlobMatcher {
                         let delimiter = delimiter.clone();
                         async move {
                             engine
-                                .scan_prefixes(&prefix, &delimiter, Some(scan_cap))
+                                .scan_prefixes(&prefix, &delimiter, Some(scan_cap), None)
                                 .await
                         }
                     },

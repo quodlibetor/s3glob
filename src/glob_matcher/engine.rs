@@ -31,11 +31,16 @@ pub trait Engine: Send + Sync + 'static {
     /// early-exit paths set `ScanResult::truncated`; callers should
     /// treat a truncated result as "fall back to listing this prefix"
     /// rather than relying on a partial expansion.
+    ///
+    /// `continuation` resumes a prior truncated scan from the S3
+    /// `NextContinuationToken` captured in [`ScanResult::continuation`].
+    /// `None` starts from scratch.
     async fn scan_prefixes(
         &mut self,
         prefix: &str,
         delimiter: &str,
         max_prefixes: Option<usize>,
+        continuation: Option<&str>,
     ) -> Result<ScanResult>;
 
     /// Single-page delimiter-less list of `prefix`, capped at `max_keys`.
@@ -151,6 +156,11 @@ pub struct ScanResult {
     /// exhausted. The caller should not assume `prefixes`/`objects` is
     /// the complete content under the scanned prefix.
     pub truncated: bool,
+    /// S3 `NextContinuationToken` at the stop point when `truncated`.
+    /// `None` when the listing was exhausted or the engine has no token
+    /// to surface. Pass it back to [`Engine::scan_prefixes`] as the
+    /// `continuation` argument to resume.
+    pub continuation: Option<String>,
 }
 
 impl std::fmt::Debug for ScanResult {
@@ -166,6 +176,7 @@ impl std::fmt::Debug for ScanResult {
                     .collect::<Vec<_>>(),
             )
             .field("truncated", &self.truncated)
+            .field("continuation", &self.continuation)
             .finish()
     }
 }
@@ -180,6 +191,7 @@ impl ScanResult {
             prefixes: vec![prefix],
             objects: vec![],
             truncated: false,
+            continuation: None,
         }
     }
 }
@@ -191,17 +203,28 @@ impl Engine for S3Engine {
         prefix: &str,
         delimiter: &str,
         max_prefixes: Option<usize>,
+        continuation: Option<&str>,
     ) -> Result<ScanResult> {
-        trace!(prefix, ?max_prefixes, "scanning for prefixes within");
+        trace!(
+            prefix,
+            ?max_prefixes,
+            ?continuation,
+            "scanning for prefixes within"
+        );
         let mut result = ScanResult::default();
+        let mut pages = self.bucket.list_pages_from(
+            prefix,
+            Some(delimiter),
+            continuation.map(str::to_owned),
+        );
         let mut warning_count = 0;
         let mut warning_inc = 50_000;
         let mut pages_seen = 0usize;
-        let mut pages = self.bucket.list_pages(prefix, Some(delimiter));
         while let Some(page) = pages.next().await {
             let page = page?;
             pages_seen += 1;
             let page_is_truncated = pages.has_more();
+            let next_token = pages.continuation_token();
             if result.len() >= warning_count + warning_inc {
                 // Routed through progressln! (not tracing::warn!) so the
                 // prefix-discovery spinner is suspended while we print, and
@@ -228,6 +251,7 @@ impl Engine for S3Engine {
                 if result.prefixes.len() >= max {
                     result.prefixes.truncate(max);
                     result.truncated = true;
+                    result.continuation = next_token;
                     break;
                 }
                 // Bail out of flat-dense parents: if we've paged through
@@ -240,6 +264,7 @@ impl Engine for S3Engine {
                 if page_is_truncated && result.prefixes.is_empty() && pages_seen >= plausible_pages
                 {
                     result.truncated = true;
+                    result.continuation = next_token;
                     break;
                 }
             }
@@ -254,10 +279,16 @@ impl Engine for S3Engine {
             .list_first_page(prefix, None, Some(max_keys))
             .await
             .with_context(|| format!("listing {}", self.bucket.uri(prefix)))?;
+        let truncated = response.is_truncated.unwrap_or(false);
         Ok(ScanResult {
             prefixes: Vec::new(),
             objects: response.contents.unwrap_or_default(),
-            truncated: response.is_truncated.unwrap_or(false),
+            truncated,
+            continuation: if truncated {
+                response.next_continuation_token
+            } else {
+                None
+            },
         })
     }
 
@@ -484,9 +515,12 @@ impl Engine for S3Engine {
 /// A test engine that simulates a real S3 bucket with a set of paths
 #[cfg(test)]
 #[derive(Debug, Clone)]
-pub(super) struct MockS3Engine {
+pub(crate) struct MockS3Engine {
     pub paths: Arc<Vec<String>>,
     pub calls: Arc<Mutex<Vec<(String, String)>>>, // (prefix, delimiter) pairs
+    /// Continuation tokens passed to `scan_prefixes`, in call order.
+    /// Used by cache-resume tests; aligned 1:1 with `calls`.
+    pub scan_tokens: Arc<Mutex<Vec<Option<String>>>>,
     pub probe_calls: Arc<Mutex<Vec<(String, i32)>>>, // (prefix, max_keys) pairs
     /// Prefixes for which `scan_prefixes` should simulate the real
     /// `S3Engine`'s page-budget guard firing — i.e. return
@@ -510,22 +544,30 @@ impl Engine for MockS3Engine {
         prefix: &str,
         delimiter: &str,
         max_prefixes: Option<usize>,
+        continuation: Option<&str>,
     ) -> Result<ScanResult> {
-        self.calls
+        let call_idx = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((prefix.to_string(), delimiter.to_string()));
+            calls.len() - 1
+        };
+        self.scan_tokens
             .lock()
             .unwrap()
-            .push((prefix.to_string(), delimiter.to_string()));
+            .push(continuation.map(str::to_owned));
         self.check_failure(prefix)?;
         if let Some(delay) = self.call_delay {
             tokio::time::sleep(delay).await;
         }
         if self.force_truncate_prefixes.contains(prefix) {
             // Simulate the real engine's flat-dense page-budget guard:
-            // empty sub-prefix list with `truncated=true`.
+            // empty sub-prefix list with `truncated=true`. Synthesize a
+            // continuation token so resume can be tested end-to-end.
             let result = ScanResult {
                 prefixes: Vec::new(),
                 objects: Vec::new(),
                 truncated: true,
+                continuation: Some(format!("mock-cont-{call_idx}")),
             };
             info!(prefix, ?result, "MockS3 forced truncated scan");
             return Ok(result);
@@ -536,6 +578,7 @@ impl Engine for MockS3Engine {
         {
             found.prefixes.truncate(max);
             found.truncated = true;
+            found.continuation = Some(format!("mock-cont-{call_idx}"));
         }
 
         info!(prefix, ?found, "MockS3 found prefixes");
@@ -568,6 +611,7 @@ impl Engine for MockS3Engine {
             prefixes: Vec::new(),
             objects,
             truncated,
+            continuation: None,
         };
         info!(prefix, max_keys, ?result, "MockS3 probed prefix");
         Ok(result)
@@ -678,6 +722,7 @@ impl MockS3Engine {
         Self {
             paths: Arc::new(paths),
             calls: Arc::new(Mutex::new(Vec::new())),
+            scan_tokens: Arc::new(Mutex::new(Vec::new())),
             probe_calls: Arc::new(Mutex::new(Vec::new())),
             force_truncate_prefixes: Arc::new(BTreeSet::new()),
             fail_prefixes: Arc::new(BTreeSet::new()),
@@ -797,6 +842,7 @@ impl MockS3Engine {
             prefixes: prefix_set.into_iter().collect(),
             objects,
             truncated: false,
+            continuation: None,
         })
     }
 }

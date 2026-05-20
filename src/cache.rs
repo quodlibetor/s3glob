@@ -74,7 +74,7 @@ pub(crate) struct ObjectMeta {
 }
 
 impl ObjectMeta {
-    fn to_s3_object(&self, key: &str) -> S3Object {
+    pub(crate) fn to_s3_object(&self, key: &str) -> S3Object {
         S3Object {
             key: key.to_owned(),
             size: self.size,
@@ -83,6 +83,55 @@ impl ObjectMeta {
             storage_class: self.storage_class.clone(),
             checksum_algorithms: self.checksum_algorithms.clone(),
             restore_status: self.restore_status.clone(),
+        }
+    }
+
+    /// Build an `aws_sdk_s3::types::Object` from this metadata for a key.
+    ///
+    /// Fields not stored in `ObjectMeta` (e.g. `restore_status`,
+    /// `checksum_algorithms`) are omitted — see the docstring on
+    /// `ObjectMeta` for the fidelity scope.
+    pub(crate) fn to_aws_object(obj: &S3Object) -> aws_sdk_s3::types::Object {
+        let mut b = aws_sdk_s3::types::Object::builder()
+            .key(&obj.key)
+            .size(obj.size)
+            .last_modified(obj.last_modified);
+        if let Some(etag) = &obj.etag {
+            b = b.e_tag(etag.clone());
+        }
+        if let Some(sc) = &obj.storage_class {
+            b = b.storage_class(aws_sdk_s3::types::ObjectStorageClass::from(sc.as_str()));
+        }
+        b.build()
+    }
+
+    /// Build an `ObjectMeta` from an `aws_sdk_s3::types::Object`.
+    pub(crate) fn from_aws_object(obj: &aws_sdk_s3::types::Object) -> Self {
+        Self {
+            size: obj.size.unwrap_or(0),
+            last_modified: obj
+                .last_modified
+                .unwrap_or_else(|| DateTime::from_millis(0)),
+            etag: obj.e_tag.clone(),
+            storage_class: obj.storage_class.as_ref().map(|s| s.as_str().to_owned()),
+            checksum_algorithms: obj
+                .checksum_algorithm
+                .as_ref()
+                .filter(|v| !v.is_empty())
+                .map(|v| v.iter().map(|a| a.as_str().to_owned()).collect()),
+            restore_status: None,
+        }
+    }
+
+    /// Build an `ObjectMeta` from an [`S3Object`].
+    pub(crate) fn from_s3_object(obj: &S3Object) -> Self {
+        Self {
+            size: obj.size,
+            last_modified: obj.last_modified,
+            etag: obj.etag.clone(),
+            storage_class: obj.storage_class.clone(),
+            checksum_algorithms: obj.checksum_algorithms.clone(),
+            restore_status: obj.restore_status.clone(),
         }
     }
 }
@@ -109,6 +158,12 @@ pub(crate) trait Cache: Send + Sync {
     /// during a `Partial` scan are still queryable via [`Cache::matching`].
     fn insert_object(&mut self, key: String, meta: ObjectMeta);
 
+    /// Record a common-prefix observed by a delimiter scan. Distinct from
+    /// objects because delimiter scans don't enumerate the keys beneath
+    /// a common prefix — they only surface the prefix itself, which a
+    /// later `scan_prefixes` cache hit needs to replay verbatim.
+    fn insert_common_prefix(&mut self, prefix: String);
+
     /// Whether `key_prefix` is byte-prefixed by some `Complete` scan.
     /// **Partial entries are ignored.** Defined over byte-prefix, so
     /// `foo/` does **not** cover `food/`.
@@ -129,6 +184,11 @@ pub(crate) trait Cache: Send + Sync {
         regex: &'a regex::Regex,
     ) -> Box<dyn Iterator<Item = PrefixResult> + 'a>;
 
+    /// Recorded common-prefixes that are byte-prefixed by `byte_prefix`.
+    /// Used by `CachedEngine::scan_prefixes` to replay the common-prefix
+    /// portion of a previously-observed delimiter scan from cache.
+    fn common_prefixes_under(&self, byte_prefix: &str) -> Vec<String>;
+
     /// Snapshot of the `scanned` map for diagnostics / persistence.
     fn scanned_snapshot(&self) -> Vec<(String, ScanState)>;
 
@@ -141,6 +201,7 @@ pub(crate) trait Cache: Send + Sync {
 pub(crate) struct InMemoryCache {
     scanned: BTreeMap<String, ScanState>,
     objects: BTreeMap<String, ObjectMeta>,
+    common_prefixes: BTreeSet<String>,
 }
 
 impl InMemoryCache {
@@ -163,6 +224,18 @@ impl Cache for InMemoryCache {
     fn insert_object(&mut self, key: String, meta: ObjectMeta) {
         // Last-write-wins; S3 truth is the same key.
         self.objects.insert(key, meta);
+    }
+
+    fn insert_common_prefix(&mut self, prefix: String) {
+        self.common_prefixes.insert(prefix);
+    }
+
+    fn common_prefixes_under(&self, byte_prefix: &str) -> Vec<String> {
+        self.common_prefixes
+            .range::<str, _>((Bound::Included(byte_prefix), Bound::Unbounded))
+            .take_while(|p| p.starts_with(byte_prefix))
+            .cloned()
+            .collect()
     }
 
     fn is_covered(&self, key_prefix: &str) -> bool {
@@ -400,6 +473,20 @@ mod tests {
         let s = c.stats();
         assert_eq!(s.objects, 1);
         assert_eq!(s.scanned_regions, 2);
+    }
+
+    #[test]
+    fn common_prefixes_under_returns_byte_prefixed_entries() {
+        let mut c = InMemoryCache::new();
+        c.insert_common_prefix("a/x/".to_owned());
+        c.insert_common_prefix("a/y/".to_owned());
+        c.insert_common_prefix("ab/z/".to_owned());
+        c.insert_common_prefix("b/q/".to_owned());
+
+        assert_eq!(c.common_prefixes_under("a/"), vec!["a/x/", "a/y/"]);
+        // Byte-prefix, not path-prefix: "ab/z/" is not under "a/".
+        assert_eq!(c.common_prefixes_under("ab/"), vec!["ab/z/"]);
+        assert!(c.common_prefixes_under("c/").is_empty());
     }
 
     #[test]
