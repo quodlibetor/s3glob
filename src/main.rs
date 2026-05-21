@@ -28,6 +28,7 @@ mod messaging;
 mod platform_tls;
 mod progress;
 mod retry;
+mod session;
 
 #[derive(Debug, Subcommand)]
 enum Command {

@@ -790,6 +790,17 @@ impl S3GlobMatcher {
         self.is_complete
     }
 
+    pub(crate) fn regex(&self) -> &Regex {
+        &self.regex
+    }
+
+    pub(crate) fn literal_prefix(&self) -> &str {
+        match self.raw.find(GLOB_CHARS) {
+            Some(idx) => &self.raw[..idx],
+            None => &self.raw,
+        }
+    }
+
     /// True if `obj`'s key matches the full compiled regex.
     fn match_obj(&self, obj: &Object) -> bool {
         obj.key.as_ref().is_some_and(|key| self.regex.is_match(key))
