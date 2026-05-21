@@ -45,6 +45,7 @@ pub(crate) type SharedCache = Arc<Mutex<dyn Cache + Send>>;
 pub(crate) struct CachedEngine<E: Engine> {
     inner: E,
     cache: SharedCache,
+    cancel: Option<CancellationToken>,
 }
 
 impl<E: Engine + Clone> Clone for CachedEngine<E> {
@@ -52,13 +53,27 @@ impl<E: Engine + Clone> Clone for CachedEngine<E> {
         Self {
             inner: self.inner.clone(),
             cache: self.cache.clone(),
+            cancel: self.cancel.clone(),
         }
     }
 }
 
 impl<E: Engine> CachedEngine<E> {
     pub fn new(inner: E, cache: SharedCache) -> Self {
-        Self { inner, cache }
+        Self {
+            inner,
+            cache,
+            cancel: None,
+        }
+    }
+
+    /// Attach a cancellation token. A fired token before / mid-scan
+    /// causes any partial recording for the scanned prefix to land as
+    /// `Partial { continuation: None, reason: Cancelled }` rather than
+    /// `Complete`. Existing `Complete` entries are not downgraded.
+    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 
     /// Synthesize a `ScanResult` for a `Complete`-covered prefix using
@@ -161,10 +176,12 @@ impl<E: Engine> Engine for CachedEngine<E> {
         };
         let effective_continuation = continuation.or(resume_token.as_deref());
 
+        let guard = CancelGuard::new(&self.cache, prefix, self.cancel.as_ref());
         let result = self
             .inner
             .scan_prefixes(prefix, delimiter, max_prefixes, effective_continuation)
             .await?;
+        guard.disarm();
 
         // Always record observed objects and common-prefixes, even when
         // the scan was truncated — partial scans capture real data.
@@ -189,7 +206,9 @@ impl<E: Engine> Engine for CachedEngine<E> {
             return Ok(self.synthesize_probe(prefix));
         }
 
+        let guard = CancelGuard::new(&self.cache, prefix, self.cancel.as_ref());
         let result = self.inner.probe_prefix(prefix, max_keys).await?;
+        guard.disarm();
         self.observe_objects(&result.objects);
         // A truncated probe records `continuation: None`. S3 v2
         // continuation tokens are opaque blobs that may or may not be
@@ -267,6 +286,56 @@ impl<E: Engine> Engine for CachedEngine<E> {
             },
         )
         .await
+    }
+}
+
+/// Drop-time recorder of `Partial { reason: Cancelled }` for a prefix
+/// whose scan was abandoned mid-flight.
+///
+/// Held across the awaited inner engine call. When the surrounding
+/// future is dropped before [`disarm`](Self::disarm) is called and the
+/// cancel token is fired, the Drop impl writes the Partial-Cancelled
+/// state into the cache. Other early-return paths (e.g. an inner engine
+/// error with no cancellation) leave the cache untouched, preserving
+/// the existing "errors don't pollute scan_state" invariant.
+struct CancelGuard<'a> {
+    cache: &'a SharedCache,
+    prefix: &'a str,
+    cancel: Option<CancellationToken>,
+    armed: bool,
+}
+
+impl<'a> CancelGuard<'a> {
+    fn new(cache: &'a SharedCache, prefix: &'a str, cancel: Option<&CancellationToken>) -> Self {
+        Self {
+            cache,
+            prefix,
+            cancel: cancel.cloned(),
+            armed: true,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let cancelled = self.cancel.as_ref().is_some_and(|t| t.is_cancelled());
+        if !cancelled {
+            return;
+        }
+        self.cache.lock().unwrap().record_scanned(
+            self.prefix,
+            ScanState::Partial {
+                continuation: None,
+                reason: PartialReason::Cancelled,
+            },
+        );
     }
 }
 

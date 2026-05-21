@@ -30,6 +30,7 @@ pub(crate) struct Session<E: Engine + Clone, C: Cache + Send + 'static> {
     cache: Arc<Mutex<C>>,
     engine: E,
     history: Vec<QueryRecord>,
+    cancel: Option<CancellationToken>,
 }
 
 pub(crate) struct QueryHandle {
@@ -50,6 +51,7 @@ pub(crate) enum QueryStatus {
     /// query is served entirely from cache.
     Started { cache_hit: bool },
     Completed,
+    Cancelled,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +69,7 @@ impl<E: Engine + Clone, C: Cache + Send + 'static> Session<E, C> {
             cache,
             engine,
             history: Vec::new(),
+            cancel: None,
         }
     }
 
@@ -75,6 +78,12 @@ impl<E: Engine + Clone, C: Cache + Send + 'static> Session<E, C> {
     }
 
     pub async fn query(&mut self, pattern: impl Into<String>) -> Result<QueryHandle> {
+        if let Some(prior) = self.cancel.take() {
+            prior.cancel();
+        }
+        let cancel = CancellationToken::new();
+        self.cancel = Some(cancel.clone());
+
         let pattern = pattern.into();
         let matcher =
             S3GlobMatcher::parse(pattern.clone(), &self.delimiter.to_string(), self.cross_delim)?;
@@ -87,7 +96,6 @@ impl<E: Engine + Clone, C: Cache + Send + 'static> Session<E, C> {
         });
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<QueryEvent>();
-        let cancel = CancellationToken::new();
 
         let covered = self.cache.lock().unwrap().is_covered(&literal_prefix);
         if covered {
@@ -99,9 +107,13 @@ impl<E: Engine + Clone, C: Cache + Send + 'static> Session<E, C> {
 
         send_status(&tx, QueryStatus::Started { cache_hit: false });
 
-        let cached_engine = CachedEngine::new(self.engine.clone(), self.shared_cache());
-        let list = matcher.get_objects(cached_engine).await?;
-        forward_matches(list.rx, tx).await;
+        let matcher = matcher.with_cancel(cancel.clone());
+        let cached_engine =
+            CachedEngine::new(self.engine.clone(), self.shared_cache()).with_cancel(cancel.clone());
+        let scan_cancel = cancel.clone();
+        tokio::spawn(async move {
+            run_scan(matcher, cached_engine, tx, scan_cancel).await;
+        });
         Ok(QueryHandle { rx, cancel })
     }
 
@@ -126,18 +138,49 @@ fn stream_cache_matches(
     }
 }
 
-/// Forward inner-engine match batches to the session's output channel and
-/// emit a terminal `Completed` status once the inner channel drains.
-async fn forward_matches(
-    mut inner_rx: UnboundedReceiver<Vec<PrefixResult>>,
+/// Drive the matcher to completion and forward its match batches to the
+/// session's output channel. Emits a terminal `Cancelled` status when
+/// `cancel` fires (or has fired by the time the matcher returns) and
+/// `Completed` otherwise.
+async fn run_scan<E: Engine + Clone>(
+    matcher: S3GlobMatcher,
+    cached_engine: CachedEngine<E>,
     tx: UnboundedSender<QueryEvent>,
+    cancel: CancellationToken,
 ) {
-    while let Some(batch) = inner_rx.recv().await {
-        if tx.send(QueryEvent::Match(batch)).is_err() {
-            break;
+    let list = match matcher.get_objects(cached_engine).await {
+        Ok(list) => list,
+        Err(_) => {
+            let status = terminal_status(&cancel);
+            let _ = tx.send(QueryEvent::Status(status));
+            return;
+        }
+    };
+    let mut inner_rx = list.rx;
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                let _ = tx.send(QueryEvent::Status(QueryStatus::Cancelled));
+                return;
+            }
+            batch = inner_rx.recv() => {
+                let Some(batch) = batch else { break };
+                if tx.send(QueryEvent::Match(batch)).is_err() {
+                    return;
+                }
+            }
         }
     }
-    let _ = tx.send(QueryEvent::Status(QueryStatus::Completed));
+    let _ = tx.send(QueryEvent::Status(terminal_status(&cancel)));
+}
+
+fn terminal_status(cancel: &CancellationToken) -> QueryStatus {
+    if cancel.is_cancelled() {
+        QueryStatus::Cancelled
+    } else {
+        QueryStatus::Completed
+    }
 }
 
 #[cfg(test)]
@@ -241,6 +284,140 @@ mod tests {
             call_count(&mock),
             count_after_first,
             "second query must be served entirely from cache"
+        );
+    }
+
+    /// Drain a handle, capturing every status and yielded object key.
+    async fn drain_with_status(handle: QueryHandle) -> (Vec<QueryStatus>, Vec<String>) {
+        let mut statuses = Vec::new();
+        let mut keys = Vec::new();
+        let mut rx = handle.rx;
+        while let Some(event) = rx.recv().await {
+            match event {
+                QueryEvent::Status(s) => statuses.push(s),
+                QueryEvent::Match(batch) => {
+                    for item in batch {
+                        if let PrefixResult::Object(obj) = item {
+                            keys.push(obj.key);
+                        }
+                    }
+                }
+            }
+        }
+        (statuses, keys)
+    }
+
+    fn last_status(statuses: &[QueryStatus]) -> &QueryStatus {
+        statuses
+            .last()
+            .expect("queries always emit at least one status")
+    }
+
+    #[tokio::test]
+    async fn second_query_cancels_first() {
+        use crate::cache::{PartialReason, ScanState};
+        setup_logging(Some("s3glob=trace"));
+
+        let paths = &[
+            "alpha-1/file.txt",
+            "alpha-2/file.txt",
+            "beta-1/file.txt",
+            "beta-2/file.txt",
+        ];
+        // Delay long enough that A's scan is reliably mid-sleep when B fires.
+        let mock = engine(paths).with_call_delay(std::time::Duration::from_millis(300));
+        let cache = cache();
+        let mut session = Session::new('/', false, cache.clone(), mock.clone());
+
+        // Pre-populate a Complete entry that the later cancellation must
+        // not downgrade. `existing/` is unrelated to A's `alpha-` scan.
+        cache
+            .lock()
+            .unwrap()
+            .record_scanned("existing/", ScanState::Complete);
+
+        let a = session.query("alpha-*/file.txt").await.unwrap();
+        let a_rx = a.rx;
+
+        // Let A's spawned task enter the engine sleep before B fires.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let cancel_fired_at = std::time::Instant::now();
+        let b = session.query("beta-*/file.txt").await.unwrap();
+
+        // A's handle must surface Cancelled promptly after B's launch.
+        let a_drain = tokio::spawn(async move {
+            let (statuses, keys) =
+                drain_with_status(QueryHandle { rx: a_rx, cancel: CancellationToken::new() }).await;
+            (statuses, keys, cancel_fired_at.elapsed())
+        });
+
+        let (b_statuses, b_keys) = drain_with_status(b).await;
+        let (a_statuses, _a_keys, a_elapsed) = a_drain.await.unwrap();
+
+        assert!(
+            matches!(last_status(&a_statuses), QueryStatus::Cancelled),
+            "A must emit Cancelled, got statuses: {a_statuses:?}",
+        );
+        assert!(
+            a_elapsed < std::time::Duration::from_millis(500),
+            "A's Cancelled must arrive promptly; elapsed since B launch: {a_elapsed:?}",
+        );
+
+        // B must complete normally and surface beta-* matches.
+        assert!(
+            matches!(last_status(&b_statuses), QueryStatus::Completed),
+            "B must emit Completed, got statuses: {b_statuses:?}",
+        );
+        let b_set: BTreeSet<String> = b_keys.into_iter().collect();
+        let expected_b: BTreeSet<String> = ["beta-1/file.txt", "beta-2/file.txt"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(b_set, expected_b);
+
+        // Cache state assertions.
+        {
+            let c = cache.lock().unwrap();
+            assert!(
+                matches!(c.scan_state("existing/"), Some(ScanState::Complete)),
+                "pre-existing Complete entry must not be downgraded by A's cancel",
+            );
+            match c.scan_state("alpha-") {
+                Some(ScanState::Partial { reason, .. }) => assert_eq!(
+                    *reason,
+                    PartialReason::Cancelled,
+                    "cancelled prefix must record reason=Cancelled",
+                ),
+                other => panic!(
+                    "expected Partial-Cancelled for alpha-, got {other:?}",
+                ),
+            }
+            assert!(
+                !c.is_covered("alpha-"),
+                "Partial-Cancelled must NOT subsume children",
+            );
+        }
+
+        // Re-querying A's pattern must resume the scan (not cache-hit).
+        let calls_before_requery = call_count(&mock);
+        let again = session.query("alpha-*/file.txt").await.unwrap();
+        let (again_statuses, again_keys) = drain_with_status(again).await;
+        assert!(matches!(last_status(&again_statuses), QueryStatus::Completed));
+        let again_set: BTreeSet<String> = again_keys.into_iter().collect();
+        let expected_a: BTreeSet<String> = ["alpha-1/file.txt", "alpha-2/file.txt"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(again_set, expected_a);
+        assert!(
+            call_count(&mock) > calls_before_requery,
+            "re-query of cancelled pattern must re-scan, not serve from cache",
+        );
+        let post_state = cache.lock().unwrap().scan_state("alpha-").cloned();
+        assert!(
+            matches!(post_state, Some(ScanState::Complete)),
+            "re-query must upgrade alpha- to Complete, got {post_state:?}",
         );
     }
 
