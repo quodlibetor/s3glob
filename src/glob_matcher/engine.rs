@@ -534,6 +534,9 @@ pub(crate) struct MockS3Engine {
     /// this duration before returning. Used by the cancellation test
     /// to simulate a long-running engine.
     pub call_delay: Option<std::time::Duration>,
+    /// If set, every `scan_prefixes` call returns `Err` with this
+    /// message. Used to exercise the session's error-status path.
+    pub fail_scan_with: Option<String>,
 }
 
 #[cfg(test)]
@@ -558,6 +561,9 @@ impl Engine for MockS3Engine {
         self.check_failure(prefix)?;
         if let Some(delay) = self.call_delay {
             tokio::time::sleep(delay).await;
+        }
+        if let Some(msg) = &self.fail_scan_with {
+            return Err(anyhow::anyhow!("{msg}"));
         }
         if self.force_truncate_prefixes.contains(prefix) {
             // Simulate the real engine's flat-dense page-budget guard:
@@ -727,6 +733,7 @@ impl MockS3Engine {
             force_truncate_prefixes: Arc::new(BTreeSet::new()),
             fail_prefixes: Arc::new(BTreeSet::new()),
             call_delay: None,
+            fail_scan_with: None,
         }
     }
 
@@ -764,6 +771,12 @@ impl MockS3Engine {
     /// in cancellation tests.
     pub fn with_call_delay(mut self, delay: std::time::Duration) -> Self {
         self.call_delay = Some(delay);
+        self
+    }
+
+    /// Make every `scan_prefixes` call return `Err` with `message`.
+    pub fn with_fail_scan(mut self, message: impl Into<String>) -> Self {
+        self.fail_scan_with = Some(message.into());
         self
     }
 

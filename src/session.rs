@@ -52,6 +52,7 @@ pub(crate) enum QueryStatus {
     Started { cache_hit: bool },
     Completed,
     Cancelled,
+    Error(String),
 }
 
 #[derive(Debug, Clone)]
@@ -139,9 +140,9 @@ fn stream_cache_matches(
 }
 
 /// Drive the matcher to completion and forward its match batches to the
-/// session's output channel. Emits a terminal `Cancelled` status when
-/// `cancel` fires (or has fired by the time the matcher returns) and
-/// `Completed` otherwise.
+/// session's output channel. Terminal status is `Cancelled` if `cancel`
+/// fired during the scan, `Error` if the matcher returned an error
+/// before yielding any results, and `Completed` on natural drain.
 async fn run_scan<E: Engine + Clone>(
     matcher: S3GlobMatcher,
     cached_engine: CachedEngine<E>,
@@ -150,8 +151,12 @@ async fn run_scan<E: Engine + Clone>(
 ) {
     let list = match matcher.get_objects(cached_engine).await {
         Ok(list) => list,
-        Err(_) => {
-            let status = terminal_status(&cancel);
+        Err(e) => {
+            let status = if cancel.is_cancelled() {
+                QueryStatus::Cancelled
+            } else {
+                QueryStatus::Error(format!("{e:#}"))
+            };
             let _ = tx.send(QueryEvent::Status(status));
             return;
         }
@@ -467,5 +472,24 @@ mod tests {
             new_calls.iter().all(|(p, _)| p.starts_with("logs/")),
             "second query must only scan uncovered prefixes, got {new_calls:?}",
         );
+    }
+
+    #[tokio::test]
+    async fn engine_error_surfaces_as_error_status() {
+        setup_logging(Some("s3glob=trace"));
+        let mock = engine(&["data/2024-01/file.txt"]).with_fail_scan("boom");
+        let mut session = Session::new('/', false, cache(), mock);
+
+        let handle = session.query("data/2024-*/file.txt").await.unwrap();
+        let (statuses, keys) = drain_with_status(handle).await;
+
+        assert!(keys.is_empty(), "errored query must not yield matches");
+        match last_status(&statuses) {
+            QueryStatus::Error(msg) => assert!(
+                msg.contains("boom"),
+                "engine error message must round-trip; got {msg:?}",
+            ),
+            other => panic!("expected QueryStatus::Error, got {other:?}"),
+        }
     }
 }
