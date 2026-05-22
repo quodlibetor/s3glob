@@ -141,8 +141,9 @@ fn stream_cache_matches(
 
 /// Drive the matcher to completion and forward its match batches to the
 /// session's output channel. Terminal status is `Cancelled` if `cancel`
-/// fired during the scan, `Error` if the matcher returned an error
-/// before yielding any results, and `Completed` on natural drain.
+/// fired during the scan, `Error` if the matcher surfaces an engine
+/// failure (synchronous from `get_objects` or mid-stream from a spawned
+/// listing task), and `Completed` on natural drain.
 async fn run_scan<E: Engine + Clone>(
     matcher: S3GlobMatcher,
     cached_engine: CachedEngine<E>,
@@ -171,8 +172,22 @@ async fn run_scan<E: Engine + Clone>(
             }
             batch = inner_rx.recv() => {
                 let Some(batch) = batch else { break };
-                if tx.send(QueryEvent::Match(batch)).is_err() {
-                    return;
+                match batch {
+                    Ok(batch) => {
+                        if tx.send(QueryEvent::Match(batch)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(QueryEvent::Status(
+                            QueryStatus::Error(format!("{e:#}")),
+                        ));
+                        // Stop the rest of the matcher's spawned fan-out
+                        // so it doesn't keep emitting against a channel
+                        // we've already terminated.
+                        cancel.cancel();
+                        return;
+                    }
                 }
             }
         }
@@ -231,7 +246,7 @@ mod tests {
         let mut rx = list.rx;
         let mut keys = BTreeSet::new();
         while let Some(batch) = rx.recv().await {
-            for item in batch {
+            for item in batch.unwrap() {
                 if let PrefixResult::Object(obj) = item {
                     keys.insert(obj.key);
                 }
@@ -488,6 +503,33 @@ mod tests {
             QueryStatus::Error(msg) => assert!(
                 msg.contains("boom"),
                 "engine error message must round-trip; got {msg:?}",
+            ),
+            other => panic!("expected QueryStatus::Error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_stream_engine_error_surfaces_as_error_status() {
+        setup_logging(Some("s3glob=trace"));
+        // `{a,b,c}/**` routes through `get_all_children` with multiple
+        // settled prefixes, exercising the spawned-task fan-out the
+        // silent-error bug used to live in. The mock fails mid-stream
+        // after the first prefix has streamed matches.
+        let mock = engine(&[
+            "a/x/file.txt",
+            "b/x/file.txt",
+            "c/x/file.txt",
+        ])
+        .with_fail_stream_after(1, "transient list failure");
+        let mut session = Session::new('/', false, cache(), mock);
+
+        let handle = session.query("{a,b,c}/**/file.txt").await.unwrap();
+        let (statuses, _keys) = drain_with_status(handle).await;
+
+        match last_status(&statuses) {
+            QueryStatus::Error(msg) => assert!(
+                msg.contains("transient list failure"),
+                "mid-stream engine error must round-trip; got {msg:?}",
             ),
             other => panic!("expected QueryStatus::Error, got {other:?}"),
         }

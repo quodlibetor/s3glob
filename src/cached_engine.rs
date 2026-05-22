@@ -246,7 +246,7 @@ impl<E: Engine> Engine for CachedEngine<E> {
         delimiter: char,
         status: &LiveStatus,
         matcher: &regex::Regex,
-        tx: &UnboundedSender<Vec<PrefixResult>>,
+        tx: &UnboundedSender<Result<Vec<PrefixResult>>>,
         permit: Arc<Semaphore>,
         cancel: Option<CancellationToken>,
     ) -> Result<()> {
@@ -269,7 +269,7 @@ impl<E: Engine> Engine for CachedEngine<E> {
         presult: PrefixSearchResult,
         matcher: Arc<regex::Regex>,
         status: &LiveStatus,
-        tx: &UnboundedSender<Vec<PrefixResult>>,
+        tx: &UnboundedSender<Result<Vec<PrefixResult>>>,
         permit: Arc<Semaphore>,
         cancel: Option<CancellationToken>,
     ) -> Result<()> {
@@ -347,11 +347,11 @@ impl Drop for CancelGuard<'_> {
 fn emit_cached_matches(
     cache: &SharedCache,
     matcher: &regex::Regex,
-    tx: &UnboundedSender<Vec<PrefixResult>>,
+    tx: &UnboundedSender<Result<Vec<PrefixResult>>>,
 ) {
     let batch: Vec<PrefixResult> = cache.lock().unwrap().matching(matcher).collect();
     if !batch.is_empty() {
-        let _ = tx.send(batch);
+        let _ = tx.send(Ok(batch));
     }
 }
 
@@ -365,18 +365,25 @@ fn emit_cached_matches(
 /// the prefix is in the cache. So this function never calls
 /// `record_scanned` — coverage marking is the job of `scan_prefixes`.
 /// Observed objects are still cached because the observations are real.
+///
+/// Mid-stream `Err` items from the inner engine are forwarded once
+/// and terminate the forwarding loop. Subsequent items (if any
+/// remain queued before sibling spawned tasks exit) are discarded so
+/// the consumer sees a single error per scan; the matcher's cancel
+/// token, fired by the consumer, is what races the rest of the
+/// fan-out to a stop.
 async fn forward_inner_stream<F, Fut>(
     cache: SharedCache,
-    caller_tx: UnboundedSender<Vec<PrefixResult>>,
+    caller_tx: UnboundedSender<Result<Vec<PrefixResult>>>,
     cancel: Option<CancellationToken>,
     start_inner: F,
 ) -> Result<()>
 where
-    F: FnOnce(UnboundedSender<Vec<PrefixResult>>) -> Fut,
+    F: FnOnce(UnboundedSender<Result<Vec<PrefixResult>>>) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
     let (internal_tx, mut internal_rx) =
-        tokio::sync::mpsc::unbounded_channel::<Vec<PrefixResult>>();
+        tokio::sync::mpsc::unbounded_channel::<Result<Vec<PrefixResult>>>();
     start_inner(internal_tx).await?;
 
     loop {
@@ -384,16 +391,24 @@ where
             // Cancelled mid-stream. No state to record either way.
             return Ok(());
         };
-        let Some(batch) = maybe_batch else { break };
-        {
-            let mut cache = cache.lock().unwrap();
-            for item in &batch {
-                if let PrefixResult::Object(obj) = item {
-                    cache.insert_object(obj.key.clone(), ObjectMeta::from_s3_object(obj));
+        let Some(item) = maybe_batch else { break };
+        match item {
+            Ok(batch) => {
+                {
+                    let mut cache = cache.lock().unwrap();
+                    for entry in &batch {
+                        if let PrefixResult::Object(obj) = entry {
+                            cache.insert_object(obj.key.clone(), ObjectMeta::from_s3_object(obj));
+                        }
+                    }
                 }
+                let _ = caller_tx.send(Ok(batch));
+            }
+            Err(e) => {
+                let _ = caller_tx.send(Err(e));
+                return Ok(());
             }
         }
-        let _ = caller_tx.send(batch);
     }
 
     Ok(())
@@ -589,7 +604,7 @@ mod tests {
             total_objects: Arc::new(AtomicUsize::new(0)),
             seen_prefixes: Arc::new(AtomicUsize::new(0)),
         };
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<PrefixResult>>();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<Vec<PrefixResult>>>();
         let permit = Arc::new(Semaphore::new(1));
         let matcher = Arc::new(regex::Regex::new(pattern).unwrap());
         engine
@@ -599,7 +614,7 @@ mod tests {
         drop(tx);
         let mut out = Vec::new();
         while let Some(batch) = rx.recv().await {
-            for item in batch {
+            for item in batch.unwrap() {
                 if let PrefixResult::Object(obj) = item {
                     out.push(obj.key);
                 }
@@ -685,7 +700,7 @@ mod tests {
                 _: char,
                 _: &LiveStatus,
                 _: &regex::Regex,
-                _: &UnboundedSender<Vec<PrefixResult>>,
+                _: &UnboundedSender<Result<Vec<PrefixResult>>>,
                 _: Arc<Semaphore>,
                 _: Option<CancellationToken>,
             ) -> Result<()> {
@@ -696,7 +711,7 @@ mod tests {
                 _: PrefixSearchResult,
                 _: Arc<regex::Regex>,
                 _: &LiveStatus,
-                _: &UnboundedSender<Vec<PrefixResult>>,
+                _: &UnboundedSender<Result<Vec<PrefixResult>>>,
                 _: Arc<Semaphore>,
                 _: Option<CancellationToken>,
             ) -> Result<()> {
@@ -759,7 +774,7 @@ mod tests {
                 _: char,
                 _: &LiveStatus,
                 _: &regex::Regex,
-                _: &UnboundedSender<Vec<PrefixResult>>,
+                _: &UnboundedSender<Result<Vec<PrefixResult>>>,
                 _: Arc<Semaphore>,
                 _: Option<CancellationToken>,
             ) -> Result<()> {
@@ -770,7 +785,7 @@ mod tests {
                 _: PrefixSearchResult,
                 _: Arc<regex::Regex>,
                 _: &LiveStatus,
-                _: &UnboundedSender<Vec<PrefixResult>>,
+                _: &UnboundedSender<Result<Vec<PrefixResult>>>,
                 _: Arc<Semaphore>,
                 _: Option<CancellationToken>,
             ) -> Result<()> {
@@ -789,7 +804,7 @@ mod tests {
             total_objects: Arc::new(AtomicUsize::new(0)),
             seen_prefixes: Arc::new(AtomicUsize::new(0)),
         };
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Vec<PrefixResult>>();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Result<Vec<PrefixResult>>>();
         let permit = Arc::new(Semaphore::new(1));
         let matcher = Arc::new(regex::Regex::new(r".*").unwrap());
 
@@ -838,7 +853,7 @@ mod tests {
                 _: char,
                 _: &LiveStatus,
                 _: &regex::Regex,
-                _: &UnboundedSender<Vec<PrefixResult>>,
+                _: &UnboundedSender<Result<Vec<PrefixResult>>>,
                 _: Arc<Semaphore>,
                 _: Option<CancellationToken>,
             ) -> Result<()> {
@@ -849,7 +864,7 @@ mod tests {
                 _: PrefixSearchResult,
                 _: Arc<regex::Regex>,
                 _: &LiveStatus,
-                _: &UnboundedSender<Vec<PrefixResult>>,
+                _: &UnboundedSender<Result<Vec<PrefixResult>>>,
                 _: Arc<Semaphore>,
                 _: Option<CancellationToken>,
             ) -> Result<()> {

@@ -1156,6 +1156,13 @@ impl PrefixResult {
 pub(crate) struct ListResult {
     pub(crate) status: LiveStatus,
     pub(crate) totals: Totals,
+    /// Each item is a batch of matches **or** the first engine error
+    /// observed in stream order. Consumers must handle `Err` items —
+    /// they are how mid-stream `head_object` / `list_objects_v2`
+    /// failures reach the caller. The matcher attaches a
+    /// [`CancellationToken`] to spawned tasks; when an error is
+    /// observed callers should fire the token (or let the existing
+    /// supersession plumbing do so) to abort in-flight siblings.
     pub(crate) rx: UnboundedReceiver<MatchBatch>,
 }
 
@@ -1457,8 +1464,7 @@ mod tests {
             .await?;
         let mut keys: Vec<String> = Vec::new();
         while let Some(batch) = result.rx.recv().await {
-            let batch = batch?;
-            for r in batch {
+            for r in batch? {
                 if let PrefixResult::Object(obj) = r {
                     keys.push(obj.key);
                 }
@@ -1548,8 +1554,7 @@ mod tests {
 
         let mut keys: Vec<String> = Vec::new();
         while let Some(batch) = result.rx.recv().await {
-            let batch = batch?;
-            for r in batch {
+            for r in batch? {
                 if let PrefixResult::Object(obj) = r {
                     keys.push(obj.key);
                 }
@@ -1653,8 +1658,7 @@ mod tests {
             .await?;
         let mut keys: Vec<String> = Vec::new();
         while let Some(batch) = result.rx.recv().await {
-            let batch = batch?;
-            for r in batch {
+            for r in batch? {
                 if let PrefixResult::Object(obj) = r {
                     keys.push(obj.key);
                 }
@@ -1744,8 +1748,7 @@ mod tests {
             .await?;
         let mut keys: Vec<String> = Vec::new();
         while let Some(batch) = result.rx.recv().await {
-            let batch = batch?;
-            for r in batch {
+            for r in batch? {
                 if let PrefixResult::Object(obj) = r {
                     keys.push(obj.key);
                 }
@@ -1933,8 +1936,7 @@ mod tests {
             .await?;
         let mut keys: Vec<String> = Vec::new();
         while let Some(batch) = result.rx.recv().await {
-            let batch = batch?;
-            for r in batch {
+            for r in batch? {
                 if let PrefixResult::Object(obj) = r {
                     keys.push(obj.key);
                 }
@@ -2449,6 +2451,47 @@ mod tests {
             "get_objects did not return within 200ms after cancel; elapsed={elapsed:?}",
         );
         result.unwrap().unwrap()?;
+        Ok(())
+    }
+
+    //
+    // Mid-stream error propagation
+    //
+
+    /// A mock that fails mid-listing (after one batch has streamed
+    /// successfully) must surface the failure on the matcher's outbound
+    /// channel rather than swallowing it in a spawned task. Without
+    /// the fix, `get_all_children` would discard the error via its
+    /// dropped JoinHandle and the caller would see an Ok terminate
+    /// with truncated results — silent data loss.
+    #[tokio::test]
+    async fn test_get_objects_surfaces_mid_stream_error() -> Result<()> {
+        setup_logging(Some("s3glob=trace"));
+        // {a,b} pre-populates the initial frontier with two sibling
+        // prefixes so `get_all_children` iterates over multiple prefixes
+        // (the path the mid-stream error injection exercises).
+        let mut scanner =
+            S3GlobMatcher::parse("{a,b}/**/test.rs".to_string(), "/", false)?;
+        scanner.set_min_prefixes(0);
+        let engine = MockS3Engine::new(vec![
+            "a/x/test.rs".to_string(),
+            "b/x/test.rs".to_string(),
+        ])
+        .with_fail_stream_after(1, "boom mid-list");
+
+        let mut list = scanner.get_objects(engine).await?;
+        let mut error_msg: Option<String> = None;
+        while let Some(item) = list.rx.recv().await {
+            if let Err(e) = item {
+                error_msg = Some(format!("{e:#}"));
+                break;
+            }
+        }
+        let msg = error_msg.expect("mid-stream error must reach the channel");
+        assert!(
+            msg.contains("boom mid-list"),
+            "engine error must round-trip; got {msg:?}",
+        );
         Ok(())
     }
 

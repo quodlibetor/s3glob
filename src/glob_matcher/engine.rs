@@ -68,6 +68,11 @@ pub trait Engine: Send + Sync + 'static {
     /// `matcher` and emitted as Objects. Used when the pattern is
     /// "complete" (no `**`).
     ///
+    /// `tx` carries `Result<Vec<PrefixResult>>` so spawned per-prefix
+    /// tasks can surface mid-stream engine errors in stream order. The
+    /// first `Err` is authoritative; callers are expected to fire the
+    /// cancel token and drain any trailing items.
+    ///
     /// `cancel` is `None` for one-shot CLI calls; when `Some(_)`, each
     /// spawned per-prefix task races against `token.cancelled()` and
     /// exits without emitting further results once the token fires.
@@ -86,6 +91,8 @@ pub trait Engine: Send + Sync + 'static {
     /// List all objects under each `presult` prefix which match matcher.
     ///
     ///  Used when the pattern contains `**`.
+    ///
+    /// `tx` and error semantics match [`Engine::get_exact`].
     ///
     /// `cancel` follows the same semantics as in
     /// [`Engine::get_exact`] — `None` preserves the original CLI
@@ -537,6 +544,11 @@ pub(crate) struct MockS3Engine {
     /// If set, every `scan_prefixes` call returns `Err` with this
     /// message. Used to exercise the session's error-status path.
     pub fail_scan_with: Option<String>,
+    /// If set, the streaming output paths (`get_exact` /
+    /// `get_all_children`) emit one successful batch (if any keys
+    /// match the current prefix) and then inject an `Err` carrying
+    /// this message. Drives the mid-stream failure tests.
+    pub fail_stream_with: Option<String>,
 }
 
 #[cfg(test)]
@@ -657,14 +669,22 @@ impl Engine for MockS3Engine {
         _permit: Arc<Semaphore>,
         _cancel: Option<CancellationToken>,
     ) -> Result<()> {
+        let mut sent_one = false;
         for prefix in &presult.prefixes {
             if prefix.is_empty() {
                 continue;
+            }
+            if sent_one
+                && let Some(msg) = &self.fail_stream_with
+            {
+                tx.send(Err(anyhow::anyhow!("{msg}")))?;
+                return Ok(());
             }
             // Prefixes ending with delimiter are verified directories
             // from Engine::scan_prefixes
             if prefix.ends_with(delimiter) {
                 tx.send(Ok(vec![PrefixResult::Prefix(prefix.clone())]))?;
+                sent_one = true;
                 continue;
             }
             // For non-delim-suffixed prefixes, emit Object if it's an
@@ -683,6 +703,7 @@ impl Engine for MockS3Engine {
             }
             if !out.is_empty() {
                 tx.send(Ok(out))?;
+                sent_one = true;
             }
         }
         tx.send(Ok(presult
@@ -703,6 +724,7 @@ impl Engine for MockS3Engine {
         _permit: Arc<Semaphore>,
         _cancel: Option<CancellationToken>,
     ) -> Result<()> {
+        let mut sent_one = false;
         for prefix in &presult.prefixes {
             let matching: Vec<PrefixResult> = self
                 .paths
@@ -710,7 +732,14 @@ impl Engine for MockS3Engine {
                 .filter(|k| k.starts_with(prefix.as_str()) && matcher.is_match(k))
                 .map(|k| PrefixResult::Object(S3Object::from(Object::builder().key(k).build())))
                 .collect();
+            if sent_one
+                && let Some(msg) = &self.fail_stream_with
+            {
+                tx.send(Err(anyhow::anyhow!("{msg}")))?;
+                return Ok(());
+            }
             tx.send(Ok(matching))?;
+            sent_one = true;
         }
         tx.send(Ok(presult
             .objects
@@ -734,6 +763,7 @@ impl MockS3Engine {
             fail_prefixes: Arc::new(BTreeSet::new()),
             call_delay: None,
             fail_scan_with: None,
+            fail_stream_after: None,
         }
     }
 
@@ -752,6 +782,15 @@ impl MockS3Engine {
             anyhow::bail!("MockS3 injected failure for {prefix:?}");
         }
         Ok(())
+    }
+
+    /// Return the configured error message if the streaming path should
+    /// fail given `emitted_so_far` objects have already been forwarded.
+    fn fail_stream_after_n_objects(&self, emitted_so_far: usize) -> Option<&str> {
+        self.fail_stream_after
+            .as_ref()
+            .filter(|(threshold, _)| emitted_so_far >= *threshold)
+            .map(|(_, m)| m.as_str())
     }
 
     /// Make `scan_prefixes` return `truncated=true` with no sub-prefixes
@@ -777,6 +816,20 @@ impl MockS3Engine {
     /// Make every `scan_prefixes` call return `Err` with `message`.
     pub fn with_fail_scan(mut self, message: impl Into<String>) -> Self {
         self.fail_scan_with = Some(message.into());
+        self
+    }
+
+    /// Make the streaming output (`get_exact` / `get_all_children`)
+    /// emit `Err(message)` once `threshold` matching Objects have
+    /// already been forwarded successfully. The error replaces any
+    /// further batches under the remaining prefixes — mirroring how a
+    /// real engine surfaces a mid-stream `list_objects_v2` failure.
+    pub fn with_fail_stream_after(
+        mut self,
+        threshold: usize,
+        message: impl Into<String>,
+    ) -> Self {
+        self.fail_stream_after = Some((threshold, message.into()));
         self
     }
 

@@ -1458,6 +1458,50 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::glob_matcher::MockS3Engine;
+
+    /// A mid-stream engine error must reach the ls drain loop so the
+    /// process exits non-zero. `main()` calls `run(opts).await` and
+    /// `std::process::exit(1)` on `Err`; here we mimic the ls path's
+    /// drain (the `?` on each `rx.recv()` item) and assert the call
+    /// returns `Err` carrying the engine's message.
+    #[tokio::test]
+    async fn ls_drain_propagates_mid_stream_engine_error() {
+        let engine = MockS3Engine::new(vec![
+            "a/x/file.txt".to_string(),
+            "b/x/file.txt".to_string(),
+        ])
+        .with_fail_stream_after(1, "ls-drain mid-stream boom");
+        // `{a,b}/**` pre-populates the initial frontier with multiple
+        // prefixes so `get_all_children` iterates and the mid-stream
+        // injection trips.
+        let mut matcher = S3GlobMatcher::parse(
+            "{a,b}/**/file.txt".to_string(),
+            "/",
+            false,
+        )
+        .unwrap();
+        matcher.set_min_prefixes(0);
+
+        async fn drain<E: glob_matcher::Engine + Clone>(
+            matcher: S3GlobMatcher,
+            engine: E,
+        ) -> Result<()> {
+            let mut list = matcher.get_objects(engine).await?;
+            while let Some(item) = list.rx.recv().await {
+                let _batch = item?;
+            }
+            Ok(())
+        }
+
+        let outcome = drain(matcher, engine).await;
+        let err = outcome.expect_err("mid-stream engine error must propagate to caller");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("ls-drain mid-stream boom"),
+            "engine error must round-trip through the drain loop; got {msg:?}",
+        );
+    }
 
     #[rstest]
     #[case("Size: {size_bytes}, Name: {key}", "Size: 1234, Name: test/file.txt")]
