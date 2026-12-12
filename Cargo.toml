@@ -21,47 +21,47 @@ eula = false
 
 [dependencies]
 anyhow = "1.0"
-async-trait = "0.1.88"
-aws-config = { version = "1.8", default-features = false, features = [
+async-trait = "0.1.92"
+aws-config = { version = "1.14", default-features = false, features = [
   "sso",
   "default-https-client",
   "rt-tokio",
 ] }
-aws-runtime = "1.7"
-aws-sdk-s3 = { version = "1.129", default-features = false, features = [
+aws-runtime = "1.11"
+aws-sdk-s3 = { version = "1.165", default-features = false, features = [
   "default-https-client",
   "rt-tokio",
 ] }
-aws-smithy-runtime-api = { version = "1.0", features = ["client", "http-1x"] }
-aws-smithy-types = { version = "1.0", features = ["http-body-1-x"] }
+aws-smithy-runtime-api = { version = "1.23", features = ["client", "http-1x"] }
+aws-smithy-types = { version = "1.10", features = ["http-body-1-x"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 rustls-platform-verifier = "0.7"
 tower = "0.5"
-clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
+clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
 futures = "0.3"
 fastrand = "2"
-humansize = { version = "2.0.0", features = ["no_alloc"] }
+humansize = { version = "2.1.3", features = ["no_alloc"] }
 indicatif = "0.18"
 itertools = "0.15.0"
 num-format = "0.4"
-regex = "1.10"
+regex = "1.13"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1.45", features = ["full"] }
+tokio = { version = "1.54", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
-assert_fs = { version = "1.1.3", features = ["color"] }
-assert_cmd = "2.0"
+assert_fs = { version = "1.1.4", features = ["color"] }
+assert_cmd = "2.2"
 predicates = "3.1"
 assert2 = "0.4"
-proptest = "1.5"
-rstest = "0.28"
+proptest = "1.12"
+rstest = "0.29"
 testcontainers = "0.28"
-tokio = { version = "1.45", features = ["full", "test-util"] }
+tokio = { version = "1.54", features = ["full", "test-util"] }
 bytes = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server", "client"] }
