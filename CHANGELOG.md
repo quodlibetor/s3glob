@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.19](https://github.com/quodlibetor/s3glob/compare/v0.4.18...v0.4.19) - 2026-12-14
+
+### ⚙️ Miscellaneous Tasks
+
+- Make the coverage report independent of cargo's build layout by [@quodlibetor](https://github.com/quodlibetor) in [d32b596](https://github.com/quodlibetor/s3glob/commit/d32b5961d0ec52ee4c8f29845465fa78f5433b9d)
+
 ## [0.4.18](https://github.com/quodlibetor/s3glob/compare/v0.4.17...v0.4.18) - 2026-10-21
 
 ### 🚀 Features
