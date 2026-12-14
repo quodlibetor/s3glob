@@ -946,7 +946,9 @@ async fn test_force_path_style() -> anyhow::Result<()> {
 }
 
 fn s3glob_with_endpoint(endpoint: &str, args: &[&str]) -> anyhow::Result<Command> {
-    let mut command = assert_cmd::cargo::cargo_bin_cmd!("s3glob");
+    // Not `cargo_bin_cmd!`: it fixes the path at compile time, but CI runs these
+    // tests from a nextest archive, which is unpacked somewhere else.
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin("s3glob"));
     let log_directive = env::var("S3GLOB_LOG").unwrap_or_else(|_| "s3glob=trace".to_string());
     command
         .env("AWS_ENDPOINT_URL", endpoint)

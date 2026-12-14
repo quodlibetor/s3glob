@@ -14,10 +14,10 @@ jobs:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: stable
           components: rustfmt, clippy
@@ -28,14 +28,17 @@ jobs:
       - name: Clippy
         run: cargo clippy -- -D warnings
 
-  test-integration:
-    name: Integration Test
+  # Compile the instrumented tests once. The archive holds every binary that
+  # running the tests and reporting their coverage need, so no job has to know
+  # where cargo puts them.
+  build-tests:
+    name: Build Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: stable
           components: llvm-tools-preview
@@ -46,34 +49,66 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
 
-      - name: Run integration tests with coverage
-        run: cargo llvm-cov nextest --no-report --no-fail-fast -E 'binary(integration)'
+      - name: Build test archive
+        run: cargo llvm-cov nextest-archive --archive-file tests.tar.zst
 
-      # Only upload the inputs `cargo llvm-cov report` actually needs:
-      # the .profraw files and the instrumented test binaries (which have no
-      # extension under debug/deps/). Skips ~2.5G of .rlib/.rmeta/.o/.d cargo
-      # build artifacts that aren't needed downstream.
+      - name: Upload test archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-archive
+          path: tests.tar.zst
+          if-no-files-found: error
+
+  test-integration:
+    name: Integration Test
+    runs-on: ubuntu-latest
+    needs: build-tests
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+          cache: false # nothing is compiled here
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Download test archive
+        uses: actions/download-artifact@v8
+        with:
+          name: test-archive
+
+      - name: Run integration tests with coverage
+        run: |
+          mkdir -p target/llvm-cov-target # nextest won't create it
+          cargo llvm-cov nextest --no-report --no-fail-fast --archive-file tests.tar.zst -E 'binary(integration)'
+
       - name: Upload coverage data
         uses: actions/upload-artifact@v7
         with:
           name: coverage-data-integration
-          path: |
-            target/llvm-cov-target/*.profraw
-            target/llvm-cov-target/debug/deps/*
-            !target/llvm-cov-target/debug/deps/*.*
+          path: target/llvm-cov-target/*.profraw
           if-no-files-found: error
 
   test-unit:
     name: Unit Test
     runs-on: ubuntu-latest
+    needs: build-tests
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: stable
           components: llvm-tools-preview
+          cache: false # nothing is compiled here
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
@@ -81,17 +116,21 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
 
+      - name: Download test archive
+        uses: actions/download-artifact@v8
+        with:
+          name: test-archive
+
       - name: Run unit tests with coverage
-        run: cargo llvm-cov nextest --no-report --no-fail-fast -E 'not binary(integration)'
+        run: |
+          mkdir -p target/llvm-cov-target # nextest won't create it
+          cargo llvm-cov nextest --no-report --no-fail-fast --archive-file tests.tar.zst -E 'not binary(integration)'
 
       - name: Upload coverage data
         uses: actions/upload-artifact@v7
         with:
           name: coverage-data-unit
-          path: |
-            target/llvm-cov-target/*.profraw
-            target/llvm-cov-target/debug/deps/*
-            !target/llvm-cov-target/debug/deps/*.*
+          path: target/llvm-cov-target/*.profraw
           if-no-files-found: error
 
       # `mise run proptest-replay-ci <url>` pulls this artifact and
@@ -109,51 +148,37 @@ jobs:
     runs-on: ubuntu-latest
     needs: [test-unit, test-integration]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: stable
           components: llvm-tools-preview
+          cache: false # nothing is compiled here
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
 
-      - name: Download unit coverage data
+      - name: Download test archive
         uses: actions/download-artifact@v8
         with:
-          name: coverage-data-unit
-          path: coverage-staging/unit/
+          name: test-archive
 
-      - name: Download integration coverage data
+      # Profraws have unique names per test process, so the jobs' don't collide.
+      - name: Download coverage data
         uses: actions/download-artifact@v8
         with:
-          name: coverage-data-integration
-          path: coverage-staging/integration/
-
-      # Each artifact contains only .profraw files and the no-extension test
-      # binaries from debug/deps/. Profraws have unique names per test run so
-      # they accumulate; test binaries are uniquely named per test crate so
-      # they don't collide between jobs.
-      - name: Combine coverage data
-        run: |
-          mkdir -p target/llvm-cov-target
-          cp -a coverage-staging/unit/. target/llvm-cov-target/
-          cp -a coverage-staging/integration/. target/llvm-cov-target/
-          rm -rf coverage-staging
-          # actions/upload-artifact strips Unix permissions, so the test
-          # binaries arrive non-executable and cargo-llvm-cov skips them
-          # when collecting object files. Restore +x.
-          find target/llvm-cov-target/debug/deps -maxdepth 1 -type f ! -name '*.*' -exec chmod +x {} +
-          echo "profraw files merged: $(find target/llvm-cov-target -name '*.profraw' | wc -l)"
-          echo "test binaries merged:"
-          find target/llvm-cov-target/debug/deps -maxdepth 1 -type f ! -name '*.*' -exec ls -l {} +
+          pattern: coverage-data-*
+          path: target/llvm-cov-target
+          merge-multiple: true
 
       - name: Generate coverage report
         run: |
-          cargo llvm-cov report --color=always --ignore-filename-regex 'tests/'
-          cargo llvm-cov report --html --ignore-filename-regex 'tests/'
+          # `report` reads the binaries from here, it doesn't unpack the archive
+          tar -xf tests.tar.zst -C target/llvm-cov-target
+          cargo llvm-cov report --color=always --nextest-archive-file tests.tar.zst --ignore-filename-regex 'tests/'
+          cargo llvm-cov report --html --nextest-archive-file tests.tar.zst --ignore-filename-regex 'tests/'
 
       - name: Upload coverage report
         uses: actions/upload-artifact@v7
