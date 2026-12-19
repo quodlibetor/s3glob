@@ -1,6 +1,6 @@
 //! A fault-injecting HTTP proxy for exercising s3glob's error handling.
 //!
-//! The proxy forwards requests to an S3-compatible backend (MinIO in these
+//! The proxy forwards requests to an S3-compatible backend (versitygw in these
 //! tests) unchanged, except for requests matched by a [`Fault`], which get a
 //! `503 SlowDown` response instead. The `Host` header is forwarded as-is so
 //! SigV4 signatures computed against the proxy's address still validate.

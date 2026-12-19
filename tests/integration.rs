@@ -7,6 +7,7 @@ use assert_fs::TempDir;
 use assert_fs::prelude::*;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::primitives::ByteStream;
 use futures::{FutureExt, future::BoxFuture};
 use predicates::prelude::*;
@@ -696,11 +697,12 @@ async fn s3_server_and_client() -> (ContainerAsync<GenericImage>, u16, Client) {
     // process inside logs its ready banner (which is what testcontainers
     // waits on) but the host-side proxy never starts accepting connections.
     // This happens more often after lots of container churn (later tests in
-    // a long run). Detect that case by polling list_buckets, and on timeout
-    // drop the container and retry with a fresh one rather than failing the
-    // test. Use several short attempts rather than one long one, because the
-    // pathology is a stuck container — fresher attempts have a higher chance
-    // of getting a working port forward.
+    // a long run). Detect that case by polling list_buckets, and on timeout,
+    // or if the container reports no host port, drop the container and retry
+    // with a fresh one rather than failing the test. Use several short
+    // attempts rather than one long one, because the pathology is a stuck
+    // container — fresher attempts have a higher chance of getting a working
+    // port forward.
     const ATTEMPTS: u32 = 5;
     const PER_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -722,7 +724,17 @@ async fn s3_server_and_client() -> (ContainerAsync<GenericImage>, u16, Client) {
             .start()
             .await
             .unwrap_or_else(|e| panic!("can't start versitygw (attempt {attempt}): {e}"));
-        let port = node.get_host_port_ipv4(7070).await.expect("can get port");
+        let port = match node.get_host_port_ipv4(7070).await {
+            Ok(port) => port,
+            Err(e) => {
+                eprintln!(
+                    "versitygw attempt {attempt} has no host port: {e} — restarting container"
+                );
+                last_err = Some(e.to_string());
+                drop(node);
+                continue;
+            }
+        };
         let client = build_s3_client(port);
 
         match try_wait_for_s3_ready(&client, PER_ATTEMPT_TIMEOUT).await {
@@ -752,6 +764,12 @@ fn build_s3_client(port: u16) -> Client {
     Client::from_conf(config)
 }
 
+/// Poll until the server answers, or `timeout` passes.
+///
+/// Every error except a parsed S3 service error is retried until the
+/// timeout. A service error means the server is up and misbehaving, which
+/// no restart fixes, so it panics at once instead of looking like a slow
+/// port forward.
 async fn try_wait_for_s3_ready(
     client: &Client,
     timeout: std::time::Duration,
@@ -761,6 +779,12 @@ async fn try_wait_for_s3_ready(
     loop {
         match client.list_buckets().send().await {
             Ok(_) => return Ok(()),
+            Err(SdkError::ServiceError(e)) => {
+                panic!(
+                    "versitygw is reachable but list_buckets failed: {:?}",
+                    e.err()
+                )
+            }
             Err(e) => {
                 if start.elapsed() >= timeout {
                     return Err(format!("timed out after {timeout:?}: {e}"));
