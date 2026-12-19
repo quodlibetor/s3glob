@@ -1,0 +1,679 @@
+# Architecture
+
+## Overview
+
+`s3glob` turns a glob into S3 listings, filters the results, and streams
+them to `ls` or `dl`.
+
+- `main` parses options, builds the S3 client, and reads results from the
+  matcher's channel.
+- `S3GlobMatcher` (`src/glob_matcher.rs`) does discovery: it walks the
+  glob part by part and turns it into a set of prefixes, using
+  `find_prefixes` and, at `**`, `expand_recursive_frontier`. It then fans
+  out over those prefixes (`get_objects`) and sends `MatchBatch`es down an
+  unbounded channel. A `MatchBatch` is `Ok(results)` or `Err(error)`. An
+  error means part of the keyspace could not be listed.
+- `Engine` / `S3Engine` (`src/glob_matcher/engine.rs`) turn the matcher's
+  questions (scan a level, probe a prefix, check that prefixes exist, get
+  exact matches, list everything under a prefix) into requests.
+- `Bucket` (`src/bucket.rs`) is the only holder of the S3 client. Every
+  request goes through the shared `Retrier` (`src/retry.rs`), which
+  retries and adapts parallelism. `Pages` follows continuation tokens and
+  turns a stuck listing into an error.
+
+## Session cache
+
+**Status: designed, not built.** This section is the design for the
+persistent-mode work: a long-lived session that caches what it has
+listed. Implementation tasks build against it. A rule decided during
+implementation is changed here first.
+
+### Scope
+
+What this design adds:
+
+- a **listing seam**: two traits below `S3Engine`, one with continuation
+  tokens (`PageSource`) and one without (`ListingSource`);
+- a **cache** of listing records. Each record has a lifecycle (Absent,
+  Open, Stopped, Exhausted), and one function writes all of them;
+- **derived answers**: when a record determines S3's answer to a request,
+  the cache serves that request without calling S3;
+- **freshness**: when each page was listed, reported with every answer;
+- a **session** that runs queries over the cache, with a supersession
+  policy chosen at construction;
+- **one owner for the error policy**.
+
+Out of scope: refresh policy, eviction and on-disk storage (task 015),
+and what history annotations mean (task 007). The representation must
+not rule out on-disk storage later (see *Freshness and storage*).
+
+### The seam
+
+```
+Session ──► S3GlobMatcher ──► S3Engine<L: ListingSource>
+   │                                  │
+   │                    ┌─────────────┴─────────────┐
+   │               Direct<S>                 CachedSource<S> (per-query handle)
+   │            (ls, dl, oracles)                   │
+   └──────── Arc<Cache<S>> ◄────────────────────────┘
+                        │      (owns S)
+                  S: PageSource
+            ┌───────────┴────────────┐
+         Bucket                 FakeKeyspace (tests)
+   (Retrier, adaptive
+    parallelism)
+```
+
+**`PageSource`** is one ListObjectsV2 call and one HeadObject call.
+`Bucket` implements it with its private `list_page` and `head_object`
+(retried by the `Retrier`), and the test fake implements it with real
+ListObjectsV2 semantics. It is the only trait that carries continuation
+tokens.
+
+- `list_page(request) -> Result<RawPage, PageError>`. The request is
+  prefix, optional delimiter, optional `max_keys`, and an optional
+  position: a continuation token or a `StartAfter` key. The page has the
+  objects, the common prefixes, `is_truncated`, and the next token.
+- `head_object(key) -> Result<Option<S3Object>, PageError>`. Not-found is
+  `None`, not an error. `Bucket` decides it from the SDK's
+  `is_not_found`, the check `S3Engine::get_exact` makes today, so neither
+  the engine nor the cache has to build SDK errors.
+- `page_size()`: how many entries a full page holds. That is 1000 for
+  `Bucket` (S3's default and maximum `max-keys`) and the configured value
+  for the fake.
+- `identity() -> BucketIdentity`: bucket name, region and endpoint.
+
+`PageError` has **no cancelled variant**. Task 004 cancels by dropping
+the future, so a cancel never reaches the cache as an error. It can never
+take a `Failed` row of the event table and drop a good token.
+
+**`Pages<S: PageSource>`** is trunk's `Pages`, made generic. It follows
+tokens one call at a time and sorts each page's end into a `PageEnd`:
+`More(token)`, `Done`, or `Stuck` (S3 said there was more but gave no
+token, or gave the token it was sent). It reports `Stuck` as an error
+after the last good page. `Pages` is the one decider for whether a
+listing continues. The cache reads its `PageEnd` and never classifies a
+page itself.
+
+**`ListingSource`** is what `S3Engine` is generic over. It has no tokens:
+
+- `list_pages(prefix, delimiter) -> stream of Result<Page>`. Its
+  `has_more()` keeps the meaning it has today.
+- `list_first_page(prefix, max_keys) -> Result<FirstPage>`: no
+  delimiter. The page has the objects and `truncated`.
+- `any_key_under(prefix) -> Result<bool>`: the existence check that
+  `check_prefixes` and `get_exact` make today with `max_keys = 1`, reading
+  only `key_count > 0`.
+- `head_object(key) -> Result<Option<S3Object>>`.
+- `page_size()`: forwarded from the `PageSource`.
+  `S3Engine::scan_prefixes`'s flat-dense cutoff (today
+  `max.div_ceil(1000)`) divides by `page_size()` instead of a literal.
+  Task 002 makes that change.
+
+`Page` and `FirstPage` hold `S3Object`s and common-prefix strings. They
+are allowlists: only the fields the engine reads cross the seam, as plain
+data. They never carry the SDK output type or a continuation token. The
+matcher's own object lists, `ScanResult.objects` and
+`PrefixSearchResult.objects`, hold `S3Object` too, not the SDK `Object`.
+The conversion from the SDK type happens once, in `Bucket`.
+
+Two types implement `ListingSource`:
+
+- **`Direct<S>`** has no cache. `ls` and `dl` use `Direct<Bucket>`, so
+  they make exactly the requests they make today. The oracles use
+  `Direct<FakeKeyspace>`.
+- **`CachedSource<S>`** is a cheap per-query handle: an
+  `Arc<Cache<S>>` plus that query's `CoverageReport`.
+
+**`Cache<S>` owns its source.** It is keyed by the `BucketIdentity` it
+takes from `S`. `Session` holds an `Arc<Cache<S>>` and no `S`, so a
+session has no way to make an uncached request.
+
+**S3 Express directory buckets are not cached.** They don't list in byte
+order, so `covers_run` is unsound for them. For a bucket whose name ends
+in `--x-s3`, `Cache::new` builds a pass-through cache: `plan` answers
+every question with Miss and no lease, and the `CoverageReport` gives the
+reason `DirectoryBucket`. If a bucket is misnamed, the order check in
+`apply` (row 26) is the backstop: the first out-of-order page switches
+the cache to pass-through for the rest of the process.
+
+`download` keeps calling `Bucket::get_object` directly. Downloads are not
+listings and are not cached.
+
+### Listing records
+
+The cache stores **listing records**. A record is what one listing
+lineage saw, and its key is the request that produced it:
+
+- `RecordKey::Recursive { prefix }`: listings with no delimiter. Its
+  entries are the keys under `prefix`.
+- `RecordKey::Delimited { prefix, delimiter }`: listings with a
+  delimiter. Its entries are one level: the direct objects and the common
+  prefixes, in one sequence.
+
+A record holds:
+
+- its pages, in order. Each page is an `Arc` chunk of entries in S3 order
+  (UTF-8 byte order, which is `str`'s `Ord`), with its `listed_at` and
+  whether it was fetched at full `page_size()`. An empty listing still
+  stores its one empty page, so an answer read from an empty Exhausted
+  record has an age;
+- a `RecordState`;
+- a generation number, which increases each time `apply` creates or
+  replaces the record.
+
+| `RecordState` | Meaning |
+| --- | --- |
+| `Open(Resume::Token(t))` | Listed from the start through the last entry `f`. S3 said there is more. `t` resumes right after `f`. |
+| `Open(Resume::StartAfter)` | As above, but resuming with `StartAfter = f`. Recursive records only: the constructor refuses a delimited key, because with a delimiter `StartAfter` can repeat a common prefix. |
+| `Stopped` | Listed from the start through `f`. S3 said there is more, but there is no usable way to resume. |
+| `Exhausted` | Every entry of the request was listed. Terminal while there is no refresh policy. |
+
+A request with no record is **Absent**. Every record starts at the
+beginning of its request, because only a listing from the beginning (or
+a single page) creates one.
+
+**What each page proves.** A page proves the entries from just after the
+previous page's last entry through its own last entry, as of its
+`listed_at`. The first page's interval starts at the beginning of the
+request. The last page of an Exhausted record proves through the end of
+the request. A resumed page proves its interval at the later time it was
+fetched, because a token or `StartAfter` lists from that position as the
+bucket is then.
+
+A record **knows** a key `K` (`ListingRecord::knows`) when the record is
+Exhausted, or `f ≥ K`. For a delimited record this is counted in
+entries: a common prefix up to `f` is known to exist, but nothing is
+known about what is under it.
+
+The **run** of a prefix `P` is all the strings that start with `P`. They
+are contiguous in byte order. A record **covers the run of `P`**
+(`ListingRecord::covers_run`) when it is Exhausted, or when its `f` is
+greater than `P` and does not start with `P`. In the second case, `f`
+sorts after every string in the run. The run of `""` is covered only by
+an Exhausted record.
+
+The cache also keeps **head records**. Each one is a `Found(S3Object)` or
+`NotFound` outcome of HeadObject for one key, with its `listed_at`.
+
+### Serving a request
+
+`Cache::plan(question)` decides how a `CachedSource` serves each call.
+The question is one of: `Listing { prefix, delimiter }`,
+`FirstPage { prefix, max_keys }`, `AnyKeyUnder { prefix }`, or
+`Head { key }`. Under **one lock acquisition**, `plan` picks the mode
+and, for a live mode, takes the key's `Lease` if no one else holds it.
+It picks exactly one mode:
+
+1. **Hit**: some record's `ListingRecord::answer` returns an answer. The
+   cache replays it and calls nothing below. If several records answer,
+   it uses the one whose pages read have the newest oldest-`listed_at`,
+   and breaks ties by `RecordKey` order.
+2. **Resume**: the question is a `Listing` and the record with exactly
+   its key is `Open`. The cache replays that record's stored pages, then
+   lists from its `Resume` position. The lease is `Lease::resumed`.
+3. **Miss**: the cache lists from the beginning (`Lease::fresh`), or
+   fetches one page or one head (`Lease::single`, or no lease for heads).
+
+A **`Lease`** carries the record key, the lineage kind (`Fresh`,
+`Resumed { via: Token | StartAfter }`, `Single`), whether it has
+delivered a page yet, and the record generation `plan` saw. Its
+constructors are private to the cache module and check the state they
+were given:
+
+- `Lease::fresh` accepts only Absent or Stopped;
+- `Lease::resumed` accepts only Open;
+- `Lease::single` accepts anything but Exhausted.
+
+So a fresh listing over an Open or Exhausted record cannot be
+constructed. A listing that doesn't get the lease is served normally and
+records nothing. A Lease cannot be cloned, and it is released when it is
+dropped, which also happens on a cancel and on a panic unwind.
+
+The modes never mix. No mode merges a replay with a live listing from
+the beginning, so no entry is emitted twice. Resume continues from the
+position recorded with the page whose last entry is `f`, and S3 yields
+only entries after `f`. `apply` checks that (see *Invariants*).
+
+Candidate records for a question about `P` are: the recursive records of
+every prefix of `P` (including `P` and `""`), the delimited records of
+every prefix of `P`, and, for `Head`, the head record of the key.
+Finding them takes one map lookup per prefix length. A replay snapshot
+clones the `Arc` page chunks under the lock, so it costs O(pages), not
+O(entries).
+
+### How a listing ends, and what it records
+
+`Cache::record` is the **only writer of records**. Its logic lives in the
+`cache::record` submodule, and that submodule exposes one mutating entry
+point, `pub(super) fn apply(lease, event)`. `plan` lives in the parent
+module and cannot write.
+
+`apply` receives a lease and one event:
+
+- `Page(More(t))`, `Page(Done)` or `Page(Stuck)`, with the page;
+- `Failed`: a request to the inner source returned an error after
+  retries. The error `Pages` makes itself after a `Stuck` page is not
+  `Failed`: no request was sent. It is forwarded and applies nothing
+  (row 12a).
+
+Stopping early (a cap or a cancel) is not an event: the caller drops the
+stream, and nothing is written. Each page is applied **when it arrives,
+before it is forwarded**, so the record never depends on how the listing
+ends.
+
+Whenever `apply` creates or replaces a record (rows 1–3, 5–7, 20, 21
+and 23), it returns the new generation to the lease, so the same
+lineage's next page finds its own generation. Leases are exclusive per
+key, so nothing else can change a record's generation while a lease is
+held. Every row therefore sees the lease's generation equal to the
+record's, and row 27 is unreachable. "Page seen" means this lease has
+already applied a page. After a fresh
+lineage's first page, the record is that lineage's own `Open` record.
+The delimiter changes no row except row 16. It only changes what an
+entry is. `f′` is the last entry of the new page, and `f` is the
+record's last entry before it.
+
+| # | Lineage | Page seen | Record state | Event | New state | Reason in `CoverageReport` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | Fresh | no | Absent | `Page(More(t))` | `Open(Token(t))` | `Recorded` |
+| 2 | Fresh | no | Absent | `Page(Done)` | `Exhausted` | `Recorded` |
+| 3 | Fresh | no | Absent | `Page(Stuck)` | `Stopped` | `Recorded` |
+| 4 | Fresh | no | Absent | `Failed` | Absent | `NoPage` |
+| 5 | Fresh | no | Stopped | `Page(More(t))` | `Open(Token(t))`: the record is replaced, with a new generation | `Recorded` |
+| 6 | Fresh | no | Stopped | `Page(Done)` | `Exhausted`, replaced | `Recorded` |
+| 7 | Fresh | no | Stopped | `Page(Stuck)` | `Stopped`, replaced | `Recorded` |
+| 8 | Fresh | no | Stopped | `Failed` | unchanged | `NoPage` |
+| 9 | Fresh or Resumed | yes | `Open` (its own) | `Page(More(t))` | `Open(Token(t))`, extended | `Recorded` |
+| 10 | Fresh or Resumed | yes | `Open` | `Page(Done)` | `Exhausted` | `Recorded` |
+| 11 | Fresh or Resumed | yes | `Open` | `Page(Stuck)` | `Stopped` | `Recorded` |
+| 12 | Fresh or Resumed | yes | `Open` | `Failed` | unchanged (keeps the last page's position) | `Recorded` |
+| 12a | Fresh or Resumed | yes | `Stopped` (by this lineage, after row 11 or 15) | any, in practice the error `Pages` makes after `Stuck` | unchanged. The error is forwarded. | unchanged (stays `Recorded`) |
+| 13 | Resumed (any `via`) | no | `Open` | `Page(More(t))` | `Open(Token(t))`, extended | `Recorded` |
+| 14 | Resumed (any `via`) | no | `Open` | `Page(Done)` | `Exhausted` | `Recorded` |
+| 15 | Resumed (any `via`) | no | `Open` | `Page(Stuck)` | `Stopped` | `Recorded` |
+| 16 | Resumed via `Token` | no | `Open(Token(t))` | `Failed` | recursive: `Open(StartAfter)`; delimited: `Stopped` | `NoPage` |
+| 17 | Resumed via `StartAfter` | no | `Open(StartAfter)` | `Failed` | unchanged | `NoPage` |
+| 18 | Single | — | Absent | `Page(Done)` | `Exhausted` | `Recorded` |
+| 19 | Single | — | Absent | `Page(More(_))` or `Page(Stuck)` | `Stopped` (no position kept) | `Recorded` |
+| 20 | Single | — | Stopped | `Page(Done)` | `Exhausted`, replaced | `Recorded` |
+| 21 | Single | — | Stopped | `Page(More(_))` or `Page(Stuck)`, with `f′ > f` | `Stopped`, replaced | `Recorded` |
+| 22 | Single | — | Stopped | `Page(More(_))` or `Page(Stuck)`, with `f′ ≤ f` | unchanged | `NotNewer` |
+| 23 | Single | — | `Open` | `Page(Done)` | `Exhausted`, replaced | `Recorded` |
+| 24 | Single | — | `Open` | `Page(More(_))` or `Page(Stuck)` | unchanged | `NotNewer` |
+| 25 | Single | — | any | `Failed` | unchanged | `NoPage` |
+| 26 | any | any | any | a page that fails the order check | the record is removed (Absent), and the `Cache` switches to pass-through for the rest of the process. The page is forwarded, then an order-violation error, then the stream ends. | `OrderViolation` |
+| 27 | any | any | generation differs from the lease's | any | unreachable (see above). A `debug_assert` in `apply` refuses the event. | `StaleLease` |
+| 28 | no lease | — | — | — | unchanged | `LeaseHeld` |
+| 29 | pass-through cache (directory bucket, or after row 26) | — | — | any, heads included | unchanged; nothing is written | `DirectoryBucket` or `OrderViolation` |
+| 30 | head (no lease) | — | any head record | found or not found | kept if its `listed_at` is later than this one's, otherwise replaced | `Recorded` |
+| 31 | head (no lease) | — | any | `Failed` | unchanged | `NoPage` |
+
+Combinations that cannot be constructed have no row: a Fresh lease on
+Open or Exhausted, a Resumed lease on anything but Open, a Single lease
+on Exhausted (`plan` always answers it), and `StartAfter` on a delimited
+key. A cap or a cancel is a drop, which applies nothing. The reason for
+a query that dropped before its first page is `NoPage`.
+
+Decisions behind particular rows:
+
+- **Rows 5–7 replace a Stopped record when the new listing delivers its
+  first page**, not when it starts. Until then the old record still
+  answers what it can.
+- **Row 16 drops the token.** A token that fails on its first use is most
+  likely expired: S3's tokens are opaque, and a reloaded record may hold
+  an old one. A recursive record then resumes with `StartAfter = f`,
+  which never expires and also survives a restart. A delimited record
+  re-lists from the start, because `StartAfter` can repeat a common
+  prefix there. A later failure (row 12) keeps the newer position.
+- **Row 17 keeps `StartAfter`.** A recursive record whose `StartAfter`
+  resume keeps failing retries each time it is asked. That is acceptable:
+  `StartAfter` cannot go stale, so a repeated failure is S3 failing, and
+  each attempt forwards the error to the query that asked.
+- **Single pages (rows 18–25) keep no position and only ever upgrade a
+  record.** A non-truncated page proves the whole request, so it
+  replaces Stopped or Open with Exhausted. A truncated one replaces a
+  Stopped record only if it reaches further. That is how
+  `expand_recursive_frontier`'s `probe_prefix(P, 1000)` caches a prefix
+  that `check_prefixes` already left as a one-key Stopped record.
+- **Head records take no lease.** A head is one key's current state, so
+  the newest wins. A head's `listed_at` is the time its request was sent,
+  and row 30 keeps whichever record has the later one, so a slow
+  response to an older request cannot overwrite a newer answer.
+- **A capped page is recorded whole.** `scan_prefixes` truncates its
+  result to `max_prefixes`, but the page it received proves every entry
+  on it.
+
+Every request the engine makes is in this table. `S3Engine::scan_prefixes`
+and `get_all_children` make listings (rows 1–17). `probe_prefix`,
+`check_prefixes` and `get_exact`'s directory check make single pages
+(rows 18–25). `get_exact`'s key check is a HeadObject (rows 30–31).
+
+### What a hit replays
+
+`ListingRecord::answer(question)` is the **one decider for derived
+answers**. It returns the entries S3 would list for the question, or
+`None`. `None` is always safe: the cache then calls S3.
+
+**Page boundaries.**
+
+- A replay of a record with exactly the question's key, whose pages were
+  all fetched at full size, uses the **page ends it stored**. That is
+  what S3 actually returned.
+- Every other replay is cut into pages of `page_size()` entries, counting
+  common prefixes and objects together the way S3's `max-keys` does.
+
+So the promise is this. Against the fake, every replay equals a direct
+listing page for page. Against real S3, the entries are always S3's
+entries, and exact-key replays keep S3's boundaries. Derived replays
+assume full pages; S3 may return shorter ones. Only the page-counting
+heuristics in `scan_prefixes` can see that difference, never the
+results.
+
+Each cell, for a question about prefix `P` (or key `K`). For `FirstPage`,
+`n` is `min(max_keys, page_size())`, because S3 caps `max_keys` the
+same way.
+
+| Question | Recursive record of `A` (`A` is a prefix of `P`) | Delimited record of `(Q, d)` (`Q` is a prefix of `P`) |
+| --- | --- | --- |
+| `Listing { P, none }` | If it covers the run of `P`: the keys that start with `P`. Otherwise `None`. | `None`. A level never proves what is under its common prefixes. |
+| `Listing { P, d′ }` | If it covers the run of `P`: the keys that start with `P`, grouped at the first `d′` after `P` into direct objects and common prefixes. That is **exactly one level**: each common prefix is `P` plus the remainder up to and including its first `d′`, emitted once. Otherwise `None`. | If `d′ = d`, `P = Q + s` with no `d` in `s`, and the record covers the run of `P`: its entries that start with `P`. When `P = Q` this is the whole record, which requires Exhausted (`plan` resumes an Open record of this key). If `d′ ≠ d`, or `s` contains `d`: `None`. |
+| `FirstPage { P, n }` | Let *run* be the known keys that start with `P`. If it covers the run of `P`: the first `n`, truncated iff *run* has more than `n`. If not, but *run* has more than `n`: the first `n`, truncated. If `A = P`, the record is Open or Stopped, and *run* has exactly `n`: those `n`, truncated (S3 said there is more). Otherwise `None`. | `None` |
+| `AnyKeyUnder { P }` | `true` if a known key starts with `P`. `false` if it covers the run of `P` and none does. Otherwise `None`. | With `P = Q + s`. If `s` has no `d`: `true` if a known entry starts with `P`, `false` if it covers the run of `P` and none does. If `s = x + d + rest`, let `C = Q + x + d`: `true` if `rest` is empty and `C` is a known common prefix; `false` if it covers the run of `C` and `C` is absent; otherwise `None`. |
+| `Head { K }` | `NotFound` if it knows `K` and `K` is not a known key. Otherwise `None`. | With `K = Q + s`. If `s` has no `d`: `NotFound` if it knows `K` and `K` is not a known direct object. If `s = x + d + rest`: `NotFound` if it covers the run of `C = Q + x + d` and `C` is absent. Otherwise `None`. |
+
+Head records answer only `Head` of their own key, with `Found` or
+`NotFound`.
+
+**Why a narrower delimited listing can be answered from a level.** Take a
+delimited record of `(Q, d)` and a question `Listing { P = Q + s, d }`
+where `s` contains no `d`. Every key `K` under `P` is `Q + s + r`. Since
+`s` has no `d`, the first `d` after `Q` in `K` is the first `d` after
+`P`, and it lies in `r`. So:
+
+- `K` is a direct object of `Q`'s level exactly when it is a direct object
+  of `P`'s level;
+- otherwise its common prefix is the same string in both:
+  `Q + s + r[..=d] = P + r[..=d]`.
+
+Conversely, an entry of `Q`'s level that starts with `P` is either a key
+under `P`, or a common prefix `C = Q + x + d` with `s` a prefix of `x`
+(`s` has no `d`), so every key under `C` is under `P`. So `P`'s level is
+exactly the entries of `Q`'s level that start with `P`, and they are
+contiguous. Covering the run of `P` makes the answer complete.
+
+Worked cases, for a record of `("data/", "/")`:
+
+- `P = "data/a"`: the entries starting with `data/a`, such as the object
+  `data/a`, the object `data/a.txt`, and the common prefixes `data/a/` and
+  `data/ab/`. That is what S3 lists for prefix `data/a` with delimiter
+  `/`. This is how a query for `data/a*` after `data/*` becomes a hit.
+- `P = "data/a/"`: `s = "a/"` contains `/`, so `None`. The level knows only
+  that `data/a/` exists, not what is in it, so `data/*` followed by
+  `data/a/*` lists `data/a/`.
+- `P = "data/a//b"`: `s` contains `/`, so `None`.
+
+**A listing never answers `Found`.** HeadObject returns different
+metadata from ListObjectsV2: `S3Object::from_head_object` has no
+checksum algorithms or restore status. So a `Found` built from a listing
+would differ from what S3 returns for the HeadObject. Absence carries no
+metadata, so a listing can answer `NotFound`.
+
+Grouping and page cutting are private to the cache module. The fake
+keyspace has its own, written separately, so the oracles never compare
+the cache against a copy of itself.
+
+### Freshness and storage
+
+Every page keeps the time it was listed, from an injected clock (wall
+time, so it means something after a restart). **An answer reports the
+oldest `listed_at` of the pages it reads**: the pages whose proven
+intervals (see *Listing records*) meet the run or key it asks about. A
+page's `listed_at` is the time its request was sent, the same rule as for
+heads. That time is never later than the moment S3 produced the page, so a
+reported age is never too young. A Resume reads every stored
+page it replays and every live page after them. Pages within one record
+can therefore have different times, and an answer that spans them
+reports the oldest.
+
+Each `CachedSource` appends one entry to its query's `CoverageReport`
+for every question it serves:
+
+- the question;
+- the mode: Hit, Resume or Miss;
+- a `Recording` reason, a closed enum: `Recorded`, `NoPage`, `NotNewer`,
+  `OrderViolation`, `StaleLease` (unreachable, see row 27), `LeaseHeld`,
+  `DirectoryBucket`, or `NotApplicable` for a Hit;
+- `listed_at`.
+
+The session reports the oldest `listed_at` and the full report when the
+query ends. Matches streamed during the query carry no time: one match
+can depend on several listings.
+
+`Cache::regions()` returns a `RegionView` for each record: its key, its
+state kind (open, stopped, or exhausted), `f`, and the oldest and newest
+page times. A `RegionView` carries **no continuation token**, so no token
+reaches daemon or MCP output. `RegionView` and the per-query
+`CoverageReport` are what history annotations (task 007) can read. The
+cache exposes them and makes no claim about what they mean between
+queries.
+
+Records are plain data: strings, `S3Object`s, times and token strings,
+with no handles. Each `Cache` is keyed by its bucket identity, so a later
+on-disk store can key on it. A reloaded token that no longer works falls
+into row 16.
+
+What the cache does with old data (re-list, warn, refuse) is the refresh
+policy (task 015). In this design an Exhausted record is served for the
+life of the process.
+
+### Errors and cancellation
+
+**One owner for keep-going and fail-fast: the matcher run's
+`ErrorPolicy`.** Every producer in a run (discovery, fan-out, engine
+tasks) sends through the run's `MatchSender`, and `MatchSender::new` is
+the only function that accepts an `ErrorPolicy`.
+
+- Under `KeepGoing`, it forwards every error and listing continues.
+- Under `FailFast`, the first error is forwarded, the run's cancellation
+  token is fired (task 004), and the sender drops everything after that.
+  It ends the stream with a marker saying it stopped under fail-fast.
+- Discovery sends each error through `MatchSender` when it happens. Under
+  `FailFast` it stops because the token fired, not because it checked
+  the policy.
+
+So the matcher's `fail_fast` field and `set_fail_fast` are deleted.
+Today fail-fast is checked at three sites in `src/glob_matcher.rs`
+(`find_prefixes`, twice, and `get_objects`), and `Failures::record` in
+`src/main.rs` returns whether to stop, and `Failures::finish` reads its
+`fail_fast` field for the message ", stopped early because of
+--fail-fast". After task 004, `Failures` takes no policy:
+`Failures::record` returns `()`, and `Failures::finish` words its
+message from the stream's fail-fast marker. Consumers (`main`'s `Failures`, the
+`Session`) read until the stream ends and report what they got. The
+`ls` and `dl` output for `--fail-fast` stays the same: nothing after the
+first error is shown.
+
+**The cache layer has no error policy, does not retry, and forwards
+every item it receives**: every page and every error from the inner
+source, in order. It applies each page first. It adds exactly one item
+of its own: when a page fails the order check (row 26), it forwards that
+page, then an order-violation error, and then ends the stream. Retries happen below the
+seam, in the `Retrier`. A Hit makes no request, so it cannot fail.
+
+**The cache sees a cancel only as a drop.** The listing's stream or the
+in-flight future is dropped, so nothing is applied. The cache layer
+spawns no tasks and does no prefetching, so nothing of its own keeps
+listing after a cancel.
+
+### Concurrency
+
+The runtime is multi-threaded (`Runtime::new()` in `main`).
+
+- `Cache` keeps its records behind one `parking_lot::Mutex`. A lock is
+  never held across an `.await`. A stream fetches the next inner page
+  with the lock released, then locks to apply it.
+- One writer per record key, through the `Lease`. This is how two
+  concurrent queries over the same prefix both get correct results while
+  the record has one lineage.
+- An answer is computed and its replay snapshot taken under the lock.
+  Within a lineage the known range only grows. When `apply` creates or
+  replaces a record it gives the record a new generation and hands that
+  generation back to the lease, so the lineage keeps writing. A new
+  lineage swaps in a whole record, so no snapshot mixes two lineages.
+  Because leases are exclusive, a generation mismatch cannot happen. A
+  `debug_assert` in `apply` would catch one.
+
+### Session and supersession
+
+`Session::new` takes an `Arc<Cache<S>>` and `SessionOptions`:
+
+- `supersession: Supersession`. It is required and has no default, so
+  every surface chooses:
+  - `CancelPrevious`: a new query fires the previous query's cancellation
+    token, and the previous query ends `Cancelled`. The TUI uses this.
+  - `RunConcurrently`: each query has its own token, and a new query
+    leaves the others running. This is for clients that run queries in
+    parallel (MCP, the daemon), so they don't cancel themselves.
+- `error_policy: ErrorPolicy`, passed to each query's `MatchSender`.
+
+`Session::query(glob)` builds a `CachedSource` and an
+`S3Engine<CachedSource<S>>` and runs the matcher. It returns a
+`QueryHandle`: a stream of matches and errors, and
+`finish(self) -> TerminalStatus`. Because `finish` consumes the handle,
+each query has exactly one terminal status. `session::terminal_status`
+decides which:
+
+- `Cancelled` if the session's own cancel fired it (by supersession or
+  by an explicit cancel);
+- otherwise `Failed` (carrying the errors' messages) if any error was
+  forwarded;
+- otherwise `Completed`.
+
+A `FailFast` stop fires the run's token, not the session's cancel, so it
+ends `Failed`. `Completed` and `Failed` carry the `CoverageReport`.
+
+The session has no coverage logic. It never inspects records. Whether a
+query was served from cache is in its `CoverageReport`, which the cache
+wrote.
+
+### Invariants
+
+| Invariant | Enforced by |
+| --- | --- |
+| Only `apply` writes records | Rust visibility: the record logic is the `cache::record` submodule, whose only mutating `pub(super)` function is `apply`. The fields and constructors of `ListingRecord` and `RecordState` are private to it. |
+| A fresh lineage never starts over an Open or Exhausted record, a resume only starts over Open, and only the current generation writes | `Lease::fresh`, `Lease::resumed` and `Lease::single` check the state they are built from, inside `plan`'s single lock acquisition. `apply` hands the new generation back to the lease on every create or replace. A stale generation is unreachable, and a `debug_assert` in `apply` refuses it (row 27). |
+| Every row of the event table does what it says, and `Exhausted` is never left | a table-driven test, `record_event_table`, with one case per row, plus an exhaustive `match` in `apply` (no `_` arm) |
+| A record's entries strictly increase in byte order and lie in its request's run. A delimited record's entries are one level. A resumed page's entries are all after `f`. | checked by `apply` **in release builds**. A violation takes row 26: the record is removed, the cache switches to pass-through for the rest of the process, and the listing forwards the page, then an error, then ends. |
+| A cancel never takes a `Failed` row | `PageError` has no cancelled variant, and task 004 cancels by dropping the future |
+| `answer` answers only when the record determines S3's entries | `prop_cached_source_matches_direct` |
+| A delimited record answers one level only, and only for prefixes that add no delimiter | regression cases in `prop_session_matches_uncached`: `data/*` then `data/a/*` (a miss that lists `data/a/`), `data/*` then `data/a*` (a hit) |
+| A replay never repeats or nests common prefixes | page equality in `prop_cached_source_matches_direct`, and the regression case "a hit replaying a level that has nested common prefixes" |
+| No entry is emitted twice | the multiset comparison in `prop_session_matches_uncached`, and the after-`f` check in `apply` |
+| A resume loses nothing from the page that was cut short | `prop_cached_source_matches_direct` with drops after every page count |
+| Pages delivered before a cancel stay cached | task 006's test that a re-issued cancelled query requests no page twice |
+| Every non-`None` cell of the answer table produces Hits | one named test per cell, each asserting a Hit with zero inner calls, plus an exhaustiveness guard over (question kind × record key kind) that fails until a new combination is classified. A cache whose `answer` always returns `None` fails these. |
+| A Hit makes no call to the inner source | the per-cell tests above, and the inner-call count in `prop_cached_source_matches_direct` (task 005) |
+| Every item from the inner source is forwarded, in order | `prop_cached_source_matches_direct` with faults injected |
+| An answer never reports data as newer than it is | the freshness step in `prop_session_matches_uncached` |
+| The fake lists the way AWS S3 documents | task 002's known-answer cases, run against the fake and, in the integration suite, against versitygw as an S3-compatible reference. Cases where versitygw differs from AWS are sanctioned exceptions, with their reasons, and for each one the fake's own unit tests pin AWS's documented behaviour. |
+| No lock is held across an `.await` | clippy `await_holding_lock = "deny"`. `Cargo.toml` has no `[lints]` table today, and task 005 adds it. |
+| The cache layer spawns nothing | task 004's spawn lint, with no exception for `cache` |
+| Tokens never cross `ListingSource` or `RegionView` | types: `Page`, `FirstPage`, `RegionView` and the trait's methods have no token |
+| Only `MatchSender` applies the error policy | `ErrorPolicy` is accepted only by `MatchSender::new`. The matcher's `fail_fast` field and `set_fail_fast` are deleted, and `Failures` takes no policy: `Failures::record` returns `()`, and `Failures::finish` words its fail-fast message from the marker `MatchSender` puts at the end of the stream. So no other site can read the policy. |
+| A session cannot make an uncached request | `Session` holds an `Arc<Cache<S>>` and no `S`, and `Cache<S>` owns its source |
+| Each query ends with exactly one terminal status | type: `QueryHandle::finish(self) -> TerminalStatus` consumes the handle |
+| A session's results equal an uncached run's | `prop_session_matches_uncached` |
+
+### Deciders
+
+| Rule | Decider | Consumers |
+| --- | --- | --- |
+| Whether a listing continues (`More`, `Done`, or `Stuck`) | `Pages` (its cursor rule) | `Direct`, `CachedSource`, and `apply` (which reads `PageEnd`) |
+| Which mode serves a request, and who may write | `Cache::plan`, with the `Lease` constructors | every `CachedSource` method |
+| What an event does to a record | `cache::record::apply` | every live listing and single page in `CachedSource` |
+| What a record proves about a question | `ListingRecord::answer` | `Cache::plan` only |
+| Whether a record knows a key | `ListingRecord::knows` | `ListingRecord::answer` only |
+| Whether a record covers a run | `ListingRecord::covers_run` | `ListingRecord::answer` only |
+| Which record answers when several can | `Cache::plan` (newest oldest-`listed_at`, then `RecordKey` order) | `Cache::plan` |
+| Whether the bucket is cached at all | `Cache::new` (directory buckets pass through), and row 26 of `apply` (pass-through after an order violation) | `Cache::plan` |
+| How many entries a page holds | `PageSource::page_size`, forwarded by `ListingSource::page_size` | replay cutting, `FirstPage` clamping, `scan_prefixes`'s flat-dense cutoff |
+| Keep going or stop after an error | `ErrorPolicy`, applied only in `MatchSender` | every producer in a matcher run, through `MatchSender` |
+| A query's terminal status | `session::terminal_status` | `QueryHandle::finish` |
+| Whether a new query cancels the previous one | `Supersession`, applied in `Session::query` | the daemon, MCP and TUI surfaces, each choosing at construction |
+
+### Derived state and oracles
+
+The records and every answer derived from them are derived state. The
+source of truth is the bucket, which in tests is the fake. The fake
+follows AWS's documented ListObjectsV2 behaviour, and is compared with an
+S3-compatible reference. The two oracle proptests use a fresh random
+seed on each run, replay a failing seed from `proptest-regressions/`, and
+run a bounded number of cases in the normal suite, with a deeper run on
+demand through a mise task.
+
+- **`prop_session_matches_uncached`** (task 003) is the end-to-end
+  oracle.
+  - It generates a keyspace with shared prefixes, folder markers (`a/`),
+    doubled delimiters (`a//b`) and keys equal to prefixes, and a
+    sequence of steps: a query, an injected page fault, a cancel partway
+    through, or a mutation of the fake at clock time `T`.
+  - After **every step**, one long-lived session's results are compared
+    with `S3GlobMatcher::get_objects` over `Direct<FakeKeyspace>`, **as a
+    multiset**.
+  - A step with a fault or cancel must end `Failed` or `Cancelled`, and
+    its results must be a sub-multiset of the oracle's: nothing invented,
+    nothing duplicated.
+  - After a mutation, a query whose oldest `listed_at` is later than `T`
+    must equal the uncached run exactly. This catches an under-reported
+    age. A query with older data may differ, and reports its age.
+  - It includes the regression cases named in *Invariants*.
+- **`prop_cached_source_matches_direct`** (task 005) is the seam oracle.
+  - It runs random sequences of `ListingSource` calls against a
+    `CachedSource` and a `Direct` over the same fake: listings dropped
+    after a random number of pages, first pages, existence checks, heads,
+    and interleaved concurrent listings.
+  - After each call it checks that the pages match **page for page**
+    (entries, boundaries, `has_more`). Under an injected fault, the
+    cached side yields a prefix of the direct side's pages and then the
+    error.
+  - It also counts inner calls: a Hit makes none, and a Resume's first
+    inner call carries the recorded position.
+- **The per-cell hit tests and the exhaustiveness guard** (task 005)
+  prove that hits happen. Neither proptest fails on a cache that never
+  hits.
+- **The fake's known-answer cases** (task 002) also run in the
+  integration suite against versitygw, with a small `max_keys`. versitygw
+  is an S3-compatible reference, not ground truth. The cases cover how
+  common prefixes count toward `max_keys`, folder-marker roll-up, and no
+  common prefix repeated across pages.
+  - Any case where versitygw differs from AWS is a sanctioned exception,
+    listed with its reason beside the integration cases. For each one,
+    the fake's own unit tests pin AWS's documented behaviour.
+  - The candidate known now is folder-marker keys (`a/`): versitygw's
+    posix backend stores keys as files and directories, so a key that is
+    also a directory may list differently from AWS.
+
+Grouping and page cutting are private to the cache module, and the fake
+shares no code with them.
+
+All of these must be shown red. Task 003 lists the deliberate breaks:
+mark a delimited listing as covering its subtree, replay nested
+prefixes, emit a cached object twice, and drop the rest of a page on
+resume. Task 005 applies each one to the real `CachedSource`, and adds
+`answer` always returning `None`.
+
+### Boundaries
+
+This design crosses no authorization boundary. The seam and session
+outputs (`Page`, `FirstPage`, `CoverageReport`, `RegionView`) are still
+dedicated types built field by field, so no SDK field and no
+continuation token reaches the engine, the session, or daemon and MCP
+output by accident.
+
+### Diagrams
+
+![Session cache: components, record lifecycle, and a resumed listing](docs/diagrams/session-cache.svg)
+
+Source: [`docs/diagrams/session-cache.d2`](docs/diagrams/session-cache.d2).
+Render it with `d2 docs/diagrams/session-cache.d2 docs/diagrams/session-cache.svg`.
