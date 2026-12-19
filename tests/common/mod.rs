@@ -22,6 +22,8 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpListener;
 
+pub mod listing_cases;
+
 /// Fail ListObjectsV2 requests whose `prefix` parameter starts with
 /// `prefix`.
 #[derive(Clone, Debug)]

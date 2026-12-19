@@ -1731,3 +1731,107 @@ async fn test_ls_gives_up_after_max_retries() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// Known-answer cases where versitygw differs from AWS's documented
+/// ListObjectsV2 behaviour, each with its reason. The fake's unit tests pin
+/// AWS's answer for every case, these included. A case listed here must
+/// still differ, so the list shrinks when versitygw catches up.
+const VERSITYGW_EXCEPTIONS: &[(&str, &str)] = &[];
+
+/// One listed page: its keys, common prefixes, `KeyCount` and
+/// `IsTruncated`.
+type ListedPage = (Vec<String>, Vec<String>, i32, bool);
+
+/// The fake keyspace's known-answer cases, run against versitygw as an
+/// S3-compatible reference with a small `max-keys`.
+#[tokio::test]
+async fn test_listing_known_answers_match_versitygw() -> anyhow::Result<()> {
+    use common::listing_cases::CASES;
+
+    let (_node, _port, client) = s3_server_and_client().await;
+    assert!(!CASES.is_empty());
+    let mut mismatches = Vec::new();
+    for (i, case) in CASES.iter().enumerate() {
+        let bucket = format!("known-answer-{i}");
+        client.create_bucket().bucket(&bucket).send().await?;
+        for key in case.keys {
+            // Empty, because versitygw refuses a folder marker (`a/`) with
+            // a body.
+            create_object_with_size(&client, &bucket, key, 0).await?;
+        }
+        let want: Vec<ListedPage> = case
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(n, page)| {
+                (
+                    page.objects.iter().map(|k| k.to_string()).collect(),
+                    page.common_prefixes.iter().map(|p| p.to_string()).collect(),
+                    i32::try_from(page.objects.len() + page.common_prefixes.len()).unwrap(),
+                    n + 1 < case.pages.len(),
+                )
+            })
+            .collect();
+        let got = list_known_answer_case(&client, &bucket, case, want.len() + 2).await?;
+        let exception = VERSITYGW_EXCEPTIONS
+            .iter()
+            .find(|(name, _)| *name == case.name);
+        match exception {
+            None if got != want => mismatches.push(format!(
+                "{}:\n  versitygw: {got:?}\n  AWS:       {want:?}",
+                case.name
+            )),
+            Some((name, _)) if got == want => mismatches.push(format!(
+                "{name}: listed as an exception but versitygw now agrees with AWS; remove it"
+            )),
+            None | Some(_) => {}
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    Ok(())
+}
+
+/// Follow continuation tokens from the case's first request, stopping
+/// after `max_pages` so a token that doesn't advance can't loop forever.
+async fn list_known_answer_case(
+    client: &Client,
+    bucket: &str,
+    case: &common::listing_cases::ListingCase,
+    max_pages: usize,
+) -> anyhow::Result<Vec<ListedPage>> {
+    let mut pages = Vec::new();
+    let mut token: Option<String> = None;
+    while pages.len() < max_pages {
+        let mut request = client
+            .list_objects_v2()
+            .bucket(bucket)
+            .prefix(case.prefix)
+            .set_delimiter(case.delimiter.map(str::to_owned))
+            .max_keys(case.max_keys)
+            .set_continuation_token(token.clone());
+        if token.is_none() {
+            request = request.set_start_after(case.start_after.map(str::to_owned));
+        }
+        let output = request.send().await?;
+        let truncated = output.is_truncated == Some(true);
+        pages.push((
+            output
+                .contents()
+                .iter()
+                .filter_map(|o| o.key().map(str::to_owned))
+                .collect(),
+            output
+                .common_prefixes()
+                .iter()
+                .filter_map(|p| p.prefix().map(str::to_owned))
+                .collect(),
+            output.key_count.unwrap_or(0),
+            truncated,
+        ));
+        token = output.next_continuation_token;
+        if !truncated {
+            break;
+        }
+    }
+    Ok(pages)
+}

@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context as _, Result};
-use aws_sdk_s3::types::Object;
 use num_format::{Locale, ToFormattedString as _};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
@@ -14,8 +13,11 @@ use std::sync::Mutex;
 #[cfg(test)]
 use tracing::info;
 
-use crate::bucket::Bucket;
+use crate::listing::{FirstPage, ListingSource, Page, PageStream as _};
 use crate::{S3Object, add_atomic, progressln};
+
+#[cfg(test)]
+use aws_sdk_s3::types::Object;
 
 use super::{LiveStatus, MatchBatch, PrefixResult, PrefixSearchResult};
 
@@ -84,42 +86,37 @@ pub trait Engine: Send + Sync + 'static {
     ) -> Result<()>;
 }
 
+/// The engine over a [`ListingSource`], its only way to reach S3.
 #[derive(Debug, Clone)]
-pub struct S3Engine {
-    bucket: Bucket,
+pub struct S3Engine<L> {
+    source: L,
 }
 
-impl S3Engine {
-    pub fn new(bucket: Bucket) -> Self {
-        Self { bucket }
+impl<L: ListingSource> S3Engine<L> {
+    pub fn new(source: L) -> Self {
+        Self { source }
     }
 }
 
-async fn list_matching_objects(
-    engine: S3Engine,
+async fn list_matching_objects<L: ListingSource>(
+    engine: S3Engine<L>,
     prefix: String,
     matcher: Arc<regex::Regex>,
     total_objects: Arc<AtomicUsize>,
     tx: UnboundedSender<MatchBatch>,
 ) -> Result<()> {
-    let mut pages = engine.bucket.list_pages(&prefix, None);
+    let mut pages = engine.source.list_pages(&prefix, None);
     while let Some(page) = pages.next().await {
-        let page = page?;
-        if let Some(contents) = page.contents {
-            let mut matching_objects = Vec::new();
-            total_objects.fetch_add(contents.len(), Ordering::Relaxed);
-            for obj in contents {
-                if let Some(key) = &obj.key
-                    && matcher.is_match(key)
-                {
-                    matching_objects.push(obj);
-                }
-            }
-            tx.send(Ok(matching_objects
-                .into_iter()
-                .map(|o| PrefixResult::Object(S3Object::from(o)))
-                .collect::<Vec<_>>()))?;
-        }
+        let Page {
+            objects,
+            common_prefixes: _,
+        } = page?;
+        total_objects.fetch_add(objects.len(), Ordering::Relaxed);
+        tx.send(Ok(objects
+            .into_iter()
+            .filter(|o| matcher.is_match(&o.key))
+            .map(PrefixResult::Object)
+            .collect::<Vec<_>>()))?;
     }
     Ok(())
 }
@@ -133,7 +130,7 @@ pub struct CheckedPrefixes {
 #[derive(Default)]
 pub struct ScanResult {
     pub prefixes: Vec<String>,
-    pub objects: Vec<Object>,
+    pub objects: Vec<S3Object>,
     /// True if pagination was halted before the underlying listing was
     /// exhausted. The caller should not assume `prefixes`/`objects` is
     /// the complete content under the scanned prefix.
@@ -146,11 +143,7 @@ impl std::fmt::Debug for ScanResult {
             .field("prefixes", &self.prefixes)
             .field(
                 "objects",
-                &self
-                    .objects
-                    .iter()
-                    .map(|o| o.key.as_ref().unwrap())
-                    .collect::<Vec<_>>(),
+                &self.objects.iter().map(|o| &o.key).collect::<Vec<_>>(),
             )
             .field("truncated", &self.truncated)
             .finish()
@@ -172,7 +165,7 @@ impl ScanResult {
 }
 
 #[async_trait::async_trait]
-impl Engine for S3Engine {
+impl<L: ListingSource> Engine for S3Engine<L> {
     async fn scan_prefixes(
         &mut self,
         prefix: &str,
@@ -184,9 +177,12 @@ impl Engine for S3Engine {
         let mut warning_count = 0;
         let mut warning_inc = 50_000;
         let mut pages_seen = 0usize;
-        let mut pages = self.bucket.list_pages(prefix, Some(delimiter));
+        let mut pages = self.source.list_pages(prefix, Some(delimiter));
         while let Some(page) = pages.next().await {
-            let page = page?;
+            let Page {
+                objects,
+                common_prefixes,
+            } = page?;
             pages_seen += 1;
             let page_is_truncated = pages.has_more();
             if result.len() >= warning_count + warning_inc {
@@ -203,14 +199,8 @@ impl Engine for S3Engine {
                     warning_inc = 100_000;
                 }
             }
-            if let Some(common_prefixes) = page.common_prefixes {
-                result
-                    .prefixes
-                    .extend(common_prefixes.into_iter().filter_map(|p| p.prefix));
-            }
-            if let Some(contents) = page.contents {
-                result.objects.extend(contents);
-            }
+            result.prefixes.extend(common_prefixes);
+            result.objects.extend(objects);
             if let Some(max) = max_prefixes {
                 if result.prefixes.len() >= max {
                     result.prefixes.truncate(max);
@@ -223,7 +213,7 @@ impl Engine for S3Engine {
                 // Only fire when S3 still has more pages — if `page` was
                 // the last page, this is the complete listing and the
                 // caller can use `result.objects` directly.
-                let plausible_pages = max.div_ceil(1000);
+                let plausible_pages = max.div_ceil(self.source.page_size());
                 if page_is_truncated && result.prefixes.is_empty() && pages_seen >= plausible_pages
                 {
                     result.truncated = true;
@@ -236,15 +226,15 @@ impl Engine for S3Engine {
 
     async fn probe_prefix(&mut self, prefix: &str, max_keys: i32) -> Result<ScanResult> {
         trace!(prefix, max_keys, "probing prefix for direct content");
-        let response = self
-            .bucket
-            .list_first_page(prefix, None, Some(max_keys))
+        let FirstPage { objects, truncated } = self
+            .source
+            .list_first_page(prefix, max_keys)
             .await
-            .with_context(|| format!("listing {}", self.bucket.uri(prefix)))?;
+            .with_context(|| format!("listing {}", self.source.identity().uri(prefix)))?;
         Ok(ScanResult {
             prefixes: Vec::new(),
-            objects: response.contents.unwrap_or_default(),
-            truncated: response.is_truncated.unwrap_or(false),
+            objects,
+            truncated,
         })
     }
 
@@ -268,19 +258,18 @@ impl Engine for S3Engine {
             let permit = permit.clone().acquire_owned().await;
 
             tokio::spawn(async move {
-                let result = engine.bucket.list_first_page(&prefix, None, Some(1)).await;
+                let result = engine.source.any_key_under(&prefix).await;
                 drop(permit);
 
                 match result {
-                    Ok(response) => {
-                        if response.key_count.unwrap_or(0) > 0 {
-                            let _ = tx.send(Ok(prefix)).await;
-                        }
+                    Ok(true) => {
+                        let _ = tx.send(Ok(prefix)).await;
                     }
+                    Ok(false) => {}
                     Err(e) => {
-                        let err = anyhow::Error::new(e).context(format!(
+                        let err = e.context(format!(
                             "checking that {} exists",
-                            engine.bucket.uri(&prefix)
+                            engine.source.identity().uri(&prefix)
                         ));
                         let _ = tx.send(Err(err)).await;
                     }
@@ -340,45 +329,37 @@ impl Engine for S3Engine {
                 // also a directory.
                 // simple_append's loose verification can produce phantom
                 // prefixes which are neither.
-                let head = engine.bucket.head_object(&prefix).await;
+                let head = engine.source.head_object(&prefix).await;
                 let directory_form = format!("{prefix}{delimiter}");
-                let dir_check = engine
-                    .bucket
-                    .list_first_page(&directory_form, None, Some(1))
-                    .await;
+                let dir_check = engine.source.any_key_under(&directory_form).await;
                 drop(permit);
-                let bucket = &engine.bucket;
+                let identity = engine.source.identity();
 
                 let mut out: Vec<PrefixResult> = Vec::new();
                 match head {
-                    Ok(o) => {
+                    Ok(Some(object)) => {
                         trace!(prefix, "prefix is actually an object");
-                        out.push(PrefixResult::Object(S3Object::from_head_object(
-                            prefix.clone(),
-                            o,
-                        )));
+                        out.push(PrefixResult::Object(object));
                     }
                     // A candidate that isn't a key is expected: it may be
                     // only a directory, or neither.
-                    Err(e)
-                        if e.sdk_error()
-                            .as_service_error()
-                            .is_some_and(|e| e.is_not_found()) => {}
+                    Ok(None) => {}
                     Err(e) => {
-                        let _ = tx.send(Err(anyhow::Error::new(e).context(format!(
+                        let _ = tx.send(Err(e.context(format!(
                             "checking whether {} is an object",
-                            bucket.uri(&prefix)
+                            identity.uri(&prefix)
                         ))));
                     }
                 }
                 match dir_check {
-                    Ok(resp) if resp.key_count.unwrap_or(0) > 0 => {
+                    Ok(true) => {
                         out.push(PrefixResult::Prefix(directory_form));
                     }
-                    Ok(_) => {}
+                    Ok(false) => {}
                     Err(e) => {
-                        let _ = tx.send(Err(anyhow::Error::new(e)
-                            .context(format!("listing {}", bucket.uri(&directory_form)))));
+                        let _ = tx.send(Err(
+                            e.context(format!("listing {}", identity.uri(&directory_form)))
+                        ));
                     }
                 }
                 if !out.is_empty() {
@@ -393,8 +374,8 @@ impl Engine for S3Engine {
         tx.send(Ok(presult
             .objects
             .into_iter()
-            .filter(|o| matcher.is_match(o.key.as_ref().unwrap()))
-            .map(|o| PrefixResult::Object(S3Object::from(o)))
+            .filter(|o| matcher.is_match(&o.key))
+            .map(PrefixResult::Object)
             .collect()))?;
         Ok(())
     }
@@ -431,8 +412,8 @@ impl Engine for S3Engine {
         tx.send(Ok(presult
             .objects
             .into_iter()
-            .filter(|o| matcher.is_match(o.key.as_ref().unwrap()))
-            .map(|o| PrefixResult::Object(S3Object::from(o)))
+            .filter(|o| matcher.is_match(&o.key))
+            .map(PrefixResult::Object)
             .collect()))?;
         Ok(())
     }
@@ -509,7 +490,7 @@ impl Engine for MockS3Engine {
         matched.truncate(max);
         let objects = matched
             .into_iter()
-            .map(|k| Object::builder().key(k).build())
+            .map(|k| crate::bucket::s3_object_for_test(Object::builder().key(k).build()))
             .collect();
         let result = ScanResult {
             prefixes: Vec::new(),
@@ -569,7 +550,7 @@ impl Engine for MockS3Engine {
             // the same name, S3 is not a filesystem).
             let mut out: Vec<PrefixResult> = Vec::new();
             if self.paths.iter().any(|k| k == prefix) {
-                out.push(PrefixResult::Object(S3Object::from(
+                out.push(PrefixResult::Object(crate::bucket::s3_object_for_test(
                     Object::builder().key(prefix).build(),
                 )));
             }
@@ -584,8 +565,8 @@ impl Engine for MockS3Engine {
         tx.send(Ok(presult
             .objects
             .into_iter()
-            .filter(|o| matcher.is_match(o.key.as_ref().unwrap()))
-            .map(|o| PrefixResult::Object(S3Object::from(o)))
+            .filter(|o| matcher.is_match(&o.key))
+            .map(PrefixResult::Object)
             .collect()))?;
         Ok(())
     }
@@ -603,15 +584,19 @@ impl Engine for MockS3Engine {
                 .paths
                 .iter()
                 .filter(|k| k.starts_with(prefix.as_str()) && matcher.is_match(k))
-                .map(|k| PrefixResult::Object(S3Object::from(Object::builder().key(k).build())))
+                .map(|k| {
+                    PrefixResult::Object(crate::bucket::s3_object_for_test(
+                        Object::builder().key(k).build(),
+                    ))
+                })
                 .collect();
             tx.send(Ok(matching))?;
         }
         tx.send(Ok(presult
             .objects
             .into_iter()
-            .filter(|o| matcher.is_match(o.key.as_ref().unwrap()))
-            .map(|o| PrefixResult::Object(S3Object::from(o)))
+            .filter(|o| matcher.is_match(&o.key))
+            .map(PrefixResult::Object)
             .collect()))?;
         Ok(())
     }
@@ -723,7 +708,9 @@ impl MockS3Engine {
                     p.to_string()
                 };
                 if matched_prefix.len() == p.len() {
-                    objects.push(Object::builder().key(matched_prefix).build());
+                    objects.push(crate::bucket::s3_object_for_test(
+                        Object::builder().key(matched_prefix).build(),
+                    ));
                 } else {
                     prefix_set.insert(matched_prefix);
                 }
@@ -734,5 +721,36 @@ impl MockS3Engine {
             objects,
             truncated: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use assert2::check;
+
+    use super::*;
+    use crate::listing::Direct;
+    use crate::listing::fake::{FakeKeyspace, FakeRequest};
+
+    /// The flat-dense cutoff gives up after enough pages of the source's
+    /// page size to have surfaced `max_prefixes` prefixes.
+    #[tokio::test]
+    async fn scan_prefixes_flat_dense_cutoff_counts_pages_of_page_size() {
+        let keys: Vec<String> = (0..10).map(|i| format!("d/{i:02}")).collect();
+        let fake = FakeKeyspace::new(keys, 2);
+        let mut engine = S3Engine::new(Direct::new(fake.clone()));
+
+        let result = engine.scan_prefixes("d/", "/", Some(4)).await.unwrap();
+
+        check!(result.truncated);
+        check!(result.prefixes.is_empty());
+        // 4 prefixes fit in two pages of two entries each.
+        check!(result.objects.len() == 4);
+        let listings = fake
+            .requests()
+            .into_iter()
+            .filter(|r| matches!(r, FakeRequest::List(_)))
+            .count();
+        check!(listings == 2);
     }
 }

@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use anyhow::{Context as _, Result};
-use aws_sdk_s3::types::Object;
 use engine::ScanResult;
 use glob::Glob;
 use itertools::Itertools as _;
@@ -41,10 +40,10 @@ const DESIRED_MIN_PREFIXES: usize = 25;
 
 /// Single-page LIST cap used for the per-prefix density probe at `**`.
 ///
-/// 1000 is the maximum S3 honours for `max-keys`; if a prefix's full
-/// content fits in one page we can resolve it in a single round-trip
-/// without exploding into per-sub-prefix listings.
-const PROBE_MAX_KEYS: i32 = 1000;
+/// The most S3 honours for `max-keys`: if a prefix's full content fits in
+/// one page we can resolve it in a single round-trip without exploding
+/// into per-sub-prefix listings.
+const PROBE_MAX_KEYS: i32 = crate::bucket::S3_MAX_KEYS;
 
 /// A thing that knows how to generate and filter S3 prefixes based on a glob pattern
 #[derive(Debug, Clone)]
@@ -77,7 +76,7 @@ pub struct S3GlobMatcher {
 #[derive(Debug)]
 pub(crate) struct PrefixSearchResult {
     pub prefixes: Vec<String>,
-    pub objects: Vec<Object>,
+    pub objects: Vec<S3Object>,
     /// Requests that failed during discovery. Each one lost the part of
     /// the keyspace under its prefix, so the result is incomplete.
     pub errors: Vec<anyhow::Error>,
@@ -234,7 +233,7 @@ impl S3GlobMatcher {
         let _prefix_cleanup = progress::ClearOnDrop(&prefix_progress);
         let mut prefixes = BTreeSet::new();
         prefixes.insert("".to_string());
-        let mut objects: Vec<Object> = Vec::new();
+        let mut objects: Vec<S3Object> = Vec::new();
         let mut objects_updated = false;
         let delimiter = self.delimiter.to_string();
         let mut regex_so_far = "^".to_string();
@@ -257,7 +256,7 @@ impl S3GlobMatcher {
             }
             max_candidate_prefixes = max_candidate_prefixes.max(prefixes.len());
             // only included prefixes in trace logs
-            trace!(?prefixes, objects = ?objects.iter().map(|o| o.key().unwrap()).collect::<Vec<_>>(), "scanning for part");
+            trace!(?prefixes, objects = ?objects.iter().map(|o| &o.key).collect::<Vec<_>>(), "scanning for part");
             debug!(%regex_so_far, new_part = %part.re_string(&delimiter, self.cross_delim), prefix_count = prefixes.len(), object_count = objects.len(), "scanning for part");
             prefix_progress.set_position(prefixes.len() as u64);
             // We always want to scan for things including the last part,
@@ -666,7 +665,7 @@ impl S3GlobMatcher {
                 .objects
                 .into_iter()
                 .filter(|o| self.match_obj(o))
-                .map(|o| PrefixResult::Object(S3Object::from(o)))
+                .map(PrefixResult::Object)
                 .collect()))?;
             for e in errors {
                 tx.send(Err(e))?;
@@ -703,8 +702,8 @@ impl S3GlobMatcher {
     }
 
     /// True if `obj`'s key matches the full compiled regex.
-    fn match_obj(&self, obj: &Object) -> bool {
-        obj.key.as_ref().is_some_and(|key| self.regex.is_match(key))
+    fn match_obj(&self, obj: &S3Object) -> bool {
+        self.regex.is_match(&obj.key)
     }
 
     /// Bounded BFS prefix expansion at a `**` glob component.
@@ -731,7 +730,7 @@ impl S3GlobMatcher {
         engine: &E,
         delimiter: &str,
         initial: BTreeSet<String>,
-        objects: &mut Vec<Object>,
+        objects: &mut Vec<S3Object>,
         max_candidate_prefixes: &mut usize,
     ) -> Result<BTreeSet<String>> {
         let probe_max_keys = self.probe_max_keys;
@@ -1034,6 +1033,8 @@ mod tests {
 
     use super::*;
     use crate::glob_matcher::engine::MockS3Engine;
+    use crate::listing::Direct;
+    use crate::listing::fake::FakeKeyspace;
     use crate::{assert_scanner_part, setup_logging};
     use tracing::info;
 
@@ -1122,6 +1123,27 @@ mod tests {
         }
         keys.sort();
         (keys, errors)
+    }
+
+    /// A failed page in the middle of a fan-out listing reaches the
+    /// consumer as an error, after the matches from the pages before it.
+    #[tokio::test]
+    async fn real_engine_forwards_a_failed_page_after_earlier_pages() -> Result<()> {
+        setup_logging(Some("s3glob=trace"));
+        let mut scanner = S3GlobMatcher::parse("src/**".to_string(), "/", false)?;
+        scanner.set_min_prefixes(0);
+        let fake = FakeKeyspace::new(["src/a/x.rs", "src/b/x.rs", "src/c/x.rs"], 1);
+        fake.fail_page("src/", None, 1);
+
+        let (keys, errors) = collect_list(
+            scanner
+                .get_objects(S3Engine::new(Direct::new(fake)))
+                .await?,
+        )
+        .await;
+        assert!(keys == vec!["src/a/x.rs"]);
+        assert!(errors == 1);
+        Ok(())
     }
 
     fn three_dirs() -> MockS3Engine {
@@ -1286,11 +1308,7 @@ mod tests {
             "leaf forwarding should empty the prefix set, got: {:?}",
             presult.prefixes,
         );
-        let mut object_keys: Vec<String> = presult
-            .objects
-            .iter()
-            .filter_map(|o| o.key.clone())
-            .collect();
+        let mut object_keys: Vec<String> = presult.objects.iter().map(|o| o.key.clone()).collect();
         object_keys.sort();
         let mut expected = paths.clone();
         expected.sort();
@@ -1369,11 +1387,7 @@ mod tests {
         let presult = scanner.find_prefixes(engine.clone()).await?;
         // Probe returned 2 keys, not truncated → both resolved directly.
         assert!(presult.prefixes.is_empty());
-        let object_keys: Vec<String> = presult
-            .objects
-            .iter()
-            .filter_map(|o| o.key.clone())
-            .collect();
+        let object_keys: Vec<String> = presult.objects.iter().map(|o| o.key.clone()).collect();
         assert!(object_keys.contains(&"src/bar/test.rs".to_string()));
         assert!(object_keys.contains(&"src/foo/test.rs".to_string()));
         // No delimiter-aware scan was needed.
@@ -1473,11 +1487,7 @@ mod tests {
             "expected only the truncated parent in prefixes, got: {:?}",
             presult.prefixes,
         );
-        let mut object_keys: Vec<String> = presult
-            .objects
-            .iter()
-            .filter_map(|o| o.key.clone())
-            .collect();
+        let mut object_keys: Vec<String> = presult.objects.iter().map(|o| o.key.clone()).collect();
         object_keys.sort();
         assert!(
             object_keys
@@ -1580,11 +1590,7 @@ mod tests {
         // After expansion, src/foo/ is replaced by src/foo/sub/. For
         // src/foo/bar.rs to remain reachable end-to-end, it must be carried
         // forward in presult.objects (mirroring what the Any arm does).
-        let object_keys: Vec<String> = presult
-            .objects
-            .iter()
-            .filter_map(|o| o.key.clone())
-            .collect();
+        let object_keys: Vec<String> = presult.objects.iter().map(|o| o.key.clone()).collect();
         assert!(
             object_keys.iter().any(|k| k == "src/foo/bar.rs"),
             "expected src/foo/bar.rs in presult.objects, prefixes={:?} objects={:?}",
@@ -1676,7 +1682,7 @@ mod tests {
     async fn test_find_prefixes_recursive_settles_flat_dense_prefix() -> Result<()> {
         setup_logging(Some("s3glob=trace"));
         // The real `S3Engine::scan_prefixes` fires a page-budget guard
-        // (`prefixes.is_empty() && pages_seen >= ceil(max/1000)`) that
+        // (`prefixes.is_empty() && pages_seen >= ceil(max/page_size)`) that
         // returns `truncated=true` with no sub-prefixes for flat-dense
         // parents. The BFS treats that the same as cap-hit truncation
         // — settle the parent and let `get_all_children` re-list it.
@@ -1808,11 +1814,7 @@ mod tests {
         // Sanity: presult had a non-trivial mix — at least one settled
         // (b/), one expanded (c/x/, c/y/, c/z/), and a/ pulled into
         // objects. Anchor the test to that mix.
-        let object_keys: Vec<String> = presult
-            .objects
-            .iter()
-            .filter_map(|o| o.key.clone())
-            .collect();
+        let object_keys: Vec<String> = presult.objects.iter().map(|o| o.key.clone()).collect();
         assert!(
             object_keys.contains(&"a/only.rs".to_string()),
             "a/only.rs should be in presult.objects via probe resolution, got: {object_keys:?}",
@@ -2093,7 +2095,7 @@ mod tests {
             .await?
             .objects
             .into_iter()
-            .map(|o| o.key.unwrap())
+            .map(|o| o.key)
             .collect::<Vec<_>>();
         assert!(objects == vec!["boo/a", "zoo/a"]);
         Ok(())
@@ -2180,7 +2182,7 @@ mod tests {
             .await?
             .objects
             .into_iter()
-            .map(|obj| obj.key.unwrap())
+            .map(|obj| obj.key)
             .collect::<Vec<_>>();
         assert!(objects == vec!["x-foo-a/baz", "y-bar-b/baz"]);
         Ok(())
@@ -2202,7 +2204,7 @@ mod tests {
             .await?
             .objects
             .into_iter()
-            .map(|o| o.key.unwrap())
+            .map(|o| o.key)
             .collect::<Vec<_>>();
         assert!(objects == vec!["src/bar/2_zebra", "src/baz/3_zebra", "src/foo/1_zebra"]);
         Ok(())
@@ -2224,7 +2226,7 @@ mod tests {
             .await?
             .objects
             .into_iter()
-            .map(|obj| obj.key.unwrap());
+            .map(|obj| obj.key);
         assert!(objects.collect::<Vec<_>>() == vec!["src/foo/1_zebra"]);
         assert!(scanner.is_complete());
         Ok(())

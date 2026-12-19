@@ -33,6 +33,7 @@ aws-sdk-s3 = { version = "1.165", default-features = false, features = [
 ] }
 aws-smithy-runtime-api = { version = "1.23", features = ["client", "http-1x"] }
 aws-smithy-types = { version = "1.10", features = ["http-body-1-x"] }
+aws-types = "1.8"
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
@@ -54,6 +55,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [dev-dependencies]
 assert_fs = { version = "1.1.4", features = ["color"] }
 assert_cmd = "2.2"
+parking_lot = "0.12"
 predicates = "3.1"
 assert2 = "0.4"
 proptest = "1.12"

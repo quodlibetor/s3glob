@@ -242,7 +242,7 @@ proptest! {
             .prefixes
             .iter()
             .cloned()
-            .chain(result.objects.iter().filter_map(|o| o.key.clone()))
+            .chain(result.objects.iter().map(|o| o.key.clone()))
             .map(|s| normalize(&s, delim).to_string())
             .filter(|s| !s.is_empty())
             .collect();

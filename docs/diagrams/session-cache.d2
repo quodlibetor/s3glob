@@ -34,7 +34,9 @@ components: Components {
   cached -> cache.plan
   cached -> cache.apply: "each page, before forwarding"
   cache -> pages: "live listings"
-  direct -> pages
+  direct -> pages: "list_pages"
+  direct -> bucket: "PageSource: single pages and heads"
+  direct -> fake: "PageSource: single pages and heads"
   pages -> bucket: "PageSource\n(one call, token or StartAfter)"
   pages -> fake: "PageSource\n(one call, token or StartAfter)"
   bucket -> s3

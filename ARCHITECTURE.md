@@ -15,15 +15,20 @@ them to `ls` or `dl`.
   error means part of the keyspace could not be listed.
 - `Engine` / `S3Engine` (`src/glob_matcher/engine.rs`) turn the matcher's
   questions (scan a level, probe a prefix, check that prefixes exist, get
-  exact matches, list everything under a prefix) into requests.
-- `Bucket` (`src/bucket.rs`) is the only holder of the S3 client. Every
-  request goes through the shared `Retrier` (`src/retry.rs`), which
-  retries and adapts parallelism. `Pages` follows continuation tokens and
-  turns a stuck listing into an error.
+  exact matches, list everything under a prefix) into requests. `S3Engine`
+  is generic over a `ListingSource`, its only way to reach S3.
+- The listing seam (`src/listing.rs`) holds the `PageSource` and
+  `ListingSource` traits, `Pages`, which follows continuation tokens and
+  turns a stuck listing into an error, and `Direct`, the uncached
+  `ListingSource` that `ls` and `dl` use. See *Session cache § The seam*.
+- `Bucket` (`src/bucket.rs`) is the only holder of the S3 client and the
+  `PageSource` for real S3. Every request goes through the shared
+  `Retrier` (`src/retry.rs`), which retries and adapts parallelism.
 
 ## Session cache
 
-**Status: designed, not built.** This section is the design for the
+**Status: the seam and the fake keyspace are built; the cache and the
+session are designed, not built.** This section is the design for the
 persistent-mode work: a long-lived session that caches what it has
 listed. Implementation tasks build against it. A rule decided during
 implementation is changed here first.
@@ -65,8 +70,8 @@ Session ──► S3GlobMatcher ──► S3Engine<L: ListingSource>
 ```
 
 **`PageSource`** is one ListObjectsV2 call and one HeadObject call.
-`Bucket` implements it with its private `list_page` and `head_object`
-(retried by the `Retrier`), and the test fake implements it with real
+`Bucket` implements it (retried by the `Retrier`), and the test fake
+(`FakeKeyspace`, `src/listing/fake.rs`) implements it with real
 ListObjectsV2 semantics. It is the only trait that carries continuation
 tokens.
 
@@ -76,21 +81,25 @@ tokens.
   objects, the common prefixes, `is_truncated`, and the next token.
 - `head_object(key) -> Result<Option<S3Object>, PageError>`. Not-found is
   `None`, not an error. `Bucket` decides it from the SDK's
-  `is_not_found`, the check `S3Engine::get_exact` makes today, so neither
-  the engine nor the cache has to build SDK errors.
+  `is_not_found`, so neither the engine nor the cache has to build SDK
+  errors.
 - `page_size()`: how many entries a full page holds. That is 1000 for
   `Bucket` (S3's default and maximum `max-keys`) and the configured value
   for the fake.
-- `identity() -> BucketIdentity`: bucket name, region and endpoint.
+- `identity() -> BucketIdentity`: bucket name, region and endpoint. The
+  endpoint is a best-effort label: the client resolves its own endpoint,
+  and `main::s3_endpoint_url` repeats the SDK's precedence to name it, so
+  a new SDK endpoint source could make the two differ. On-disk storage
+  (task 015) must settle exactly how the identity is obtained before a
+  cache outlives its process.
 
 `PageError` has **no cancelled variant**. Task 004 cancels by dropping
 the future, so a cancel never reaches the cache as an error. It can never
 take a `Failed` row of the event table and drop a good token.
 
-**`Pages<S: PageSource>`** is trunk's `Pages`, made generic. It follows
-tokens one call at a time and sorts each page's end into a `PageEnd`:
-`More(token)`, `Done`, or `Stuck` (S3 said there was more but gave no
-token, or gave the token it was sent). It reports `Stuck` as an error
+**`Pages<S: PageSource>`** follows tokens one call at a time and sorts
+each page's end into a `PageEnd`: `More(token)`, `Done`, or `Stuck` (S3
+said there was more but gave no token, or gave the token it was sent). It reports `Stuck` as an error
 after the last good page. `Pages` is the one decider for whether a
 listing continues. The cache reads its `PageEnd` and never classifies a
 page itself.
@@ -98,29 +107,37 @@ page itself.
 **`ListingSource`** is what `S3Engine` is generic over. It has no tokens:
 
 - `list_pages(prefix, delimiter) -> stream of Result<Page>`. Its
-  `has_more()` keeps the meaning it has today.
+  `has_more()` is true while the listing may return more pages.
 - `list_first_page(prefix, max_keys) -> Result<FirstPage>`: no
   delimiter. The page has the objects and `truncated`.
 - `any_key_under(prefix) -> Result<bool>`: the existence check that
-  `check_prefixes` and `get_exact` make today with `max_keys = 1`, reading
-  only `key_count > 0`.
+  `check_prefixes` and `get_exact` make: one page with `max_keys = 1`,
+  reading only `key_count > 0`.
 - `head_object(key) -> Result<Option<S3Object>>`.
 - `page_size()`: forwarded from the `PageSource`.
-  `S3Engine::scan_prefixes`'s flat-dense cutoff (today
-  `max.div_ceil(1000)`) divides by `page_size()` instead of a literal.
-  Task 002 makes that change.
+  `S3Engine::scan_prefixes`'s flat-dense cutoff divides by `page_size()`;
+  the engine has no literal page size.
+- `identity()`: forwarded from the `PageSource`. The engine names the
+  bucket in its error messages with it.
+
+The single-request methods return errors with no context: the engine
+says what it was doing ("checking that … exists", "listing …"), as one
+method serves several purposes. A listing's errors name the listing.
 
 `Page` and `FirstPage` hold `S3Object`s and common-prefix strings. They
 are allowlists: only the fields the engine reads cross the seam, as plain
 data. They never carry the SDK output type or a continuation token. The
 matcher's own object lists, `ScanResult.objects` and
 `PrefixSearchResult.objects`, hold `S3Object` too, not the SDK `Object`.
-The conversion from the SDK type happens once, in `Bucket`.
+The conversion from the SDK type happens once, in `Bucket`: the
+conversion functions are private to `src/bucket.rs`, so outside tests no
+other module can build an `S3Object` from SDK output (tests use a
+`#[cfg(test)]` helper).
 
 Two types implement `ListingSource`:
 
-- **`Direct<S>`** has no cache. `ls` and `dl` use `Direct<Bucket>`, so
-  they make exactly the requests they make today. The oracles use
+- **`Direct<S>`** has no cache: each question is one request, or one
+  listing, to `S`. `ls` and `dl` use `Direct<Bucket>`. The oracles use
   `Direct<FakeKeyspace>`.
 - **`CachedSource<S>`** is a cheap per-query handle: an
   `Arc<Cache<S>>` plus that query's `CoverageReport`.
@@ -165,7 +182,7 @@ A record holds:
 | `RecordState` | Meaning |
 | --- | --- |
 | `Open(Resume::Token(t))` | Listed from the start through the last entry `f`. S3 said there is more. `t` resumes right after `f`. |
-| `Open(Resume::StartAfter)` | As above, but resuming with `StartAfter = f`. Recursive records only: the constructor refuses a delimited key, because with a delimiter `StartAfter` can repeat a common prefix. |
+| `Open(Resume::StartAfter)` | As above, but resuming with `StartAfter = f`. Recursive records only: the constructor refuses a delimited key, because AWS doesn't document how `StartAfter` combines with a delimiter (it may repeat a common prefix). The cache never sends that combination, and the fake refuses it. |
 | `Stopped` | Listed from the start through `f`. S3 said there is more, but there is no usable way to resume. |
 | `Exhausted` | Every entry of the request was listed. Terminal while there is no refresh policy. |
 
@@ -324,8 +341,8 @@ Decisions behind particular rows:
   likely expired: S3's tokens are opaque, and a reloaded record may hold
   an old one. A recursive record then resumes with `StartAfter = f`,
   which never expires and also survives a restart. A delimited record
-  re-lists from the start, because `StartAfter` can repeat a common
-  prefix there. A later failure (row 12) keeps the newer position.
+  re-lists from the start, because AWS doesn't document how `StartAfter`
+  combines with a delimiter. A later failure (row 12) keeps the newer position.
 - **Row 17 keeps `StartAfter`.** A recursive record whose `StartAfter`
   resume keeps failing retries each time it is asked. That is acceptable:
   `StartAfter` cannot go stale, so a repeated failure is S3 failing, and
@@ -647,12 +664,22 @@ demand through a mise task.
   is an S3-compatible reference, not ground truth. The cases cover how
   common prefixes count toward `max_keys`, folder-marker roll-up, and no
   common prefix repeated across pages.
+  - The cases live in `tests/common/listing_cases.rs`, which both the
+    fake's unit tests and the integration suite compile, so both run the
+    same table.
   - Any case where versitygw differs from AWS is a sanctioned exception,
-    listed with its reason beside the integration cases. For each one,
-    the fake's own unit tests pin AWS's documented behaviour.
-  - The candidate known now is folder-marker keys (`a/`): versitygw's
-    posix backend stores keys as files and directories, so a key that is
-    also a directory may list differently from AWS.
+    listed with its reason in `VERSITYGW_EXCEPTIONS` beside the
+    integration test. For each one, the fake's own unit tests pin AWS's
+    documented behaviour. A listed case must still differ, so the list
+    only shrinks. Each entry names a case and why versitygw's answer
+    differs.
+  - AWS doesn't document how `StartAfter` combines with a delimiter, so
+    the fake refuses that request rather than guess. The cache never sends
+    it (`Resume::StartAfter` is recursive only).
+  - The fake's faults address a page of a listing by number: the request
+    with no token is page 0, and each token carries the number of the page
+    it fetches, so a fault hits the same page however the listing was
+    resumed. A fault fails one request.
 
 Grouping and page cutting are private to the cache module, and the fake
 shares no code with them.

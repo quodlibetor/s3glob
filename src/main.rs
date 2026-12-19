@@ -5,9 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use aws_config::meta::region::RegionProviderChain;
-use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use aws_sdk_s3::primitives::DateTime;
-use aws_sdk_s3::types::Object;
 use aws_sdk_s3::{Client, config::BehaviorVersion, config::Region};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use glob_matcher::{ListResult, PrefixResult, S3Engine, S3GlobMatcher};
@@ -22,6 +20,7 @@ use tracing::debug;
 mod bucket;
 mod download;
 mod glob_matcher;
+mod listing;
 mod messaging;
 mod platform_tls;
 mod progress;
@@ -608,10 +607,10 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
         opts.max_retries,
         max_backoff,
     ));
-    let client = create_s3_client(&opts, &bucket, retrier).await?;
+    let (client, endpoint) = create_s3_client(&opts, &bucket, retrier).await?;
 
-    let s3_bucket = bucket::Bucket::new(client, retrier.clone(), bucket.clone());
-    let engine = S3Engine::new(s3_bucket.clone());
+    let s3_bucket = bucket::Bucket::new(client, retrier.clone(), bucket.clone(), endpoint);
+    let engine = S3Engine::new(listing::Direct::new(s3_bucket.clone()));
     let mut matcher = S3GlobMatcher::parse(
         raw_pattern.clone(),
         &opts.delimiter.to_string(),
@@ -1158,7 +1157,7 @@ fn keep_writing(result: io::Result<()>) -> Result<bool> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 struct S3Object {
     key: String,
     size: i64,
@@ -1169,57 +1168,11 @@ struct S3Object {
     restore_status: Option<RestoreStatus>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 struct RestoreStatus {
     in_progress: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     expiry: Option<String>,
-}
-
-/// S3 returns ETag as a quoted string per the HTTP entity-tag grammar
-/// (e.g. `"d41d8cd98f00b204e9800998ecf8427e"`). Strip the syntactic quotes
-/// so consumers get the bare hash to compare against.
-fn unquote_etag(s: String) -> String {
-    s.trim_matches('"').to_owned()
-}
-
-impl From<Object> for S3Object {
-    fn from(obj: Object) -> Self {
-        Self {
-            key: obj.key.expect("Object key is always present"),
-            size: obj.size.unwrap_or(0),
-            last_modified: obj
-                .last_modified
-                .unwrap_or_else(|| DateTime::from_millis(0)),
-            etag: obj.e_tag.map(unquote_etag),
-            storage_class: obj.storage_class.map(|s| s.as_str().to_owned()),
-            checksum_algorithms: obj
-                .checksum_algorithm
-                .filter(|v| !v.is_empty())
-                .map(|v| v.into_iter().map(|a| a.as_str().to_owned()).collect()),
-            restore_status: obj.restore_status.map(|rs| RestoreStatus {
-                in_progress: rs.is_restore_in_progress.unwrap_or(false),
-                expiry: rs.restore_expiry_date.map(|d| {
-                    d.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime)
-                        .unwrap_or_default()
-                }),
-            }),
-        }
-    }
-}
-
-impl S3Object {
-    fn from_head_object(key: String, obj: HeadObjectOutput) -> Self {
-        Self {
-            key,
-            size: obj.content_length().expect("Content length is present"),
-            last_modified: obj.last_modified.unwrap(),
-            etag: obj.e_tag.map(unquote_etag),
-            storage_class: obj.storage_class.map(|s| s.as_str().to_owned()),
-            checksum_algorithms: None,
-            restore_status: None,
-        }
-    }
 }
 
 /// Whether to verify TLS with the OS verifier instead of the AWS SDK's
@@ -1235,11 +1188,14 @@ fn platform_tls_enabled() -> bool {
 }
 
 /// Create a new S3 client with region auto-detection
+///
+/// Also returns the bucket identity's endpoint label (see
+/// [`s3_endpoint_url`]).
 async fn create_s3_client(
     opts: &Opts,
     bucket: &String,
     retrier: &retry::Retrier,
-) -> Result<Client> {
+) -> Result<(Client, Option<String>)> {
     let region = RegionProviderChain::first_try(Region::new(opts.region.clone()));
     let mut config = aws_config::defaults(BehaviorVersion::latest()).region(region);
     if opts.no_sign_request {
@@ -1249,14 +1205,14 @@ async fn create_s3_client(
         config = config.http_client(platform_tls::build());
     }
     let config = config.load().await;
-    let client = build_s3_client(&config, opts.force_path_style);
+    let (client, endpoint) = build_s3_client(&config, opts.force_path_style);
 
     let res = retrier
         .send(|| client.head_bucket().bucket(bucket).send())
         .await;
 
     let bucket_region = match res {
-        Ok(_) => return Ok(client),
+        Ok(_) => return Ok((client, endpoint)),
         Err(err) => err
             .sdk_error()
             .raw_response()
@@ -1275,12 +1231,16 @@ async fn create_s3_client(
         config = config.http_client(platform_tls::build());
     }
     let config = config.load().await;
-    let client = build_s3_client(&config, opts.force_path_style);
-    Ok(client)
+    Ok(build_s3_client(&config, opts.force_path_style))
 }
 
-fn build_s3_client(config: &aws_config::SdkConfig, force_path_style: bool) -> Client {
-    Client::from_conf(
+/// The client, and the bucket identity's endpoint label.
+fn build_s3_client(
+    config: &aws_config::SdkConfig,
+    force_path_style: bool,
+) -> (Client, Option<String>) {
+    let endpoint = s3_endpoint_url(config);
+    let client = Client::from_conf(
         aws_sdk_s3::config::Builder::from(config)
             .force_path_style(force_path_style)
             // Every call retries through `retry::Retrier`, which also adapts
@@ -1288,7 +1248,38 @@ fn build_s3_client(config: &aws_config::SdkConfig, force_path_style: bool) -> Cl
             // from it.
             .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
             .build(),
-    )
+    );
+    (client, endpoint)
+}
+
+/// A best-effort label for the endpoint the S3 client uses, for the
+/// bucket's identity; `None` means AWS's own.
+///
+/// The client resolves its endpoint itself; this repeats the precedence the
+/// SDK's S3 config builder applies to `config` when this was written (an
+/// endpoint set in code, then the S3-specific setting, `AWS_ENDPOINT_URL_S3`
+/// or the profile's `s3` section, then the general `AWS_ENDPOINT_URL` /
+/// `endpoint_url`). If the SDK grows another source, the label can differ
+/// from what the client uses.
+fn s3_endpoint_url(config: &aws_config::SdkConfig) -> Option<String> {
+    let general = config.endpoint_url().map(str::to_owned);
+    if config.get_origin("endpoint_url").is_client_config() {
+        return general;
+    }
+    #[expect(
+        clippy::expect_used,
+        reason = "the builder fails only on a missing field, and every field is set here"
+    )]
+    let key = aws_types::service_config::ServiceConfigKey::builder()
+        .service_id("S3")
+        .env("AWS_ENDPOINT_URL")
+        .profile("endpoint_url")
+        .build()
+        .expect("every field of the key is set above");
+    config
+        .service_config()
+        .and_then(|conf| conf.load_config(key))
+        .or(general)
 }
 
 fn decimal_format() -> FormatSizeOptions {
@@ -1467,7 +1458,11 @@ mod tests {
 
         let object = Object::builder().key("test/file.txt").size(1234).build();
 
-        let result = format_user("bkt", &PrefixResult::Object(S3Object::from(object)), &fmt);
+        let result = format_user(
+            "bkt",
+            &PrefixResult::Object(bucket::s3_object_for_test(object)),
+            &fmt,
+        );
         assert_eq!(result, expected);
     }
 
@@ -1488,14 +1483,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case("\"abc123\"", "abc123")]
-    #[case("abc123", "abc123")]
-    #[case("", "")]
-    fn test_unquote_etag(#[case] input: &str, #[case] expected: &str) {
-        assert_eq!(unquote_etag(input.to_owned()), expected);
-    }
-
-    #[rstest]
     #[case("{etag}", "abc123")]
     #[case("{storage_class}", "STANDARD")]
     #[case("{checksums}", "SHA256")]
@@ -1511,7 +1498,11 @@ mod tests {
             .storage_class(ObjectStorageClass::Standard)
             .checksum_algorithm(ChecksumAlgorithm::Sha256)
             .build();
-        let result = format_user("bkt", &PrefixResult::Object(S3Object::from(object)), &fmt);
+        let result = format_user(
+            "bkt",
+            &PrefixResult::Object(bucket::s3_object_for_test(object)),
+            &fmt,
+        );
         assert_eq!(result, expected);
     }
 
@@ -1522,14 +1513,18 @@ mod tests {
         )
         .unwrap();
         let object = Object::builder().key("test/file.txt").size(1234).build();
-        let result = format_user("bkt", &PrefixResult::Object(S3Object::from(object)), &fmt);
+        let result = format_user(
+            "bkt",
+            &PrefixResult::Object(bucket::s3_object_for_test(object)),
+            &fmt,
+        );
         assert_eq!(result, "[||||]");
     }
 
     #[test]
     fn test_json_ls_record_object_omits_missing_fields() {
         let object = Object::builder().key("a/b.txt").size(42).build();
-        let result = PrefixResult::Object(S3Object::from(object));
+        let result = PrefixResult::Object(bucket::s3_object_for_test(object));
         let record = JsonLsRecord::from_result("bkt", &result);
         let v = serde_json::to_value(&record).unwrap();
         assert_eq!(v["type"], "object");
@@ -1555,7 +1550,7 @@ mod tests {
             .checksum_algorithm(ChecksumAlgorithm::Sha256)
             .checksum_algorithm(ChecksumAlgorithm::Crc32)
             .build();
-        let result = PrefixResult::Object(S3Object::from(object));
+        let result = PrefixResult::Object(bucket::s3_object_for_test(object));
         let record = JsonLsRecord::from_result("bkt", &result);
         let v = serde_json::to_value(&record).unwrap();
         assert_eq!(v["etag"], "deadbeef");
