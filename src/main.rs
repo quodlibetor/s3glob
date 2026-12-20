@@ -22,6 +22,14 @@ use tokio::runtime::Runtime;
 use tracing::debug;
 
 mod bucket;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no subcommand runs a session yet; task 008 reaches the cache and removes this"
+    )
+)]
+mod cache;
 mod download;
 mod glob_matcher;
 mod listing;
