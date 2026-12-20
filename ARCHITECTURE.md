@@ -141,11 +141,13 @@ Two types implement `ListingSource`:
 - **`Direct<S>`** has no cache: each question is one request, or one
   listing, to `S`. `ls` and `dl` use `Direct<Bucket>`. The oracles use
   `Direct<FakeKeyspace>`.
-- **`CachedSource<S>`** is a cheap per-query handle: an
-  `Arc<Cache<S>>` plus that query's `CoverageReport`.
+- **`CachedSource<S>`** is a cheap per-query handle: a clone of the
+  `Cache<S>` plus that query's `CoverageReport`.
 
-**`Cache<S>` owns its source.** It is keyed by the `BucketIdentity` it
-takes from `S`. A session reaches S3 only through its `SessionCache`:
+**`Cache<S>` owns its source.** It is a handle on shared state (an
+`Arc` inside), so `SessionCache::source(&self, ..)` can hand each query
+a `CachedSource` that shares the records. It is keyed by the
+`BucketIdentity` it takes from `S`. A session reaches S3 only through its `SessionCache`:
 `Session<C>` holds an `Arc<C>` and no `S`. `Cache<S>` is that cache in
 a session that caches; `PassThrough<S>`, which sends every question to
 `S`, is another (see *Session and supersession*).
@@ -156,7 +158,8 @@ in `--x-s3`, `Cache::new` builds a pass-through cache: `plan` answers
 every question with Miss and no lease, and the `CoverageReport` gives the
 reason `DirectoryBucket`. If a bucket is misnamed, the order check in
 `apply` (row 26) is the backstop: the first out-of-order page switches
-the cache to pass-through for the rest of the process.
+the cache to pass-through for the rest of the process. Heads have no
+order, so only pages are checked.
 
 `download` keeps calling `Bucket::get_object` directly. Downloads are not
 listings and are not cached.
@@ -228,13 +231,31 @@ It picks exactly one mode:
 
 1. **Hit**: some record's `ListingRecord::answer` returns an answer. The
    cache replays it and calls nothing below. If several records answer,
-   it uses the one whose pages read have the newest oldest-`listed_at`,
-   and breaks ties by `RecordKey` order.
-2. **Resume**: the question is a `Listing` and the record with exactly
-   its key is `Open`. The cache replays that record's stored pages, then
-   lists from its `Resume` position. The lease is `Lease::resumed`.
+   it uses the one whose pages read have the newest oldest-`listed_at`.
+   On a tie, the first record met in this walk wins: each prefix of the
+   subject (the listing's prefix, or the head's key), shortest first
+   from `""`. At each prefix it meets the recursive record, then the
+   delimited records in delimiter order. The head record comes last.
+   Tied answers hold the same entries, and the coverage entry records no
+   record, so the order decides only the page boundaries the replay
+   uses. An exact replay keeps the record's stored page ends; a derived
+   answer is cut again at `page_size()`.
+2. **Resume**: the question is a `Listing`, the record with exactly
+   its key is `Open`, and `plan` takes its lease. The cache replays that
+   record's stored pages, then lists from its `Resume` position. The
+   lease is `Lease::resumed`.
 3. **Miss**: the cache lists from the beginning (`Lease::fresh`), or
    fetches one page or one head (`Lease::single`, or no lease for heads).
+   A question whose key's lease another query holds is a Miss with no
+   lease (row 28), **including one that would otherwise Resume**: it
+   lists from the beginning and records nothing. So a Resume always
+   holds its record's lease, and no replay is ever followed by a live
+   listing that records nothing.
+
+`plan` returns `Plan::{Hit(Replay), Resume(Lease, Replay), Miss(Option<Lease>)}`.
+A Resume carries its lease in the type, so a Resume without the lease
+cannot be built; a Miss carries `None` exactly when another query holds
+the key's lease, the question is a `Head`, or the cache is pass-through.
 
 A **`Lease`** carries the record key, the lineage kind (`Fresh`,
 `Resumed { via: Token | StartAfter }`, `Single`), whether it has
@@ -267,16 +288,41 @@ O(entries).
 
 `Cache::record` is the **only writer of records**. Its logic lives in the
 `cache::record` submodule, and that submodule exposes one mutating entry
-point, `pub(super) fn apply(lease, event)`. `plan` lives in the parent
-module and cannot write.
+point, `pub(super) fn apply(lease, event) -> Applied`. `plan` lives in
+the parent module and cannot write. `Applied` is `#[must_use]`: it
+carries the entry's new reason as an `Option<Recording>`, where `None`
+means unchanged, and, after row 26, the order-violation error.
+
+`apply` takes the `Lease` by value and hands it back only after
+`Page(More(_))`, the one event after which the lineage can continue.
+After `Page(Done)`, `Page(Stuck)` or `Failed` no lease remains, so a call
+after `Stuck` (row 12a) does not compile. Row 27 keeps a `debug_assert`:
+that leases are exclusive across queries is a property of `plan`, which
+no local type can express. The listing path and the single-page path both forward what
+`apply` decided, so the order check and what follows it have one
+decider.
 
 `apply` receives a lease and one event:
 
 - `Page(More(t))`, `Page(Done)` or `Page(Stuck)`, with the page;
 - `Failed`: a request to the inner source returned an error after
-  retries. The error `Pages` makes itself after a `Stuck` page is not
-  `Failed`: no request was sent. It is forwarded and applies nothing
-  (row 12a).
+  retries.
+
+The seam's errors map onto events like this. `Pages::next` returns a
+`listing::ListingError` (`src/listing.rs`), and a single page or a head
+returns a `PageError`:
+
+| Error | Event |
+| --- | --- |
+| `listing::ListingError::Failed { source: PageError, .. }` | `Failed` |
+| `listing::ListingError::Stuck`, the error `Pages` makes itself after a `Stuck` page | none: no request was sent. It is forwarded, and `apply` is not called; row 12a is impossible by type (below). |
+| `PageError` from a single page or a head | `Failed` (rows 25 and 31) |
+
+`glob_matcher::ListingError { Request, PrefixLimit }` is a different
+type, above the seam: it is what the match stream carries (see
+*Discovery limits*). The cache never sees `PrefixLimit`. Every error the
+cache forwards, its own order-violation error included, reaches the
+match stream as `Request`.
 
 Stopping early (a cap or a cancel) is not an event: the caller drops the
 stream, and nothing is written. Each page is applied **when it arrives,
@@ -309,7 +355,7 @@ record's last entry before it.
 | 10 | Fresh or Resumed | yes | `Open` | `Page(Done)` | `Exhausted` | `Recorded` |
 | 11 | Fresh or Resumed | yes | `Open` | `Page(Stuck)` | `Stopped` | `Recorded` |
 | 12 | Fresh or Resumed | yes | `Open` | `Failed` | unchanged (keeps the last page's position) | `Recorded` |
-| 12a | Fresh or Resumed | yes | `Stopped` (by this lineage, after row 11 or 15) | any, in practice the error `Pages` makes after `Stuck` | unchanged. The error is forwarded. | unchanged (stays `Recorded`) |
+| 12a | Fresh or Resumed | yes | `Stopped` (by this lineage, after row 11 or 15) | any | impossible by type: `apply` consumes the lease on `Page(Stuck)` and returns none, so the lineage has no lease to apply with. (`Pages` also sends no request after `Stuck`, and its `Stuck` error maps to no event.) | unchanged (stays `Recorded`) |
 | 13 | Resumed (any `via`) | no | `Open` | `Page(More(t))` | `Open(Token(t))`, extended | `Recorded` |
 | 14 | Resumed (any `via`) | no | `Open` | `Page(Done)` | `Exhausted` | `Recorded` |
 | 15 | Resumed (any `via`) | no | `Open` | `Page(Stuck)` | `Stopped` | `Recorded` |
@@ -323,10 +369,10 @@ record's last entry before it.
 | 23 | Single | — | `Open` | `Page(Done)` | `Exhausted`, replaced | `Recorded` |
 | 24 | Single | — | `Open` | `Page(More(_))` or `Page(Stuck)` | unchanged | `NotNewer` |
 | 25 | Single | — | any | `Failed` | unchanged | `NoPage` |
-| 26 | any | any | any | a page that fails the order check | the record is removed (Absent), and the `Cache` switches to pass-through for the rest of the process. The page is forwarded, then an order-violation error, then the stream ends. | `OrderViolation` |
+| 26 | any | any | any | a page that fails the order check | the record is removed (Absent), and the `Cache` switches to pass-through for the rest of the process. A listing forwards the page, then an order-violation error, then ends. A single page is not returned: its method returns the order-violation error instead. | `OrderViolation` |
 | 27 | any | any | generation differs from the lease's | any | unreachable (see above). A `debug_assert` in `apply` refuses the event. | `StaleLease` |
-| 28 | no lease | — | — | — | unchanged | `LeaseHeld` |
-| 29 | pass-through cache (directory bucket, or after row 26) | — | — | any, heads included | unchanged; nothing is written | `DirectoryBucket` or `OrderViolation` |
+| 28 | no lease (another query holds the key's lease; the question is served as a Miss, even one that would have Resumed) | — | — | — | unchanged | `LeaseHeld` |
+| 29 | pass-through cache (directory bucket, or after row 26), including a lease taken before the switch | — | — | any, heads included | unchanged; nothing is written | `DirectoryBucket` or `OrderViolation`; an entry whose lease predates the switch keeps the reason it had |
 | 30 | head (no lease) | — | any head record | found or not found | kept if its `listed_at` is later than this one's, otherwise replaced | `Recorded` |
 | 31 | head (no lease) | — | any | `Failed` | unchanged | `NoPage` |
 
@@ -361,6 +407,25 @@ Decisions behind particular rows:
   the newest wins. A head's `listed_at` is the time its request was sent,
   and row 30 keeps whichever record has the later one, so a slow
   response to an older request cannot overwrite a newer answer.
+- **Row 26 on a single page returns the error, not the page.** A
+  single-page method returns one result, so it cannot forward the page
+  and then the error as a listing does. Returning the page and noting
+  the violation only in the `CoverageReport` would be silent. What the
+  query sees depends on the caller. `check_prefixes` and `get_exact`
+  report the error, so the query ends `Failed`. A `probe_prefix` during
+  `**` expansion swallows it: expansion sets the prefix aside and lists
+  it whole later, which reports nothing. That later listing runs through
+  the cache that has just switched to pass-through, so it lists straight
+  from S3 and the results stay correct. The query can end `Completed`;
+  the probe's entry, with reason `OrderViolation`, is the trace.
+- **Pass-through is one-way.** After row 26, everything is pass-through,
+  including listings already holding a lease on another key: their later
+  pages take row 29 and record nothing. The cache's mode is a state with
+  no transition back to caching.
+- **Row 28 turns a Resume into a Miss.** Without the lease a Resume could
+  not record what it lists, so it would replay the record and then list
+  live without writing. Listing from the beginning instead keeps the
+  modes apart: a Resume always holds its lease.
 - **A capped page is recorded whole.** `scan_prefixes` truncates its
   result to `max_prefixes`, but the page it received proves every entry
   on it.
@@ -458,18 +523,51 @@ page it replays and every live page after them. Pages within one record
 can therefore have different times, and an answer that spans them
 reports the oldest.
 
-Each `CachedSource` appends one entry to its query's `CoverageReport`
-for every question it serves:
+A query's `CoverageReport` (`src/session.rs`) holds one entry per
+question its source served, in the order of the `plan` calls that made
+them. The session makes an empty report for each query and hands it to
+`SessionCache::source`. Each `CachedSource` appends one entry for every
+question it serves:
 
 - the question;
 - the mode: Hit, Resume or Miss;
 - a `Recording` reason, a closed enum: `Recorded`, `NoPage`, `NotNewer`,
   `OrderViolation`, `StaleLease` (unreachable, see row 27), `LeaseHeld`,
-  `DirectoryBucket`, or `NotApplicable` for a Hit;
-- `listed_at`.
+  `DirectoryBucket`, `NotApplicable` for a Hit, or `NotCached`;
+- `listed_at`: the oldest `listed_at` of the pages or head the answer
+  read, or none when it read nothing (a request that failed before its
+  first page, or a listing dropped before it).
 
-The session reports the oldest `listed_at` and the full report when the
-query ends. Matches streamed during the query carry no time: one match
+An entry is appended when its question is planned, so a dropped listing
+still leaves one. Its starting reason comes from the plan:
+
+| Plan | Starting reason |
+| --- | --- |
+| Hit | `NotApplicable`, and it stays so |
+| Resume, or a Miss holding a lease (a caching `Cache`) | `NoPage` |
+| Miss without a lease, because another query holds it | `LeaseHeld` |
+| Miss in a `Cache` in pass-through mode | `DirectoryBucket` or `OrderViolation` |
+| `Head` (never leased), in a caching `Cache` | `NoPage`. A head whose answer arrives after the cache switched to pass-through takes the switch's reason (`DirectoryBucket` or `OrderViolation`); its `listed_at` is recorded as usual. |
+
+After that, **only `apply` changes the reason**: the entry takes the
+reason of the last applied row that sets one (rows 12a and 29 leave
+it). **`listed_at` is updated on every
+page or head the source receives, applied or not**, so a lease-held Miss
+and a pass-through cache still report the age of what they served. A
+Hit's `listed_at` is that of the pages its answer reads; a Resume's is
+seeded with the oldest of the pages it replays, then lowered by any live
+page that is older (none is, in practice).
+
+`PassThrough<S>`, the session cache that stores nothing, appends an
+entry with mode Miss and reason `NotCached` for every question.
+`NotCached` is that type's alone: the entry with it is built by a
+constructor private to `PassThrough`, so no `Cache` can produce it. A
+`Cache` in pass-through mode says why it is (`DirectoryBucket` or
+`OrderViolation`).
+
+The report's `oldest_listed_at` is the oldest `listed_at` over all its
+entries. The session reports it and the full report when the query
+ends. Matches streamed during the query carry no time: one match
 can depend on several listings.
 
 `Cache::regions()` returns a `RegionView` for each record: its key, its
@@ -600,8 +698,10 @@ nothing after the first error is shown, matches found before it are
 **The cache layer has no error policy, does not retry, and forwards
 every item it receives**: every page and every error from the inner
 source, in order. It applies each page first. It adds exactly one item
-of its own: when a page fails the order check (row 26), it forwards that
-page, then an order-violation error, and then ends the stream. Retries happen below the
+of its own: when a listing's page fails the order check (row 26), it
+forwards that page, then an order-violation error, and then ends the
+stream. A single page that fails the check is replaced by the error,
+because its method returns one result. Retries happen below the
 seam, in the `Retrier`. A Hit makes no request, so it cannot fail.
 
 **The cache sees a cancel only as a drop.** The listing's stream or the
@@ -967,6 +1067,16 @@ query's options.
   an `Any` stop depend on the order its scans finish. `Uncached` records
   the reported limit apart from `failed`, so a limit-reporting run is not
   "the uncached run failed with no fault injected".
+
+  These limit checks apply only when the query's report is fresh (its
+  oldest `listed_at` is after the last change to the keys). The same holds
+  for the converse check, that a query stops at a limit only where the
+  uncached run does. A stale answer replays an older keyspace, and how
+  many prefixes discovery finds depends on the keyspace. So a stale query
+  may complete where the fresh run stops at the limit, or stop where it
+  completes. Like every stale query, it must still emit each entry at
+  most once. This extends the oracle's staleness exemption to the limit
+  arms; it is not a cache behaviour.
 - The stage-1 characterization test
   `discovery_stopped_at_max_prefixes_loses_and_repeats_matches_today`
   becomes `discovery_stopped_at_max_prefixes_reports_the_limit`.
@@ -1059,7 +1169,7 @@ wrote.
 | Only `apply` writes records | Rust visibility: the record logic is the `cache::record` submodule, whose only mutating `pub(super)` function is `apply`. The fields and constructors of `ListingRecord` and `RecordState` are private to it. |
 | A fresh lineage never starts over an Open or Exhausted record, a resume only starts over Open, and only the current generation writes | `Lease::fresh`, `Lease::resumed` and `Lease::single` check the state they are built from, inside `plan`'s single lock acquisition. `apply` hands the new generation back to the lease on every create or replace. A stale generation is unreachable, and a `debug_assert` in `apply` refuses it (row 27). |
 | Every row of the event table does what it says, and `Exhausted` is never left | a table-driven test, `record_event_table`, with one case per row, plus an exhaustive `match` in `apply` (no `_` arm) |
-| A record's entries strictly increase in byte order and lie in its request's run. A delimited record's entries are one level. A resumed page's entries are all after `f`. | checked by `apply` **in release builds**. A violation takes row 26: the record is removed, the cache switches to pass-through for the rest of the process, and the listing forwards the page, then an error, then ends. |
+| A record's entries strictly increase in byte order and lie in its request's run. A delimited record's entries are one level. A resumed page's entries are all after `f`. | checked by `apply` **in release builds**. A violation takes row 26: the record is removed, the cache switches to pass-through for the rest of the process, and a listing forwards the page, then an error, then ends; a single page returns the error instead of the page. |
 | A cancel never takes a `Failed` row | `PageError` has no cancelled variant, and task 004 cancels by dropping the future |
 | `answer` answers only when the record determines S3's entries | `prop_cached_source_matches_direct` |
 | A delimited record answers one level only, and only for prefixes that add no delimiter | the regression case `data_star_then_data_a_star_returns_the_data_a_keys` beside `prop_session_matches_uncached` (a miss that lists `data/a/`), and the per-cell hit tests (`data/*` then `data/a*` is a hit) |
@@ -1092,6 +1202,10 @@ wrote.
 | A session reaches S3 only through its `SessionCache` | `Session<C>` holds an `Arc<C>` and no `S`, and the cache owns its source |
 | Each query ends with exactly one terminal status | type: `QueryHandle::finish(self) -> TerminalStatus` consumes the handle |
 | A session's results equal an uncached run's | `prop_session_matches_uncached` |
+| The session oracle's faulted rerun injects the same fault the session met | the fake's fault address is (prefix, delimiter, `max_keys`, lineage, page), pinned by the fake's unit tests (distinct `max_keys`, lineages kept apart); a `CachedSource` Miss sends `Direct`'s request; the oracle requires the rerun to fire the fault |
+| A Resume always holds its record's lease | type: `Plan::Resume(Lease, Replay)` |
+| Pass-through is one-way | the cache's mode is a state with no transition back to caching; after the switch every apply takes row 29 |
+| Only `PassThrough` reports `NotCached` | the entry constructor for it is private to `PassThrough` |
 
 ### Deciders
 
@@ -1103,8 +1217,9 @@ wrote.
 | What a record proves about a question | `ListingRecord::answer` | `Cache::plan` only |
 | Whether a record knows a key | `ListingRecord::knows` | `ListingRecord::answer` only |
 | Whether a record covers a run | `ListingRecord::covers_run` | `ListingRecord::answer` only |
-| Which record answers when several can | `Cache::plan` (newest oldest-`listed_at`, then `RecordKey` order) | `Cache::plan` |
-| Whether the bucket is cached at all | `Cache::new` (directory buckets pass through), and row 26 of `apply` (pass-through after an order violation) | `Cache::plan` |
+| Which record answers when several can | `Cache::best_answer` (newest oldest-`listed_at`; on a tie the first met walking the subject's prefixes shortest first, recursive record then delimited records at each, head record last) | `Cache::plan` |
+| Whether the bucket is cached at all | `Cache::new` (directory buckets pass through), and row 26 of `apply` (pass-through after an order violation, one-way) | `Cache::plan`, and `apply` (row 29) |
+| What a page that fails the order check becomes (forwarded then an error, or replaced by the error) | `apply`, through its `#[must_use]` `Applied` | the listing and single-page paths of `CachedSource` |
 | How many entries a page holds | `PageSource::page_size`, forwarded by `ListingSource::page_size` | replay cutting, `FirstPage` clamping, `scan_prefixes`'s flat-dense cutoff |
 | Keep going or stop after a failure, and which token a stop fires (listing or root) | `RunControl::report`, the only reader of the `ErrorPolicy`, from the failure's kind and the stop state | `MatchSender` (every producer in a matcher run) and `dl`'s download notification loop |
 | What a discovery step spends requests on (`Scans`, `ChecksOwn`, `Local`) | `step_cost`, reading a `Choice` through `split_choice` | `any_output_is_spent`; `find_prefixes` (whether an `Any` scans, and the `Choice` step's filters and appends) |
@@ -1148,7 +1263,14 @@ demand through a mise task.
     matcher recovers from with nothing lost (a failed `**` expansion
     falls back to listing the prefix whole, and reports nothing). To
     tell, the oracle runs the uncached matcher again with the same fault
-    (the same page of the same listing, or the same key's head). The
+    (the same fault address, below, or the same key's head). The rerun
+    must fire it too, or the oracle fails. A fault fires only on a
+    request with its address, so the session and the rerun met the same
+    fault exactly when the address names one request kind. The fake's
+    unit tests enforce that (below), and a `CachedSource` Miss sends
+    exactly the request `Direct` sends for the same question, the same
+    `max_keys` included, so an address aimed at one of `Direct`'s
+    requests means the same request in the session. The
     session may end `Completed` only if that faulted uncached run also
     completes, and then, if its report is fresh, with exactly that run's
     results; if its report is stale, the stale rules below apply.
@@ -1194,10 +1316,27 @@ demand through a mise task.
   - AWS doesn't document how `StartAfter` combines with a delimiter, so
     the fake refuses that request rather than guess. The cache never sends
     it (`Resume::StartAfter` is recursive only).
-  - The fake's faults address a page of a listing by number: the request
-    with no token is page 0, and each token carries the number of the page
-    it fetches, so a fault hits the same page however the listing was
-    resumed. A fault fails one request.
+  - The fake addresses a fault by (prefix, delimiter, `max_keys`,
+    lineage, page). The lineage is `Token` or `StartAfter`. In the
+    `Token` lineage the request with no position is page 0, and each
+    token carries the number of the page it fetches, so a fault hits the
+    same page however a token lineage was resumed. A `StartAfter`
+    request is page 0 of the `StartAfter` lineage, and its tokens carry
+    that lineage, so the pages after it are numbered within it. So a
+    fault aimed at one of `Direct`'s requests, which never use
+    `StartAfter`, never fires inside a `StartAfter` lineage. `max_keys`
+    is part of the address, so a `list_first_page` probe, an existence
+    check and a full listing's first page are three addresses.
+  - `fail_page(prefix, delimiter, max_keys, page)` fails a page of the
+    `Token` lineage, and `fail_start_after(prefix, delimiter, max_keys,
+    page)` a page of the `StartAfter` lineage (page 0 is the `StartAfter`
+    request itself; this is how a test reaches row 17). `fail_request`
+    maps a request to its own address, a `StartAfter` request to the
+    `StartAfter` lineage. A fault fails one request.
+  - The fake's unit tests pin the address: `max_keys` of 1, of `n`, and
+    unset are three addresses; a fault on page `N` of the `Token` lineage
+    never fires inside a `StartAfter` lineage; and a `StartAfter` fault
+    fires only in its own lineage.
 
 Grouping and page cutting are private to the cache module, and the fake
 shares no code with them.
