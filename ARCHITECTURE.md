@@ -740,7 +740,7 @@ request. So `ls --max-prefixes=2 'prefix/*'` lists every match under
 `prefix/` and exits 0, however many directories it finds.
 
 What consuming a frontier costs, by part kind. One function classifies
-the parts: `step_cost(prev, part, delimiter) -> StepCost { Scans,
+the parts: `step_cost(prev, part, delimiter, cross_delim) -> StepCost { Scans,
 ChecksOwn, Local }`. A `Choice` after part 0 is `ChecksOwn` exactly
 when the `Choice` step builds candidates (`ChoiceStep::continuations`):
 the step reads `step_cost` to decide whether to, so the class and the
@@ -748,8 +748,8 @@ step can't disagree:
 
 | Consumer | Cost per prefix of the set it consumes |
 | --- | --- |
-| A scanning `Any` (one whose previous part is not an `Any`) | one delimited listing: requests |
-| An `Any` right after an `Any` | none: it doesn't scan; a negated class is a regex filter |
+| A scanning `Any` (one whose previous part is not an `Any`, or any `Any` with `cross_delim` on) | one delimited listing per viable prefix: requests |
+| An `Any` right after an `Any`, `cross_delim` off | none: it doesn't scan; a negated class is a regex filter |
 | A simple append (`Choice` at part 0) | none for the set it extends. It builds candidates locally, then spends one existence check per candidate, so the candidates are checked (below). |
 | Appends (`Choice` after part 0 that builds candidates; see *What a `Choice` makes of a prefix*) | the same as a simple append: local construction, one check per candidate |
 | A filter-only `Choice` (one that builds none) | none: a regex filter |
@@ -854,18 +854,45 @@ alternatives:
 In `*{d,d/e}*/q/r` the second `*` lists beneath `xd/` (an extension
 through `d/e` is viable) and returns `xd/q/`; `/q/r` continues it with
 head `/q/` into `xd/q/r`. Appending the text after the alternative's
-first delimiter at `p`'s end, as discovery did before, built `xd/q/q/r`.
+first delimiter at `p`'s end would build `xd/q/q/r`, which can't exist.
 
 The prefixes a `Choice` after part 0 consumes end in the delimiter, as
 every scan's common prefixes do, and the part before it is an `Any`. So
-a head that ends exactly at `p`'s end ends in the delimiter, and the step
-builds candidates only when an alternative holds a delimiter with text
-after it (`continues_past_a_delimiter`); `step_cost` classifies it
-`ChecksOwn` then, and `Local` otherwise. Checked by
+a head that ends exactly at `p`'s end ends in the delimiter, unless the
+`Any` before the `Choice` matched that delimiter itself, which only `?`
+and a negated class can, with `cross_delim` on. The step builds
+candidates when an alternative holds a delimiter with text after it
+(`continues_past_a_delimiter`), or when the part before it can match the
+delimiter (`can_match_the_delimiter`); `step_cost` classifies it
+`ChecksOwn` then, and `Local` otherwise. A `Local` step builds none, and
+a `debug_assert` in the step checks that under the property tests.
+Checked by
 `a_choice_continues_where_the_pattern_before_it_ends` in both
 `cross_delim` modes (the bug, and the repeat), by
 `full_pipeline_equals_oracle`, and end to end by
 `test_choice_anchored_where_pattern_before_ends`.
+
+**With `cross_delim` on, every `Any` lists beneath its viable
+prefixes.** A `?` or a negated class can match the delimiter that ends a
+level a scan returned, so the pattern can end exactly at that level's
+end, or go on beneath it. In `*?*` over `a/a/`, the `?` can match the
+`/` of `a/`, so `a/` is viable at the `?`, which lists beneath it and
+returns `a/a/`; the second `*` carries `a/a/`, which isn't viable for
+`^[^/]*.[^/]*`. So an `Any` right after an `Any` scans like any other
+(`step_cost` says `Scans`), through the same viability split. `*?b` over
+`a/b/` is covered the same way: the `?` lists beneath `a/`, and the `b`
+keeps `a/b/`. A `Choice` right after a `?` or negated class continues
+prefixes (above): in `a[!x]b*` over `a/bc`, the `[!x]` lists beneath `a`
+and returns `a/`, and the `b` continues `a/` into `a/b`, where the next
+`*` lists. With `cross_delim` off no `Any` can match a
+level's closing delimiter, so no prefix is viable at an `Any` right after
+an `Any`, and that step stays `Local`. The cost is real: with
+`cross_delim` on, `logs/*?.gz` spends a request per directory under
+`logs/`, because `logs/x/.gz` matches. Checked by
+`a_part_that_consumes_the_delimiter_goes_on_beneath_the_level` in both
+modes, by `full_pipeline_equals_oracle` and
+`find_prefixes_returns_every_oracle_match`, which generate both modes,
+and end to end by `test_cross_delim_part_goes_on_beneath_the_level`.
 
 **The limit is "more than N prefixes".** `S3GlobMatcher::max_prefixes`
 is a `NonZeroUsize` N. A frontier of N prefixes is allowed; one of N + 1

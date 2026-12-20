@@ -205,19 +205,18 @@ fn case_strategy() -> impl Strategy<Value = Case> {
             bucket_strategy(delim),
             1usize..=4,
             limit_case_strategy(),
+            any::<bool>(),
         )
-            .prop_map(move |(pattern, bucket, page_size, limit)| Case {
-                delim,
-                // Strict mode only for now: with `cross_delim` on, main
-                // already loses matches where `?` or `[!x]` consumes the
-                // delimiter right after a scan. Task 020 fixes that class
-                // and turns this into `any::<bool>()`.
-                cross_delim: false,
-                pattern,
-                bucket,
-                page_size,
-                limit,
-            })
+            .prop_map(
+                move |(pattern, bucket, page_size, limit, cross_delim)| Case {
+                    delim,
+                    cross_delim,
+                    pattern,
+                    bucket,
+                    page_size,
+                    limit,
+                },
+            )
     })
 }
 
@@ -620,6 +619,29 @@ fn a_choice_continues_where_the_pattern_before_it_ends() {
             // `b/` is a candidate and also what the `*`'s scan of the root
             // returns; continued, it would find `b/a` a second time.
             ("{b/,}*{a,c/d}", &["b/a", "b/c/d"]),
+        ],
+    );
+}
+
+/// With `cross_delim` on, a `?` or `[!x]` can consume the delimiter that
+/// ends a level a scan returned, so the pattern goes on beneath that level:
+/// a later `Any` lists beneath it, and a later `Choice` continues it.
+#[test]
+fn a_part_that_consumes_the_delimiter_goes_on_beneath_the_level() {
+    messaging::silence_for_tests();
+    check_each_in_both_modes(
+        '/',
+        &[
+            ("*?b", &["a/b/"]),
+            ("*[!a]*", &["a/a/"]),
+            ("*?*", &["a/a/"]),
+            ("c?*", &["c/a/"]),
+            ("a[!x]b*", &["a/bc"]),
+            ("[!a]?[!c]", &["b/a/"]),
+            ("*?*/*", &["a/a/a/"]),
+            // Listing beneath `a/` at the `?` moves the frontier a level
+            // down; `/b/z` is still anchored after `a`.
+            ("*?*/b/z", &["a/b/z"]),
         ],
     );
 }

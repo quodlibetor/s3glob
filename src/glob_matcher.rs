@@ -313,10 +313,14 @@ impl S3GlobMatcher {
                 // engine to scan for prefixes, everything else is either a
                 // literal append or a regex filter
                 glob::Glob::Any { .. } | glob::Glob::SyntheticAny => {
-                    // never scan if the previous part was an any, because the last scan will have
-                    // already found all of the prefixes that match the any
+                    // `step_cost` decides: with `cross_delim` off an `Any`
+                    // right after an `Any` doesn't scan, since the last
+                    // scan already found every prefix it can match; with
+                    // it on, a `?` or `[!x]` may have matched a level's
+                    // closing delimiter, so it scans its viable prefixes.
                     let scan_might_help =
-                        step_cost(prev_part, part, self.delimiter) == StepCost::Scans;
+                        step_cost(prev_part, part, self.delimiter, self.cross_delim)
+                            == StepCost::Scans;
                     // might have no prefixes if we only found objects before any prefixes
                     if scan_might_help && !prefixes.is_empty() {
                         debug!(part = %part.display(), "scanning for keys in an Any");
@@ -540,7 +544,8 @@ impl S3GlobMatcher {
                             allowed,
                         );
                         let continues =
-                            step_cost(prev_part, part, self.delimiter) == StepCost::ChecksOwn;
+                            step_cost(prev_part, part, self.delimiter, self.cross_delim)
+                                == StepCost::ChecksOwn;
                         // A prefix is kept when the pattern through this
                         // part can end inside it, and continued when the
                         // pattern before this part can end exactly at it.
@@ -553,6 +558,14 @@ impl S3GlobMatcher {
                             }
                             if continues {
                                 new_prefixes.extend(step.continuations(prefix));
+                            } else {
+                                // `step_cost`'s `Local` claims no head can
+                                // end at this prefix's end; the property
+                                // tests run with this check on.
+                                debug_assert!(
+                                    step.continuations(prefix).next().is_none(),
+                                    "a Local Choice step would continue {prefix:?}",
+                                );
                             }
                         }
                         trace!(continues, ?new_prefixes, "kept and continued prefixes");
@@ -704,7 +717,7 @@ impl S3GlobMatcher {
     fn any_output_is_spent(&self, part_idx: usize) -> bool {
         let mut prev = &self.parts[part_idx];
         for part in &self.parts[part_idx + 1..] {
-            match step_cost(Some(prev), part, self.delimiter) {
+            match step_cost(Some(prev), part, self.delimiter, self.cross_delim) {
                 StepCost::Scans => return true,
                 StepCost::ChecksOwn => return false,
                 StepCost::Local => {}
@@ -1189,25 +1202,34 @@ enum StepCost {
     /// scanning `Any`, or `**`.
     Scans,
     /// Builds candidates locally and spends one existence check per
-    /// candidate: a simple append (a `Choice` at part 0) or appends.
+    /// candidate: a simple append (a `Choice` at part 0), or a `Choice`
+    /// after part 0 that continues prefixes.
     ChecksOwn,
-    /// Nothing: an `Any` right after an `Any` (it doesn't scan), or a
-    /// filter-only `Choice`.
+    /// Nothing: an `Any` right after an `Any` with `cross_delim` off (it
+    /// doesn't scan), or a filter-only `Choice`.
     Local,
 }
 
 /// The one classifier of discovery steps by cost; `prev` is `None` at
-/// part 0. ARCHITECTURE.md § *Discovery limits* has the table.
-fn step_cost(prev: Option<&Glob>, part: &Glob, delimiter: char) -> StepCost {
+/// part 0. ARCHITECTURE.md § *Discovery limits* has the table and why
+/// `cross_delim` changes it.
+fn step_cost(prev: Option<&Glob>, part: &Glob, delimiter: char, cross_delim: bool) -> StepCost {
     match (prev, part) {
         (_, Glob::Recursive) => StepCost::Scans,
-        (Some(Glob::Any { .. }), Glob::Any { .. } | Glob::SyntheticAny) => StepCost::Local,
+        (Some(Glob::Any { .. }), Glob::Any { .. } | Glob::SyntheticAny) => {
+            if cross_delim {
+                StepCost::Scans
+            } else {
+                StepCost::Local
+            }
+        }
         (_, Glob::Any { .. } | Glob::SyntheticAny) => StepCost::Scans,
         (None, Glob::Choice { .. }) => StepCost::ChecksOwn,
-        (Some(_), Glob::Choice { allowed, .. }) => {
+        (Some(prev), Glob::Choice { allowed, .. }) => {
             if allowed
                 .iter()
                 .any(|alt| continues_past_a_delimiter(alt, delimiter))
+                || can_match_the_delimiter(prev, delimiter, cross_delim)
             {
                 StepCost::ChecksOwn
             } else {
@@ -1217,13 +1239,29 @@ fn step_cost(prev: Option<&Glob>, part: &Glob, delimiter: char) -> StepCost {
     }
 }
 
+/// True if `part` alone can match the delimiter: with `cross_delim` on,
+/// a `?` or a negated class that doesn't name it.
+fn can_match_the_delimiter(part: &Glob, delimiter: char, cross_delim: bool) -> bool {
+    let re = format!(
+        "^(?:{})$",
+        part.re_string(&delimiter.to_string(), cross_delim)
+    );
+    // The full pattern regex is built from the same strings, so this
+    // builds. If it ever doesn't, the answer is "can match": that makes
+    // the next `Choice` continue prefixes, which costs checks, where
+    // "can't" would let a `Local` step drop matches.
+    Regex::new(&re).map_or(true, |re| re.is_match(&delimiter.to_string()))
+}
+
 /// True if `alt` holds a delimiter with text after it.
 ///
 /// A `Choice` after part 0 continues a prefix `p` only where the pattern
 /// before it ends exactly at `p`'s end, partway into an alternative
 /// ([`ChoiceStep::continuations`]). The prefixes it consumes end in the
 /// delimiter, as every scan's common prefixes do, so that point is just
-/// after a delimiter of the alternative.
+/// after a delimiter of the alternative, unless the part before the
+/// `Choice` matched that delimiter itself and the head is empty
+/// ([`can_match_the_delimiter`], with `cross_delim` on).
 fn continues_past_a_delimiter(alt: &str, delimiter: char) -> bool {
     alt.find(delimiter)
         .is_some_and(|i| i + delimiter.len_utf8() < alt.len())

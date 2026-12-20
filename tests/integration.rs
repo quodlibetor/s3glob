@@ -2162,6 +2162,36 @@ async fn test_any_after_filter_finds_deep_literal() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// With `cross_delim` on (the default), `[!x]` can match the delimiter
+/// that ends the level `a` was listed into, so `a[!x]b*` goes on beneath
+/// `a/` and finds `a/bc`. With it off, the class stays within a level.
+#[tokio::test]
+async fn test_cross_delim_part_goes_on_beneath_the_level() -> anyhow::Result<()> {
+    let (_node, port, client) = s3_server_and_client().await;
+    let bucket = "cross-delim-beneath";
+    client.create_bucket().bucket(bucket).send().await?;
+    // No key at the top level: a match there would keep `a/` alive past
+    // the `b` filter by another path.
+    for key in ["a/bc", "a/cb"] {
+        create_object(&client, bucket, key).await?;
+    }
+
+    let pattern = format!("s3://{bucket}/a[!x]b*");
+    for (mode, expect_beneath) in [("--cross-delim=true", true), ("--no-cross-delim", false)] {
+        let output = run_s3glob(port, &["ls", mode, &pattern])?.output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{mode} stderr:\n{stderr}");
+        assert_eq!(
+            stdout.matches("a/bc").count(),
+            usize::from(expect_beneath),
+            "{mode} stdout:\n{stdout}"
+        );
+        assert!(!stdout.contains("a/cb"), "{mode} stdout:\n{stdout}");
+    }
+    Ok(())
+}
+
 /// A literal after a level the second `*` listed is anchored where the
 /// pattern before it ends: `*{d,d/e}*/q/r` lists beneath `xd/` (viable
 /// through `d/e`) and still finds `xd/q/r`, in both `cross_delim` modes.
