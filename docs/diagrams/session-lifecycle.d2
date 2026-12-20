@@ -20,15 +20,17 @@ states: "Query lifecycle (states read off RunControl and the run's task tracker)
   start -> failed: "glob fails to parse\n(no task)"
   start -> planned: parsed
   planned -> streaming: "drained, or bound elapsed"
+  planned -> planned: "a task panics\n(Lost recorded)"
   planned -> stopping: cancel
-  streaming -> streaming: "matches; error or limit\nunder KeepGoing"
+  streaming -> streaming: "matches; error or limit\nunder KeepGoing; a task\npanics (Lost recorded)"
   streaming -> stopping: "cancel; error or limit\nunder FailFast"
   streaming -> ended: "every task gone"
+  stopping -> stopping: "a task panics\n(Lost recorded)"
   stopping -> ended: "every task gone"
   ended -> ended: "supersede, cancel:\nnothing fired"
-  ended -> completed: "finish: no error,\nroot did not panic"
-  ended -> cancelled: "finish:\nStopCause Cancelled"
-  ended -> failed: "finish: an error forwarded,\nor the root panicked"
+  ended -> completed: "finish: no error,\nno task panicked"
+  ended -> cancelled: "finish: StopCause Cancelled,\nno task panicked"
+  ended -> failed: "finish: a task panicked\n(cancelled or not),\nor an error forwarded"
 }
 
 supersede: "CancelPrevious: a refinement after a cancel mid-listing" {
@@ -48,4 +50,21 @@ supersede: "CancelPrevious: a refinement after a cancel mid-listing" {
   q1 -> q1: "dropped at next poll;\nLease::drop releases a/"
   q2 -> q1: "await drained() ≤ DRAIN_BOUND"
   q2 -> cache: "plan a/ → Resume (lease free)"
+}
+
+panic: "A panicked task: recorded inside the tracked poll, before the task leaves the tracker" {
+  shape: sequence-diagram
+
+  task: "task (spawned by spawn_until_cancelled)"
+  wrapper: "catch wrapper (in the tracked future)"
+  control: RunControl
+  tracker: "run's task tracker"
+  reader: "reader (QueryHandle::finish, or main)"
+
+  task -> wrapper: "poll panics; the unwind drops its live state\n(MatchSender, leases) before the catch returns"
+  wrapper -> control: "RunToken::record_panic(lost):\npanicked cell, under the lock;\nno token fired, no StopCause"
+  wrapper -> task: "take() and drop what is left\n(under a second catch_unwind)"
+  wrapper -> tracker: "TrackedFuture dropped:\nslot released"
+  reader -> tracker: "await drained()\n(the stream's end is not enough)"
+  reader -> control: "end().into_parts(): (StopCause, lost)\n→ fails the run, naming lost"
 }
