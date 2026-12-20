@@ -2909,6 +2909,7 @@ dependencies = [
  "predicates",
  "proptest",
  "regex",
+ "regex-automata",
  "rstest",
  "rustls",
  "rustls-platform-verifier",

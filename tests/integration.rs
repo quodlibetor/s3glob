@@ -2138,3 +2138,26 @@ async fn list_known_answer_case(
     }
     Ok(pages)
 }
+
+/// A `*` after a filter matches within the level an earlier scan returned:
+/// `*d*/a/c` finds `xdy/a/c`, three levels down, and nothing else.
+#[tokio::test]
+async fn test_any_after_filter_finds_deep_literal() -> anyhow::Result<()> {
+    let (_node, port, client) = s3_server_and_client().await;
+    let bucket = "any-after-filter";
+    client.create_bucket().bucket(bucket).send().await?;
+    for key in ["xdy/a/c", "xdy/b/c", "zzz/a/c"] {
+        create_object(&client, bucket, key).await?;
+    }
+
+    let pattern = format!("s3://{bucket}/*d*/a/c");
+    let output = run_s3glob(port, &["ls", &pattern])?.output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr:\n{stderr}");
+    assert!(stdout.contains("xdy/a/c"), "stdout:\n{stdout}");
+    assert!(!stdout.contains("xdy/b/c"), "stdout:\n{stdout}");
+    assert!(!stdout.contains("zzz/a/c"), "stdout:\n{stdout}");
+    assert_eq!(stdout.matches("xdy/a/c").count(), 1, "stdout:\n{stdout}");
+    Ok(())
+}

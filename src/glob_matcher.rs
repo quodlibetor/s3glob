@@ -10,6 +10,7 @@ use anyhow::{Context as _, Result};
 use glob::Glob;
 use itertools::Itertools as _;
 use regex::Regex;
+use regex_automata::{Anchored, Input, MatchKind, hybrid};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::{debug, trace, warn};
@@ -342,6 +343,38 @@ impl S3GlobMatcher {
                                 ));
                             }
                         };
+                        let (scanned, carried) = split_reached(
+                            scanned,
+                            &format!(
+                                "{regex_so_far}{}",
+                                part.re_string(&delimiter, self.cross_delim)
+                            ),
+                        );
+                        let spent = self.any_output_is_spent(part_idx);
+                        let mut new_prefixes = Frontier::empty();
+                        // Common prefixes no later step spends requests on.
+                        let mut unchecked: BTreeSet<String> = BTreeSet::new();
+                        // A carried prefix is what a scan of its parent
+                        // already returned for this `Any`: it joins this
+                        // step's output like any other scan result, and is
+                        // checked before any request of this step is spent.
+                        if !spent {
+                            unchecked.extend(carried.into_set());
+                        } else if let Err(limit) = new_prefixes.checked_extend(
+                            carried.as_set().iter().cloned(),
+                            self.max_prefixes,
+                            &self.glob_through(part_idx),
+                        ) {
+                            return Ok(self.stop_discovery(
+                                tx,
+                                objects,
+                                flushed,
+                                dir_matches,
+                                carried.into_set(),
+                                limit,
+                                max_candidate_prefixes,
+                            ));
+                        }
                         dir_matches.extend(self.scanned_dir_matches(scanned.as_set()));
                         let mut tasks = Vec::new();
                         let semaphore = Arc::new(Semaphore::new(self.max_parallelism));
@@ -368,10 +401,6 @@ impl S3GlobMatcher {
 
                         drop(scan_tx);
 
-                        let spent = self.any_output_is_spent(part_idx);
-                        let mut new_prefixes = Frontier::empty();
-                        // Common prefixes no later step spends requests on.
-                        let mut unchecked: BTreeSet<String> = BTreeSet::new();
                         while let Some(result) = rx.recv().await {
                             let (scanned_prefix, results) = match result {
                                 Ok(r) => r,
@@ -1259,6 +1288,145 @@ fn split_choice(allowed: &[String], delimiter: char) -> (BTreeSet<String>, BTree
     (filters, appends)
 }
 
+/// Splits the frontier a scanning `Any` is about to list into the
+/// prefixes it lists beneath and the ones it carries through unscanned.
+///
+/// The rule: the `Any` lists beneath `p` iff `p` is *viable* for the
+/// pattern through this `Any` (`regex_through_any`, built with the same
+/// `cross_delim` encoding as the rest of discovery): some string that
+/// starts with `p`, `p` itself included, matches it in full. Otherwise
+/// every match of this `Any` ends strictly inside `p`, and `p` is carried
+/// as this step's output. That happens when an earlier scan returned a
+/// whole level, delimiter included, and a filter since then matched only
+/// its start: in `*d*/a/c` the first `*` returns `xdy/`, the `d` keeps
+/// it, and the second `*` matches within `xdy`; listing beneath `xdy/`
+/// would look one level too deep.
+///
+/// Viability is closed under prefixes (a prefix of a viable string is
+/// viable), so no scanned prefix extends a carried one, and no key is
+/// reached twice. [`AnyViability`] decides it; when it can't, the prefix
+/// is listed.
+fn split_reached(frontier: Frontier, regex_through_any: &str) -> (Frontier, Frontier) {
+    let mut viability = AnyViability::new(regex_through_any);
+    let carried_set: BTreeSet<String> = frontier
+        .as_set()
+        .iter()
+        .filter(|p| !viability.any_must_list(p))
+        .cloned()
+        .collect();
+    let mut scanned = frontier.clone();
+    scanned.retain(|p| !carried_set.contains(p));
+    let mut carried = frontier;
+    carried.retain(|p| carried_set.contains(p));
+    (scanned, carried)
+}
+
+/// The most memory one scanning step's viability DFA may hold.
+const VIABILITY_CACHE_BYTES: usize = 1 << 20;
+
+/// Decides whether a scanning `Any` lists beneath a prefix: a lazy DFA
+/// for the pattern through the `Any`, built once per scanning step.
+///
+/// The DFA is lazy, with a bounded cache that is never cleared mid-walk, because
+/// a run of `?` makes a full DFA grow exponentially. When the DFA can't
+/// be built, or its cache is full, the answer is "list": listing beneath
+/// a prefix is what discovery did before carrying existed, and it is
+/// never wrong, only one level deeper than needed.
+struct AnyViability {
+    /// `None` when the DFA could not be built.
+    lazy: Option<(hybrid::dfa::DFA, hybrid::dfa::Cache)>,
+}
+
+/// The lazy DFA can't decide this prefix within its cache.
+struct GaveUp;
+
+impl AnyViability {
+    fn new(regex_through_any: &str) -> Self {
+        Self::with_cache_capacity(regex_through_any, VIABILITY_CACHE_BYTES)
+    }
+
+    fn with_cache_capacity(regex_through_any: &str, cache_bytes: usize) -> Self {
+        let built = hybrid::dfa::DFA::builder()
+            .configure(
+                hybrid::dfa::DFA::config()
+                    // `All` keeps every match state reachable, so a state
+                    // after a match still leads on to longer matches.
+                    .match_kind(MatchKind::All)
+                    .cache_capacity(cache_bytes)
+                    // Give up instead of clearing: a clear would
+                    // invalidate the states a walk holds.
+                    .minimum_cache_clear_count(Some(0))
+                    .minimum_bytes_per_state(None)
+                    // A cache too small for even the first states gives
+                    // up too, rather than failing the build.
+                    .skip_cache_capacity_check(true),
+            )
+            .build(regex_through_any);
+        let lazy = match built {
+            Ok(dfa) => {
+                let cache = dfa.create_cache();
+                Some((dfa, cache))
+            }
+            Err(e) => {
+                debug!(%e, regex = regex_through_any, "no viability DFA; listing every prefix");
+                None
+            }
+        };
+        Self { lazy }
+    }
+
+    /// True iff the `Any` lists beneath `p`: some string starting with `p`
+    /// (`p` included) matches the pattern through this `Any` in full, or
+    /// the DFA can't tell.
+    fn any_must_list(&mut self, p: &str) -> bool {
+        let Some((dfa, cache)) = &mut self.lazy else {
+            return true;
+        };
+        match Self::viable(dfa, cache, p) {
+            Ok(viable) => viable,
+            Err(GaveUp) => {
+                debug!(prefix = p, "viability DFA cache full; listing");
+                cache.reset(dfa);
+                true
+            }
+        }
+    }
+
+    fn viable(
+        dfa: &hybrid::dfa::DFA,
+        cache: &mut hybrid::dfa::Cache,
+        p: &str,
+    ) -> Result<bool, GaveUp> {
+        let mut sid = dfa
+            .start_state_forward(cache, &Input::new(p).anchored(Anchored::Yes))
+            .map_err(|_| GaveUp)?;
+        for b in p.bytes() {
+            sid = dfa.next_state(cache, sid, b).map_err(|_| GaveUp)?;
+            if sid.is_dead() {
+                return Ok(false);
+            }
+        }
+        // A DFA reports a match one byte late: `p` itself matches iff the
+        // end-of-input transition is a match state. An extension can match
+        // iff some byte leads to a live state: every state of a DFA built
+        // from a Thompson NFA other than the dead one still reaches a
+        // match, since each NFA state lies on a path to one.
+        if dfa
+            .next_eoi_state(cache, sid)
+            .map_err(|_| GaveUp)?
+            .is_match()
+        {
+            return Ok(true);
+        }
+        for b in 0..=u8::MAX {
+            if !dfa.next_state(cache, sid, b).map_err(|_| GaveUp)?.is_dead() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 /// The prefixes an `Any` part scans, so that each key and common prefix
 /// at that level is listed once.
 ///
@@ -1479,6 +1647,32 @@ impl S3GlobMatcher {
 #[cfg(test)]
 mod tests {
     use assert2::{assert, check};
+
+    /// The control: a viable prefix is listed and one that reaches past
+    /// the `Any` is carried.
+    #[test]
+    fn viability_carries_a_prefix_past_the_any() {
+        let mut v = AnyViability::new("^[^/]*d[^/]*");
+        assert!(v.any_must_list("xd"));
+        assert!(!v.any_must_list("xdy/"));
+    }
+
+    /// With no DFA, every prefix is listed, as before carrying existed.
+    #[test]
+    fn viability_lists_when_the_dfa_cannot_be_built() {
+        let mut v = AnyViability::new("(");
+        assert!(v.lazy.is_none());
+        assert!(v.any_must_list("xdy/"));
+    }
+
+    /// A DFA whose cache can't hold the walk gives up, and the prefix is
+    /// listed.
+    #[test]
+    fn viability_lists_when_the_dfa_cache_is_full() {
+        let mut v = AnyViability::with_cache_capacity("^[^/]*d[^/]*", 0);
+        assert!(v.lazy.is_some());
+        assert!(v.any_must_list("xdy/"));
+    }
 
     use super::*;
     use crate::glob_matcher::engine::MockS3Engine;
@@ -2696,14 +2890,18 @@ mod tests {
             "x-baz-a/baz".to_string(), // (middle not foo/bar)
         ]);
 
-        let objects = scanner
-            .find_prefixes_keep_going(engine.clone())
-            .await?
-            .objects
+        // Discovery may hand a match back as an object its scan found or as
+        // an exact-key candidate `get_exact` resolves; either way it is found.
+        let r = scanner.find_prefixes_keep_going(engine.clone()).await?;
+        let found: BTreeSet<String> = r
+            .prefixes
             .into_iter()
-            .map(|obj| obj.key)
-            .collect::<Vec<_>>();
-        assert!(objects == vec!["x-foo-a/baz", "y-bar-b/baz"]);
+            .chain(r.objects.into_iter().map(|o| o.key))
+            .collect();
+        assert_eq!(
+            found,
+            BTreeSet::from(["x-foo-a/baz".to_string(), "y-bar-b/baz".to_string()])
+        );
         Ok(())
     }
 

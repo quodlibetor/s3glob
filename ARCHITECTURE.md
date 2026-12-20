@@ -798,6 +798,37 @@ That happens in one case. An appends step finds none of its candidates
 while matches are already held, so it keeps the previous set, which may
 be unchecked, and a scanning `Any` or a `**` comes later.
 
+**A scanning `Any` lists beneath only the prefixes it is viable at.**
+A prefix `p` is *viable* for the pattern through the `Any` when some
+string that starts with `p`, `p` included, matches that regex in full,
+built with the same `cross_delim` encoding as the rest of discovery.
+The `Any` lists beneath a viable prefix. Otherwise every match of the
+`Any` ends strictly inside `p`, so `p` is carried through unscanned as
+part of the step's output. That happens when an earlier scan returned a
+whole level, delimiter included, and a filter since then matched only
+its start. In `*d*/a/c` the first `*` returns `xdy/`, the `d` keeps it,
+and the second `*` matches within `xdy`. Listing beneath `xdy/` would
+look one level too deep, and `xdy/a/c` would never be checked.
+`split_reached` splits the frontier, and `AnyViability::any_must_list`
+is the one decider. It runs an anchored lazy DFA for the pattern
+through the `Any` (`regex_automata::hybrid`, `MatchKind::All`) over `p`,
+built once per scanning step. `p` is viable when the end-of-input
+transition matches or some next byte leads to a live state. The DFA is
+lazy, with a bounded cache that is never cleared mid-walk, because a full DFA for
+a run of `?` grows exponentially. When it can't be built or its cache is
+full, the prefix is listed, as it was before carrying existed: that is
+never wrong, only one level deeper than needed. A carried prefix joins the step's
+output like any scan result, checked against the limit when the output
+is spent, before the step spends any request. Viability is closed under
+prefixes: a prefix of a viable string is viable. So no listed prefix
+extends a carried one, and no key or common prefix is reached twice.
+Checked by `an_any_after_a_filter_stays_within_the_scanned_level` in both
+`cross_delim` modes (the bug, alternatives that extend a prefix, and
+repeats), by `a_run_of_question_marks_is_decided_quickly`, by the
+`viability_*` unit tests (the fallback), by `full_pipeline_equals_oracle`, by the session oracle's
+`delimited_listing_returns_one_level_of_common_prefixes`, and end to end
+by `test_any_after_filter_finds_deep_literal`.
+
 **The limit is "more than N prefixes".** `S3GlobMatcher::max_prefixes`
 is a `NonZeroUsize` N. A frontier of N prefixes is allowed; one of N + 1
 is not. The starting frontier `{""}` holds one prefix, so it never

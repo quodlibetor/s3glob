@@ -190,6 +190,8 @@ fn limit_case_strategy() -> impl Strategy<Value = LimitCase> {
 #[derive(Debug, Clone)]
 struct Case {
     delim: char,
+    /// Whether `?` and `[!...]` may match the delimiter (the CLI default).
+    cross_delim: bool,
     pattern: String,
     bucket: Vec<String>,
     page_size: usize,
@@ -206,6 +208,11 @@ fn case_strategy() -> impl Strategy<Value = Case> {
         )
             .prop_map(move |(pattern, bucket, page_size, limit)| Case {
                 delim,
+                // Strict mode only for now: with `cross_delim` on, main
+                // already loses matches where `?` or `[!x]` consumes the
+                // delimiter right after a scan. Task 020 fixes that class
+                // and turns this into `any::<bool>()`.
+                cross_delim: false,
                 pattern,
                 bucket,
                 page_size,
@@ -249,17 +256,17 @@ fn engine(case: &Case) -> S3Engine<Direct<FakeKeyspace>> {
     )))
 }
 
-/// The case's matcher, under `limit` if given.
-///
-/// `cross_delim = false` (strict mode) regardless of the user-facing
-/// default: the invariants assume per-segment matching for `?` and
-/// `[!...]`, and lax mode would let the regex oracle accept entities the
-/// prefix enumeration intentionally does not surface.
+/// The case's matcher, under `limit` if given, in the case's
+/// `cross_delim` mode.
 fn matcher(case: &Case, limit: Option<NonZeroUsize>) -> Result<S3GlobMatcher, TestCaseError> {
     // The Tok generator always renders a parseable string; a parse failure
     // is a renderer regression.
-    let mut matcher = S3GlobMatcher::parse(case.pattern.clone(), &case.delim.to_string(), false)
-        .map_err(|e| TestCaseError::fail(format!("parse failed: {e}")))?;
+    let mut matcher = S3GlobMatcher::parse(
+        case.pattern.clone(),
+        &case.delim.to_string(),
+        case.cross_delim,
+    )
+    .map_err(|e| TestCaseError::fail(format!("parse failed: {e}")))?;
     match case.limit {
         LimitCase::Small {
             reach_cap: true, ..
@@ -558,4 +565,74 @@ fn generators_produce_folder_markers_and_delimiter_alternatives() {
         markers > 0 && delim_alts > 0 && empty_alts > 0,
         "{markers} {delim_alts} {empty_alts}"
     );
+}
+
+/// An `Any` after a filter does not list beneath a level an earlier scan
+/// already returned whole (`split_reached`): in `*d*/a/c` the second `*`
+/// matches within `d`, so `d/a/c` is checked, not `d/a/a/c`.
+#[test]
+fn an_any_after_a_filter_stays_within_the_scanned_level() {
+    messaging::silence_for_tests();
+    for cross_delim in [false, true] {
+        // The bug: the second `*` listed one level too deep.
+        check_one(cross_delim, '/', "*d*/a/c", &["d/a/c"]);
+        check_one(cross_delim, '/', "*d*/a/c", &["xdy/a/c"]);
+        check_one(cross_delim, '/', "*[d]*{/a,/da}/{c,a}", &["d/a/c/"]);
+        // A prefix that extends another through an alternative is still
+        // listed: its subtree holds matches the shorter one's path can't.
+        check_one(cross_delim, '/', "*{/x,}*", &["q/xz", "qz"]);
+        check_one(cross_delim, '/', "*{a,a/b}*", &["xa/bzz", "xay", "xa/b"]);
+        check_one(cross_delim, '/', "x/*{d,d/e}*", &["x/d/ef"]);
+        // Two alternatives reach one key, or one common prefix; each is
+        // emitted once, since no listed prefix extends a carried one.
+        check_one(
+            cross_delim,
+            ':',
+            "[!c]*b{abb,,:b}*:",
+            &["dcb:bba", "c:b:c:c:"],
+        );
+        check_one(cross_delim, '/', "*{,a/c}*/", &["b/c/x"]);
+        check_one(cross_delim, ':', "*{,a:c}*:", &["b:c:"]);
+        check_one(cross_delim, '/', "*{,a/c}*/", &["b/c/"]);
+    }
+    // With `cross_delim` on, `?` and `[!x]` can match the delimiter, so a
+    // prefix that a regex for the pattern before the `Any` doesn't match
+    // can still be one the `Any` continues from. Cases that fail before
+    // task 018 too belong to task 020 and are not here: `a[!x]b*` and
+    // `*[!x]b*` over [a/bc], where the filter `b` drops `a/`.
+    check_one(true, '/', "*d[!x]*", &["d/c", "xd/yz"]);
+    check_one(true, '/', "*d?*/c", &["d/q/c", "d//c"]);
+    check_one(true, '/', "*{a,b}[!q]*/z", &["xa/r/z", "xa//z"]);
+}
+
+/// A run of `?` (a hash-width folder) is decided by the bounded lazy DFA
+/// (`AnyViability`); a full DFA for it grows exponentially.
+#[test]
+fn a_run_of_question_marks_is_decided_quickly() {
+    messaging::silence_for_tests();
+    let pattern = format!("d/*_{}/*.p", "?".repeat(32));
+    let keys = [
+        "d/x_0123456789abcdef0123456789abcdef/a.p",
+        "d/x_0123456789abcdef/a.p",
+        "d/y_0123456789abcdef0123456789abcdef/b.q",
+    ];
+    for cross_delim in [false, true] {
+        let started = std::time::Instant::now();
+        check_one(cross_delim, '/', &pattern, &keys);
+        eprintln!("32 ? cross_delim {cross_delim}: {:?}", started.elapsed());
+    }
+}
+
+fn check_one(cross_delim: bool, delim: char, pattern: &str, keys: &[&str]) {
+    let case = Case {
+        delim,
+        cross_delim,
+        pattern: pattern.to_string(),
+        bucket: keys.iter().map(|k| k.to_string()).collect(),
+        page_size: 1,
+        limit: LimitCase::Default,
+    };
+    if let Err(e) = check_case(&case) {
+        panic!("{pattern} over {keys:?} (cross_delim {cross_delim}): {e}");
+    }
 }
