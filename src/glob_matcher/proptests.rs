@@ -36,12 +36,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use proptest::prelude::*;
 use proptest::strategy::ValueTree as _;
 use proptest::test_runner::TestRunner;
 
-use super::{ListingError, S3Engine, S3GlobMatcher};
+use super::{CoverCounts, ListingError, S3Engine, S3GlobMatcher};
 use crate::listing::Direct;
 use crate::listing::fake::FakeKeyspace;
 use crate::messaging;
@@ -133,8 +134,69 @@ fn tok_strategy(delim: char) -> impl Strategy<Value = Tok> {
 
 fn pattern_strategy(delim: char) -> impl Strategy<Value = String> {
     prop::collection::vec(tok_strategy(delim), 1..=6)
-        .prop_map(|toks| toks.iter().map(Tok::render).collect::<String>())
+        .prop_map(|toks| render(&toks))
         .prop_filter("non-empty pattern", |s| !s.is_empty())
+}
+
+fn render(toks: &[Tok]) -> String {
+    toks.iter().map(Tok::render).collect::<String>()
+}
+
+/// An [`overlap_then_scan_strategy`] pattern, and a bucket with keys in
+/// the level of its longer alternative, which random keys rarely land in.
+fn overlap_pattern_and_bucket_strategy(
+    delim: char,
+) -> impl Strategy<Value = (String, Vec<String>)> {
+    (
+        overlap_then_scan_strategy(delim),
+        bucket_strategy(delim),
+        prop::collection::vec(
+            (literal_strategy(), any::<bool>()).prop_map(move |(l, deeper)| {
+                if deeper { format!("{delim}{l}") } else { l }
+            }),
+            1..=3,
+        ),
+    )
+        .prop_map(|((toks, longer), mut bucket, suffixes)| {
+            bucket.extend(suffixes.into_iter().map(|s| format!("{longer}{s}")));
+            bucket.sort();
+            bucket.dedup();
+            (render(&toks), bucket)
+        })
+}
+
+/// A pair of alternatives where one extends the other past a delimiter,
+/// a `*` that lists both, then a part and an `Any` or `**` that can list a
+/// shorter prefix in the level of one the `*` listed: `{c,cc/c}*/**`,
+/// `{c,c/d}*[!x]*`. Random tokens rarely line these up.
+///
+/// Returns the tokens and the longer alternative.
+fn overlap_then_scan_strategy(delim: char) -> impl Strategy<Value = (Vec<Tok>, String)> {
+    let middle = prop_oneof![Just(String::new()), literal_strategy()];
+    let pair = (literal_strategy(), middle, literal_strategy())
+        .prop_map(move |(a, m, b)| (a.clone(), format!("{a}{m}{delim}{b}")));
+    let between = prop_oneof![
+        Just(Tok::Delim(delim)),
+        Just(Tok::Question),
+        class_chars_strategy().prop_map(Tok::NegClass),
+    ];
+    let scan = prop_oneof![Just(Tok::Star), Just(Tok::Recursive)];
+    (
+        pair,
+        between,
+        scan,
+        prop::collection::vec(tok_strategy(delim), 0..=2),
+    )
+        .prop_map(|((shorter, longer), between, scan, tail)| {
+            let mut toks = vec![
+                Tok::Brace(vec![shorter, longer.clone()]),
+                Tok::Star,
+                between,
+                scan,
+            ];
+            toks.extend(tail);
+            (toks, longer)
+        })
 }
 
 /// A key of one to four segments; about a quarter are folder markers,
@@ -198,6 +260,10 @@ struct Case {
     limit: LimitCase,
 }
 
+/// A case over independent patterns and buckets. The seeds in
+/// `proptest-regressions/glob_matcher/proptests.txt` replay this exact
+/// strategy, so a new shape goes in its own strategy (as
+/// [`overlap_case_strategy`] does), leaving this one unchanged.
 fn case_strategy() -> impl Strategy<Value = Case> {
     delimiter_strategy().prop_flat_map(|delim| {
         (
@@ -209,6 +275,28 @@ fn case_strategy() -> impl Strategy<Value = Case> {
         )
             .prop_map(
                 move |(pattern, bucket, page_size, limit, cross_delim)| Case {
+                    delim,
+                    cross_delim,
+                    pattern,
+                    bucket,
+                    page_size,
+                    limit,
+                },
+            )
+    })
+}
+
+/// A case over [`overlap_pattern_and_bucket_strategy`].
+fn overlap_case_strategy() -> impl Strategy<Value = Case> {
+    delimiter_strategy().prop_flat_map(|delim| {
+        (
+            overlap_pattern_and_bucket_strategy(delim),
+            1usize..=4,
+            limit_case_strategy(),
+            any::<bool>(),
+        )
+            .prop_map(
+                move |((pattern, bucket), page_size, limit, cross_delim)| Case {
                     delim,
                     cross_delim,
                     pattern,
@@ -292,6 +380,7 @@ struct Run {
     requests_failed: usize,
     limits: Vec<super::PrefixLimit>,
     max_candidate_prefixes: usize,
+    covered: Arc<CoverCounts>,
 }
 
 fn run(matcher: &S3GlobMatcher, case: &Case) -> Result<Run, TestCaseError> {
@@ -304,6 +393,7 @@ fn run(matcher: &S3GlobMatcher, case: &Case) -> Result<Run, TestCaseError> {
             requests_failed: 0,
             limits: Vec::new(),
             max_candidate_prefixes,
+            covered: list.covered,
         };
         while let Some(batch) = rx.recv().await {
             match batch {
@@ -492,6 +582,14 @@ proptest! {
         messaging::silence_for_tests();
         check_case(&case)?;
     }
+
+    /// [`check_case`] over overlapping alternatives followed by a scan,
+    /// where a listing covers what a later step reaches again.
+    #[test]
+    fn full_pipeline_equals_oracle_on_overlaps(case in overlap_case_strategy()) {
+        messaging::silence_for_tests();
+        check_case(&case)?;
+    }
 }
 
 /// The populations `full_pipeline_equals_oracle` relies on exist: over a
@@ -540,6 +638,33 @@ fn prefix_limit_populations() {
     assert!(reported * 10 >= small, "{counts}");
     assert!(recursive > 0, "{counts}");
     assert!(reached_cap * 10 >= recursive, "{counts}");
+}
+
+/// Coverage's drops are measured over populations that exist: over a fixed
+/// seed, default-limit runs of [`overlap_case_strategy`] drop covered
+/// prefixes, covered keys on a later scan, and covered keys on the `**`
+/// path (a later `Any` or `**` whose input holds a shorter prefix in the
+/// same level as a listed one).
+#[test]
+fn coverage_drop_populations() {
+    messaging::silence_for_tests();
+    const CASES: usize = 300;
+    let mut runner = TestRunner::deterministic();
+    let strategy = overlap_case_strategy();
+    let (mut prefixes, mut scan_keys, mut recursive_keys) = (0usize, 0usize, 0usize);
+    for _ in 0..CASES {
+        let case = strategy.new_tree(&mut runner).unwrap().current();
+        let full = run(&matcher(&case, None).unwrap(), &case).unwrap();
+        prefixes += full.covered.prefixes();
+        scan_keys += full.covered.scan_keys();
+        recursive_keys += full.covered.recursive_keys();
+    }
+    let counts =
+        format!("prefixes {prefixes}, scan keys {scan_keys}, recursive keys {recursive_keys}");
+    assert!(
+        prefixes > 0 && scan_keys > 0 && recursive_keys > 0,
+        "{counts}"
+    );
 }
 
 /// The widened generators produce the shapes they exist for.
@@ -619,6 +744,30 @@ fn a_choice_continues_where_the_pattern_before_it_ends() {
             // `b/` is a candidate and also what the `*`'s scan of the root
             // returns; continued, it would find `b/a` a second time.
             ("{b/,}*{a,c/d}", &["b/a", "b/c/d"]),
+        ],
+    );
+}
+
+/// A listing covers its level for every later step (`ListedLevels`): in
+/// `{c,cc/c}*/[c]` the `*` lists `cc/c`, and `[c]` continues `cc/` into
+/// `cc/c` again; and a later listing of a shorter prefix in the same level
+/// (`**` or `[!x]` listing `cc/`) meets `cc/cz` again. Each match goes out
+/// once.
+#[test]
+fn a_listing_covers_its_level_for_later_steps() {
+    messaging::silence_for_tests();
+    check_each_in_both_modes(
+        '/',
+        &[
+            ("{c,cc/c}*/[c]", &["cc/c/"]),
+            ("{c,cc/c}*/[c]*", &["cc/c/x", "cc/cz", "cc/c/y/z"]),
+            ("{c,cc/c}*/[c]**", &["cc/c/x", "cc/cz"]),
+            ("{c,cc/c}*/[c]{/x,}", &["cc/c/x", "cc/c"]),
+            ("{c,cc/c}*/[c]z", &["cc/cz"]),
+            ("{c,cc/c}*/**", &["cc/cz", "cc/c/a"]),
+            ("{c,cc/c}*[!x]**", &["cc/cz", "cc/c/a"]),
+            ("{c,cc/c}*?**", &["cc/cz", "cc/c/a"]),
+            ("{c,cc/c}*[!x]*", &["cc/c/", "cc/cz", "cc/c/q"]),
         ],
     );
 }

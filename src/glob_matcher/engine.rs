@@ -20,6 +20,7 @@ use crate::{S3Object, add_atomic, progressln};
 #[cfg(test)]
 use aws_sdk_s3::types::Object;
 
+use super::listed::{KeyPath, ListedLevels};
 use super::{LiveStatus, MatchSender, PrefixResult, PrefixSearchResult};
 
 #[async_trait::async_trait]
@@ -113,6 +114,7 @@ async fn list_matching_objects<L: ListingSource>(
     engine: S3Engine<L>,
     prefix: String,
     matcher: Arc<regex::Regex>,
+    listed: Arc<ListedLevels>,
     total_objects: Arc<AtomicUsize>,
     tx: MatchSender,
 ) -> Result<()> {
@@ -130,7 +132,9 @@ async fn list_matching_objects<L: ListingSource>(
         tx.send_matches(
             objects
                 .into_iter()
-                .filter(|o| matcher.is_match(&o.key))
+                .filter(|o| {
+                    matcher.is_match(&o.key) && !listed.covers_key(&o.key, KeyPath::Recursive)
+                })
                 .map(PrefixResult::Object)
                 .collect::<Vec<_>>(),
         );
@@ -411,8 +415,11 @@ impl<L: ListingSource> Engine for S3Engine<L> {
         tx: &MatchSender,
         permit: Arc<Semaphore>,
     ) -> Result<()> {
+        // A key covered by a level discovery listed was already sent by that listing.
+        let listed = Arc::new(presult.listed.clone());
         for prefix in presult.prefixes {
             let engine = self.clone();
+            let listed = Arc::clone(&listed);
             let total_objects = Arc::clone(&status.total_objects);
             let seen_prefixes = Arc::clone(&status.seen_prefixes);
             let matcher = matcher.clone();
@@ -422,8 +429,15 @@ impl<L: ListingSource> Engine for S3Engine<L> {
             let lost = Lost::Subtree(engine.uri(&prefix));
 
             spawn_until_cancelled(token, lost, async move {
-                let result =
-                    list_matching_objects(engine, prefix, matcher, total_objects, tx.clone()).await;
+                let result = list_matching_objects(
+                    engine,
+                    prefix,
+                    matcher,
+                    listed,
+                    total_objects,
+                    tx.clone(),
+                )
+                .await;
                 drop(permit);
                 add_atomic(&seen_prefixes, 1);
                 if let Err(e) = result {
@@ -459,6 +473,8 @@ pub(super) struct MockS3Engine {
     /// Prefixes for which every engine call fails, as if S3 kept
     /// rejecting requests for them.
     pub fail_prefixes: Arc<BTreeSet<String>>,
+    /// Prefixes for which only `scan_prefixes` fails.
+    pub fail_scans: Arc<BTreeSet<String>>,
 }
 
 #[cfg(test)]
@@ -475,6 +491,9 @@ impl Engine for MockS3Engine {
             .unwrap()
             .push((prefix.to_string(), delimiter.to_string()));
         self.check_failure(prefix)?;
+        if self.fail_scans.contains(prefix) {
+            anyhow::bail!("MockS3 injected scan failure for {prefix:?}");
+        }
         if self.force_truncate_prefixes.contains(prefix) {
             // Simulate the real engine's flat-dense page-budget guard:
             // empty sub-prefix list with `truncated=true`.
@@ -619,7 +638,11 @@ impl Engine for MockS3Engine {
             let matching: Vec<PrefixResult> = self
                 .paths
                 .iter()
-                .filter(|k| k.starts_with(prefix.as_str()) && matcher.is_match(k))
+                .filter(|k| {
+                    k.starts_with(prefix.as_str())
+                        && matcher.is_match(k)
+                        && !presult.listed.covers_key(k, KeyPath::Recursive)
+                })
                 .map(|k| {
                     PrefixResult::Object(crate::bucket::s3_object_for_test(
                         Object::builder().key(k).build(),
@@ -649,6 +672,7 @@ impl MockS3Engine {
             probe_calls: Arc::new(Mutex::new(Vec::new())),
             force_truncate_prefixes: Arc::new(BTreeSet::new()),
             fail_prefixes: Arc::new(BTreeSet::new()),
+            fail_scans: Arc::new(BTreeSet::new()),
         }
     }
 
@@ -659,6 +683,16 @@ impl MockS3Engine {
         I::Item: Into<String>,
     {
         self.fail_prefixes = Arc::new(prefixes.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Make `scan_prefixes`, and nothing else, fail for any of `prefixes`.
+    pub fn with_scan_failures<I>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<String>,
+    {
+        self.fail_scans = Arc::new(prefixes.into_iter().map(Into::into).collect());
         self
     }
 

@@ -1066,8 +1066,9 @@ by `test_any_after_filter_finds_deep_literal`.
 listing of `L` returns every key in `L`'s level: each key `L` + `x`
 where `x` holds no delimiter. A string `c` is *covered* by `L` when
 `c` is `L` + `x` and `x` holds no delimiter (`x` may be empty).
-`level_covers(L, c, delimiter)` is the one predicate. It decides for
-prefixes and for keys alike. The rule is the same with `cross_delim`
+`level_covers(levels, c, delimiter, proper)` (`src/glob_matcher/listed.rs`)
+is the one predicate: some `L` in `levels` covers `c` (with `proper`,
+by a non-empty `x`). It decides for prefixes and for keys alike. The rule is the same with `cross_delim`
 on. A scan is a delimited listing in both modes, so it reaches exactly
 `L`'s level. Text past a delimiter after `L` is a deeper level, which
 the listing reached only through a common prefix, so it is not covered
@@ -1181,10 +1182,14 @@ What dropping does to the rest of discovery:
   previous set. That branch is unchanged when no candidate was covered.
   When any candidate was covered, the step ends with exactly the
   candidates it found. If none, the frontier is empty, and the step
-  neither keeps the previous set nor prints "Could not continue
-  search". A covered candidate's matches were already reached, and the
-  uncovered ones were checked and hold no key. Bringing back the
-  previous set would only reach those matches again.
+  doesn't keep the previous set. A covered candidate's matches were
+  already reached, and the uncovered ones were checked and hold no key.
+  Bringing back the previous set would only reach those matches again.
+  Only a continued candidate can be covered: a kept prefix is the
+  previous step's output, already dropped against every level listed so
+  far. So a filter-only `Choice` drops nothing, and never reaches "Could
+  not continue search" through coverage; a `debug_assert` in the step
+  checks that under the property tests.
 - **`stop_discovery`.** A dropped prefix is in no frontier and no
   `stopped_scan_prefixes`. Its keys are in `objects`, held or flushed.
   A directory match it could stand for equals a root `L` (a covered
@@ -1208,22 +1213,34 @@ Checked by:
     [cc/c/, cc/cz, cc/c/q].
 - `a_choice_continues_where_the_pattern_before_it_ends`, for
   `{b/,}*{a,c/d}`.
+- `test_a_failed_scan_covers_nothing_later` (a root whose scan failed
+  isn't recorded), `test_a_covered_step_keeps_no_previous_prefixes` (the
+  keep-previous branch) and `test_the_recursive_expansion_drops_covered_keys`
+  (the `**` expansion's probe).
 - `level_covers` unit cases: an empty `x`, an `x` with a delimiter, a
-  multi-byte delimiter.
-- `full_pipeline_equals_oracle`.
+  multi-byte delimiter, `proper`.
+- `full_pipeline_equals_oracle`, and `full_pipeline_equals_oracle_on_overlaps`
+  over `overlap_case_strategy`.
 
-A population guard keeps the drops from measuring an empty set.
-`ListedLevels` counts what it drops, by consumer: prefixes, keys on a
-scan, and keys on the `**` path. `PrefixSearchResult` carries those
-counts, and the engine adds its own. A guard in the style of
-`prefix_limit_populations` runs the deterministic generator and asserts
-that every consumer's count is above zero. The keys on a scan and on
-`**` are the other direction: a later `Any` or `**` whose input holds a
-shorter prefix in the same level as a listed one. The generator is
-widened until every count is above zero. 20000 generated cases never
-produced the other direction, so `brace_alts_strategy` is biased toward
-two alternatives where one extends the other past a delimiter, followed
-by `[!x]`, `?` or `/**`.
+A population guard, `coverage_drop_populations`, keeps the drops from
+measuring an empty set. `ListedLevels` counts what it drops, by
+consumer: prefixes, keys on a scan, and keys on the `**` path
+(`CoverCounts`, shared by every clone). The `**` count adds the
+`**` expansion's drops and the engine's `get_all_children` drops
+together, so the guard cannot show that the engine's own drops happen;
+the oracle tests and `a_listing_covers_its_level_for_later_steps` are
+what fail when that drop is removed. The run hands the counts out in `Totals::covered`. The guard runs
+`overlap_case_strategy` deterministically and asserts that every
+consumer's count is above zero. The keys on a scan and on `**` are the
+other direction: a later `Any` or `**` whose input holds a shorter
+prefix in the same level as a listed one. `case_strategy` never
+produced the other direction in 20000 cases, so `overlap_case_strategy`
+builds it: two alternatives where one extends the other past a
+delimiter, a `*`, then `/`, `?` or `[!x]`, then `*` or `**`, over a
+bucket with keys in the longer alternative's level. It is a separate
+strategy, not a branch of `case_strategy`, because the regression seeds
+replay `case_strategy` and would stop reproducing their cases if its
+shape changed.
 
 **What a `Choice` makes of a prefix.** After a listing, a prefix `p`
 may hold the end of the pattern so far anywhere inside it, or exactly at

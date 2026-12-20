@@ -29,6 +29,10 @@ use crate::{S3Object, progressln};
 
 mod glob;
 
+mod listed;
+pub(crate) use listed::CoverCounts;
+use listed::{KeyPath, ListedLevels};
+
 #[cfg(test)]
 mod proptests;
 #[cfg(test)]
@@ -94,6 +98,9 @@ pub(crate) struct PrefixSearchResult {
     /// part. A measure of how wide the search had to fan out; surfaced
     /// to the user by `ls` as "out of N candidates".
     pub max_candidate_prefixes: usize,
+    /// The levels discovery's scans listed. The engine drops a key one of
+    /// them covers, which that scan already sent.
+    pub listed: ListedLevels,
 }
 
 /// What the CLI's flags set on a matcher. [`GlobOptions::matcher`] is the
@@ -291,6 +298,9 @@ impl S3GlobMatcher {
         let mut max_candidate_prefixes = 0;
         // `objects[..flushed]` have already been sent through `tx`.
         let mut flushed = 0;
+        // The levels earlier `Any` steps listed (ARCHITECTURE.md § *A
+        // listing covers its level, for every later step*).
+        let mut listed = ListedLevels::new(self.delimiter);
         for (part_idx, part) in &mut part_iter {
             if tx.token().is_cancelled() {
                 debug!("run stopped, ending discovery");
@@ -318,6 +328,7 @@ impl S3GlobMatcher {
                             Err(limit) => {
                                 return Ok(self.stop_discovery(
                                     tx,
+                                    &listed,
                                     objects,
                                     flushed,
                                     dir_matches,
@@ -330,8 +341,8 @@ impl S3GlobMatcher {
                     let roots = self
                         .expand_recursive_frontier(
                             &engine,
-                            &delimiter,
                             initial,
+                            &listed,
                             &mut objects,
                             &mut max_candidate_prefixes,
                             tx.token(),
@@ -370,6 +381,7 @@ impl S3GlobMatcher {
                             Err(limit) => {
                                 return Ok(self.stop_discovery(
                                     tx,
+                                    &listed,
                                     objects,
                                     flushed,
                                     dir_matches,
@@ -387,6 +399,14 @@ impl S3GlobMatcher {
                             ),
                         );
                         let spent = self.any_output_is_spent(part_idx);
+                        // What this step lists, fixed before any request:
+                        // within the step, coverage comes from these, so
+                        // what is dropped and counted doesn't depend on
+                        // the order the scans arrive in.
+                        let roots = scan_roots(&scanned, self.delimiter);
+                        // The roots whose scan returned `Ok`, recorded in
+                        // `listed` when the step ends.
+                        let mut listed_roots: BTreeSet<String> = BTreeSet::new();
                         let mut new_prefixes = Frontier::empty();
                         // Common prefixes no later step spends requests on.
                         let mut unchecked: BTreeSet<String> = BTreeSet::new();
@@ -394,19 +414,22 @@ impl S3GlobMatcher {
                         // already returned for this `Any`: it joins this
                         // step's output like any other scan result, and is
                         // checked before any request of this step is spent.
+                        let mut carried = carried.into_set();
+                        listed.drop_covered(&roots, &mut carried);
                         if !spent {
-                            unchecked.extend(carried.into_set());
+                            unchecked.extend(carried);
                         } else if let Err(limit) = new_prefixes.checked_extend(
-                            carried.as_set().iter().cloned(),
+                            carried.iter().cloned(),
                             self.max_prefixes,
                             &self.glob_through(part_idx),
                         ) {
                             return Ok(self.stop_discovery(
                                 tx,
+                                &listed,
                                 objects,
                                 flushed,
                                 dir_matches,
-                                carried.into_set(),
+                                carried,
                                 limit,
                                 max_candidate_prefixes,
                             ));
@@ -414,7 +437,7 @@ impl S3GlobMatcher {
                         dir_matches.extend(self.scanned_dir_matches(scanned.as_set()));
                         let mut tasks = Vec::new();
                         let semaphore = Arc::new(Semaphore::new(self.max_parallelism));
-                        for prefix in scan_roots(&scanned, self.delimiter) {
+                        for prefix in roots.iter().cloned() {
                             let client_prefix = prefix.clone();
                             let delimiter = delimiter.clone();
                             let scan_tx = scan_tx.clone();
@@ -461,12 +484,25 @@ impl S3GlobMatcher {
                             if !objects_updated {
                                 objects_updated = !results.objects.is_empty();
                             }
-                            objects
-                                .extend(results.objects.into_iter().filter(|o| self.match_obj(o)));
+                            // A key a listed level covers was sent by that
+                            // level's listing.
+                            objects.extend(results.objects.into_iter().filter(|o| {
+                                self.match_obj(o) && !listed.covers_key(&o.key, KeyPath::Scan)
+                            }));
+                            // A common prefix this step also lists beneath, or
+                            // an earlier step listed, is covered: that
+                            // listing's keys are in `objects` and its common
+                            // prefixes in this step's output. Even a root
+                            // whose scan failed covers within the step: its
+                            // failure is reported, naming the lost subtree.
+                            let mut found_prefixes: BTreeSet<String> =
+                                results.prefixes.into_iter().collect();
+                            listed.drop_covered(&roots, &mut found_prefixes);
+                            listed_roots.insert(scanned_prefix);
                             if !spent {
-                                unchecked.extend(results.prefixes);
+                                unchecked.extend(found_prefixes);
                             } else if let Err(limit) = new_prefixes.checked_extend(
-                                results.prefixes.iter().cloned(),
+                                found_prefixes.iter().cloned(),
                                 self.max_prefixes,
                                 &self.glob_through(part_idx),
                             ) {
@@ -474,9 +510,10 @@ impl S3GlobMatcher {
                                     task.abort();
                                 }
                                 let mut stopped = new_prefixes.into_set();
-                                stopped.extend(results.prefixes);
+                                stopped.extend(found_prefixes);
                                 return Ok(self.stop_discovery(
                                     tx,
+                                    &listed,
                                     objects,
                                     flushed,
                                     dir_matches,
@@ -491,13 +528,7 @@ impl S3GlobMatcher {
                         } else {
                             Stage::Unchecked(unchecked)
                         };
-                        // A common prefix this step also listed beneath is
-                        // already covered by that listing's output: its
-                        // keys are in `objects` and its common prefixes in
-                        // `prefixes`. Kept, a later `Choice` would continue
-                        // it into keys that listing already found.
-                        let listed = scanned.as_set();
-                        prefixes.retain(|p| !listed.contains(p));
+                        listed.record(listed_roots);
                     }
                     max_candidate_prefixes = max_candidate_prefixes.max(prefixes.len());
                     if part.is_negated() {
@@ -547,6 +578,7 @@ impl S3GlobMatcher {
                             Err(limit) => {
                                 return Ok(self.stop_discovery(
                                     tx,
+                                    &listed,
                                     objects,
                                     flushed,
                                     dir_matches,
@@ -601,7 +633,23 @@ impl S3GlobMatcher {
                                 );
                             }
                         }
-                        trace!(continues, ?new_prefixes, "kept and continued prefixes");
+                        // A prefix an earlier listing covers reaches only
+                        // what that listing already reached. Only a
+                        // continued candidate can be covered: the kept ones
+                        // are the previous step's output, already dropped
+                        // against every level listed so far.
+                        let any_covered =
+                            listed.drop_covered(&BTreeSet::new(), &mut new_prefixes) > 0;
+                        debug_assert!(
+                            continues || !any_covered,
+                            "a Local Choice step dropped a covered prefix",
+                        );
+                        trace!(
+                            continues,
+                            any_covered,
+                            ?new_prefixes,
+                            "kept and continued prefixes"
+                        );
 
                         if continues {
                             debug!("validating appends and filters");
@@ -615,6 +663,7 @@ impl S3GlobMatcher {
                                 Err(limit) => {
                                     return Ok(self.stop_discovery(
                                         tx,
+                                        &listed,
                                         objects,
                                         flushed,
                                         dir_matches,
@@ -636,7 +685,11 @@ impl S3GlobMatcher {
                             for e in errors {
                                 self.send_discovery_error(tx, &objects, &mut flushed, e);
                             }
-                            if found.is_empty() {
+                            // With a candidate covered, the step ends with
+                            // exactly what it found: the covered matches are
+                            // already reached, and bringing back the previous
+                            // set would only reach them again.
+                            if found.is_empty() && !any_covered {
                                 if objects.is_empty() {
                                     debug!("no prefixes matched and no objects exist");
                                     prefixes.clear();
@@ -735,6 +788,7 @@ impl S3GlobMatcher {
             prefixes: candidates.into_iter().collect(),
             objects,
             max_candidate_prefixes,
+            listed,
         })
     }
 
@@ -813,6 +867,7 @@ impl S3GlobMatcher {
     fn stop_discovery(
         &self,
         tx: &MatchSender,
+        listed: &ListedLevels,
         objects: Vec<S3Object>,
         flushed: usize,
         dir_matches: BTreeSet<String>,
@@ -838,6 +893,7 @@ impl S3GlobMatcher {
             prefixes: Vec::new(),
             objects: Vec::new(),
             max_candidate_prefixes,
+            listed: listed.clone(),
         }
     }
 
@@ -881,6 +937,7 @@ impl S3GlobMatcher {
         };
         let total_prefixes = presult.prefixes.len();
         let max_candidate_prefixes = presult.max_candidate_prefixes;
+        let covered = presult.listed.counts();
         let re = self.regex.clone();
         debug!(regex = %re.as_str(), "full regex");
         if tx.token().is_cancelled() {
@@ -902,6 +959,7 @@ impl S3GlobMatcher {
             totals: Totals {
                 total_prefixes,
                 max_candidate_prefixes,
+                covered,
             },
             status,
         })
@@ -933,6 +991,12 @@ impl S3GlobMatcher {
         self.regex.is_match(&obj.key)
     }
 
+    /// True if the `**` expansion should send `obj`: it matches, and no
+    /// level an `Any` step listed covers it (that listing sent it).
+    fn match_recursive_obj(&self, obj: &S3Object, listed: &ListedLevels) -> bool {
+        self.match_obj(obj) && !listed.covers_key(&obj.key, KeyPath::Recursive)
+    }
+
     /// Bounded BFS prefix expansion at a `**` glob component.
     ///
     /// Expands `initial` one directory level at a time until we reach
@@ -955,12 +1019,13 @@ impl S3GlobMatcher {
     async fn expand_recursive_frontier<E: Engine + Clone>(
         &self,
         engine: &E,
-        delimiter: &str,
         initial: Frontier,
+        listed: &ListedLevels,
         objects: &mut Vec<S3Object>,
         max_candidate_prefixes: &mut usize,
         token: &RunToken,
     ) -> Result<BTreeSet<String>> {
+        let delimiter = self.delimiter.to_string();
         let probe_max_keys = self.probe_max_keys;
         let mut settled: BTreeSet<String> = BTreeSet::new();
         let mut frontier = covering_prefixes(initial.into_set());
@@ -1003,7 +1068,12 @@ impl S3GlobMatcher {
                     to_scan.insert(prefix);
                 } else {
                     // Sparse prefix: probe returned complete content.
-                    objects.extend(probe.objects.into_iter().filter(|o| self.match_obj(o)));
+                    objects.extend(
+                        probe
+                            .objects
+                            .into_iter()
+                            .filter(|o| self.match_recursive_obj(o, listed)),
+                    );
                 }
             }
 
@@ -1063,7 +1133,7 @@ impl S3GlobMatcher {
                         scan_result
                             .objects
                             .into_iter()
-                            .filter(|o| self.match_obj(o)),
+                            .filter(|o| self.match_recursive_obj(o, listed)),
                     );
                 } else {
                     made_progress = true;
@@ -1075,7 +1145,7 @@ impl S3GlobMatcher {
                         scan_result
                             .objects
                             .into_iter()
-                            .filter(|o| self.match_obj(o)),
+                            .filter(|o| self.match_recursive_obj(o, listed)),
                     );
                 }
             }
@@ -1496,20 +1566,15 @@ impl AnyViability {
 /// at that level is listed once.
 ///
 /// A delimited listing of `p` covers that of `p` + `x` when `x` holds no
-/// delimiter: every key under `p` + `x` rolls up to the same entry under
-/// `p`. Such a `p` + `x` is dropped. An extension holding the delimiter
-/// lists a level further down and is kept.
-fn scan_roots(frontier: &Frontier, delimiter: char) -> Vec<String> {
+/// delimiter ([`listed::level_covers`]): every key under `p` + `x` rolls up
+/// to the same entry under `p`. Such a `p` + `x` is dropped. An extension
+/// holding the delimiter lists a level further down and is kept. The
+/// result is fixed before any request, and is what covers within the step.
+fn scan_roots(frontier: &Frontier, delimiter: char) -> BTreeSet<String> {
     let prefixes = frontier.as_set();
     prefixes
         .iter()
-        .filter(|p| {
-            let level_start = p.rfind(delimiter).map_or(0, |i| i + delimiter.len_utf8());
-            !p.char_indices()
-                .map(|(i, _)| i)
-                .filter(|i| *i >= level_start)
-                .any(|i| prefixes.contains(&p[..i]))
-        })
+        .filter(|p| !listed::level_covers(prefixes, p, delimiter, true))
         .cloned()
         .collect()
 }
@@ -1658,6 +1723,12 @@ pub(crate) struct Totals {
     pub(crate) total_prefixes: usize,
     /// Carried through from [`PrefixSearchResult::max_candidate_prefixes`].
     pub(crate) max_candidate_prefixes: usize,
+    /// What coverage dropped over the run ([`ListedLevels`]).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by the population guard in the tests")
+    )]
+    pub(crate) covered: Arc<CoverCounts>,
 }
 
 pub(crate) struct LiveStatus {
@@ -1671,6 +1742,8 @@ pub(crate) struct TestRun {
     pub(crate) rx: UnboundedReceiver<MatchBatch>,
     /// [`Totals::max_candidate_prefixes`] of the run.
     pub(crate) max_candidate_prefixes: usize,
+    /// [`Totals::covered`] of the run, complete once `rx` has ended.
+    pub(crate) covered: Arc<CoverCounts>,
 }
 
 #[cfg(test)]
@@ -1697,6 +1770,7 @@ impl S3GlobMatcher {
         Ok(TestRun {
             rx,
             max_candidate_prefixes: result.totals.max_candidate_prefixes,
+            covered: result.totals.covered,
         })
     }
 
@@ -1884,6 +1958,60 @@ mod tests {
         // src/b/ is lost and reported; the rest is still found.
         assert!(keys == vec!["src/a/x.rs", "src/c/x.rs"]);
         assert!(errors == 1);
+        Ok(())
+    }
+
+    /// A root whose scan failed covers nothing for later steps: in
+    /// `{c,cc/c}*/**` the `*`'s scan of `cc/c` fails, and the `**` listing
+    /// of `cc/` still finds `cc/cd`, a key in `cc/c`'s level.
+    #[tokio::test]
+    async fn test_a_failed_scan_covers_nothing_later() -> Result<()> {
+        setup_logging(Some("s3glob=trace"));
+        let scanner = S3GlobMatcher::parse("{c,cc/c}*/**".to_string(), "/", false)?;
+        let engine = MockS3Engine::new(vec!["cc/c/a".to_string(), "cc/cd".to_string()])
+            .with_scan_failures(["cc/c"]);
+
+        let (keys, errors) = collect_list(scanner.get_objects_keep_going(engine).await?).await;
+        assert!(keys == vec!["cc/c/a", "cc/cd"], "{keys:?}");
+        assert!(errors == 1);
+        Ok(())
+    }
+
+    /// The `**` expansion drops a key a listed level covers: in
+    /// `{c,cc/c}*/**` the probe of `cc/` returns `cc/cd`, which the `*`'s
+    /// scan of `cc/c` already sent.
+    #[tokio::test]
+    async fn test_the_recursive_expansion_drops_covered_keys() -> Result<()> {
+        setup_logging(Some("s3glob=trace"));
+        let scanner = S3GlobMatcher::parse("{c,cc/c}*/**".to_string(), "/", false)?;
+        let engine = MockS3Engine::new(vec!["cc/c/a".to_string(), "cc/cd".to_string()]);
+
+        let (keys, errors) =
+            collect_list(scanner.get_objects_keep_going(engine.clone()).await?).await;
+        assert!(keys == vec!["cc/c/a", "cc/cd"], "{keys:?}");
+        assert!(errors == 0);
+        let probes = engine.probe_calls.lock().unwrap();
+        assert!(probes.iter().any(|(p, _)| p == "cc/"), "{probes:?}");
+        Ok(())
+    }
+
+    /// An appends step whose candidates are all covered, or checked and not
+    /// found, ends with an empty frontier rather than the previous one: in
+    /// `{c,cc/c}*/[c]*` the `[c]` continues `cc/` only into `cc/c`, which
+    /// the first `*` listed, so the second `*` lists nothing beneath `cc/`.
+    #[tokio::test]
+    async fn test_a_covered_step_keeps_no_previous_prefixes() -> Result<()> {
+        setup_logging(Some("s3glob=trace"));
+        let scanner = S3GlobMatcher::parse("{c,cc/c}*/[c]*".to_string(), "/", false)?;
+        let engine = MockS3Engine::new(vec!["cc/c".to_string(), "cc/cd".to_string()]);
+
+        let (keys, errors) =
+            collect_list(scanner.get_objects_keep_going(engine.clone()).await?).await;
+        assert!(keys == vec!["cc/c", "cc/cd"], "{keys:?}");
+        assert!(errors == 0);
+        let calls = engine.calls.lock().unwrap();
+        assert!(calls.iter().any(|(p, _)| p == "cc/c"), "{calls:?}");
+        assert!(!calls.iter().any(|(p, _)| p == "cc/"), "{calls:?}");
         Ok(())
     }
 
