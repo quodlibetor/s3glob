@@ -81,6 +81,8 @@ url = "2"
 # A lock held across an await blocks every task that wants it until the
 # awaited future finishes; the cache's records lock is never held so.
 await_holding_lock = "deny"
+# `dbg!` writes to stderr around `stderr_capture`, over the TUI.
+dbg_macro = "deny"
 
 # The profile that 'dist' will build with
 [profile.dist]

@@ -336,6 +336,10 @@ mod tests {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "untriaged: a test diagnostic print"
+    )]
     #[test]
     fn test_parse_recursive_glob() -> Result<()> {
         let scanner = S3GlobMatcher::parse("src/**/*.rs".to_string(), "/", false)?;
@@ -503,6 +507,10 @@ mod tests {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "untriaged: a test diagnostic print"
+    )]
     #[test]
     fn test_parse_range_with_dash_at_end() -> Result<()> {
         let result = S3GlobMatcher::parse("[a-c-]".to_string(), "/", false);
@@ -514,6 +522,10 @@ mod tests {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "untriaged: a test diagnostic print"
+    )]
     #[test]
     fn test_parse_range_missing_end() {
         let result = S3GlobMatcher::parse("[a-]".to_string(), "/", false);
@@ -536,6 +548,10 @@ mod tests {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "untriaged: a test diagnostic print"
+    )]
     #[test]
     fn test_parse_range_end_less_than_start() {
         let result = S3GlobMatcher::parse("[c-a]".to_string(), "/", false);
@@ -588,6 +604,10 @@ mod tests {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "untriaged: a test diagnostic print"
+    )]
     #[test]
     fn test_parse_unclosed_character_class() {
         let result = S3GlobMatcher::parse("[a-c".to_string(), "/", false);
@@ -597,6 +617,10 @@ mod tests {
         assert!(err_msg.contains("Alternation has no closing bracket (missing ']'): [a-c"));
     }
 
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "untriaged: a test diagnostic print"
+    )]
     #[test]
     fn test_parse_empty_character_class() {
         let result = S3GlobMatcher::parse("[]".to_string(), "/", false);

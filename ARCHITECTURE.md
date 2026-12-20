@@ -3292,19 +3292,20 @@ holds a bounded buffer of the last `CAPTURE_LINES` lines:
   TUI's thread the restore runs first, so the held lines and then that
   panic's message reach the normal screen in order.
 
-**No other stderr writer is allowed.** clippy's `disallowed-macros` lists
-`std::eprintln` and `std::eprint`. The sanctioned exceptions each carry
-`#[expect(clippy::disallowed_macros, reason = ...)]`: `setup_logging`'s
-report of a bad logging directive (it runs before tracing exists and
-before any capture can start) and `messaging`'s one write function behind
-`message_err!` (`main`'s final error report, written after `run` has
-returned and the terminal is restored). Today's other users are test
-diagnostics (`glob_matcher::proptests` and `tests/integration.rs`), which
-are parked with `#[expect(..., reason = "untriaged: ...")]`. An `expect`
-that stops firing is itself an error, so both lists can only shrink, and a
-new raw `eprintln!` fails the lint. `stderr_capture` writes to stderr
-through `std::io::Write`, not the macros. The capture is process-global;
-its tests rely on nextest's one process per test.
+**No other writer is allowed.** clippy's `disallowed-macros` lists
+`std::eprintln`, `std::eprint`, `std::println` and `std::print`, and
+`dbg_macro` is denied. Every line of text the crate writes to stderr goes
+through `stderr_capture`; progress bars draw directly and are hidden
+under `tui`. `setup_logging`'s report of a bad logging directive and `message_err!`
+use its `write_line`. The CLI writes its results with `writeln!` on a
+locked stdout, so no production code needs an exception. The prints left
+in test diagnostics (rstest's `#[trace]`, debug prints in
+`glob_matcher`'s, `cache`'s and the integration tests) are parked, each
+with `#[expect(clippy::disallowed_macros, reason = "untriaged: ...")]`. An
+`expect` that stops firing is itself an error, so the list can only
+shrink, and a new raw print fails the lint. `stderr_capture` writes to
+stderr through `std::io::Write`, not the macros. The capture is
+process-global; its tests rely on nextest's one process per test.
 
 ### Invariants
 
@@ -3317,7 +3318,7 @@ its tests rely on nextest's one process per test.
 | The age shown is the age of the rows shown | `status::line` reads `Age` from `Rows` only |
 | A key acts once | the `Press` filter in `handle_key`; `keys_that_leave_the_text_alone_change_no_query` sends a release |
 | The TUI spawns no task or thread | the spawn lint, with no exception in `tui` |
-| Nothing the crate writes to stderr reaches the terminal while the TUI is up: no log line, no panic message, no progress output | `stderr_capture`'s active flag, read by its writer and by `main`'s panic hook; `Progress::print` writes through it and `progress` is hidden for `tui`; clippy `disallowed-macros` on `std::eprintln` and `std::eprint`, with the sanctioned and untriaged `expect`s above. `held_output_is_written_after_the_capture_ends` writes a log line and reports a panic during a capture, and asserts nothing reached the sink until the capture ended, then both in order. `a_throttle_during_a_capture_writes_nothing_to_the_sink` drives `Retrier` through a throttled request (as `retry`'s own throttle tests do) with `progress` hidden and a capture active, and asserts the sink is empty until the capture ends, which then replays the notice |
+| Nothing the crate writes to stderr reaches the terminal while the TUI is up: no log line, no panic message, no progress output | `stderr_capture`'s active flag, read by its writer and by `main`'s panic hook; `Progress::print` writes through it and `progress` is hidden for `tui`; clippy `disallowed-macros` on `std::eprintln`, `std::eprint`, `std::println` and `std::print`, with the untriaged `expect`s above. `held_output_is_written_after_the_capture_ends` writes a log line and reports a panic during a capture, and asserts nothing reached the sink until the capture ended, then both in order. `a_throttle_during_a_capture_writes_nothing_to_the_sink` drives `Retrier` through a throttled request (as `retry`'s own throttle tests do) with `progress` hidden and a capture active, and asserts the sink is empty until the capture ends, which then replays the notice |
 
 ### Deciders
 

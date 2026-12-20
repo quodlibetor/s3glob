@@ -1713,6 +1713,10 @@ mod tests {
     #[case("uri: {uri}", "uri: s3://bkt/test/file.txt")]
     #[case("{kind} {key}", "OBJ test/file.txt")]
     #[trace]
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "untriaged: rstest's #[trace] prints each case's arguments"
+    )]
     fn test_compile_format(#[case] format: &str, #[case] expected: &str) {
         let fmt = compile_format(format).unwrap();
 
@@ -1730,6 +1734,10 @@ mod tests {
     #[case("{kind} {bucket}/{key}", "PRE bkt/test/")]
     #[case("{kind} {uri}", "PRE s3://bkt/test/")]
     #[trace]
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "untriaged: rstest's #[trace] prints each case's arguments"
+    )]
     fn test_compile_prefix_format(#[case] format: &str, #[case] expected: &str) {
         let fmt = compile_format(format).unwrap();
         let prefix = "test/";
@@ -1748,6 +1756,10 @@ mod tests {
     #[case("{checksums}", "SHA256")]
     #[case("{etag} {storage_class}", "abc123 STANDARD")]
     #[trace]
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "untriaged: rstest's #[trace] prints each case's arguments"
+    )]
     fn test_compile_format_new_vars(#[case] format: &str, #[case] expected: &str) {
         use aws_sdk_s3::types::{ChecksumAlgorithm, ObjectStorageClass};
         let fmt = compile_format(format).unwrap();

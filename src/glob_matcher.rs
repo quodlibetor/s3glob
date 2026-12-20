@@ -1862,6 +1862,10 @@ mod tests {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "untriaged: a test diagnostic print"
+    )]
     #[tokio::test]
     async fn test_find_prefixes_alternation_with_any() -> Result<()> {
         setup_logging(Some("s3glob=trace"));
@@ -2710,6 +2714,10 @@ mod tests {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "untriaged: a test diagnostic print"
+    )]
     #[tokio::test]
     async fn test_find_prefixes_alternation_then_any() -> Result<()> {
         let mut scanner = S3GlobMatcher::parse("literal/{foo,bar}*/baz".to_string(), "/", false)?;

@@ -796,6 +796,10 @@ fn a_part_that_consumes_the_delimiter_goes_on_beneath_the_level() {
 
 /// A run of `?` (a hash-width folder) is decided by the bounded lazy DFA
 /// (`AnyViability`); a full DFA for it grows exponentially.
+#[expect(
+    clippy::disallowed_macros,
+    reason = "untriaged: a test diagnostic print"
+)]
 #[test]
 fn a_run_of_question_marks_is_decided_quickly() {
     messaging::silence_for_tests();

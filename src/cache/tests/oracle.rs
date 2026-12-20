@@ -474,6 +474,10 @@ proptest! {
 /// The oracle's populations are not empty: over a fixed seed, its cases
 /// reach Hits, Resumes (some by `StartAfter`, after row 16) and fired
 /// faults.
+#[expect(
+    clippy::disallowed_macros,
+    reason = "untriaged: a test diagnostic print"
+)]
 #[test]
 fn cached_source_oracle_populations() {
     use proptest::strategy::ValueTree;

@@ -58,6 +58,10 @@ mod daemon;
 ])]
 #[trace]
 #[tokio::test]
+#[expect(
+    clippy::disallowed_macros,
+    reason = "untriaged: rstest's #[trace] prints each case's arguments"
+)]
 async fn test_s3glob_pattern_matching(
     #[values("ls", "dl")] command: &str,
     #[case] glob: &str,
@@ -196,15 +200,6 @@ async fn test_format_patterns(
     let key = "test/file.txt";
     create_object_with_size(&client, bucket, key, 1234).await?;
 
-    let objects = client.list_objects_v2().bucket(bucket).send().await?;
-    for obj in objects.contents() {
-        println!(
-            "created obj: {:?} size: {:?}",
-            obj.key().unwrap(),
-            obj.size()
-        );
-    }
-
     let pattern = format!("s3://{}/*/file.txt", bucket);
 
     let mut cmd = run_s3glob(port, &["ls", "--format", format, pattern.as_str()])?;
@@ -279,6 +274,10 @@ async fn test_patterns_in_file_not_path_component(
 #[case("prefix/2024*/*", &["prefix/2024-01-01/1.txt$", "prefix/2024-01-02/2.txt$", "prefix/2024-01-03/3.txt$"])]
 #[trace]
 #[tokio::test]
+#[expect(
+    clippy::disallowed_macros,
+    reason = "untriaged: rstest's #[trace] prints each case's arguments"
+)]
 async fn test_glob_prefixes(#[case] glob: &str, #[case] expected: &[&str]) -> anyhow::Result<()> {
     let (_node, port, client) = s3_server_and_client().await;
 
@@ -322,6 +321,10 @@ async fn test_glob_prefixes(#[case] glob: &str, #[case] expected: &[&str]) -> an
 #[case("SARS-CoV-1/*/*/*RUN0/*CLONE997", &["SARS-CoV-1/spike/PROJ14583/RUN0/CLONE997/$"])]
 #[trace]
 #[tokio::test]
+#[expect(
+    clippy::disallowed_macros,
+    reason = "untriaged: rstest's #[trace] prints each case's arguments"
+)]
 async fn test_glob_prefixes_specific(
     #[case] glob: &str,
     #[case] expected: &[&str],
@@ -410,6 +413,10 @@ async fn test_glob_prefixes_specific(
 )]
 #[trace]
 #[tokio::test]
+#[expect(
+    clippy::disallowed_macros,
+    reason = "untriaged: rstest's #[trace] prints each case's arguments"
+)]
 async fn test_canonical_prefix_output(
     #[case] source_files: &[&str],
     #[case] glob: &str,
@@ -729,6 +736,10 @@ async fn test_download_flatten() -> anyhow::Result<()> {
 // Helpers
 //
 
+#[expect(
+    clippy::disallowed_macros,
+    reason = "untriaged: prints the S3 container's log and startup diagnostics"
+)]
 async fn s3_server_and_client() -> (ContainerAsync<GenericImage>, u16, Client) {
     // Docker Desktop on macOS occasionally fails to set up the
     // 127.0.0.1:<port> forward for a particular container — the server
@@ -1124,6 +1135,10 @@ impl Default for LogPrinter {
 }
 
 impl LogConsumer for LogPrinter {
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "untriaged: prints the S3 container's log and startup diagnostics"
+    )]
     fn accept<'a>(&'a self, record: &'a LogFrame) -> BoxFuture<'a, ()> {
         async move {
             match record {

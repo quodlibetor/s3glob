@@ -47,3 +47,15 @@ disallowed-methods = [
   { path = "tokio::task::JoinError::try_into_panic", reason = "the spawn helper catches every task's panic and records it on the run; a payload can hold user data" },
   { path = "proptest::test_runner::Config::with_cases", reason = "build a config with crate::proptest_support::config, which honours PROPTEST_CASES" },
 ]
+
+# Under `s3glob tui` the terminal is the TUI's: a print from any thread
+# draws over it. Every line of text the crate writes to stderr goes
+# through `crate::stderr_capture` (which holds output while the TUI is
+# up); progress bars draw directly and are hidden under `tui`. The CLI's
+# results go through `writeln!` on a locked stdout.
+disallowed-macros = [
+  { path = "std::eprintln", reason = "write stderr through crate::stderr_capture, which holds output while the TUI owns the terminal" },
+  { path = "std::eprint", reason = "write stderr through crate::stderr_capture, which holds output while the TUI owns the terminal" },
+  { path = "std::println", reason = "a print draws over the TUI; write results with writeln! on a locked stdout, diagnostics through crate::stderr_capture" },
+  { path = "std::print", reason = "a print draws over the TUI; write results with write! on a locked stdout, diagnostics through crate::stderr_capture" },
+]
