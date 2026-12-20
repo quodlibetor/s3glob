@@ -237,7 +237,7 @@ impl S3GlobMatcher {
         // `scanned_dir_matches`). Kept out of `prefixes`, which is the
         // frontier the next part extends: their scan has already put
         // everything under them into `prefixes` and `objects` (barring a
-        // scan that failed or stopped at `MAX_PREFIXES`).
+        // scan that failed or stopped at `max_prefixes`).
         let mut dir_matches: BTreeSet<String> = BTreeSet::new();
         let mut objects_updated = false;
         let delimiter = self.delimiter.to_string();
@@ -254,10 +254,10 @@ impl S3GlobMatcher {
                 dir_matches.clear();
                 break;
             }
-            if prefixes.len() >= MAX_PREFIXES {
+            if prefixes.len() >= self.max_prefixes {
                 warn!(
                     new_prefix_count = prefixes.len(),
-                    "We have over {MAX_PREFIXES} prefixes, stopping prefix generation"
+                    "We have over {} prefixes, stopping prefix generation", self.max_prefixes
                 );
                 break;
             }
@@ -354,10 +354,11 @@ impl S3GlobMatcher {
                             objects
                                 .extend(results.objects.into_iter().filter(|o| self.match_obj(o)));
                             new_prefix_count = new_prefixes.len();
-                            if new_prefix_count >= MAX_PREFIXES {
+                            if new_prefix_count >= self.max_prefixes {
                                 debug!(
                                     new_prefix_count,
-                                    "Scanning for any, found more than {MAX_PREFIXES} prefixes, aborting"
+                                    "Scanning for any, found more than {} prefixes, aborting",
+                                    self.max_prefixes
                                 );
                                 for task in tasks {
                                     task.abort();
@@ -366,7 +367,7 @@ impl S3GlobMatcher {
                             }
                         }
                         // don't overwrite if we gave up early, we'll break at the top of the loop
-                        if new_prefix_count < MAX_PREFIXES {
+                        if new_prefix_count < self.max_prefixes {
                             prefixes = new_prefixes;
                         }
                     }
@@ -528,12 +529,13 @@ impl S3GlobMatcher {
 
                         if !appends.is_empty() {
                             debug!("validating appends and filters");
-                            if new_prefixes.len() >= MAX_PREFIXES {
+                            if new_prefixes.len() >= self.max_prefixes {
                                 // checking prefixes is significantly slower
                                 // than scanning existing prefixes.
                                 debug!(
                                     new_prefix_count = new_prefixes.len(),
-                                    "Appends generated over {MAX_PREFIXES} prefixes, using prefixes from previous part"
+                                    "Appends generated over {} prefixes, using prefixes from previous part",
+                                    self.max_prefixes
                                 );
                                 break;
                             }
@@ -2899,6 +2901,124 @@ mod tests {
             if got != *want {
                 wrong.push(format!(
                     "{glob:?} over {keys:?}: got {got:?}, want {want:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        Ok(())
+    }
+
+    /// `(kind key)` of every match, sorted, and the number of errors.
+    async fn list_with_limit(
+        glob: &str,
+        keys: &[&str],
+        max_prefixes: Option<usize>,
+    ) -> Result<(Vec<String>, usize)> {
+        let mut scanner = S3GlobMatcher::parse(glob.to_string(), "/", false)?;
+        if let Some(max) = max_prefixes {
+            scanner.set_max_prefixes(max);
+        }
+        let fake = FakeKeyspace::new(keys.iter().copied(), 1000);
+        let mut run = scanner
+            .get_objects_keep_going(S3Engine::new(Direct::new(fake)))
+            .await?;
+        let mut got = Vec::new();
+        let mut errors = 0;
+        while let Some(batch) = run.rx.recv().await {
+            match batch {
+                Ok(batch) => got.extend(
+                    batch
+                        .into_iter()
+                        .map(|r| format!("{} {}", r.kind(), r.key())),
+                ),
+                Err(_) => errors += 1,
+            }
+        }
+        got.sort();
+        Ok((got, errors))
+    }
+
+    /// TODAY'S BEHAVIOUR, NOT THE RULE (task 017): discovery that stops at
+    /// `max_prefixes` loses matches and repeats some, and the run reports
+    /// no error. Each case compares a run under a small limit with the
+    /// same run under the default one, and pins what is lost and what is
+    /// repeated. The fix replaces this with "nothing lost, nothing
+    /// repeated" or "the run reports an error".
+    #[tokio::test]
+    async fn discovery_stopped_at_max_prefixes_loses_and_repeats_matches_today() -> Result<()> {
+        let keys = &[
+            "a", "a/x", "aa/x", "ab/x", "b", "bc", "bd/x", "c", "cd", "ce/x", "e/x/1", "e/y",
+        ];
+        // (glob, limit, lost, repeated)
+        let cases: &[(&str, usize, &[&str], &[&str])] = &[
+            // The `Any` scans `a`, `b` and `c`; it stops after `b`'s,
+            // keeping `{a,b,c}` as the prefixes. The keys the finished
+            // scans found are kept and `get_exact` heads `a` and `b`
+            // again; the common prefixes they found are dropped, and
+            // `c`'s unread scan leaves only `c` and `c/` checked.
+            (
+                "{a,b,c}*",
+                4,
+                &["OBJ cd", "PRE aa/", "PRE ab/", "PRE bd/", "PRE ce/"],
+                &["OBJ a", "OBJ b"],
+            ),
+            // One scan of the root stops at once: its keys are kept, every
+            // directory is dropped.
+            (
+                "*",
+                2,
+                &[
+                    "PRE a/", "PRE aa/", "PRE ab/", "PRE bd/", "PRE ce/", "PRE e/",
+                ],
+                &[],
+            ),
+            // The stopped first `Any` leaves `""`, which the next part
+            // filters out: everything is lost, and the user is told no
+            // prefix matched `*/`.
+            (
+                "*/*",
+                3,
+                &[
+                    "OBJ a/x", "OBJ aa/x", "OBJ ab/x", "OBJ bd/x", "OBJ ce/x", "OBJ e/y", "PRE a/",
+                    "PRE aa/", "PRE ab/", "PRE bd/", "PRE ce/", "PRE e/", "PRE e/x/",
+                ],
+                &[],
+            ),
+            // The alternation alone reaches the limit, so the check at the
+            // top of the loop stops before the `Any` scans: what the scan
+            // would have found beyond `a`, `a/`, `b` and `b/` is lost.
+            (
+                "{a,b}*",
+                2,
+                &["OBJ bc", "PRE aa/", "PRE ab/", "PRE bd/"],
+                &[],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (glob, limit, want_lost, want_repeated) in cases {
+            let (full, full_errors) = list_with_limit(glob, keys, None).await?;
+            assert!(full_errors == 0);
+            assert!(
+                full.iter().tuple_windows().all(|(a, b)| a != b),
+                "{glob:?} repeats under the default limit: {full:?}"
+            );
+            let (stopped, errors) = list_with_limit(glob, keys, Some(*limit)).await?;
+            let lost: Vec<&String> = full.iter().filter(|m| !stopped.contains(m)).collect();
+            let repeated: Vec<&String> = stopped
+                .iter()
+                .tuple_windows()
+                .filter(|(a, b)| a == b)
+                .map(|(a, _)| a)
+                .collect();
+            let invented: Vec<&String> = stopped.iter().filter(|m| !full.contains(m)).collect();
+            if lost != *want_lost
+                || repeated != *want_repeated
+                || !invented.is_empty()
+                || errors != 0
+            {
+                wrong.push(format!(
+                    "{glob:?} limit {limit}: lost {lost:?}, repeated {repeated:?}, \
+                     invented {invented:?}, {errors} errors"
                 ));
             }
         }
