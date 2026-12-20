@@ -7,3 +7,4 @@
 cc f723dc716cf23f6c70f0f7fde3eb983409eeaff29bd416856d431a26b2540f72 # shrinks to (delim, pattern, bucket) = ('/', "{d,dc}**", ["dc"])
 cc 2844241fa0338d6ed28d39b9abff6ae0fa282a51a0cb9fcd2e659192452d533a # shrinks to (delim, pattern, bucket) = ('/', "{aa,a}[!b]", ["aa"])
 cc b48a339be51d987956ce28e27fbfaabf51733b2dc69601f2b4577b072b9cce19 # shrinks to (delim, pattern, bucket) = ('/', "a*", ["a"])
+cc 5e9bf67529049523620e9bf83c78a9263ff000b3aa095882f89808e2d2bb225b # shrinks to case = Case { delim: '/', pattern: "**", bucket: ["a/a/", "b/a/"], page_size: 1, limit: Small { limit: 1, reach_cap: true } }

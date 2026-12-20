@@ -120,7 +120,18 @@ impl Glob {
     /// This will merge all of other into self
     pub(crate) fn combine_with(&mut self, other: &Glob) {
         match (self, other) {
-            (Glob::Choice { allowed: sa, .. }, Glob::Choice { allowed: oa, .. }) => {
+            (
+                Glob::Choice {
+                    raw: sr,
+                    allowed: sa,
+                },
+                Glob::Choice {
+                    raw: or,
+                    allowed: oa,
+                },
+            ) => {
+                // The raw text names the combined part in messages.
+                sr.push_str(or);
                 let mut new_allowed = Vec::with_capacity(sa.len() * oa.len());
                 for choice in sa.iter() {
                     for alt in oa {

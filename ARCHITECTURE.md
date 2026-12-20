@@ -932,11 +932,11 @@ query's options.
 
 - **`full_pipeline_equals_oracle`** runs through `S3Engine` over
   `FakeKeyspace`.
-  - About half its cases inject a small limit (1 to 8) with
-    `set_max_prefixes`. Of those small-limit cases, a fixed share of at
-    least a fifth set `min_prefixes` above the limit, so that recursive
-    cases reach the `**` cap often enough for the third population
-    guard's tenth to hold by construction.
+  - About half its cases inject a small limit with `set_max_prefixes`.
+    Half of those small-limit cases are cap cases: limit 1 or 2,
+    `min_prefixes` above it and one-key probes, so that recursive cases
+    reach the `**` cap often enough for the third population guard's
+    tenth to hold by construction. The rest take a limit from 1 to 8.
   - A run that reports `PrefixLimit` must report no other error. Its
     output must be a repeat-free sub-multiset of the oracle.
   - A run that doesn't report it must equal the oracle exactly.

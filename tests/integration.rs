@@ -1608,6 +1608,100 @@ async fn test_dl_listing_failure_exits_nonzero(#[case] flags: &[&str]) -> anyhow
     Ok(())
 }
 
+/// A pattern whose frontier expands past `--max-prefixes` before a step
+/// that spends requests on it stops discovery: `ls` prints what discovery
+/// found once each, then the limit error, and exits non-zero; `dl` misses
+/// what the full run downloads and exits non-zero. An `Any` with no
+/// request-spending step after it is not limited.
+#[tokio::test]
+async fn test_max_prefixes_limit_is_reported() -> anyhow::Result<()> {
+    let (_node, port, client) = s3_server_and_client().await;
+    let bucket = "prefix-limit";
+    bucket_with_prefixes(&client, bucket, 5).await?;
+    create_object(&client, bucket, "prefix/top1").await?;
+    create_object(&client, bucket, "prefix/top2").await?;
+
+    // `prefix/*` at the end: its five common prefixes cost no request, so
+    // the limit doesn't apply and every match is printed.
+    let last_any = format!("s3://{bucket}/prefix/*");
+    let full = run_s3glob(port, &["ls", &last_any])?.output()?;
+    let limited = run_s3glob(port, &["ls", "--max-prefixes=2", &last_any])?.output()?;
+    let stderr = String::from_utf8_lossy(&limited.stderr);
+    assert!(limited.status.success(), "stderr:\n{stderr}");
+    assert!(!stderr.contains("ERROR"), "stderr:\n{stderr}");
+    let full_stdout = String::from_utf8_lossy(&full.stdout);
+    let limited_stdout = String::from_utf8_lossy(&limited.stdout);
+    assert_eq!(limited_stdout, full_stdout);
+    for want in ["prefix/top1", "prefix/top2", "prefix/0004/"] {
+        assert!(limited_stdout.contains(want), "stdout:\n{limited_stdout}");
+    }
+
+    // `prefix/*/*`: the scan of `prefix/` finds five common prefixes, more
+    // than 2, and the second `*` would scan each of them.
+    let pattern = format!("s3://{bucket}/prefix/*/*");
+    let output = run_s3glob(port, &["ls", "--max-prefixes=2", &pattern])?.output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains(
+            "ERROR: discovery stopped: \"prefix/*\" expanded to more than 2 prefixes to search; \
+             the listing may be missing matches. Raise --max-prefixes or narrow the pattern."
+        ),
+        "stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "discovery stopped at the --max-prefixes limit (2): listing may be incomplete"
+        ),
+        "stderr:\n{stderr}"
+    );
+    assert!(!stdout.contains("file.txt"), "stdout:\n{stdout}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    let unique: std::collections::BTreeSet<&str> = lines.iter().copied().collect();
+    assert!(unique.len() == lines.len(), "repeated lines:\n{stdout}");
+
+    let full_dir = TempDir::new()?;
+    let output = run_s3glob(
+        port,
+        &["dl", "-pabs", &pattern, full_dir.path().to_str().unwrap()],
+    )?
+    .output()?;
+    assert!(
+        output.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    full_dir
+        .child("prefix/0000/file.txt")
+        .assert(predicate::path::exists());
+
+    let tempdir = TempDir::new()?;
+    let output = run_s3glob(
+        port,
+        &[
+            "dl",
+            "--max-prefixes=2",
+            "-pabs",
+            &pattern,
+            tempdir.path().to_str().unwrap(),
+        ],
+    )?
+    .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains(
+            "discovery stopped at the --max-prefixes limit (2): download may be incomplete"
+        ),
+        "stderr:\n{stderr}"
+    );
+    tempdir
+        .child("prefix/0000/file.txt")
+        .assert(predicate::path::missing());
+    Ok(())
+}
+
 /// The `*` after `prefix/NNNN/` is resolved by scanning each prefix
 /// during discovery, and those scans find the matches themselves. With
 /// `--max-parallelism=1` the scans run one at a time in key order, so

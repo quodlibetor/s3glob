@@ -1,4 +1,5 @@
 use std::io::{self, IsTerminal as _, Write as _};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -8,7 +9,9 @@ use aws_config::meta::region::RegionProviderChain;
 use aws_sdk_s3::primitives::DateTime;
 use aws_sdk_s3::{Client, config::BehaviorVersion, config::Region};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
-use glob_matcher::{ListResult, MatchSender, PrefixResult, S3Engine, S3GlobMatcher};
+use glob_matcher::{
+    ListResult, ListingError, MatchSender, PrefixLimit, PrefixResult, S3Engine, S3GlobMatcher,
+};
 use humansize::{DECIMAL, FormatSizeOptions, SizeFormatter};
 use messaging::{MESSAGE_LEVEL, MessageLevel};
 use num_format::{Locale, ToFormattedString};
@@ -366,6 +369,22 @@ struct Opts {
     #[clap(long, global = true, default_value = "25", hide = true)]
     min_prefixes: usize,
 
+    /// Most prefixes one step of pattern discovery may expand to
+    ///
+    /// A pattern like `*/x/*` makes s3glob list every prefix that `*`
+    /// matches. If one step of the pattern expands to more than N
+    /// prefixes, s3glob stops, prints the matches it has found, and exits
+    /// non-zero because the listing may be incomplete. Raise this to let it go
+    /// further, at the cost of one request per prefix.
+    #[clap(
+        long,
+        global = true,
+        value_name = "N",
+        default_value = "100000",
+        verbatim_doc_comment
+    )]
+    max_prefixes: NonZeroUsize,
+
     /// Use path-style S3 addressing
     ///
     /// By default s3glob uses the standard virtualhost-style addressing,
@@ -480,45 +499,80 @@ impl Opts {
 ///
 /// Whether to stop is the run's `RunControl`'s decision, not this one's.
 struct Failures {
+    /// Failed requests, listing and download alike.
     count: usize,
+    /// The discovery limit the run stopped at. Discovery stops at the
+    /// first, so a run has at most one.
+    limit: Option<PrefixLimit>,
 }
 
 impl Failures {
     fn new() -> Self {
-        Self { count: 0 }
+        Self {
+            count: 0,
+            limit: None,
+        }
     }
 
-    /// Print and count `err`.
-    fn record(&mut self, err: &anyhow::Error) {
+    /// Print and record a listing error.
+    fn record(&mut self, err: &ListingError) {
+        match err {
+            ListingError::Request(err) => self.record_request(err),
+            ListingError::PrefixLimit(limit) => {
+                progress::get().error(format_args!(
+                    "ERROR: {limit}. Raise --max-prefixes or narrow the pattern."
+                ));
+                self.limit = Some(limit.clone());
+            }
+        }
+    }
+
+    /// Print and count a failed request.
+    fn record_request(&mut self, err: &anyhow::Error) {
         self.count += 1;
         progress::get().error(format_args!("ERROR: {err:#}"));
     }
 
-    /// `Err` if anything failed, naming what is incomplete, and saying so
+    /// `Err` if anything failed, naming what (`subject`: "listing" or
+    /// "download") is or may be incomplete, and saying so
     /// when fail-fast is what stopped the run (`cause`).
     ///
     /// `reader_gone` is true when stdout was closed early (e.g. `| head`):
     /// the reader chose to stop, so a missing tail of output is not an
     /// error. The errors themselves were already printed.
-    fn finish(self, cause: StopCause, incomplete: &str, reader_gone: bool) -> Result<()> {
-        if self.count == 0 || reader_gone {
-            return Ok(());
-        }
-        let stopped = match cause {
-            StopCause::FailFast(FailureKind::Listing | FailureKind::Download) => {
-                ", stopped early because of --fail-fast"
-            }
-            StopCause::None | StopCause::Cancelled => "",
+    ///
+    /// The one wording map for an incomplete run: ARCHITECTURE.md
+    /// § *Discovery limits* has its table.
+    fn finish(self, cause: StopCause, subject: &str, reader_gone: bool) -> Result<()> {
+        let fail_fast = match cause {
+            StopCause::FailFast(FailureKind::Listing | FailureKind::Download) => true,
+            StopCause::None | StopCause::Cancelled => false,
         };
-        bail!(
-            "{} {} failed{stopped}: {incomplete} incomplete",
-            self.count,
-            if self.count == 1 {
-                "request"
-            } else {
-                "requests"
-            },
-        )
+        let requests =
+            |n: usize| format!("{n} {} failed", if n == 1 { "request" } else { "requests" });
+        let limit = |l: &PrefixLimit| {
+            format!(
+                "discovery stopped at the --max-prefixes limit ({})",
+                l.limit()
+            )
+        };
+        const FAIL_FAST: &str = ", stopped early because of --fail-fast";
+        let what = match (reader_gone, self.count, &self.limit, fail_fast) {
+            // The reader chose to stop: a missing tail is not an error.
+            (true, _, _, _) | (false, 0, None, _) => return Ok(()),
+            (false, n, None, false) => requests(n),
+            (false, n, None, true) => format!("{}{FAIL_FAST}", requests(n)),
+            (false, 0, Some(l), _) => limit(l),
+            (false, n, Some(l), false) => format!("{} and {}", requests(n), limit(l)),
+            // `dl` only: the limit stops the listing, the downloads go on,
+            // and one of them failed. For `ls` a limit and a failed listing
+            // request can't both arrive under fail-fast.
+            (false, n, Some(l), true) => format!("{} and {}{FAIL_FAST}", requests(n), limit(l)),
+        };
+        // A failed request lost what it was fetching; a stop at the limit
+        // alone may have lost nothing, but can't vouch for completeness.
+        let verb = if self.count == 0 { "may be" } else { "is" };
+        bail!("{what}: {subject} {verb} incomplete")
     }
 }
 
@@ -629,6 +683,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
         opts.cross_delim(),
     )?;
     matcher.set_max_parallelism(opts.max_parallelism);
+    matcher.set_max_prefixes(opts.max_prefixes);
     let effective_min_prefixes = if opts.no_recursive_auto_parallel {
         0
     } else {
@@ -788,7 +843,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                     elapsed,
                 );
             }
-            failures.finish(run.stop_cause(), "listing is", reader_gone)?;
+            failures.finish(run.stop_cause(), "listing", reader_gone)?;
         }
         Command::Download {
             dest,
@@ -935,7 +990,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                         bytes_progress.set_position(total_bytes as u64);
                     }
                     download::Notification::Failed(err) => {
-                        failures.record(&err);
+                        failures.record_request(&err);
                         // A stop fires the root, dropping the downloads
                         // still in flight; what finished is reported below.
                         match run.report(FailureKind::Download) {
@@ -950,7 +1005,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
             downloads_progress.finish_and_clear();
             bytes_progress.finish_and_clear();
             if records.is_empty() {
-                failures.finish(run.stop_cause(), "download is", reader_gone)?;
+                failures.finish(run.stop_cause(), "download", reader_gone)?;
                 bail!("No objects found matching the pattern.");
             }
             let dl_ms = start_time.elapsed().as_millis() as u64;
@@ -1003,7 +1058,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                     reader_gone = !keep_writing(write_json_line(&mut stdout, &wrapper))?;
                 }
             }
-            failures.finish(run.stop_cause(), "download is", reader_gone)?;
+            failures.finish(run.stop_cause(), "download", reader_gone)?;
         }
         Command::Parallelism { .. } => {
             progressln!("This is just for documentation, run instead: s3glob help parallelism");

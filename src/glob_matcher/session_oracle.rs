@@ -18,6 +18,9 @@
 //!   unless it reports data listed at or before the last change `T`. A
 //!   query with older data may differ, but emits each entry at most once.
 //!   The uncached run itself must emit each entry at most once.
+//! - a query whose uncached run stops at the case's discovery limit must
+//!   end `Failed` with the same `PrefixLimit`, and its results must be a
+//!   repeat-free sub-multiset of the run under the default limit.
 //!
 //! The clock is a counter advanced once per step, so the whole run is
 //! deterministic. ARCHITECTURE.md § *Derived state and oracles* has the
@@ -28,6 +31,7 @@
 //! oracle fails against each one.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -36,7 +40,9 @@ use anyhow::Result;
 use parking_lot::Mutex;
 use proptest::prelude::*;
 
-use super::{PrefixResult, S3Engine, S3GlobMatcher};
+use super::{
+    DEFAULT_MAX_PREFIXES, ListingError, PrefixLimit, PrefixResult, S3Engine, S3GlobMatcher,
+};
 use crate::S3Object;
 use crate::listing::fake::{FakeKeyspace, FakeRequest};
 use crate::listing::{
@@ -168,6 +174,9 @@ struct Case {
     page_size: usize,
     /// Expand `**` only past 25 prefixes (the default), or always.
     expand_always: bool,
+    /// The discovery limit every matcher of the case gets; `None` keeps the
+    /// default.
+    max_prefixes: Option<NonZeroUsize>,
     policy: ErrorPolicy,
     globs: Vec<String>,
     steps: Vec<Step>,
@@ -199,20 +208,26 @@ fn matcher(case: &Case, glob: &str) -> Result<S3GlobMatcher, String> {
     if case.expand_always {
         matcher.set_min_prefixes(0);
     }
+    if let Some(max) = case.max_prefixes {
+        matcher.set_max_prefixes(max);
+    }
     Ok(matcher)
 }
 
 /// One run of the uncached matcher.
 struct Uncached {
     entries: Multiset,
-    /// It forwarded an error, or `get_objects` returned one.
+    /// It forwarded a failed request, or `get_objects` returned an error.
     failed: bool,
+    /// The discovery limit it stopped at, if it did.
+    limit: Option<PrefixLimit>,
     requests: Vec<FakeRequest>,
 }
 
 async fn run_uncached(matcher: &S3GlobMatcher, fake: &FakeKeyspace) -> Uncached {
     let before = fake.requests().len();
     let mut entries = Multiset::new();
+    let mut limit = None;
     let failed = match matcher
         .get_objects_keep_going(S3Engine::new(Direct::new(fake.clone())))
         .await
@@ -222,7 +237,8 @@ async fn run_uncached(matcher: &S3GlobMatcher, fake: &FakeKeyspace) -> Uncached 
             while let Some(batch) = run.rx.recv().await {
                 match batch {
                     Ok(results) => add_results(&mut entries, results),
-                    Err(_) => failed = true,
+                    Err(ListingError::Request(_)) => failed = true,
+                    Err(ListingError::PrefixLimit(l)) => limit = Some(l),
                 }
             }
             failed
@@ -232,19 +248,21 @@ async fn run_uncached(matcher: &S3GlobMatcher, fake: &FakeKeyspace) -> Uncached 
     Uncached {
         entries,
         failed,
+        limit,
         requests: fake.requests().split_off(before),
     }
 }
 
-/// The uncached run with no fault: every entry it emits, and the requests
-/// it made.
+/// The uncached run with no fault: every entry it emits, the requests it
+/// made, and the discovery limit it stopped at, if it did.
 async fn uncached(
     matcher: &S3GlobMatcher,
     fake: &FakeKeyspace,
-) -> Result<(Multiset, Vec<FakeRequest>), String> {
+) -> Result<(Multiset, Vec<FakeRequest>, Option<PrefixLimit>), String> {
     let Uncached {
         entries,
         failed,
+        limit,
         requests,
     } = run_uncached(matcher, fake).await;
     if failed {
@@ -254,7 +272,7 @@ async fn uncached(
     if !dups.is_empty() {
         return Err(format!("the uncached run repeats {dups:?}"));
     }
-    Ok((entries, requests))
+    Ok((entries, requests, limit))
 }
 
 /// What a query step injected, and whether it took effect.
@@ -321,7 +339,22 @@ async fn run_case_with<C: SessionCache>(
             }
         };
         let matcher = matcher(case, glob)?;
-        let (expected, requests) = uncached(&matcher, &fake).await?;
+        let (expected, requests, limit) = uncached(&matcher, &fake).await?;
+        // What a query may be a part of. A run that stops at the limit holds
+        // whatever its finished scans found, which depends on the order they
+        // finish, so it is compared with the run under the default limit.
+        let reference = match &limit {
+            None => expected.clone(),
+            Some(_) => {
+                let mut unlimited = matcher.clone();
+                unlimited.set_max_prefixes(DEFAULT_MAX_PREFIXES);
+                let (entries, _, unlimited_limit) = uncached(&unlimited, &fake).await?;
+                if unlimited_limit.is_some() {
+                    return Err(format!("step {i}: the default limit stopped {glob:?}"));
+                }
+                entries
+            }
+        };
 
         // The fault is addressed the way the fake addresses faults: a page
         // of a listing (whatever request reaches it), or a key's head.
@@ -396,6 +429,11 @@ async fn run_case_with<C: SessionCache>(
         };
         match (injected, &status) {
             (Injected::Nothing, TerminalStatus::Completed { report }) => {
+                if let Some(limit) = &limit {
+                    return fail(format!(
+                        "completed, but the uncached run stopped at {limit}"
+                    ));
+                }
                 let Some(listed_at) = report.oldest_listed_at() else {
                     return fail("a completed query reports no listed-at time".to_owned());
                 };
@@ -404,6 +442,25 @@ async fn run_case_with<C: SessionCache>(
                 }
                 if fresh(report) && got != expected {
                     return fail("differs from the uncached run".to_owned());
+                }
+            }
+            // The uncached run stopped at the limit: the query must too, at
+            // the same glob and limit, with part of the unlimited results.
+            (
+                Injected::Nothing,
+                TerminalStatus::Failed {
+                    limit: Some(got_limit),
+                    report,
+                    ..
+                },
+            ) => {
+                if limit.as_ref() != Some(got_limit) {
+                    return fail(format!(
+                        "stopped at {got_limit}, but the uncached run stopped at {limit:?}"
+                    ));
+                }
+                if fresh(report) && !is_sub_multiset(&got, &reference) {
+                    return fail("a query stopped at the limit invented entries".to_owned());
                 }
             }
             // The matcher recovers from some faults with nothing lost (a
@@ -415,7 +472,7 @@ async fn run_case_with<C: SessionCache>(
                 let Some(faulted) = &faulted else {
                     return fail("a fired fault has no faulted uncached run".to_owned());
                 };
-                if faulted.failed {
+                if faulted.failed || faulted.limit.is_some() {
                     return fail(
                         "a fault was swallowed: the uncached run reports the same fault".to_owned(),
                     );
@@ -424,18 +481,23 @@ async fn run_case_with<C: SessionCache>(
                     return fail("a fault was swallowed and the results differ".to_owned());
                 }
             }
-            (Injected::FaultFired, TerminalStatus::Failed { messages, report }) => {
+            (
+                Injected::FaultFired,
+                TerminalStatus::Failed {
+                    messages, report, ..
+                },
+            ) => {
                 if messages.is_empty() {
                     return fail("a failed query reports no error".to_owned());
                 }
-                if fresh(report) && !is_sub_multiset(&got, &expected) {
+                if fresh(report) && !is_sub_multiset(&got, &reference) {
                     return fail("a failed query invented entries".to_owned());
                 }
             }
             (Injected::CancelFired, TerminalStatus::Cancelled) => {
                 // A cancelled query reports no listed-at time, so after a
                 // change its results can only be checked for repeats.
-                if last_change.is_none() && !is_sub_multiset(&got, &expected) {
+                if last_change.is_none() && !is_sub_multiset(&got, &reference) {
                     return fail("a cancelled query invented entries".to_owned());
                 }
             }
@@ -537,22 +599,29 @@ fn case_strategy() -> impl Strategy<Value = Case> {
         prop::collection::btree_set(key_strategy(), 1..=10),
         1usize..=3,
         any::<bool>(),
+        prop_oneof![
+            3 => Just(None),
+            1 => (1usize..=4).prop_map(NonZeroUsize::new),
+        ],
         prop::sample::select(vec![ErrorPolicy::KeepGoing, ErrorPolicy::FailFast]),
         prop::collection::vec(glob_spec_strategy(), 1..=3),
         prop::collection::vec(step_strategy(), 1..=8),
     )
-        .prop_map(|(keys, page_size, expand_always, policy, globs, steps)| {
-            let keys: Vec<String> = keys.into_iter().collect();
-            let globs = globs.into_iter().map(|g| g.render(&keys)).collect();
-            Case {
-                keys,
-                page_size,
-                expand_always,
-                policy,
-                globs,
-                steps,
-            }
-        })
+        .prop_map(
+            |(keys, page_size, expand_always, max_prefixes, policy, globs, steps)| {
+                let keys: Vec<String> = keys.into_iter().collect();
+                let globs = globs.into_iter().map(|g| g.render(&keys)).collect();
+                Case {
+                    keys,
+                    page_size,
+                    expand_always,
+                    max_prefixes,
+                    policy,
+                    globs,
+                    steps,
+                }
+            },
+        )
 }
 
 proptest! {
@@ -575,6 +644,7 @@ fn queries(keys: &[&str], globs: &[&str]) -> Case {
         keys: keys.iter().map(|k| (*k).to_owned()).collect(),
         page_size: 2,
         expand_always: true,
+        max_prefixes: None,
         policy: ErrorPolicy::KeepGoing,
         globs: globs.iter().map(|g| (*g).to_owned()).collect(),
         steps: (0..globs.len()).map(|glob| Step::Query { glob }).collect(),
@@ -688,6 +758,7 @@ fn case(keys: &[&str], page_size: usize, globs: &[&str], steps: Vec<Step>) -> Ca
         keys: keys.iter().map(|k| (*k).to_owned()).collect(),
         page_size,
         expand_always: true,
+        max_prefixes: None,
         policy: ErrorPolicy::KeepGoing,
         globs: globs.iter().map(|g| (*g).to_owned()).collect(),
         steps,

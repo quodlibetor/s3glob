@@ -16,7 +16,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 
 use crate::S3Object;
-use crate::glob_matcher::{ListResult, MatchBatch, MatchSender, S3Engine, S3GlobMatcher};
+use crate::glob_matcher::{
+    ListResult, ListingError, MatchBatch, MatchSender, PrefixLimit, S3Engine, S3GlobMatcher,
+};
 use crate::listing::{
     BucketIdentity, Direct, DirectPages, FirstPage, ListingSource, Page, PageSource, PageStream,
 };
@@ -234,6 +236,7 @@ impl<C: SessionCache> Session<C> {
             report,
             task,
             errors: Vec::new(),
+            limit: None,
         }
     }
 }
@@ -247,6 +250,8 @@ pub(crate) struct QueryHandle {
     task: JoinHandle<Option<Result<ListResult>>>,
     /// The messages of the errors forwarded so far.
     errors: Vec<String>,
+    /// The discovery limit the query stopped at, if it did.
+    limit: Option<PrefixLimit>,
 }
 
 /// Cancels one query from outside, through its [`RunControl`].
@@ -264,6 +269,10 @@ impl QueryHandle {
     /// stopped sending.
     pub(crate) async fn next(&mut self) -> Option<MatchBatch> {
         let batch = self.rx.recv().await?;
+        match &batch {
+            Ok(_) | Err(ListingError::Request(_)) => {}
+            Err(ListingError::PrefixLimit(limit)) => self.limit = Some(limit.clone()),
+        }
         if let Err(e) = &batch {
             self.errors.push(format!("{e:#}"));
         }
@@ -286,7 +295,12 @@ impl QueryHandle {
                 .errors
                 .push(format!("the query's {}", TaskFailed::from(e))),
         }
-        terminal_status(self.control.stop_cause(), self.errors, self.report)
+        terminal_status(
+            self.control.stop_cause(),
+            self.errors,
+            self.limit,
+            self.report,
+        )
     }
 }
 
@@ -302,6 +316,8 @@ pub(crate) enum TerminalStatus {
     /// incomplete.
     Failed {
         messages: Vec<String>,
+        /// The discovery limit the query stopped at, if it did.
+        limit: Option<PrefixLimit>,
         report: CoverageReport,
     },
 }
@@ -313,13 +329,22 @@ pub(crate) enum TerminalStatus {
 fn terminal_status(
     cause: StopCause,
     messages: Vec<String>,
+    limit: Option<PrefixLimit>,
     report: CoverageReport,
 ) -> TerminalStatus {
     match cause {
         StopCause::Cancelled => TerminalStatus::Cancelled,
-        StopCause::FailFast(_) => TerminalStatus::Failed { messages, report },
+        StopCause::FailFast(_) => TerminalStatus::Failed {
+            messages,
+            limit,
+            report,
+        },
         StopCause::None if messages.is_empty() => TerminalStatus::Completed { report },
-        StopCause::None => TerminalStatus::Failed { messages, report },
+        StopCause::None => TerminalStatus::Failed {
+            messages,
+            limit,
+            report,
+        },
     }
 }
 

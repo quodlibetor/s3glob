@@ -1,59 +1,49 @@
 //! Property tests for the prefix-enumeration matcher.
 //!
-//! The asserted property: for any pattern P and bucket B, every entity in
-//! `keys ∪ logical_prefixes(keys)` that the matcher's compiled regex says
-//! matches must appear in the matcher's output. Missing matches are bugs;
-//! a missed key is silently invisible to the user.
+//! Both properties run the real `S3Engine` over a `FakeKeyspace` with a
+//! small page size. The fake follows S3's documented listing behaviour,
+//! folder-marker keys (`a/`) included, and is checked against an
+//! S3-compatible reference in the integration suite.
 //!
-//! Comparisons in the find-prefixes test normalize trailing slashes
-//! (`"b"` ≡ `"b/"`) and strip the empty string. `find_prefixes` returns
-//! intentionally loose internal data — `simple_append` produces `"b"`
-//! when its append doesn't end with the delimiter and `"b/"` when it
-//! does, and patterns whose regex matches `""` can leak the empty
-//! prefix. Both are user-equivalent; the strict canonicalization
-//! happens later in `get_exact`.
-//!
-//! The find-prefixes test asserts no false negatives only. Asserting
-//! equality on `find_prefixes` directly would require either an oracle
-//! that mimics the matcher's enumeration (circular) or a stricter
-//! contract on which prefix variants the matcher emits — see
-//! `full_pipeline_equals_oracle` for the equality property.
+//! The find-prefixes property: for any pattern P and bucket B, every entity
+//! in `keys ∪ logical_prefixes(keys)` that the matcher's compiled regex says
+//! matches must appear in `find_prefixes`' output. Its comparison
+//! normalizes trailing delimiters (`"b"` ≡ `"b/"`) and strips the empty
+//! string: `find_prefixes` returns loose internal candidates that
+//! `get_exact` resolves later. It asserts no false negatives only;
+//! `full_pipeline_equals_oracle` asserts equality.
 //!
 //! The oracle's universe is `keys ∪ logical_prefixes(keys)`: every
 //! delimiter-suffixed proper prefix of a bucket key is a first-class S3
-//! entity that the matcher legitimately surfaces (see the integration
-//! test in `tests/integration.rs` covering pattern
-//! `SARS-CoV-1/*/*/*RUN0/*CLONE997`).
+//! entity that the matcher legitimately surfaces.
 //!
-//! `find_prefixes` alone cannot resolve `**` (it returns partial prefixes
-//! that the engine's `get_all_children` is responsible for expanding).
-//! The find-prefixes test skips recursive patterns; the end-to-end test
-//! drives the full `get_objects` pipeline through `MockS3Engine` and
-//! covers them.
+//! `full_pipeline_equals_oracle` also injects a small discovery limit in
+//! about half its cases (ARCHITECTURE.md § *Discovery limits*): a run that
+//! reports the limit must give a repeat-free sub-multiset of the run under
+//! the default limit, and a run that doesn't must equal it exactly.
+//! `prefix_limit_populations` checks that both kinds of run, and runs that
+//! reach the `**` expansion cap, actually occur.
 //!
-//! Limitations:
-//!
-//! * **`MockS3Engine` is the system under test, not real S3.** Its
-//!   listing semantics (`scan_prefixes_inner`, `check_prefixes`) are an
-//!   independent implementation; if it diverges from real S3 in some
-//!   edge case, the proptests are blind to that. Integration tests in
-//!   `tests/integration.rs` are what catches mock/real divergence.
-//! * **The oracle uses the matcher's own compiled regex** (via
-//!   `matches_key`). A bug in the regex builder that's symmetric on
-//!   both sides won't be caught here — only example-based unit tests
-//!   guard the regex builder.
+//! Limitation: **the oracle uses the matcher's own compiled regex** (via
+//! `matches_key`). A bug in the regex builder that's symmetric on both
+//! sides won't be caught here; only example-based unit tests guard the
+//! regex builder.
 //!
 //! Failure regressions are persisted to
 //! `proptest-regressions/glob_matcher/proptests.txt` when a property
-//! fails. Commit any new file produced by a failing run so the seed
-//! is replayed.
+//! fails. Commit any new file produced by a failing run so the seed is
+//! replayed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 
 use proptest::prelude::*;
+use proptest::strategy::ValueTree as _;
+use proptest::test_runner::TestRunner;
 
-use super::engine::MockS3Engine;
-use super::{PrefixResult, S3GlobMatcher};
+use super::{ListingError, S3Engine, S3GlobMatcher};
+use crate::listing::Direct;
+use crate::listing::fake::FakeKeyspace;
 use crate::messaging;
 
 const ALPHA: &[char] = &['a', 'b', 'c', 'd'];
@@ -104,8 +94,21 @@ fn class_chars_strategy() -> impl Strategy<Value = Vec<char>> {
     })
 }
 
-fn brace_alts_strategy() -> impl Strategy<Value = Vec<String>> {
-    prop::collection::vec(literal_strategy(), 2..=3)
+/// One brace alternative: mostly a literal, sometimes empty or holding the
+/// delimiter (`""`, `/x`, `x/y`, `x/`).
+fn brace_alt_strategy(delim: char) -> impl Strategy<Value = String> {
+    prop_oneof![
+        4 => literal_strategy(),
+        1 => Just(String::new()),
+        1 => literal_strategy().prop_map(move |l| format!("{delim}{l}")),
+        1 => (literal_strategy(), literal_strategy())
+            .prop_map(move |(a, b)| format!("{a}{delim}{b}")),
+        1 => literal_strategy().prop_map(move |l| format!("{l}{delim}")),
+    ]
+}
+
+fn brace_alts_strategy(delim: char) -> impl Strategy<Value = Vec<String>> {
+    prop::collection::vec(brace_alt_strategy(delim), 2..=3)
 }
 
 /// Delimiters chosen to avoid clashing with the alphabet, glob metacharacters
@@ -122,7 +125,7 @@ fn tok_strategy(delim: char) -> impl Strategy<Value = Tok> {
         1 => Just(Tok::Question),
         2 => class_chars_strategy().prop_map(Tok::Class),
         1 => class_chars_strategy().prop_map(Tok::NegClass),
-        2 => brace_alts_strategy().prop_map(Tok::Brace),
+        2 => brace_alts_strategy(delim).prop_map(Tok::Brace),
         1 => Just(Tok::Recursive),
         3 => Just(Tok::Delim(delim)),
     ]
@@ -134,10 +137,19 @@ fn pattern_strategy(delim: char) -> impl Strategy<Value = String> {
         .prop_filter("non-empty pattern", |s| !s.is_empty())
 }
 
+/// A key of one to four segments; about a quarter are folder markers,
+/// ending in the delimiter.
 fn key_strategy(delim: char) -> impl Strategy<Value = String> {
     let segment = prop::collection::vec(alpha_char_strategy(), 1..=3)
         .prop_map(|cs| cs.into_iter().collect::<String>());
-    prop::collection::vec(segment, 1..=4).prop_map(move |segs| segs.join(&delim.to_string()))
+    (prop::collection::vec(segment, 1..=4), 0..4).prop_map(move |(segs, marker)| {
+        let key = segs.join(&delim.to_string());
+        if marker == 0 {
+            format!("{key}{delim}")
+        } else {
+            key
+        }
+    })
 }
 
 fn bucket_strategy(delim: char) -> impl Strategy<Value = Vec<String>> {
@@ -148,10 +160,58 @@ fn bucket_strategy(delim: char) -> impl Strategy<Value = Vec<String>> {
     })
 }
 
-/// Generate `(delimiter, pattern, bucket)` such that the pattern and bucket
-/// are constructed using the same delimiter. Patterns may include `**`.
-fn delim_pattern_bucket() -> impl Strategy<Value = (char, String, Vec<String>)> {
-    delimiter_strategy().prop_flat_map(|d| (Just(d), pattern_strategy(d), bucket_strategy(d)))
+/// The discovery limit a case runs under, besides the default.
+#[derive(Debug, Clone, Copy)]
+enum LimitCase {
+    /// The default limit only.
+    Default,
+    /// Also a small limit. With `reach_cap`, the `**` expansion runs (high
+    /// `min_prefixes`, one-key probes), so it can reach the limit.
+    Small {
+        limit: NonZeroUsize,
+        reach_cap: bool,
+    },
+}
+
+/// About half the cases get a small limit; half of those try to reach the
+/// `**` cap, enough for `prefix_limit_populations`' cap guard.
+fn limit_case_strategy() -> impl Strategy<Value = LimitCase> {
+    let limit = (1usize..=8).prop_map(|n| NonZeroUsize::new(n).unwrap());
+    // The cap fires once an expansion round finds more than the limit, so
+    // the cap cases use the smallest limits.
+    let cap_limit = (1usize..=2).prop_map(|n| NonZeroUsize::new(n).unwrap());
+    prop_oneof![
+        4 => Just(LimitCase::Default),
+        2 => cap_limit.prop_map(|limit| LimitCase::Small { limit, reach_cap: true }),
+        2 => limit.prop_map(|limit| LimitCase::Small { limit, reach_cap: false }),
+    ]
+}
+
+#[derive(Debug, Clone)]
+struct Case {
+    delim: char,
+    pattern: String,
+    bucket: Vec<String>,
+    page_size: usize,
+    limit: LimitCase,
+}
+
+fn case_strategy() -> impl Strategy<Value = Case> {
+    delimiter_strategy().prop_flat_map(|delim| {
+        (
+            pattern_strategy(delim),
+            bucket_strategy(delim),
+            1usize..=4,
+            limit_case_strategy(),
+        )
+            .prop_map(move |(pattern, bucket, page_size, limit)| Case {
+                delim,
+                pattern,
+                bucket,
+                page_size,
+                limit,
+            })
+    })
 }
 
 fn run_async<F: std::future::Future>(fut: F) -> F::Output {
@@ -182,6 +242,186 @@ fn normalize(s: &str, delimiter: char) -> &str {
     s.strip_suffix(delimiter).unwrap_or(s)
 }
 
+fn engine(case: &Case) -> S3Engine<Direct<FakeKeyspace>> {
+    S3Engine::new(Direct::new(FakeKeyspace::new(
+        case.bucket.iter().cloned(),
+        case.page_size,
+    )))
+}
+
+/// The case's matcher, under `limit` if given.
+///
+/// `cross_delim = false` (strict mode) regardless of the user-facing
+/// default: the invariants assume per-segment matching for `?` and
+/// `[!...]`, and lax mode would let the regex oracle accept entities the
+/// prefix enumeration intentionally does not surface.
+fn matcher(case: &Case, limit: Option<NonZeroUsize>) -> Result<S3GlobMatcher, TestCaseError> {
+    // The Tok generator always renders a parseable string; a parse failure
+    // is a renderer regression.
+    let mut matcher = S3GlobMatcher::parse(case.pattern.clone(), &case.delim.to_string(), false)
+        .map_err(|e| TestCaseError::fail(format!("parse failed: {e}")))?;
+    match case.limit {
+        LimitCase::Small {
+            reach_cap: true, ..
+        } => {
+            matcher.set_min_prefixes(100);
+            matcher.set_probe_max_keys(1);
+        }
+        LimitCase::Small {
+            reach_cap: false, ..
+        }
+        | LimitCase::Default => matcher.set_min_prefixes(0),
+    }
+    if let Some(limit) = limit {
+        matcher.set_max_prefixes(limit);
+    }
+    Ok(matcher)
+}
+
+type Multiset = BTreeMap<(String, String), usize>;
+
+/// One run's output as a multiset of (kind, key), and its errors.
+struct Run {
+    entries: Multiset,
+    requests_failed: usize,
+    limits: Vec<super::PrefixLimit>,
+    max_candidate_prefixes: usize,
+}
+
+fn run(matcher: &S3GlobMatcher, case: &Case) -> Result<Run, TestCaseError> {
+    run_async(async {
+        let list = matcher.get_objects_keep_going(engine(case)).await?;
+        let max_candidate_prefixes = list.max_candidate_prefixes;
+        let mut rx = list.rx;
+        let mut out = Run {
+            entries: Multiset::new(),
+            requests_failed: 0,
+            limits: Vec::new(),
+            max_candidate_prefixes,
+        };
+        while let Some(batch) = rx.recv().await {
+            match batch {
+                Ok(results) => {
+                    for r in results {
+                        *out.entries.entry((r.kind(), r.key())).or_default() += 1;
+                    }
+                }
+                Err(ListingError::Request(_)) => out.requests_failed += 1,
+                Err(ListingError::PrefixLimit(limit)) => out.limits.push(limit),
+            }
+        }
+        Ok::<_, anyhow::Error>(out)
+    })
+    .map_err(|e| TestCaseError::fail(format!("get_objects errored: {e}")))
+}
+
+fn repeats(entries: &Multiset) -> Vec<&(String, String)> {
+    entries
+        .iter()
+        .filter(|(_, n)| **n > 1)
+        .map(|(k, _)| k)
+        .collect()
+}
+
+/// How a case's small-limit run ended, for `prefix_limit_populations`.
+#[derive(Debug, Clone, Copy)]
+enum Outcome {
+    DefaultOnly,
+    Small {
+        reported_limit: bool,
+        recursive: bool,
+        /// It reported nothing, and its candidate set exceeded the limit,
+        /// which only the `**` cap can do without the error.
+        reached_cap: bool,
+    },
+}
+
+/// End-to-end equality under the default limit, and the limit rules under
+/// a small one.
+///
+/// The default-limit run drives `get_objects` (`find_prefixes` +
+/// `get_exact` / `get_all_children`) and must equal the regex oracle,
+/// emitting each (kind, key) once. The oracle mirrors `get_objects`'
+/// dispatch on `is_complete()`: complete patterns emit keys and
+/// directories (`keys ∪ logical_prefixes` filtered by regex), recursive
+/// ones emit keys only.
+fn check_case(case: &Case) -> Result<Outcome, TestCaseError> {
+    let unlimited = matcher(case, None)?;
+    let oracle: BTreeSet<String> = if unlimited.is_complete() {
+        logical_universe(&case.bucket, case.delim)
+            .into_iter()
+            .filter(|s| unlimited.matches_key(s))
+            .collect()
+    } else {
+        case.bucket
+            .iter()
+            .filter(|k| unlimited.matches_key(k))
+            .cloned()
+            .collect()
+    };
+    let full = run(&unlimited, case)?;
+    prop_assert!(
+        full.requests_failed == 0 && full.limits.is_empty(),
+        "the default-limit run failed: {} requests, limits {:?}\n  case: {case:?}",
+        full.requests_failed,
+        full.limits,
+    );
+    prop_assert!(
+        repeats(&full.entries).is_empty(),
+        "full pipeline repeats {:?}\n  case: {case:?}",
+        repeats(&full.entries),
+    );
+    let actual: BTreeSet<String> = full.entries.keys().map(|(_, key)| key.clone()).collect();
+    prop_assert_eq!(
+        &actual,
+        &oracle,
+        "full pipeline output disagrees with oracle\n  case: {:?}\n  missing: {:?}\n  extra:   {:?}",
+        case,
+        oracle.difference(&actual).collect::<Vec<_>>(),
+        actual.difference(&oracle).collect::<Vec<_>>(),
+    );
+
+    let LimitCase::Small { limit, .. } = case.limit else {
+        return Ok(Outcome::DefaultOnly);
+    };
+    let small = run(&matcher(case, Some(limit))?, case)?;
+    prop_assert!(
+        small.requests_failed == 0 && small.limits.len() <= 1,
+        "the small-limit run failed: {} requests, limits {:?}\n  case: {case:?}",
+        small.requests_failed,
+        small.limits,
+    );
+    let reported_limit = !small.limits.is_empty();
+    if reported_limit {
+        prop_assert!(
+            repeats(&small.entries).is_empty(),
+            "a run stopped at the limit repeats {:?}\n  case: {case:?}",
+            repeats(&small.entries),
+        );
+        let invented: Vec<_> = small
+            .entries
+            .iter()
+            .filter(|(k, n)| full.entries.get(*k).is_none_or(|m| *n > m))
+            .collect();
+        prop_assert!(
+            invented.is_empty(),
+            "a run stopped at the limit invents {invented:?}\n  case: {case:?}",
+        );
+    } else {
+        prop_assert!(
+            small.entries == full.entries,
+            "a run under a small limit that reported nothing differs from the default-limit run\n  case: {case:?}\n  small: {:?}\n  full:  {:?}",
+            small.entries,
+            full.entries,
+        );
+    }
+    Ok(Outcome::Small {
+        reported_limit,
+        recursive: !unlimited.is_complete(),
+        reached_cap: !reported_limit && small.max_candidate_prefixes > limit.get(),
+    })
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 256,
@@ -194,29 +434,14 @@ proptest! {
     ///
     /// We deliberately do *not* assert equality here. `find_prefixes` is
     /// internal and intentionally returns loose results — `simple_append`'s
-    /// `check_prefixes` uses string-`starts_with` which keeps prefixes
-    /// alive that may not be real S3 entities (e.g. `"c"` for bucket
-    /// `["ca"]`). The strict check happens later in `get_exact`, which is
-    /// where the equality property does hold (see
-    /// `full_pipeline_equals_oracle`).
+    /// existence check keeps prefixes alive that may not be real S3
+    /// entities (e.g. `"c"` for bucket `["ca"]`). The strict check happens
+    /// later in `get_exact`, which is where the equality property does
+    /// hold (see `full_pipeline_equals_oracle`).
     #[test]
-    fn find_prefixes_returns_every_oracle_match(
-        (delim, pattern, bucket) in delim_pattern_bucket(),
-    ) {
+    fn find_prefixes_returns_every_oracle_match(case in case_strategy()) {
         messaging::silence_for_tests();
-
-        // The Tok generator is constructed to always render to a
-        // parseable string; a parse failure is a renderer regression.
-        //
-        // We intentionally use `cross_delim = false` (strict mode)
-        // regardless of the user-facing default. The proptest invariants
-        // assume per-segment matching for `?` and `[!...]`; flipping
-        // them to lax would let the regex oracle accept entities the
-        // prefix-enumeration algorithm intentionally does not surface.
-        let mut matcher =
-            S3GlobMatcher::parse(pattern.clone(), &delim.to_string(), false)
-                .map_err(|e| TestCaseError::fail(format!("parse failed: {e}")))?;
-        matcher.set_min_prefixes(0);
+        let matcher = matcher(&case, None)?;
 
         // Recursive patterns (`**`) are skipped here: `find_prefixes`
         // alone returns partial prefixes that the engine's
@@ -225,8 +450,9 @@ proptest! {
         if !matcher.is_complete() {
             return Ok(());
         }
+        let delim = case.delim;
 
-        let universe = logical_universe(&bucket, delim);
+        let universe = logical_universe(&case.bucket, delim);
         let oracle: BTreeSet<String> = universe
             .iter()
             .filter(|s| matcher.matches_key(s))
@@ -234,8 +460,7 @@ proptest! {
             .filter(|s| !s.is_empty())
             .collect();
 
-        let engine = MockS3Engine::new(bucket.clone());
-        let result = run_async(matcher.find_prefixes_keep_going(engine))
+        let result = run_async(matcher.find_prefixes_keep_going(engine(&case)))
             .map_err(|e| TestCaseError::fail(format!("find_prefixes errored: {e}")))?;
 
         let actual: BTreeSet<String> = result
@@ -250,92 +475,87 @@ proptest! {
         let missing: BTreeSet<&String> = oracle.difference(&actual).collect();
         prop_assert!(
             missing.is_empty(),
-            "find_prefixes dropped entities the regex oracle says match\n  delim:   {:?}\n  pattern: {}\n  bucket:  {:?}\n  actual:  {:?}\n  oracle:  {:?}\n  missing: {:?}",
-            delim, pattern, bucket, actual, oracle, missing,
+            "find_prefixes dropped entities the regex oracle says match\n  case:    {:?}\n  actual:  {:?}\n  oracle:  {:?}\n  missing: {:?}",
+            case, actual, oracle, missing,
         );
     }
 
-    /// End-to-end equality: drive `get_objects` through the full pipeline
-    /// (`find_prefixes` + `get_exact` / `get_all_children`) against a
-    /// `MockS3Engine` bucket, and assert the output stream's keys exactly
-    /// equal the regex oracle.
-    ///
-    /// Oracle branches by `is_complete()`. The branch must mirror
-    /// `S3GlobMatcher::get_objects`' dispatch (see the
-    /// `is_complete()`/`else` block in `glob_matcher.rs`'s
-    /// `get_objects`); if the dispatch ever changes, update both:
-    /// * Complete patterns go through `get_exact`, which emits Object for
-    ///   real keys and canonical Prefix (delim-suffixed) for logical
-    ///   prefixes. Oracle: `keys ∪ logical_prefixes` filtered by regex.
-    /// * Recursive patterns go through `get_all_children`, which emits
-    ///   only Objects (matching keys under each prefix). Oracle: bucket
-    ///   keys filtered by regex.
+    /// See [`check_case`].
     #[test]
-    fn full_pipeline_equals_oracle(
-        (delim, pattern, bucket) in delim_pattern_bucket(),
-    ) {
+    fn full_pipeline_equals_oracle(case in case_strategy()) {
         messaging::silence_for_tests();
-
-        // The Tok generator always renders to a parseable string;
-        // parse failure here is a renderer regression.
-        //
-        // As in `find_prefixes_returns_every_oracle_match`, we force
-        // `cross_delim = false` so the per-segment invariants hold,
-        // independent of the user-facing default.
-        let mut matcher =
-            S3GlobMatcher::parse(pattern.clone(), &delim.to_string(), false)
-                .map_err(|e| TestCaseError::fail(format!("parse failed: {e}")))?;
-        matcher.set_min_prefixes(0);
-
-        let oracle: BTreeSet<String> = if matcher.is_complete() {
-            logical_universe(&bucket, delim)
-                .iter()
-                .filter(|s| matcher.matches_key(s))
-                .cloned()
-                .collect()
-        } else {
-            bucket
-                .iter()
-                .filter(|k| matcher.matches_key(k))
-                .cloned()
-                .collect()
-        };
-
-        let engine = MockS3Engine::new(bucket.clone());
-        let collected = run_async(async {
-            let list = matcher.get_objects_keep_going(engine).await?;
-            let mut rx = list.rx;
-            let mut out: Vec<PrefixResult> = Vec::new();
-            while let Some(batch) = rx.recv().await {
-                out.extend(batch?);
-            }
-            Ok::<_, anyhow::Error>(out)
-        })
-        .map_err(|e| TestCaseError::fail(format!("get_objects errored: {e}")))?;
-
-        // Each (kind, key) is emitted once per run. A folder-marker key
-        // `a/` and the directory `a/` are different entries.
-        let mut seen = BTreeSet::new();
-        let repeated: Vec<(String, String)> = collected
-            .iter()
-            .map(|r| (r.kind(), r.key()))
-            .filter(|entry| !seen.insert(entry.clone()))
-            .collect();
-        prop_assert!(
-            repeated.is_empty(),
-            "full pipeline repeats {:?}\n  delim:   {:?}\n  pattern: {}\n  bucket:  {:?}",
-            repeated, delim, pattern, bucket,
-        );
-
-        let actual: BTreeSet<String> = collected.iter().map(|r| r.key()).collect();
-
-        prop_assert_eq!(
-            &actual,
-            &oracle,
-            "full pipeline output disagrees with oracle\n  delim:   {:?}\n  pattern: {}\n  bucket:  {:?}\n  actual:  {:?}\n  oracle:  {:?}\n  missing: {:?}\n  extra:   {:?}",
-            delim, pattern, bucket, actual, oracle,
-            oracle.difference(&actual).collect::<Vec<_>>(),
-            actual.difference(&oracle).collect::<Vec<_>>(),
-        );
+        check_case(&case)?;
     }
+}
+
+/// The populations `full_pipeline_equals_oracle` relies on exist: over a
+/// fixed seed, enough small-limit runs complete (so an implementation that
+/// always stops can't pass on empty output), enough report the limit (so
+/// the stop rules are exercised), and enough recursive ones reach the `**`
+/// cap without an error (so its losslessness is exercised).
+#[test]
+fn prefix_limit_populations() {
+    messaging::silence_for_tests();
+    const CASES: usize = 600;
+    let mut runner = TestRunner::deterministic();
+    let strategy = case_strategy();
+    let (mut small, mut completed, mut reported) = (0usize, 0usize, 0usize);
+    let (mut recursive, mut reached_cap) = (0usize, 0usize);
+    for _ in 0..CASES {
+        let case = strategy.new_tree(&mut runner).unwrap().current();
+        match check_case(&case) {
+            Ok(Outcome::DefaultOnly) => {}
+            Ok(Outcome::Small {
+                reported_limit,
+                recursive: is_recursive,
+                reached_cap: cap,
+            }) => {
+                small += 1;
+                if reported_limit {
+                    reported += 1;
+                } else {
+                    completed += 1;
+                }
+                if is_recursive {
+                    recursive += 1;
+                    if cap {
+                        reached_cap += 1;
+                    }
+                }
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    let counts = format!(
+        "small {small}, completed {completed}, reported {reported}, recursive {recursive}, reached the cap {reached_cap}"
+    );
+    assert!(small > 0, "{counts}");
+    assert!(completed * 4 >= small, "{counts}");
+    assert!(reported * 10 >= small, "{counts}");
+    assert!(recursive > 0, "{counts}");
+    assert!(reached_cap * 10 >= recursive, "{counts}");
+}
+
+/// The widened generators produce the shapes they exist for.
+#[test]
+fn generators_produce_folder_markers_and_delimiter_alternatives() {
+    let mut runner = TestRunner::deterministic();
+    let strategy = case_strategy();
+    let (mut markers, mut delim_alts, mut empty_alts) = (0, 0, 0);
+    for _ in 0..200 {
+        let case = strategy.new_tree(&mut runner).unwrap().current();
+        let d = case.delim;
+        markers += case.bucket.iter().filter(|k| k.ends_with(d)).count();
+        if case.pattern.contains(&format!("{{{d}")) || case.pattern.contains(&format!(",{d}")) {
+            delim_alts += 1;
+        }
+        if case.pattern.contains("{,") || case.pattern.contains(",,") || case.pattern.contains(",}")
+        {
+            empty_alts += 1;
+        }
+    }
+    assert!(
+        markers > 0 && delim_alts > 0 && empty_alts > 0,
+        "{markers} {delim_alts} {empty_alts}"
+    );
 }
