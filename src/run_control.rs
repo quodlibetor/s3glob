@@ -7,11 +7,16 @@
 //! outside cancel comes through [`RunControl::cancel`]: nothing else fires
 //! a run's tokens. [`transition`] is the table in ARCHITECTURE.md's
 //! *Errors and cancellation* section.
+//!
+//! A run also counts its live tasks: the spawn helper tracks every task
+//! it starts on one of the run's tokens. Once the run is sealed
+//! ([`RunControl::seal`]), an empty count means the run is over.
 
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 /// Keep going after a failure, or stop at the first one (`--fail-fast`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,12 +58,25 @@ enum StopState {
     ListingStopped,
     /// The root has fired.
     AllStopped,
+    /// A cancel found the run sealed with no task live: there was nothing
+    /// to stop, and the run's outcome stands.
+    Ended,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
     Report(FailureKind),
-    Cancel,
+    Cancel(Liveness),
+}
+
+/// Whether a run can still do anything, as a cancel finds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Liveness {
+    /// Unsealed, or a task is live. An unsealed run may still be spawned
+    /// on from outside its tasks, so its empty count proves nothing.
+    Live,
+    /// Sealed, and every task is gone: nothing will spawn again.
+    Over,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +101,8 @@ struct Transition {
 fn transition(state: StopState, event: Event, policy: ErrorPolicy) -> Transition {
     use ErrorPolicy::{FailFast, KeepGoing};
     use FailureKind::{Download, Listing};
-    use StopState::{AllStopped, ListingStopped, Running};
+    use Liveness::{Live, Over};
+    use StopState::{AllStopped, Ended, ListingStopped, Running};
     let stay = |next| Transition {
         fire: Fire::Nothing,
         next,
@@ -112,19 +131,35 @@ fn transition(state: StopState, event: Event, policy: ErrorPolicy) -> Transition
         (Running, Event::Report(Download), FailFast) => {
             stop(Fire::Root, AllStopped, Some(StopCause::FailFast(Download)))
         }
-        (Running, Event::Cancel, KeepGoing | FailFast) => {
+        (Running, Event::Cancel(Live), KeepGoing | FailFast) => {
             stop(Fire::Root, AllStopped, Some(StopCause::Cancelled))
         }
+        // The run is over: its outcome stands, so the cancel records no
+        // cause.
+        (Running, Event::Cancel(Over), KeepGoing | FailFast) => already(Ended),
         (ListingStopped, Event::Report(Listing), FailFast) => already(ListingStopped),
         // Downloads still stop at the first failed download.
         (ListingStopped, Event::Report(Download), FailFast) => stop(Fire::Root, AllStopped, None),
-        (ListingStopped, Event::Cancel, KeepGoing | FailFast) => stop(Fire::Root, AllStopped, None),
+        (ListingStopped, Event::Cancel(Live), KeepGoing | FailFast) => {
+            stop(Fire::Root, AllStopped, None)
+        }
+        (ListingStopped, Event::Cancel(Over), KeepGoing | FailFast) => already(Ended),
         // Unreachable: KeepGoing leaves Running only by a cancel, which goes
         // to AllStopped. The listing has stopped, so AlreadyStopped is true.
         (ListingStopped, Event::Report(Listing | Download), KeepGoing) => already(ListingStopped),
-        (AllStopped, Event::Report(Listing | Download) | Event::Cancel, KeepGoing | FailFast) => {
-            already(AllStopped)
-        }
+        (
+            AllStopped,
+            Event::Report(Listing | Download) | Event::Cancel(Live | Over),
+            KeepGoing | FailFast,
+        ) => already(AllStopped),
+        // A report from an ended run is unreachable: `Ended` needs a sealed
+        // run, whose every report comes from a tracked task, and none is
+        // live.
+        (
+            Ended,
+            Event::Report(Listing | Download) | Event::Cancel(Live | Over),
+            KeepGoing | FailFast,
+        ) => already(Ended),
     }
 }
 
@@ -135,6 +170,8 @@ struct Inner {
 
 struct Shared {
     policy: ErrorPolicy,
+    /// Every task spawned on either token, shared by both.
+    tasks: TaskTracker,
     root: RunToken,
     listing: RunToken,
     inner: Mutex<Inner>,
@@ -143,16 +180,29 @@ struct Shared {
 /// A run's token, as everything but [`RunControl`] sees it: it can be
 /// watched and spawned on, but not fired.
 #[derive(Clone)]
-pub(crate) struct RunToken(CancellationToken);
+pub(crate) struct RunToken {
+    token: CancellationToken,
+    /// The run's task count, shared by its listing and root tokens.
+    tasks: TaskTracker,
+}
 
 impl RunToken {
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.0.is_cancelled()
+        self.token.is_cancelled()
     }
 
     /// Completes once the token has fired.
     pub(crate) async fn cancelled(&self) {
-        self.0.cancelled().await;
+        self.token.cancelled().await;
+    }
+
+    /// Count `fut` among the run's tasks until it is dropped. Disallowed
+    /// outside the spawn helper, which wraps the whole cancel-select.
+    pub(crate) fn track<F: Future>(
+        &self,
+        fut: F,
+    ) -> tokio_util::task::task_tracker::TrackedFuture<F> {
+        self.tasks.track_future(fut)
     }
 }
 
@@ -168,11 +218,19 @@ impl RunControl {
     pub(crate) fn new(policy: ErrorPolicy) -> Self {
         let root = CancellationToken::new();
         let listing = root.child_token();
+        let tasks = TaskTracker::new();
         Self {
             shared: Arc::new(Shared {
                 policy,
-                root: RunToken(root),
-                listing: RunToken(listing),
+                root: RunToken {
+                    token: root,
+                    tasks: tasks.clone(),
+                },
+                listing: RunToken {
+                    token: listing,
+                    tasks: tasks.clone(),
+                },
+                tasks,
                 inner: Mutex::new(Inner {
                     state: StopState::Running,
                     cause: StopCause::None,
@@ -212,7 +270,50 @@ impl RunControl {
     /// Stop the whole run from outside: supersession, an explicit cancel,
     /// or the reader of the run's output going away.
     pub(crate) fn cancel(&self) {
-        let _ = self.apply(Event::Cancel, || {});
+        let _ = self.apply(Event::Cancel(Liveness::Live), || {});
+    }
+
+    /// Declare that everything outside the run's own tasks has spawned
+    /// what it will: from now on, only a live task of the run spawns
+    /// another. Only a sealed run can end (`StopState::Ended`) or drain.
+    /// A caller that still spawns on the run from outside a task must not
+    /// seal: between its spawns the count is empty while the run is not
+    /// over.
+    pub(crate) fn seal(&self) {
+        self.shared.tasks.close();
+    }
+
+    /// Whether any task of the run is still live (not yet dropped).
+    pub(crate) fn has_live_task(&self) -> bool {
+        !self.shared.tasks.is_empty()
+    }
+
+    /// Whether the run is sealed with no task live: it will never do
+    /// anything again.
+    pub(crate) fn is_over(&self) -> bool {
+        self.liveness() == Liveness::Over
+    }
+
+    /// Completes once the run is sealed and every task's future, with
+    /// whatever it held, has been dropped. Never completes on an unsealed
+    /// run.
+    pub(crate) async fn drained(&self) {
+        self.shared.tasks.wait().await;
+    }
+
+    /// Count a task as live until the token is dropped, as a spawned one
+    /// is.
+    #[cfg(test)]
+    pub(crate) fn hold_task(&self) -> tokio_util::task::task_tracker::TaskTrackerToken {
+        self.shared.tasks.token()
+    }
+
+    fn liveness(&self) -> Liveness {
+        if self.shared.tasks.is_closed() && self.shared.tasks.is_empty() {
+            Liveness::Over
+        } else {
+            Liveness::Live
+        }
     }
 
     pub(crate) fn stop_cause(&self) -> StopCause {
@@ -232,6 +333,12 @@ impl RunControl {
     fn apply(&self, event: Event, forward: impl FnOnce()) -> ReportOutcome {
         let (fire, outcome) = {
             let mut inner = self.shared.inner.lock();
+            // Read under the lock, so the cancel and the decision it makes
+            // are one step.
+            let event = match event {
+                Event::Cancel(_) => Event::Cancel(self.liveness()),
+                Event::Report(_) => event,
+            };
             let Transition {
                 fire,
                 next,
@@ -254,8 +361,8 @@ impl RunControl {
         // so nothing more is forwarded meanwhile.
         match fire {
             Fire::Nothing => {}
-            Fire::Listing => self.shared.listing.0.cancel(),
-            Fire::Root => self.shared.root.0.cancel(),
+            Fire::Listing => self.shared.listing.token.cancel(),
+            Fire::Root => self.shared.root.token.cancel(),
         }
         outcome
     }
@@ -276,7 +383,8 @@ mod tests {
     use super::*;
     use ErrorPolicy::{FailFast, KeepGoing};
     use FailureKind::{Download, Listing};
-    use StopState::{AllStopped, ListingStopped, Running};
+    use StopState::{AllStopped, Ended, ListingStopped, Running};
+    use tokio_util::task::task_tracker::TaskTrackerToken;
 
     #[derive(Debug, PartialEq, Eq)]
     struct Fired {
@@ -284,29 +392,68 @@ mod tests {
         root: bool,
     }
 
-    /// A control driven into `state`, then hit with `event`.
-    fn drive(state: StopState, policy: ErrorPolicy) -> RunControl {
+    /// What the run's task count looks like when the event arrives.
+    #[derive(Clone, Copy, Debug)]
+    enum Tasks {
+        /// Not sealed, no task: the CLI between two fan-outs.
+        Unsealed,
+        /// Sealed, one task live.
+        SealedLive,
+        /// Sealed, every task gone.
+        SealedOver,
+    }
+
+    /// A control driven into `state` with its tasks as `tasks` says. The
+    /// returned token, if any, is a live task: keep it alive.
+    fn drive(
+        state: StopState,
+        policy: ErrorPolicy,
+        tasks: Tasks,
+    ) -> (RunControl, Option<TaskTrackerToken>) {
         let control = RunControl::new(policy);
+        // A live task while driving, so a cancel stops the run.
+        let task = control.shared.tasks.token();
         match state {
             Running => {}
             ListingStopped => {
                 check!(control.report(Listing) == ReportOutcome::Stopped);
             }
             AllStopped => control.cancel(),
+            Ended => {
+                control.seal();
+                drop(task);
+                control.cancel();
+                check!(control.state() == Ended);
+                return (control, None);
+            }
         }
         check!(control.state() == state);
-        control
+        let task = match tasks {
+            Tasks::Unsealed => None,
+            Tasks::SealedLive => {
+                control.seal();
+                Some(task)
+            }
+            Tasks::SealedOver => {
+                control.seal();
+                None
+            }
+        };
+        (control, task)
     }
 
     fn fire(control: &RunControl, event: Event) -> Option<ReportOutcome> {
         match event {
             Event::Report(kind) => Some(control.report(kind)),
-            Event::Cancel => {
+            Event::Cancel(_) => {
                 control.cancel();
                 None
             }
         }
     }
+
+    use Tasks::{SealedLive, SealedOver, Unsealed};
+    const CANCEL: Event = Event::Cancel(Liveness::Live);
 
     struct Want {
         fired: Fired,
@@ -330,27 +477,38 @@ mod tests {
         }
     }
 
-    /// One case per reachable cell of the table: which tokens the event
-    /// fired, the next state, the outcome (`None` for a cancel), and the
-    /// stop cause after.
+    /// One case per row of the table: which tokens the event fired, the
+    /// next state, the outcome (`None` for a cancel), and the stop cause
+    /// after. A cancel's liveness comes from the run's tasks, not the case.
     #[rstest]
-    #[case::running_listing_keep_going((Running, Event::Report(Listing), KeepGoing), want(false, false, Running, Some(ReportOutcome::Continue), StopCause::None))]
-    #[case::running_download_keep_going((Running, Event::Report(Download), KeepGoing), want(false, false, Running, Some(ReportOutcome::Continue), StopCause::None))]
-    #[case::running_listing_fail_fast((Running, Event::Report(Listing), FailFast), want(true, false, ListingStopped, Some(ReportOutcome::Stopped), StopCause::FailFast(Listing)))]
-    #[case::running_download_fail_fast((Running, Event::Report(Download), FailFast), want(true, true, AllStopped, Some(ReportOutcome::Stopped), StopCause::FailFast(Download)))]
-    #[case::running_cancel_keep_going((Running, Event::Cancel, KeepGoing), want(true, true, AllStopped, None, StopCause::Cancelled))]
-    #[case::running_cancel_fail_fast((Running, Event::Cancel, FailFast), want(true, true, AllStopped, None, StopCause::Cancelled))]
-    #[case::listing_stopped_listing((ListingStopped, Event::Report(Listing), FailFast), want(false, false, ListingStopped, Some(ReportOutcome::AlreadyStopped), StopCause::FailFast(Listing)))]
-    #[case::listing_stopped_download((ListingStopped, Event::Report(Download), FailFast), want(false, true, AllStopped, Some(ReportOutcome::Stopped), StopCause::FailFast(Listing)))]
-    #[case::listing_stopped_cancel((ListingStopped, Event::Cancel, FailFast), want(false, true, AllStopped, None, StopCause::FailFast(Listing)))]
-    #[case::all_stopped_listing_keep_going((AllStopped, Event::Report(Listing), KeepGoing), want(false, false, AllStopped, Some(ReportOutcome::AlreadyStopped), StopCause::Cancelled))]
-    #[case::all_stopped_download_keep_going((AllStopped, Event::Report(Download), KeepGoing), want(false, false, AllStopped, Some(ReportOutcome::AlreadyStopped), StopCause::Cancelled))]
-    #[case::all_stopped_listing_fail_fast((AllStopped, Event::Report(Listing), FailFast), want(false, false, AllStopped, Some(ReportOutcome::AlreadyStopped), StopCause::Cancelled))]
-    #[case::all_stopped_download_fail_fast((AllStopped, Event::Report(Download), FailFast), want(false, false, AllStopped, Some(ReportOutcome::AlreadyStopped), StopCause::Cancelled))]
-    #[case::all_stopped_cancel((AllStopped, Event::Cancel, FailFast), want(false, false, AllStopped, None, StopCause::Cancelled))]
-    fn table_cell(#[case] given: (StopState, Event, ErrorPolicy), #[case] want: Want) {
-        let (state, event, policy) = given;
-        let control = drive(state, policy);
+    #[case::running_listing_keep_going((Running, Event::Report(Listing), KeepGoing, SealedLive), want(false, false, Running, Some(ReportOutcome::Continue), StopCause::None))]
+    #[case::running_download_keep_going((Running, Event::Report(Download), KeepGoing, SealedLive), want(false, false, Running, Some(ReportOutcome::Continue), StopCause::None))]
+    #[case::running_listing_fail_fast((Running, Event::Report(Listing), FailFast, SealedLive), want(true, false, ListingStopped, Some(ReportOutcome::Stopped), StopCause::FailFast(Listing)))]
+    #[case::running_download_fail_fast((Running, Event::Report(Download), FailFast, SealedLive), want(true, true, AllStopped, Some(ReportOutcome::Stopped), StopCause::FailFast(Download)))]
+    #[case::running_cancel_live_keep_going((Running, CANCEL, KeepGoing, SealedLive), want(true, true, AllStopped, None, StopCause::Cancelled))]
+    #[case::running_cancel_live_fail_fast((Running, CANCEL, FailFast, SealedLive), want(true, true, AllStopped, None, StopCause::Cancelled))]
+    #[case::running_cancel_unsealed_empty((Running, CANCEL, KeepGoing, Unsealed), want(true, true, AllStopped, None, StopCause::Cancelled))]
+    #[case::running_cancel_over_keep_going((Running, CANCEL, KeepGoing, SealedOver), want(false, false, Ended, None, StopCause::None))]
+    #[case::running_cancel_over_fail_fast((Running, CANCEL, FailFast, SealedOver), want(false, false, Ended, None, StopCause::None))]
+    #[case::listing_stopped_listing((ListingStopped, Event::Report(Listing), FailFast, SealedLive), want(false, false, ListingStopped, Some(ReportOutcome::AlreadyStopped), StopCause::FailFast(Listing)))]
+    #[case::listing_stopped_download((ListingStopped, Event::Report(Download), FailFast, SealedLive), want(false, true, AllStopped, Some(ReportOutcome::Stopped), StopCause::FailFast(Listing)))]
+    #[case::listing_stopped_cancel_live((ListingStopped, CANCEL, FailFast, SealedLive), want(false, true, AllStopped, None, StopCause::FailFast(Listing)))]
+    #[case::listing_stopped_cancel_unsealed_empty((ListingStopped, CANCEL, FailFast, Unsealed), want(false, true, AllStopped, None, StopCause::FailFast(Listing)))]
+    #[case::listing_stopped_cancel_over((ListingStopped, CANCEL, FailFast, SealedOver), want(false, false, Ended, None, StopCause::FailFast(Listing)))]
+    #[case::all_stopped_listing_keep_going((AllStopped, Event::Report(Listing), KeepGoing, SealedLive), want(false, false, AllStopped, Some(ReportOutcome::AlreadyStopped), StopCause::Cancelled))]
+    #[case::all_stopped_download_keep_going((AllStopped, Event::Report(Download), KeepGoing, SealedLive), want(false, false, AllStopped, Some(ReportOutcome::AlreadyStopped), StopCause::Cancelled))]
+    #[case::all_stopped_listing_fail_fast((AllStopped, Event::Report(Listing), FailFast, SealedLive), want(false, false, AllStopped, Some(ReportOutcome::AlreadyStopped), StopCause::Cancelled))]
+    #[case::all_stopped_download_fail_fast((AllStopped, Event::Report(Download), FailFast, SealedLive), want(false, false, AllStopped, Some(ReportOutcome::AlreadyStopped), StopCause::Cancelled))]
+    #[case::all_stopped_cancel_live((AllStopped, CANCEL, FailFast, SealedLive), want(false, false, AllStopped, None, StopCause::Cancelled))]
+    #[case::all_stopped_cancel_over((AllStopped, CANCEL, FailFast, SealedOver), want(false, false, AllStopped, None, StopCause::Cancelled))]
+    #[case::ended_listing_keep_going((Ended, Event::Report(Listing), KeepGoing, SealedOver), want(false, false, Ended, Some(ReportOutcome::AlreadyStopped), StopCause::None))]
+    #[case::ended_download_keep_going((Ended, Event::Report(Download), KeepGoing, SealedOver), want(false, false, Ended, Some(ReportOutcome::AlreadyStopped), StopCause::None))]
+    #[case::ended_listing_fail_fast((Ended, Event::Report(Listing), FailFast, SealedOver), want(false, false, Ended, Some(ReportOutcome::AlreadyStopped), StopCause::None))]
+    #[case::ended_download_fail_fast((Ended, Event::Report(Download), FailFast, SealedOver), want(false, false, Ended, Some(ReportOutcome::AlreadyStopped), StopCause::None))]
+    #[case::ended_cancel((Ended, CANCEL, FailFast, SealedOver), want(false, false, Ended, None, StopCause::None))]
+    fn table_cell(#[case] given: (StopState, Event, ErrorPolicy, Tasks), #[case] want: Want) {
+        let (state, event, policy, tasks) = given;
+        let (control, _task) = drive(state, policy, tasks);
         let before = Fired {
             listing: control.listing_token().is_cancelled(),
             root: control.root_token().is_cancelled(),
@@ -365,6 +523,26 @@ mod tests {
         check!(control.state() == want.next);
         check!(got == want.outcome);
         check!(control.stop_cause() == want.cause);
+    }
+
+    /// The cells no run reaches still return a decided value: the run's
+    /// state, unchanged, and nothing fired. They are driven through
+    /// `transition` directly.
+    #[test]
+    fn unreachable_cells_change_nothing() {
+        for (state, event, policy) in [
+            (ListingStopped, Event::Report(Listing), KeepGoing),
+            (ListingStopped, Event::Report(Download), KeepGoing),
+            // A sealed run with no task live never spawns again, so no
+            // cancel finds an `Ended` run live.
+            (Ended, Event::Cancel(Liveness::Live), KeepGoing),
+            (Ended, Event::Cancel(Liveness::Live), FailFast),
+        ] {
+            let got = transition(state, event, policy);
+            check!(got.fire == Fire::Nothing, "{state:?} {event:?}");
+            check!(got.next == state, "{state:?} {event:?}");
+            check!(got.cause == None, "{state:?} {event:?}");
+        }
     }
 
     /// KeepGoing never reaches ListingStopped: no report under KeepGoing

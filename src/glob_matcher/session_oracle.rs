@@ -58,8 +58,9 @@ use crate::listing::{
 use crate::messaging;
 use crate::run_control::ErrorPolicy;
 use crate::session::{
-    Clock, CoverageReport, ListedAt, PassThrough, PassThroughPages, PassThroughSource,
-    QueryCanceller, Session, SessionCache, SessionOptions, Supersession, TerminalStatus,
+    Clock, CoverageReport, Failure, ListedAt, PassThrough, PassThroughPages, PassThroughSource,
+    QueryCanceller, QueryEvent, Session, SessionCache, SessionOptions, Supersession,
+    TerminalStatus,
 };
 
 const DELIMITER: &str = "/";
@@ -383,13 +384,20 @@ async fn run_case_with<C: SessionCache>(
             hooked.arm(*after_requests, handle.canceller());
         }
         let mut got = Multiset::new();
-        while let Some(batch) = handle.next().await {
-            if let Ok(results) = batch {
-                add_results(&mut got, results);
+        let mut limit_seen = false;
+        while let Some(event) = handle.next().await {
+            // At most one `LimitReached`, and nothing after it.
+            if limit_seen {
+                return Err(format!("step {i}: {glob:?} sent {event:?} after its limit"));
+            }
+            match event {
+                QueryEvent::Matches(results) => add_results(&mut got, results),
+                QueryEvent::ListingFailed { .. } => {}
+                QueryEvent::LimitReached(_) => limit_seen = true,
             }
         }
         let status = match (handle.finish().await, session_break) {
-            (TerminalStatus::Cancelled, SessionBreak::IgnoreCancel) => {
+            (TerminalStatus::Cancelled { .. }, SessionBreak::IgnoreCancel) => {
                 let report = CoverageReport::default();
                 record_read(&report, now);
                 TerminalStatus::Completed { report }
@@ -461,11 +469,11 @@ async fn run_case_with<C: SessionCache>(
             // results. A stale one may stop where the fresh run doesn't.
             (
                 Injected::Nothing,
-                TerminalStatus::Failed {
+                TerminalStatus::Failed(Failure::Incomplete {
                     limit: Some(got_limit),
                     report,
                     ..
-                },
+                }),
             ) => {
                 if fresh(report) && limit.as_ref() != Some(got_limit) {
                     return fail(format!(
@@ -496,9 +504,9 @@ async fn run_case_with<C: SessionCache>(
             }
             (
                 Injected::FaultFired,
-                TerminalStatus::Failed {
+                TerminalStatus::Failed(Failure::Incomplete {
                     messages, report, ..
-                },
+                }),
             ) => {
                 if messages.is_empty() {
                     return fail("a failed query reports no error".to_owned());
@@ -507,9 +515,9 @@ async fn run_case_with<C: SessionCache>(
                     return fail("a failed query invented entries".to_owned());
                 }
             }
-            (Injected::CancelFired, TerminalStatus::Cancelled) => {
-                // A cancelled query reports no listed-at time, so after a
-                // change its results can only be checked for repeats.
+            (Injected::CancelFired, TerminalStatus::Cancelled { .. }) => {
+                // A cancelled query's results are partial, so after a
+                // change they can only be checked for repeats.
                 if last_change.is_none() && !is_sub_multiset(&got, &reference) {
                     return fail("a cancelled query invented entries".to_owned());
                 }
@@ -703,8 +711,11 @@ async fn session_results(case: &Case, glob: &str) -> Multiset {
     );
     let mut handle = session.query(matcher(case, glob).unwrap());
     let mut got = Multiset::new();
-    while let Some(batch) = handle.next().await {
-        add_results(&mut got, batch.unwrap());
+    while let Some(event) = handle.next().await {
+        let QueryEvent::Matches(results) = event else {
+            panic!("{glob:?}: {event:?}");
+        };
+        add_results(&mut got, results);
     }
     assert!(matches!(
         handle.finish().await,

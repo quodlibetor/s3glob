@@ -1,3 +1,6 @@
+# `tokio_util::task::JoinMap` exists only with tokio-util's `join-map` cargo
+# feature, which this crate doesn't enable, so its entries are
+# `allow-invalid`: they take effect if the feature is ever turned on.
 disallowed-methods = [
   { path = "tokio::task::spawn", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token" },
   { path = "tokio::task::spawn_blocking", reason = "a blocking task can't be cancelled by its run's token; add a sanctioned helper in crate::spawn if one is needed" },
@@ -8,4 +11,31 @@ disallowed-methods = [
   { path = "tokio::runtime::Handle::spawn_blocking", reason = "a blocking task can't be cancelled by its run's token" },
   { path = "std::thread::spawn", reason = "a thread can't be cancelled by its run's token; scoped threads (std::thread::scope) are not banned" },
   { path = "std::thread::Builder::spawn", reason = "a thread can't be cancelled by its run's token; scoped threads (std::thread::scope) are not banned" },
+  { path = "tokio_util::task::TaskTracker::spawn", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token and counts it in its run" },
+  { path = "tokio_util::task::TaskTracker::spawn_on", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token and counts it in its run" },
+  { path = "tokio_util::task::TaskTracker::spawn_local", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token and counts it in its run" },
+  { path = "tokio_util::task::TaskTracker::spawn_blocking", reason = "a blocking task can't be cancelled by its run's token" },
+  { path = "tokio_util::task::TaskTracker::spawn_blocking_on", reason = "a blocking task can't be cancelled by its run's token" },
+  { path = "tokio_util::task::JoinMap::spawn", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token and counts it in its run", allow-invalid = true },
+  { path = "tokio_util::task::JoinMap::spawn_on", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token and counts it in its run", allow-invalid = true },
+  { path = "tokio_util::task::JoinMap::spawn_local", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token and counts it in its run", allow-invalid = true },
+  { path = "tokio_util::task::JoinMap::spawn_local_on", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token and counts it in its run", allow-invalid = true },
+  { path = "tokio_util::task::JoinMap::spawn_blocking", reason = "a blocking task can't be cancelled by its run's token", allow-invalid = true },
+  { path = "tokio_util::task::JoinMap::spawn_blocking_on", reason = "a blocking task can't be cancelled by its run's token", allow-invalid = true },
+  { path = "tokio_util::task::LocalPoolHandle::spawn_pinned", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token and counts it in its run" },
+  { path = "tokio_util::task::LocalPoolHandle::spawn_pinned_by_idx", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token and counts it in its run" },
+  { path = "tokio::task::JoinSet::spawn_on", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token and counts it in its run" },
+  { path = "tokio::task::JoinSet::spawn_local", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token and counts it in its run" },
+  { path = "tokio::task::JoinSet::spawn_local_on", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token and counts it in its run" },
+  { path = "tokio::task::JoinSet::spawn_blocking_on", reason = "a blocking task can't be cancelled by its run's token" },
+  { path = "tokio::task::LocalSet::spawn_local", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token and counts it in its run" },
+  { path = "tokio_util::task::JoinQueue::spawn", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token and counts it in its run" },
+  { path = "tokio_util::task::JoinQueue::spawn_on", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token and counts it in its run" },
+  { path = "tokio_util::task::JoinQueue::spawn_local", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token and counts it in its run" },
+  { path = "tokio_util::task::JoinQueue::spawn_blocking", reason = "a blocking task can't be cancelled by its run's token" },
+  { path = "tokio_util::task::JoinQueue::spawn_blocking_on", reason = "a blocking task can't be cancelled by its run's token" },
+  { path = "tokio_util::task::TaskTracker::spawn_local_on", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token and counts it in its run" },
+  { path = "tokio::runtime::Runtime::spawn", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token and counts it in its run" },
+  { path = "tokio::runtime::Runtime::spawn_blocking", reason = "a blocking task can't be cancelled by its run's token" },
+  { path = "s3glob::run_control::RunToken::track", reason = "only the spawn helper counts a task in its run, around the whole cancel-select" },
 ]

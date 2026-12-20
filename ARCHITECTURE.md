@@ -678,6 +678,11 @@ reports and a concurrent cancel are ordered.
 | `Ended` | `report(_)` | either | none (unreachable: `Ended` needs a sealed run, whose every report comes from a tracked task, and none is live; `transition` returns `already(Ended)`) | `Ended` | `AlreadyStopped` | unchanged |
 | `Ended` | `cancel()` | either | none | `Ended` | (none) | unchanged |
 
+`Ended` is final for a sealed run, so a cancel there always finds it
+over; `transition` still decides (`Ended`, cancel, live) as unchanged,
+and `unreachable_cells_change_nothing` drives that cell through
+`transition` directly, since no run can be live in `Ended`.
+
 **Sealing.** `RunControl::seal()` closes the run's task tracker. It
 says that every task outside a tracked task has been spawned: from then
 on, new tasks come only from live tracked tasks. The session's start
@@ -1288,7 +1293,8 @@ There are two entry points, and both go through one private start:
 
 - `Session::query_glob(glob, &GlobOptions)` is the surfaces' entry
   point. `GlobOptions` holds what the CLI's flags set on a matcher
-  (delimiter, `cross_delim`, `max_prefixes`, `max_parallelism`), built
+  (delimiter, `cross_delim`, `max_prefixes`, `min_prefixes`,
+  `max_parallelism`), built
   by the surface per query, so the discovery limit rides on the query.
   It parses the glob; a glob that fails to parse still makes a query,
   one that is rejected at the start: it runs no task and its `finish`
@@ -1363,12 +1369,18 @@ Membership is enforced by the spawn lint: the only way to start a task
 is the helper, which tracks it. Enabling `tokio-util`'s `rt` feature
 adds spawn paths, so clippy's `disallowed-methods` also lists
 `tokio_util::task::TaskTracker::{spawn, spawn_on, spawn_local,
-spawn_blocking, spawn_blocking_on}`, `tokio_util::task::JoinMap`'s
-`spawn*` methods and `tokio_util::task::LocalPoolHandle::spawn_pinned`,
-along with tokio's `JoinSet::{spawn_on, spawn_local, spawn_local_on,
-spawn_blocking_on}` and `LocalSet::spawn_local`, which the list lacked.
-The lint is shown failing once against a `TaskTracker::spawn` call
-before it is relied on.
+spawn_local_on, spawn_blocking, spawn_blocking_on}`,
+`tokio_util::task::JoinQueue::{spawn, spawn_on, spawn_local,
+spawn_blocking, spawn_blocking_on}`,
+`tokio_util::task::LocalPoolHandle::{spawn_pinned, spawn_pinned_by_idx}`,
+and `tokio_util::task::JoinMap`'s `spawn*` methods (marked
+`allow-invalid`: `JoinMap` exists only with tokio-util's `join-map`
+feature, which is off), along with tokio's `JoinSet::{spawn_on,
+spawn_local, spawn_local_on, spawn_blocking_on}`, `LocalSet::spawn_local`
+and `Runtime::{spawn, spawn_blocking}`, which the list lacked.
+`RunToken::track` is disallowed too, so only the spawn helper counts a
+task, around its whole cancel-select. The lint was shown failing against
+a `JoinQueue::spawn` call.
 
 **A new task of a session's run is spawned only by a live task of that
 run, or by the start before it seals the run.** So a sealed run whose
@@ -1405,12 +1417,14 @@ asserts on the pages that were delivered.
 the new root task is spawned, and FIFO scheduling drops them first, so
 a test there passes with the wait removed. The test runs on a
 multi-thread runtime over a fake whose page poll for the old query
-blocks on a barrier. The barrier is released when a test hook shows
+blocks its thread on a latch. The latch opens when a test hook shows
 the new root task inside its drain wait, or when the new query finishes,
 whichever comes first; so with the wait removed the hook never fires,
-the new query plans, finishes, and releases the barrier, and the red
+the new query plans, finishes, and opens the latch, and the red
 arm fails instead of hanging the runtime's shutdown. With the wait, the new
-query plans after the old lease is dropped and Resumes; with the wait
+query plans after the old lease is dropped and Resumes. The test raises
+the drain bound to 10 s for itself (real time can't be paused on a
+multi-thread runtime), so a scheduler stall can't expire it; with the wait
 removed, it plans while the lease is still held, its report shows
 `LeaseHeld`, and the test fails.
 
@@ -1549,7 +1563,10 @@ surfaces, and `None` once the query sends nothing more. Then `finish`
 gives the terminal status.
 
 - `Matches(Vec<PrefixResult>)`: objects and, for a pattern that ends in
-  a delimiter, common prefixes that match. Each one is sent once. None
+  a delimiter, common prefixes that match; never empty (the handle skips
+  the empty batches the matcher sends: one for each listed page with no
+  match, and one at the end of its fan-out, which can come after a
+  limit). Each one is sent once. None
   is sent after the stopping error of a fail-fast stop, or after a
   cancel.
 - `ListingFailed { message }`: part of the keyspace could not be listed,
@@ -1614,7 +1631,7 @@ review:
 | The cache layer spawns nothing | task 004's spawn lint, with no exception for `cache` |
 | Tokens never cross `ListingSource` or `RegionView` | types: `Page`, `FirstPage`, `RegionView` and the trait's methods have no token |
 | Only `RunControl` reads the error policy and fires a run's tokens, for the matcher run and the downloads alike | `ErrorPolicy` is accepted only by `RunControl::new`, and `RunControl` has no accessor for it. Type: `RunControl::new` makes the root token, and the token accessors (`listing_token`, `root_token`, `MatchSender::token`) return `RunToken`, whose `CancellationToken` field is private to `run_control` and which has no `cancel`. Outside cancels go through `RunControl::cancel()`. The matcher has no fail-fast flag, and `Failures` takes no policy: `Failures::record` returns `()`, and `Failures::finish` reads `RunControl`'s `StopCause`. |
-| Every cell of `RunControl`'s transition table does what it says | `run_control::tests::table_cell`, one case per cell, each asserting which token was cancelled (listing, root, or none), the next state, the outcome and the stop cause, plus `keep_going_reports_never_leave_running` for the unreachable cells and an exhaustive `match` in `transition` over (state, event, policy) with no `_` arm |
+| Every cell of `RunControl`'s transition table does what it says | `run_control::tests::table_cell`, one case per cell, each asserting which token was cancelled (listing, root, or none), the next state, the outcome and the stop cause, plus `keep_going_reports_never_leave_running` and `unreachable_cells_change_nothing` for the unreachable cells and an exhaustive `match` in `transition` over (state, event, policy) with no `_` arm |
 | At most one report answers `Stopped` per token | `concurrent_reports_stop_each_token_once`: many concurrent reports of both kinds under `FailFast` give exactly one `Stopped` per token fired |
 | A run has one `StopCause`, and the first stop wins | only transitions out of `Running` carry a cause. `fail_fast_then_cancel_keeps_fail_fast` and `cancel_then_fail_fast_keeps_cancelled` drive both orders deterministically, and `cancel_racing_fail_fast_records_one_cause` races them, checking that exactly one `StopCause` is recorded and that it agrees with the report's outcome |
 | A listing stop never drops an already-found download | the cell (`Running`, `report(Listing)`, `FailFast`) fires only the listing token, checked by its `RunControl` unit test asserting the root is not cancelled. The CLI characterization test `test_dl_listing_failure_exits_nonzero::fail_fast` also covers it, but can't reliably catch firing the root, because downloads usually finish first under `--max-parallelism=1`. |
@@ -1632,10 +1649,10 @@ review:
 | `terminal_status` cannot produce `InvalidGlob` | type: it returns `RunOutcome`, which has no such variant; `InvalidGlob` comes only from the handle's `RejectedAtStart` |
 | A glob that fails to parse ends `Failed(InvalidGlob)`, never a panic, and supersedes like any query | `query_glob`'s parse result goes through the same start as a parsed matcher; a test per supersession policy with an invalid glob |
 | When `finish` returns, no task of the query remains, so it holds no lease and makes no request | `finish` awaits `RunControl::drained()`, and disarms the handle's drop-cancel only after it returns; every task of a run is tracked by the spawn helper, the only spawn site by lint |
-| A query plans nothing until the stopped queries before it have drained, or `DRAIN_BOUND` has elapsed | the root task awaits the drain set before `get_objects`; a multi-thread-runtime test whose fake holds the old query's page poll on a barrier until a hook shows the new root task in its drain wait or the new query finishes, whichever is first, asserting the refinement Resumes (not `LeaseHeld`); shown red with the wait removed |
+| A query plans nothing until the stopped queries before it have drained, or `DRAIN_BOUND` has elapsed | the root task awaits the drain set before `get_objects`; a multi-thread-runtime test whose fake blocks the old query's page poll on a latch until a hook shows the new root task in its drain wait or the new query finishes, whichever is first, asserting the refinement Resumes (not `LeaseHeld`); shown red with the wait removed |
 | A panic in the root task makes the query `Failed(Incomplete)` | `finish` reads the root's `JoinError`; a test that panics in the root task. (A child task's panic is task 022's.) |
 | A query that has ended keeps its outcome when superseded or cancelled | `RunControl`'s (`Running`, `cancel()`, sealed and no task live) and (`ListingStopped`, `cancel()`, sealed and no task live) cells, each with a `table_cell` case; a session test that lets a keep-going query with a failed prefix end, supersedes it under `CancelPrevious`, then finishes it and gets `Failed(Incomplete)` with its message |
-| Every task of a run is counted in its tracker until its future, and its leases, are dropped | the spawn helper wraps the whole cancel-select in `track_future`; clippy `disallowed-methods` on every other spawn path, `TaskTracker::spawn*`, `JoinMap::spawn*` and `LocalPoolHandle::spawn_pinned` included, shown failing once against `TaskTracker::spawn` |
+| Every task of a run is counted in its tracker until its future, and its leases, are dropped | the spawn helper wraps the whole cancel-select in `track_future`; clippy `disallowed-methods` on every other spawn path (the full list is in § Draining a stopped query), shown failing once against `JoinQueue::spawn`; `RunToken::track` is itself disallowed outside the helper |
 | A new task of a session's run is spawned only by a live task of that run or by the start, before it seals the run | convention: the start is the only spawn site outside a task, and it calls `RunControl::seal()` right after spawning the root task. An unsealed run (the CLI's) never reaches `Ended`, so the rule matters only for sealed runs. A `table_cell` case pins that a cancel on an unsealed run with an empty tracker still fires the root. A typed spawn handle that only a live task of the run can hold is the mechanism that would enforce it. |
 | The matcher's own `Err` reaches `RunControl` and the event stream | the root task sends it through `MatchSender::send_error`; a test under `FailFast` that it is the last event and fires the listing token |
 | A query sends at most one `LimitReached`, as its last event | a check in the session oracle on every query, shown red by sending the limit twice |

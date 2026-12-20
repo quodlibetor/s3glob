@@ -8,18 +8,20 @@
 //! is. [`PassThrough`] is the cache that stores nothing; `crate::cache`'s
 //! `Cache` is the one that caches.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use parking_lot::Mutex;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
+use tracing::debug;
 
 use crate::S3Object;
 use crate::cache::{Question, Recording, ServeMode};
 use crate::glob_matcher::{
-    ListResult, ListingError, MatchBatch, MatchSender, PrefixLimit, S3Engine, S3GlobMatcher,
+    ListingError, MatchBatch, MatchSender, PrefixLimit, PrefixResult, S3Engine, S3GlobMatcher,
 };
 use crate::listing::{
     BucketIdentity, Direct, DirectPages, FirstPage, ListingSource, Page, PageSource, PageStream,
@@ -304,11 +306,12 @@ impl<S: PageSource> PageStream for PassThroughPages<S> {
     }
 }
 
-/// Whether a new query cancels the one before it. Chosen when the session
+/// Whether a new query cancels the ones before it. Chosen when the session
 /// is built; there is no default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Supersession {
-    /// A new query cancels the previous one, which ends `Cancelled`.
+    /// A new query cancels every query still running, which ends
+    /// `Cancelled`. A query that has already ended keeps its outcome.
     CancelPrevious,
     /// Queries run side by side; a new query leaves the others running.
     RunConcurrently,
@@ -321,12 +324,36 @@ pub(crate) struct SessionOptions {
     pub error_policy: ErrorPolicy,
 }
 
+/// What the CLI's flags set on a matcher, for one query.
+#[derive(Clone, Debug)]
+pub(crate) struct GlobOptions {
+    pub delimiter: char,
+    pub cross_delim: bool,
+    pub max_prefixes: NonZeroUsize,
+    pub min_prefixes: usize,
+    pub max_parallelism: usize,
+}
+
+/// How long a new query waits for stopped queries' tasks to drop before
+/// it plans anyway. The wait normally ends within a scheduler pass; on
+/// expiry the query may meet a held lease, which costs a re-listing, never
+/// a wrong answer.
+pub(crate) const DRAIN_BOUND: Duration = Duration::from_millis(100);
+
 /// A long-lived session over one cache.
 pub(crate) struct Session<C> {
     cache: Arc<C>,
     options: SessionOptions,
-    /// The latest query's control, for [`Supersession::CancelPrevious`].
-    latest: Mutex<Option<RunControl>>,
+    /// Every query that may still do something. Pruned at each start of
+    /// the queries that are over.
+    queries: Mutex<Vec<RunControl>>,
+    /// Called when a new query's root task starts waiting on a non-empty
+    /// drain set.
+    #[cfg(test)]
+    on_drain_wait: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Replaces [`DRAIN_BOUND`] for a test whose runtime can't pause time.
+    #[cfg(test)]
+    drain_bound: Mutex<Duration>,
 }
 
 impl<C: SessionCache> Session<C> {
@@ -334,104 +361,327 @@ impl<C: SessionCache> Session<C> {
         Self {
             cache,
             options,
-            latest: Mutex::new(None),
+            queries: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            on_drain_wait: Mutex::new(None),
+            #[cfg(test)]
+            drain_bound: Mutex::new(DRAIN_BOUND),
         }
     }
 
-    /// Start `matcher` over the cache. Must be called inside a tokio
-    /// runtime: the query runs as a task on its own listing token.
+    /// Parse `glob` and start it over the cache. A glob that fails to
+    /// parse still makes a query, rejected at the start: it supersedes
+    /// like any other, runs nothing, and finishes `Failed(InvalidGlob)`.
+    /// Must be called inside a tokio runtime.
+    pub(crate) fn query_glob(&self, glob: &str, options: &GlobOptions) -> QueryHandle {
+        let GlobOptions {
+            delimiter,
+            cross_delim,
+            max_prefixes,
+            min_prefixes,
+            max_parallelism,
+        } = *options;
+        let parsed = S3GlobMatcher::parse(glob.to_owned(), &delimiter.to_string(), cross_delim)
+            .map(|mut matcher| {
+                matcher.set_max_parallelism(max_parallelism);
+                matcher.set_max_prefixes(max_prefixes);
+                matcher.set_min_prefixes(min_prefixes);
+                matcher
+            })
+            .map_err(|e| format!("{e:#}"));
+        self.start(parsed)
+    }
+
+    /// Start a parsed `matcher` over the cache. Must be called inside a
+    /// tokio runtime: the query runs as a task on its own listing token.
     pub(crate) fn query(&self, matcher: S3GlobMatcher) -> QueryHandle {
-        let SessionOptions {
-            supersession,
-            error_policy,
-        } = self.options;
-        let control = RunControl::new(error_policy);
-        let previous = self.latest.lock().replace(control.clone());
-        match supersession {
-            Supersession::CancelPrevious => {
-                if let Some(previous) = previous {
-                    previous.cancel();
-                }
+        self.start(Ok(matcher))
+    }
+
+    /// The one start both entry points go through.
+    fn start(&self, parsed: Result<S3GlobMatcher, String>) -> QueryHandle {
+        match parsed {
+            Ok(matcher) => self.launch(move |engine, tx| async move {
+                matcher.get_objects(engine, tx).await.map(drop)
+            }),
+            Err(message) => {
+                let mut queries = self.queries.lock();
+                self.supersede(&queries);
+                drain_set(&mut queries);
+                QueryHandle(Handle::RejectedAtStart { message })
             }
-            Supersession::RunConcurrently => {}
         }
+    }
+
+    /// Supersede, take the drain set, and spawn `body` as the query's root
+    /// task once the drain set has drained. An `Err` from `body` is sent
+    /// through the run's `MatchSender`, like every other producer's.
+    fn launch<B, Fut>(&self, body: B) -> QueryHandle
+    where
+        B: FnOnce(S3Engine<C::Source>, MatchSender) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        let mut queries = self.queries.lock();
+        self.supersede(&queries);
+        let drain = drain_set(&mut queries);
+        let control = RunControl::new(self.options.error_policy);
         let report = CoverageReport::default();
         let engine = S3Engine::new(self.cache.source(&report));
         let (tx, rx) = MatchSender::channel(&control);
+        #[cfg(test)]
+        let on_drain_wait = self.on_drain_wait.lock().clone();
+        #[cfg(test)]
+        let bound = *self.drain_bound.lock();
+        #[cfg(not(test))]
+        let bound = DRAIN_BOUND;
         let task = spawn_until_cancelled(control.listing_token(), async move {
-            matcher.get_objects(engine, tx).await
+            wait_for_drain(
+                drain,
+                bound,
+                #[cfg(test)]
+                on_drain_wait,
+            )
+            .await;
+            let errors = tx.clone();
+            if let Err(e) = body(engine, tx).await {
+                errors.send_error(e);
+            }
         });
-        QueryHandle {
+        // Sealed only once every spawn from outside the run's tasks is done:
+        // a run sealed before an outside spawn could be taken for ended.
+        control.seal();
+        queries.push(control.clone());
+        QueryHandle(Handle::Ran(RunningQuery {
             rx,
+            cancel_on_drop: CancelOnDrop(Some(control.clone())),
             control,
             report,
             task,
             errors: Vec::new(),
             limit: None,
+        }))
+    }
+
+    /// The one place supersession is applied: under `CancelPrevious`,
+    /// cancel every registered query. Whether a cancel stops anything is
+    /// `RunControl::cancel`'s decision (an ended query keeps its outcome).
+    fn supersede(&self, queries: &[RunControl]) {
+        match self.options.supersession {
+            Supersession::CancelPrevious => {
+                for query in queries {
+                    query.cancel();
+                }
+            }
+            Supersession::RunConcurrently => {}
+        }
+    }
+
+    #[cfg(test)]
+    fn set_on_drain_wait(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.on_drain_wait.lock() = Some(hook);
+    }
+
+    #[cfg(test)]
+    fn set_drain_bound(&self, bound: Duration) {
+        *self.drain_bound.lock() = bound;
+    }
+}
+
+/// Drop the queries that are over from the registry, and return the ones
+/// a new query waits for: stopped (listing token fired) with a task live.
+fn drain_set(queries: &mut Vec<RunControl>) -> Vec<RunControl> {
+    queries.retain(|q| !q.is_over());
+    queries
+        .iter()
+        .filter(|q| q.listing_token().is_cancelled() && q.has_live_task())
+        .cloned()
+        .collect()
+}
+
+/// Wait for every run in `drain` to drop its tasks, up to `bound`
+/// in all.
+async fn wait_for_drain(
+    drain: Vec<RunControl>,
+    bound: Duration,
+    #[cfg(test)] on_wait: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
+    if drain.is_empty() {
+        return;
+    }
+    #[cfg(test)]
+    if let Some(hook) = on_wait {
+        hook();
+    }
+    let deadline = tokio::time::Instant::now() + bound;
+    for run in &drain {
+        if tokio::time::timeout_at(deadline, run.drained())
+            .await
+            .is_err()
+        {
+            debug!("a stopped query had not drained within the bound; planning anyway");
+            return;
         }
     }
 }
 
-/// A running query: a stream of matches and errors, ended by
-/// [`QueryHandle::finish`].
-pub(crate) struct QueryHandle {
+/// A query: a stream of events, ended by [`QueryHandle::finish`].
+///
+/// Dropping a handle before `finish` cancels its query.
+#[must_use = "a query runs until its handle is finished or dropped"]
+pub(crate) struct QueryHandle(Handle);
+
+enum Handle {
+    Ran(RunningQuery),
+    /// The glob failed to parse; nothing ran.
+    RejectedAtStart {
+        message: String,
+    },
+}
+
+struct RunningQuery {
     rx: UnboundedReceiver<MatchBatch>,
+    cancel_on_drop: CancelOnDrop,
     control: RunControl,
     report: CoverageReport,
-    task: JoinHandle<Option<Result<ListResult>>>,
+    task: JoinHandle<Option<()>>,
     /// The messages of the errors forwarded so far.
     errors: Vec<String>,
     /// The discovery limit the query stopped at, if it did.
     limit: Option<PrefixLimit>,
 }
 
+/// Cancels its run when dropped, unless disarmed.
+struct CancelOnDrop(Option<RunControl>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(control) = self.0.take() {
+            control.cancel();
+        }
+    }
+}
+
+/// One thing a running query tells its client.
+#[derive(Debug)]
+pub(crate) enum QueryEvent {
+    /// Objects and, for a pattern ending in a delimiter, common prefixes
+    /// that match; never empty. Each is sent once; none after a cancel or after the
+    /// error that stopped a fail-fast query.
+    Matches(Vec<PrefixResult>),
+    /// Part of the keyspace could not be listed, so the results will be
+    /// incomplete. Under keep-going more matches may follow; under
+    /// fail-fast this is the last event.
+    ListingFailed { message: String },
+    /// Discovery stopped at its prefix limit, after sending the matches it
+    /// held. Nothing more is discovered, so the results may be incomplete.
+    /// At most one per query, and the last event.
+    LimitReached(PrefixLimit),
+}
+
 /// Cancels one query from outside, through its [`RunControl`].
 #[derive(Clone)]
-pub(crate) struct QueryCanceller(RunControl);
+pub(crate) struct QueryCanceller(Option<RunControl>);
 
 impl QueryCanceller {
     pub(crate) fn cancel(&self) {
-        self.0.cancel();
+        if let Some(control) = &self.0 {
+            control.cancel();
+        }
     }
 }
 
 impl QueryHandle {
-    /// The next batch of matches or an error, or `None` once the query has
-    /// stopped sending.
-    pub(crate) async fn next(&mut self) -> Option<MatchBatch> {
-        let batch = self.rx.recv().await?;
-        match &batch {
-            Ok(_) | Err(ListingError::Request(_)) => {}
-            Err(ListingError::PrefixLimit(limit)) => self.limit = Some(limit.clone()),
+    /// The next event, or `None` once the query sends nothing more.
+    pub(crate) async fn next(&mut self) -> Option<QueryEvent> {
+        match &mut self.0 {
+            Handle::Ran(query) => query.next().await,
+            Handle::RejectedAtStart { .. } => None,
         }
-        if let Err(e) = &batch {
-            self.errors.push(format!("{e:#}"));
+    }
+
+    /// Wait until no task of the query is left.
+    #[cfg(test)]
+    async fn ended(&self) {
+        match &self.0 {
+            Handle::Ran(query) => query.control.drained().await,
+            Handle::RejectedAtStart { .. } => {}
         }
-        Some(batch)
     }
 
     pub(crate) fn canceller(&self) -> QueryCanceller {
-        QueryCanceller(self.control.clone())
+        match &self.0 {
+            Handle::Ran(query) => QueryCanceller(Some(query.control.clone())),
+            Handle::RejectedAtStart { .. } => QueryCanceller(None),
+        }
     }
 
-    /// Read the rest of the stream, wait for the query's task, and decide
-    /// the query's one terminal status.
-    pub(crate) async fn finish(mut self) -> TerminalStatus {
-        while self.next().await.is_some() {}
-        match self.task.await {
-            // Completed, or dropped by its token.
-            Ok(Some(Ok(_)) | None) => {}
-            Ok(Some(Err(e))) => self.errors.push(format!("{e:#}")),
-            Err(e) => self
-                .errors
-                .push(format!("the query's {}", TaskFailed::from(e))),
+    /// Read the rest of the stream, wait until no task of the query is
+    /// left, and give the query's one terminal status.
+    pub(crate) async fn finish(self) -> TerminalStatus {
+        match self.0 {
+            Handle::Ran(query) => query.finish().await,
+            Handle::RejectedAtStart { message } => {
+                TerminalStatus::Failed(Failure::InvalidGlob { message })
+            }
         }
-        terminal_status(
-            self.control.stop_cause(),
-            self.errors,
-            self.limit,
-            self.report,
-        )
+    }
+}
+
+impl RunningQuery {
+    async fn next(&mut self) -> Option<QueryEvent> {
+        loop {
+            let event = match self.rx.recv().await? {
+                // The matcher sends empty batches: for a listed page with no
+                // match, and at the end of its fan-out, which can come after
+                // a limit. An empty event tells the client nothing.
+                Ok(matches) if matches.is_empty() => continue,
+                Ok(matches) => QueryEvent::Matches(matches),
+                Err(ListingError::Request(e)) => {
+                    let message = format!("{e:#}");
+                    self.errors.push(message.clone());
+                    QueryEvent::ListingFailed { message }
+                }
+                Err(ListingError::PrefixLimit(limit)) => {
+                    self.errors.push(limit.to_string());
+                    self.limit = Some(limit.clone());
+                    QueryEvent::LimitReached(limit)
+                }
+            };
+            return Some(event);
+        }
+    }
+
+    async fn finish(mut self) -> TerminalStatus {
+        while self.next().await.is_some() {}
+        let root = match (&mut self.task).await {
+            // Completed, or dropped by its token.
+            Ok(Some(()) | None) => None,
+            Err(e) => Some(TaskFailed::from(e)),
+        };
+        // No bound: a terminal status means no task is left, holding a
+        // lease or making a request.
+        self.control.drained().await;
+        // Disarmed only now, so a `finish` dropped while it waits still
+        // cancels the query.
+        self.cancel_on_drop.0 = None;
+        let RunningQuery {
+            rx: _,
+            cancel_on_drop: _,
+            control,
+            report,
+            task: _,
+            errors,
+            limit,
+        } = self;
+        match terminal_status(control.stop_cause(), errors, root) {
+            RunOutcome::Completed => TerminalStatus::Completed { report },
+            RunOutcome::Cancelled => TerminalStatus::Cancelled { report },
+            RunOutcome::Incomplete { messages } => TerminalStatus::Failed(Failure::Incomplete {
+                messages,
+                limit,
+                report,
+            }),
+        }
     }
 }
 
@@ -441,11 +691,22 @@ pub(crate) enum TerminalStatus {
     Completed {
         report: CoverageReport,
     },
-    /// Cancelled from outside: supersession or an explicit cancel.
-    Cancelled,
+    /// Cancelled from outside: supersession, an explicit cancel, or the
+    /// handle dropped. The report covers what it read before the cancel.
+    Cancelled {
+        report: CoverageReport,
+    },
+    Failed(Failure),
+}
+
+/// Why a query failed.
+#[derive(Debug)]
+pub(crate) enum Failure {
+    /// The glob didn't parse; nothing was listed.
+    InvalidGlob { message: String },
     /// Part of the keyspace could not be listed; the results are
     /// incomplete.
-    Failed {
+    Incomplete {
         messages: Vec<String>,
         /// The discovery limit the query stopped at, if it did.
         limit: Option<PrefixLimit>,
@@ -453,29 +714,32 @@ pub(crate) enum TerminalStatus {
     },
 }
 
-/// The one decider for a query's terminal status, from its `StopCause`
-/// and the errors forwarded. The first stop wins, so a cancel after a
-/// fail-fast stop leaves the query `Failed`, and a fail-fast report after
-/// a cancel leaves it `Cancelled`.
+/// How a query that ran ended. It has no invalid-glob outcome: that comes
+/// only from a query rejected at the start.
+#[derive(Debug, PartialEq, Eq)]
+enum RunOutcome {
+    Completed,
+    Cancelled,
+    Incomplete { messages: Vec<String> },
+}
+
+/// The one decider for a run's outcome, from its `StopCause`, the errors
+/// forwarded and how the root task ended. The first stop wins, so a
+/// cancel after a fail-fast stop leaves the query incomplete, and a
+/// fail-fast report after a cancel leaves it cancelled.
 fn terminal_status(
     cause: StopCause,
-    messages: Vec<String>,
-    limit: Option<PrefixLimit>,
-    report: CoverageReport,
-) -> TerminalStatus {
+    mut messages: Vec<String>,
+    root: Option<TaskFailed>,
+) -> RunOutcome {
+    if let Some(failed) = root {
+        messages.push(format!("the query's {failed}"));
+    }
     match cause {
-        StopCause::Cancelled => TerminalStatus::Cancelled,
-        StopCause::FailFast(_) => TerminalStatus::Failed {
-            messages,
-            limit,
-            report,
-        },
-        StopCause::None if messages.is_empty() => TerminalStatus::Completed { report },
-        StopCause::None => TerminalStatus::Failed {
-            messages,
-            limit,
-            report,
-        },
+        StopCause::Cancelled => RunOutcome::Cancelled,
+        StopCause::FailFast(_) => RunOutcome::Incomplete { messages },
+        StopCause::None if messages.is_empty() => RunOutcome::Completed,
+        StopCause::None => RunOutcome::Incomplete { messages },
     }
 }
 
@@ -485,6 +749,7 @@ mod tests {
 
     use super::*;
     use crate::listing::fake::FakeKeyspace;
+    use crate::run_control::FailureKind;
 
     struct Epoch;
 
@@ -555,33 +820,501 @@ mod tests {
 
     /// Two queries started back to back, before either has run: under
     /// `CancelPrevious` the first ends `Cancelled`, under `RunConcurrently`
-    /// both complete.
+    /// it completes. The second is a parsed glob or one that fails to
+    /// parse: a rejected glob supersedes like any query, runs nothing, and
+    /// ends `Failed(InvalidGlob)`.
     #[tokio::test]
     async fn supersession_policy_decides_whether_a_new_query_cancels_the_last() {
         for (supersession, first_cancelled) in [
             (Supersession::CancelPrevious, true),
             (Supersession::RunConcurrently, false),
         ] {
-            let fake = FakeKeyspace::new(["a/1", "a/2"], 1);
-            let session = Session::new(
-                Arc::new(PassThrough::new(fake, Arc::new(Epoch))),
-                SessionOptions {
-                    supersession,
-                    error_policy: ErrorPolicy::KeepGoing,
-                },
-            );
-            let glob = || S3GlobMatcher::parse("a/*".to_owned(), "/", false).unwrap();
-            let first = session.query(glob());
-            let second = session.query(glob());
-            let first = first.finish().await;
+            for second_glob in ["a/*", "a/{b"] {
+                let case = format!("{supersession:?}, then {second_glob:?}");
+                let fake = FakeKeyspace::new(["a/1", "a/2"], 1);
+                let session = Session::new(
+                    Arc::new(PassThrough::new(fake, Arc::new(Epoch))),
+                    SessionOptions {
+                        supersession,
+                        error_policy: ErrorPolicy::KeepGoing,
+                    },
+                );
+                let first = session.query_glob("a/*", &glob_options());
+                let second = session.query_glob(second_glob, &glob_options());
+                let first = first.finish().await;
+                check!(
+                    matches!(first, TerminalStatus::Cancelled { .. }) == first_cancelled,
+                    "{case}: {first:?}"
+                );
+                match (second_glob, second.finish().await) {
+                    ("a/*", TerminalStatus::Completed { .. }) => {}
+                    ("a/{b", TerminalStatus::Failed(Failure::InvalidGlob { message })) => {
+                        check!(!message.is_empty(), "{case}");
+                    }
+                    (_, status) => panic!("{case}: {status:?}"),
+                }
+            }
+        }
+    }
+
+    fn glob_options() -> GlobOptions {
+        GlobOptions {
+            delimiter: '/',
+            cross_delim: false,
+            max_prefixes: NonZeroUsize::MIN.saturating_add(9999),
+            min_prefixes: 0,
+            max_parallelism: 4,
+        }
+    }
+
+    fn session_over<C: SessionCache>(
+        cache: C,
+        supersession: Supersession,
+        error_policy: ErrorPolicy,
+    ) -> Session<C> {
+        Session::new(
+            Arc::new(cache),
+            SessionOptions {
+                supersession,
+                error_policy,
+            },
+        )
+    }
+
+    /// Every event of a query, then its terminal status.
+    async fn run(mut handle: QueryHandle) -> (Vec<QueryEvent>, TerminalStatus) {
+        let mut events = Vec::new();
+        while let Some(event) = handle.next().await {
+            events.push(event);
+        }
+        (events, handle.finish().await)
+    }
+
+    fn keys(events: &[QueryEvent]) -> Vec<String> {
+        let mut keys: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                QueryEvent::Matches(m) => Some(m.iter().map(PrefixResult::key)),
+                QueryEvent::ListingFailed { .. } | QueryEvent::LimitReached(_) => None,
+            })
+            .flatten()
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// A latch a page request blocks its thread on, so the task cannot be
+    /// dropped while it waits: it is mid-poll.
+    #[derive(Default)]
+    struct Latch {
+        open: parking_lot::Mutex<bool>,
+        opened: parking_lot::Condvar,
+    }
+
+    impl Latch {
+        fn open(&self) {
+            *self.open.lock() = true;
+            self.opened.notify_all();
+        }
+
+        fn wait(&self) {
+            let mut open = self.open.lock();
+            while !*open {
+                self.opened.wait(&mut open);
+            }
+        }
+    }
+
+    /// How a gated page request waits to be let through.
+    enum Hold {
+        /// Awaits: a cancel drops the request at once.
+        Await(Arc<tokio::sync::Notify>),
+        /// Blocks its thread mid-poll: a cancel can't drop it until the
+        /// latch opens.
+        Block(Arc<Latch>),
+    }
+
+    /// A fake whose page request number `park_at` (counting from 0) tells
+    /// `reached` and then holds. Only requests that get through reach the
+    /// fake, so the fake's log holds exactly the pages delivered.
+    struct Gate {
+        fake: FakeKeyspace,
+        calls: std::sync::atomic::AtomicUsize,
+        park_at: usize,
+        reached: Arc<tokio::sync::Notify>,
+        hold: Hold,
+    }
+
+    impl Gate {
+        fn new(
+            fake: &FakeKeyspace,
+            park_at: usize,
+            hold: Hold,
+        ) -> (Self, Arc<tokio::sync::Notify>) {
+            let reached = Arc::new(tokio::sync::Notify::new());
+            let gate = Self {
+                fake: fake.clone(),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                park_at,
+                reached: Arc::clone(&reached),
+                hold,
+            };
+            (gate, reached)
+        }
+    }
+
+    impl PageSource for Gate {
+        async fn list_page(
+            &self,
+            request: &crate::listing::PageRequest,
+        ) -> Result<crate::listing::RawPage, crate::listing::PageError> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == self.park_at {
+                self.reached.notify_one();
+                match &self.hold {
+                    Hold::Await(release) => release.notified().await,
+                    Hold::Block(latch) => latch.wait(),
+                }
+            }
+            self.fake.list_page(request).await
+        }
+
+        async fn head_object(
+            &self,
+            key: &str,
+        ) -> Result<Option<S3Object>, crate::listing::PageError> {
+            self.fake.head_object(key).await
+        }
+
+        fn page_size(&self) -> usize {
+            self.fake.page_size()
+        }
+
+        fn identity(&self) -> &BucketIdentity {
+            self.fake.identity()
+        }
+    }
+
+    fn src_keys() -> Vec<String> {
+        (0..10).map(|i| format!("src/{i:02}")).collect()
+    }
+
+    fn reason_held(report: &CoverageReport) -> bool {
+        report
+            .entries()
+            .iter()
+            .any(|e| e.reason == EntryReason::Cache(Recording::LeaseHeld))
+    }
+
+    /// AC 4: a query cancelled between pages, finished, and re-issued
+    /// Resumes, and asks the fake for none of the pages it was delivered.
+    /// `finish` waits until the cancelled query has no task, so the
+    /// re-issue never meets its lease.
+    #[tokio::test]
+    async fn a_cancelled_query_reissued_resumes_and_requests_no_delivered_page_again() {
+        let fake = FakeKeyspace::new(src_keys(), 1);
+        let release = Arc::new(tokio::sync::Notify::new());
+        // Request 0 is discovery's existence check of `src/`; 1 and 2 are
+        // the listing's first two pages; 3 is held.
+        let (gate, reached) = Gate::new(&fake, 3, Hold::Await(Arc::clone(&release)));
+        let session = session_over(
+            crate::cache::Cache::new(gate, Arc::new(Epoch)),
+            Supersession::RunConcurrently,
+            ErrorPolicy::KeepGoing,
+        );
+        let first = session.query_glob("src/**", &glob_options());
+        reached.notified().await;
+        first.canceller().cancel();
+        let (events, status) = run(first).await;
+        let TerminalStatus::Cancelled { report } = status else {
+            panic!("{status:?}");
+        };
+        // The cancelled query's partial results have an age.
+        check!(report.oldest_listed_at().is_some());
+        check!(keys(&events) == vec!["src/00", "src/01"]);
+        let delivered = fake.requests();
+        check!(delivered.len() == 3, "{delivered:?}");
+
+        let (events, status) = run(session.query_glob("src/**", &glob_options())).await;
+        let TerminalStatus::Completed { report } = status else {
+            panic!("{status:?}");
+        };
+        check!(keys(&events) == src_keys());
+        let again = &fake.requests()[delivered.len()..];
+        check!(again.iter().all(|r| !delivered.contains(r)), "{again:?}");
+        check!(
+            report.entries().iter().any(|e| e.mode == ServeMode::Resume),
+            "{:?}",
+            report.entries()
+        );
+        check!(!reason_held(&report));
+    }
+
+    /// The drain wait: a refinement started while the superseded query's
+    /// task is mid-poll, holding its lease, plans only once that task has
+    /// dropped, so it Resumes and never meets `LeaseHeld`. The old task blocks its
+    /// thread on a latch, which opens when the new root task enters its
+    /// drain wait, or once the new query has finished, whichever comes
+    /// first: with the wait removed, the new query plans at once against
+    /// the held lease, finishes, then lets the old task go, and this fails
+    /// rather than hangs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refinement_waits_for_the_superseded_query_to_drop_its_lease() {
+        let fake = FakeKeyspace::new(src_keys(), 1);
+        let latch = Arc::new(Latch::default());
+        let (gate, reached) = Gate::new(&fake, 3, Hold::Block(Arc::clone(&latch)));
+        let session = session_over(
+            crate::cache::Cache::new(gate, Arc::new(Epoch)),
+            Supersession::CancelPrevious,
+            ErrorPolicy::KeepGoing,
+        );
+        let in_wait = Arc::clone(&latch);
+        session.set_on_drain_wait(Arc::new(move || in_wait.open()));
+        // Real time on a multi-thread runtime: a bound far above any
+        // scheduler stall, so only a missing wait can make this fail.
+        session.set_drain_bound(Duration::from_secs(10));
+        let first = session.query_glob("src/**", &glob_options());
+        reached.notified().await;
+        let second = session.query_glob("src/**", &glob_options());
+        let second = tokio::time::timeout(Duration::from_secs(10), run(second)).await;
+        latch.open();
+        let (events, status) = second.unwrap();
+        let TerminalStatus::Completed { report } = status else {
+            panic!("{status:?}");
+        };
+        check!(keys(&events) == src_keys());
+        check!(!reason_held(&report), "{:?}", report.entries());
+        // The old query's lease was gone when the refinement planned, so it
+        // Resumed the record the old query left Open.
+        let listing = report.entries().into_iter().find(|e| {
+            e.question
+                == Question::Listing {
+                    prefix: "src/".to_owned(),
+                    delimiter: None,
+                }
+        });
+        check!(
+            listing.map(|e| e.mode) == Some(ServeMode::Resume),
+            "{:?}",
+            report.entries()
+        );
+        check!(let TerminalStatus::Cancelled { .. } = first.finish().await);
+    }
+
+    /// AC 3: under keep-going, a failed prefix ends the query `Failed`,
+    /// and its siblings' matches are still delivered.
+    #[tokio::test]
+    async fn keep_going_delivers_siblings_of_a_failed_prefix() {
+        let all = ["a/1", "b/1", "c/1"];
+        let probe = FakeKeyspace::new(all, 1);
+        let (_, status) = run(session_over(
+            PassThrough::new(probe.clone(), Arc::new(Epoch)),
+            Supersession::RunConcurrently,
+            ErrorPolicy::KeepGoing,
+        )
+        .query_glob("*/1", &glob_options()))
+        .await;
+        check!(let TerminalStatus::Completed { .. } = status);
+        let target = probe
+            .requests()
+            .into_iter()
+            .find(|r| matches!(r, crate::listing::fake::FakeRequest::List(req) if req.prefix.starts_with("b")))
+            .unwrap();
+
+        let fake = FakeKeyspace::new(all, 1);
+        fake.fail_request(&target).unwrap();
+        let (events, status) = run(session_over(
+            PassThrough::new(fake.clone(), Arc::new(Epoch)),
+            Supersession::RunConcurrently,
+            ErrorPolicy::KeepGoing,
+        )
+        .query_glob("*/1", &glob_options()))
+        .await;
+        check!(fake.pending_faults() == 0);
+        check!(keys(&events) == vec!["a/1", "c/1"]);
+        let failures: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                QueryEvent::ListingFailed { message } => Some(message.as_str()),
+                QueryEvent::Matches(_) | QueryEvent::LimitReached(_) => None,
+            })
+            .collect();
+        check!(failures.len() == 1);
+        check!(failures.iter().all(|m| m.contains("b/")), "{failures:?}");
+        let TerminalStatus::Failed(Failure::Incomplete {
+            messages, limit, ..
+        }) = status
+        else {
+            panic!("{status:?}");
+        };
+        check!(messages.len() == 1);
+        check!(limit.is_none());
+    }
+
+    /// The discovery limit, under either policy: the held matches, then one
+    /// `LimitReached` as the last event, and the query ends `Failed` with
+    /// the limit.
+    #[tokio::test]
+    async fn a_discovery_limit_is_the_last_event_and_fails_the_query() {
+        for policy in [ErrorPolicy::KeepGoing, ErrorPolicy::FailFast] {
+            let fake = FakeKeyspace::new(["a/x", "b/x", "c/x"], 10);
+            let mut options = glob_options();
+            options.max_prefixes = NonZeroUsize::MIN;
+            let (events, status) = run(session_over(
+                PassThrough::new(fake, Arc::new(Epoch)),
+                Supersession::RunConcurrently,
+                policy,
+            )
+            .query_glob("*/x", &options))
+            .await;
+            let Some(QueryEvent::LimitReached(last)) = events.last() else {
+                panic!("{policy:?}: {events:?}");
+            };
+            check!(last.limit() == NonZeroUsize::MIN, "{policy:?}");
+            let limits = events
+                .iter()
+                .filter(|e| matches!(e, QueryEvent::LimitReached(_)))
+                .count();
+            check!(limits == 1, "{policy:?}");
+            let TerminalStatus::Failed(Failure::Incomplete { limit, .. }) = status else {
+                panic!("{policy:?}: {status:?}");
+            };
             check!(
-                matches!(first, TerminalStatus::Cancelled) == first_cancelled,
-                "{supersession:?}: {first:?}"
-            );
-            check!(
-                let TerminalStatus::Completed { .. } = second.finish().await,
-                "{supersession:?}"
+                limit.map(|l| l.limit()) == Some(NonZeroUsize::MIN),
+                "{policy:?}"
             );
         }
+    }
+
+    /// The root task's own `Err` goes through the run's `MatchSender`: a
+    /// `ListingFailed` event and a listing failure reported to
+    /// `RunControl`. Under fail-fast that report stops the run and is the
+    /// last event, and a cancel landing while a task is still live leaves
+    /// the stop cause `FailFast` (the first stop wins), so the query ends
+    /// `Failed`.
+    #[tokio::test]
+    async fn the_root_tasks_error_is_an_event_and_reaches_run_control() {
+        for policy in [ErrorPolicy::KeepGoing, ErrorPolicy::FailFast] {
+            let session = session_over(
+                PassThrough::new(FakeKeyspace::new(["a"], 1), Arc::new(Epoch)),
+                Supersession::RunConcurrently,
+                policy,
+            );
+            let mut handle = session.launch(|_, tx| async move {
+                tx.send_matches(vec![PrefixResult::Prefix("a/".to_owned())]);
+                Err(anyhow::anyhow!("the matcher gave up"))
+            });
+            let Some(control) = handle.canceller().0 else {
+                panic!("a launched query has a run");
+            };
+            let mut events = Vec::new();
+            while let Some(event) = handle.next().await {
+                events.push(event);
+            }
+            check!(
+                let Some(QueryEvent::ListingFailed { .. }) = events.last(),
+                "{policy:?}: {events:?}"
+            );
+            check!(keys(&events) == vec!["a/"], "{policy:?}");
+            match policy {
+                ErrorPolicy::KeepGoing => {
+                    check!(control.stop_cause() == StopCause::None);
+                }
+                ErrorPolicy::FailFast => {
+                    check!(control.stop_cause() == StopCause::FailFast(FailureKind::Listing));
+                    // A task held live, so the cancel meets a running run,
+                    // not an ended one.
+                    let live = control.hold_task();
+                    control.cancel();
+                    check!(control.stop_cause() == StopCause::FailFast(FailureKind::Listing));
+                    drop(live);
+                }
+            }
+            let TerminalStatus::Failed(Failure::Incomplete { messages, .. }) =
+                handle.finish().await
+            else {
+                panic!("{policy:?}");
+            };
+            check!(
+                messages == vec!["the matcher gave up".to_owned()],
+                "{policy:?}"
+            );
+        }
+    }
+
+    /// A panic in the root task ends the query `Failed`, with a message
+    /// that carries no payload.
+    #[tokio::test]
+    async fn a_root_task_panic_fails_the_query() {
+        let session = session_over(
+            PassThrough::new(FakeKeyspace::new(["a"], 1), Arc::new(Epoch)),
+            Supersession::RunConcurrently,
+            ErrorPolicy::KeepGoing,
+        );
+        let handle = session.launch(|_, _| async move {
+            if std::hint::black_box(true) {
+                panic!("payload-with-user-data");
+            }
+            Ok(())
+        });
+        let (_, status) = run(handle).await;
+        let TerminalStatus::Failed(Failure::Incomplete { messages, .. }) = status else {
+            panic!("{status:?}");
+        };
+        check!(messages == vec!["the query's task panicked".to_owned()]);
+    }
+
+    /// A query whose tasks are all gone keeps its outcome when a new query
+    /// supersedes it or its canceller fires, before its client calls
+    /// `finish`: here a keep-going failure stays `Failed` with its message.
+    #[tokio::test]
+    async fn an_ended_query_keeps_its_outcome_when_superseded() {
+        let fake = FakeKeyspace::new(["a/1"], 1);
+        fake.fail_page("a/", None, None, 0);
+        let session = session_over(
+            PassThrough::new(fake.clone(), Arc::new(Epoch)),
+            Supersession::CancelPrevious,
+            ErrorPolicy::KeepGoing,
+        );
+        let mut first = session.query_glob("a/**", &glob_options());
+        let mut events = Vec::new();
+        while let Some(event) = first.next().await {
+            events.push(event);
+        }
+        check!(fake.pending_faults() == 0, "{:?}", fake.requests());
+        first.ended().await;
+        first.canceller().cancel();
+        let second = session.query_glob("a/**", &glob_options());
+        let TerminalStatus::Failed(Failure::Incomplete { messages, .. }) = first.finish().await
+        else {
+            panic!("the ended query lost its outcome");
+        };
+        check!(messages.len() == 1);
+        check!(let TerminalStatus::Completed { .. } = second.finish().await);
+    }
+
+    /// Dropping a handle before `finish` cancels its query: a listing held
+    /// on a page requests nothing more once let through.
+    #[tokio::test]
+    async fn dropping_an_unfinished_handle_cancels_its_query() {
+        let fake = FakeKeyspace::new(src_keys(), 1);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (gate, reached) = Gate::new(&fake, 3, Hold::Await(Arc::clone(&release)));
+        let session = session_over(
+            PassThrough::new(gate, Arc::new(Epoch)),
+            Supersession::RunConcurrently,
+            ErrorPolicy::KeepGoing,
+        );
+        let handle = session.query_glob("src/**", &glob_options());
+        let control = handle.canceller();
+        reached.notified().await;
+        drop(handle);
+        release.notify_one();
+        let Some(control) = control.0 else {
+            panic!("a parsed glob has a run");
+        };
+        control.drained().await;
+        check!(control.stop_cause() == StopCause::Cancelled);
+        check!(fake.requests().len() == 3, "{:?}", fake.requests());
     }
 }

@@ -878,7 +878,7 @@ async fn a_failed_token_resumes_by_key() {
 async fn a_repeated_covered_query_makes_no_inner_requests() {
     use crate::glob_matcher::S3GlobMatcher;
     use crate::run_control::ErrorPolicy;
-    use crate::session::{Session, SessionOptions, Supersession, TerminalStatus};
+    use crate::session::{QueryEvent, Session, SessionOptions, Supersession, TerminalStatus};
 
     crate::messaging::silence_for_tests();
     let fixture = Fixture::new(&["a/1", "a/2", "a/x/1", "b/1", "b/2/3"], 2, Break::None);
@@ -896,8 +896,11 @@ async fn a_repeated_covered_query_makes_no_inner_requests() {
             let matcher = S3GlobMatcher::parse(glob.to_owned(), "/", false).unwrap();
             let mut handle = session.query(matcher);
             let mut got = Vec::new();
-            while let Some(batch) = handle.next().await {
-                got.extend(batch.unwrap().into_iter().map(|r| (r.kind(), r.key())));
+            while let Some(event) = handle.next().await {
+                let QueryEvent::Matches(results) = event else {
+                    panic!("{glob:?}: {event:?}");
+                };
+                got.extend(results.into_iter().map(|r| (r.kind(), r.key())));
             }
             got.sort();
             let TerminalStatus::Completed { report } = handle.finish().await else {
