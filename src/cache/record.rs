@@ -11,13 +11,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Weak};
-use std::time::SystemTime;
 
 use parking_lot::Mutex;
 
 use super::{Entry, OrderViolation, PassThroughReason, RecordKey, Recording};
 use crate::S3Object;
 use crate::listing::{PageEnd, Position};
+use crate::session::ListedAt;
 
 mod answer;
 
@@ -28,7 +28,7 @@ pub(crate) use answer::{Answer, Answered};
 #[derive(Debug, Clone)]
 pub(super) struct StoredPage {
     entries: Arc<[Entry]>,
-    listed_at: SystemTime,
+    listed_at: ListedAt,
     full: bool,
 }
 
@@ -37,7 +37,7 @@ impl StoredPage {
         &self.entries
     }
 
-    pub(super) fn listed_at(&self) -> SystemTime {
+    pub(super) fn listed_at(&self) -> ListedAt {
         self.listed_at
     }
 
@@ -142,7 +142,7 @@ impl ListingRecord {
 #[derive(Debug)]
 pub(super) struct HeadRecord {
     found: Option<S3Object>,
-    listed_at: SystemTime,
+    listed_at: ListedAt,
 }
 
 /// Whether the cache caches. There is no way back from pass-through.
@@ -170,8 +170,8 @@ pub(crate) struct RegionView {
     pub state: StateKind,
     /// `f`, the last entry listed.
     pub last: Option<String>,
-    pub oldest: Option<SystemTime>,
-    pub newest: Option<SystemTime>,
+    pub oldest: Option<ListedAt>,
+    pub newest: Option<ListedAt>,
 }
 
 /// Where a Resume picks up, and the pages it replays first.
@@ -323,8 +323,8 @@ impl Records {
                 key: key.clone(),
                 state: record.state.kind(),
                 last: record.last().map(str::to_owned),
-                oldest: record.pages.iter().map(|p| p.listed_at).min(),
-                newest: record.pages.iter().map(|p| p.listed_at).max(),
+                oldest: ListedAt::oldest(record.pages.iter().map(|p| p.listed_at)),
+                newest: ListedAt::newest(record.pages.iter().map(|p| p.listed_at)),
             })
             .collect()
     }
@@ -391,7 +391,7 @@ impl Drop for Lease {
 pub(super) struct NewPage {
     pub end: PageEnd,
     pub entries: Vec<Entry>,
-    pub listed_at: SystemTime,
+    pub listed_at: ListedAt,
     pub full: bool,
 }
 
@@ -439,7 +439,7 @@ pub(super) enum Event {
     Head {
         key: String,
         event: HeadEvent,
-        listed_at: SystemTime,
+        listed_at: ListedAt,
     },
 }
 
@@ -477,7 +477,7 @@ fn apply_head(
     records: &mut Records,
     key: String,
     event: HeadEvent,
-    listed_at: SystemTime,
+    listed_at: ListedAt,
 ) -> Recording {
     // Row 29: a head whose answer arrives after the switch takes the
     // switch's reason.
@@ -491,7 +491,7 @@ fn apply_head(
             let newer = records
                 .heads
                 .get(&key)
-                .is_none_or(|h| h.listed_at <= listed_at);
+                .is_none_or(|h| !h.listed_at.is_after(listed_at));
             if newer {
                 records.heads.insert(key, HeadRecord { found, listed_at });
             }

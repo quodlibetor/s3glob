@@ -413,7 +413,8 @@ Decisions behind particular rows:
   that `check_prefixes` already left as a one-key Stopped record.
 - **Head records take no lease.** A head is one key's current state, so
   the newest wins. A head's `listed_at` is the time its request was sent,
-  and row 30 keeps whichever record has the later one, so a slow
+  and row 30 keeps whichever record has the later one (it replaces the
+  stored head unless that one `is_after` the new one), so a slow
   response to an older request cannot overwrite a newer answer.
 - **Row 26 on a single page returns the error, not the page.** A
   single-page method returns one result, so it cannot forward the page
@@ -519,11 +520,14 @@ the cache against a copy of itself.
 
 ### Freshness and storage
 
-Every page keeps the time it was listed, from the cache's injected
-`Clock` (wall time, so it means something after a restart), read just
-before the request is sent. **An answer reports the
+Every page keeps the time it was listed, a `ListedAt` from the cache's
+injected `Clock` (wall time, so it means something after a restart),
+read just before the request is sent. **An answer reports the
 oldest `listed_at` of the pages it reads**: the pages whose proven
-intervals (see *Listing records*) meet the run or key it asks about. A
+intervals (see *Listing records*) meet the run or key it asks about.
+An answer is only given once the record lists as far as that run or
+key, and the intervals tile the record up to its last entry, so some
+page always meets; there is no fallback to other pages. A
 page's `listed_at` is the time its request was sent, the same rule as for
 heads. That time is never later than the moment S3 produced the page, so a
 reported age is never too young. A Resume reads every stored
@@ -1189,6 +1193,7 @@ wrote.
 | A Hit makes no call to the inner source | the per-cell tests above, and the inner-call count in `prop_cached_source_matches_direct` (task 005) |
 | Every item from the inner source is forwarded, in order | `prop_cached_source_matches_direct` with faults injected |
 | An answer never reports data as newer than it is | the freshness step in `prop_session_matches_uncached` |
+| Listing ages are reduced only through `ListedAt`'s named functions (`oldest`, `newest`, `freshest`, `is_after`), each pinned by its own unit test | type: every `listed_at` the cache, its records, `CoverageReport`, `RegionView` and the oracles hold is a `ListedAt`, which has no `Ord` or `PartialOrd`, so a `.min()`, `.max()`, `<` or `>` over listing times does not compile. `a_resume_reports_the_oldest_page_it_replays` and `oldest_listed_at_is_the_oldest_across_entries` pin the Resume and report call sites. The session oracle still exempts queries the cache reports as stale from result equality; task 019's snapshot check replaces that exemption. |
 | The fake lists the way AWS S3 documents | task 002's known-answer cases, run against the fake and, in the integration suite, against versitygw as an S3-compatible reference. Cases where versitygw differs from AWS are sanctioned exceptions, with their reasons, and for each one the fake's own unit tests pin AWS's documented behaviour. |
 | No lock is held across an `.await` | clippy `await_holding_lock = "deny"`. `Cargo.toml` has no `[lints]` table today, and task 005 adds it. |
 | The cache layer spawns nothing | task 004's spawn lint, with no exception for `cache` |
@@ -1225,7 +1230,8 @@ wrote.
 | What a record proves about a question | `ListingRecord::answer` | `Cache::plan` only |
 | Whether a record knows a key | `ListingRecord::knows` | `ListingRecord::answer` only |
 | Whether a record covers a run | `ListingRecord::covers_run` | `ListingRecord::answer` only |
-| Which record answers when several can | `Cache::best_answer` (newest oldest-`listed_at`; on a tie the first met walking the subject's prefixes shortest first, recursive record then delimited records at each, head record last) | `Cache::plan` |
+| How old an answer is: the oldest `listed_at` of the pages or head it read | `ListedAt::oldest`, and nothing else: over the pages whose intervals meet the run or key (`ListingRecord::oldest_where`), over a Resume's replayed pages, over what one entry observed (`CoverageReport::observe`), and over a report's entries (`CoverageReport::oldest_listed_at`). `RegionView`'s newest page is `ListedAt::newest`. | `CoverageReport`, `Cache::regions`, the oracles |
+| Which record answers when several can | `Cache::best_answer`, through `ListedAt::freshest` (newest oldest-`listed_at`; the incumbent wins a tie, so the first met wins walking the subject's prefixes shortest first, recursive record then delimited records at each, head record last, which therefore wins only if strictly newer) | `Cache::plan` |
 | Whether the bucket is cached at all | `Cache::new` (directory buckets pass through), and row 26 of `apply` (pass-through after an order violation, one-way) | `Cache::plan`, and `apply` (row 29) |
 | What a page that fails the order check becomes (forwarded then an error, or replaced by the error) | `apply`, through its `#[must_use]` `Applied` | the listing and single-page paths of `CachedSource` |
 | How many entries a page holds | `PageSource::page_size`, forwarded by `ListingSource::page_size` | replay cutting, `FirstPage` clamping, `scan_prefixes`'s flat-dense cutoff |

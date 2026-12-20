@@ -11,7 +11,6 @@ mod record;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use anyhow::Result;
 use itertools::Itertools;
@@ -22,7 +21,7 @@ use crate::listing::{
     BucketIdentity, FirstPage, ListedPage, ListingError, ListingSource, Page, PageRequest,
     PageSource, PageStream, Pages, RawPage, page_end,
 };
-use crate::session::{Clock, CoverageReport, EntryId, SessionCache};
+use crate::session::{Clock, CoverageReport, EntryId, ListedAt, SessionCache};
 use record::{
     Answer, Answered, Event, HeadEvent, Lease, ListingEvent, NewPage, Records, Resumption,
 };
@@ -340,10 +339,8 @@ impl<S: PageSource> Cache<S> {
         let page_size = self.page_size();
         let mut best: Option<Answered> = None;
         let mut consider = |answered: Option<Answered>| {
-            if let Some(a) = answered
-                && best.as_ref().is_none_or(|b| a.listed_at > b.listed_at)
-            {
-                best = Some(a);
+            if let Some(a) = answered {
+                best = Some(ListedAt::freshest(best.take(), a, |x| x.listed_at));
             }
         };
         let prefix_ends = subject
@@ -441,7 +438,7 @@ impl<S: PageSource> Cache<S> {
         record::apply(&mut self.shared.records.lock(), event)
     }
 
-    fn report_hit(&self, report: &CoverageReport, id: EntryId, listed_at: SystemTime) {
+    fn report_hit(&self, report: &CoverageReport, id: EntryId, listed_at: ListedAt) {
         #[cfg(test)]
         let listed_at = if self.shared.tweaks.is(Break::FreshAge) {
             self.shared.clock.now()
@@ -639,7 +636,7 @@ impl<S: PageSource> ListingSource for CachedSource<S> {
                 };
             }
             Plan::Resume(lease, Resumption { pages, position }) => {
-                if let Some(oldest) = pages.iter().map(|p| p.listed_at()).min() {
+                if let Some(oldest) = ListedAt::oldest(pages.iter().map(|p| p.listed_at())) {
                     self.report.observe(id, oldest);
                 }
                 #[cfg_attr(not(test), expect(unused_mut, reason = "only a test break edits it"))]

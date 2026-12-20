@@ -4,7 +4,7 @@
 //! pass-through cases, and the page-level oracle in [`oracle`].
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use assert2::check;
 use futures::future::BoxFuture;
@@ -33,8 +33,8 @@ impl StepClock {
 }
 
 impl Clock for StepClock {
-    fn now(&self) -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(self.0.load(Ordering::SeqCst))
+    fn now(&self) -> ListedAt {
+        at(self.0.load(Ordering::SeqCst))
     }
 }
 
@@ -127,7 +127,7 @@ impl Fixture {
 struct Served {
     entry: CoverageEntry,
     /// When the priming questions were asked.
-    primed_at: SystemTime,
+    primed_at: ListedAt,
     /// The listing records priming left.
     primed: Vec<RecordKey>,
     inner_requests: usize,
@@ -485,8 +485,53 @@ async fn an_answer_reports_the_oldest_page_it_reads() {
     }
 }
 
-fn at(secs: u64) -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+/// A Resume that replays pages listed at different times reports the
+/// oldest of them: p1 listed at 1, p2 at 2, then a Resume at 3 replays
+/// both.
+#[tokio::test]
+async fn a_resume_reports_the_oldest_page_it_replays() {
+    let fixture = Fixture::new(&["a/1", "a/2", "a/3", "a/4"], 1, Break::None);
+    for (secs, take) in [(1, 1), (2, 2)] {
+        fixture.clock.set(secs);
+        let (source, _) = fixture.source();
+        let mut pages = source.list_pages("a/", None);
+        for _ in 0..take {
+            assert!(matches!(pages.next().await, Some(Ok(_))), "at {secs}");
+        }
+    }
+    check!(
+        fixture.cache.regions()[0].newest == Some(at(2)),
+        "p2 was fetched at 2"
+    );
+
+    fixture.clock.set(3);
+    let (source, report) = fixture.source();
+    let _ = ask(&source, &Ask::List("a/", None)).await;
+    let entry = &report.entries()[0];
+    check!(entry.mode == ServeMode::Resume);
+    check!(entry.listed_at == Some(at(1)));
+}
+
+/// One query that reads `a/` from a record listed at 1 and lists `b/`
+/// live at 2 is as old as its `a/` answer.
+#[tokio::test]
+async fn a_query_is_as_old_as_the_oldest_answer_it_reads() {
+    let fixture = Fixture::new(&["a/1", "b/1"], 10, Break::None);
+    fixture.clock.set(1);
+    let (source, _) = fixture.source();
+    let _ = ask(&source, &Ask::List("a/", None)).await;
+
+    fixture.clock.set(2);
+    let (source, report) = fixture.source();
+    let _ = ask(&source, &Ask::List("a/", None)).await;
+    let _ = ask(&source, &Ask::List("b/", None)).await;
+    let modes: Vec<_> = report.entries().iter().map(|e| e.mode).collect();
+    check!(modes == [ServeMode::Hit, ServeMode::Miss]);
+    check!(report.oldest_listed_at() == Some(at(1)));
+}
+
+fn at(secs: u64) -> ListedAt {
+    ListedAt::from_clock(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
 }
 
 /// Two listing records answer `a/`: one listed at 1, before `a/3` was

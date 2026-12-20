@@ -6,13 +6,13 @@
 //! oracles never compare the cache against a copy of itself.
 
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use super::{HeadRecord, ListingRecord, StoredPage};
 use crate::S3Object;
 #[cfg(test)]
 use crate::cache::Break;
 use crate::cache::{Entry, Question, RecordKey, Tweaks};
+use crate::session::ListedAt;
 
 /// The entries S3 would return for a question.
 #[derive(Debug, Clone)]
@@ -31,7 +31,7 @@ pub(crate) enum Answer {
 #[derive(Debug, Clone)]
 pub(crate) struct Answered {
     pub answer: Answer,
-    pub listed_at: SystemTime,
+    pub listed_at: ListedAt,
 }
 
 /// The end of a page's proven interval.
@@ -81,8 +81,8 @@ impl ListingRecord {
     }
 
     /// The oldest `listed_at` of the pages whose proven interval meets the
-    /// run of `prefix`, or of every page if none does.
-    fn age_of_run(&self, prefix: &str) -> Option<SystemTime> {
+    /// run of `prefix`.
+    fn age_of_run(&self, prefix: &str) -> Option<ListedAt> {
         let meets = |lo: Option<&str>, hi: Option<Upper<'_>>| {
             let below_end = match hi {
                 None => false,
@@ -95,8 +95,8 @@ impl ListingRecord {
     }
 
     /// The oldest `listed_at` of the pages whose proven interval holds
-    /// `key`, or of every page if none does.
-    fn age_of_key(&self, key: &str) -> Option<SystemTime> {
+    /// `key`.
+    fn age_of_key(&self, key: &str) -> Option<ListedAt> {
         let meets = |lo: Option<&str>, hi: Option<Upper<'_>>| {
             let reaches = match hi {
                 None => false,
@@ -108,15 +108,24 @@ impl ListingRecord {
         self.oldest_where(meets)
     }
 
+    /// The oldest `listed_at` of the pages whose interval `meets`.
+    ///
+    /// `None` only for a record with no pages. Each caller in
+    /// [`Self::answer`] first checks that the record lists as far as the
+    /// key or run (`knows`, `covers_run`, or a known entry in the run),
+    /// and the pages' intervals tile everything up to the last entry
+    /// (`apply`'s order check), with the end of an Exhausted record
+    /// after it. So some page meets. `None` makes the answer `None`,
+    /// which is always safe: the cache asks S3.
     fn oldest_where(
         &self,
         meets: impl Fn(Option<&str>, Option<Upper<'_>>) -> bool,
-    ) -> Option<SystemTime> {
-        self.intervals()
-            .filter(|(_, lo, hi)| meets(*lo, *hi))
-            .map(|(page, _, _)| page.listed_at)
-            .min()
-            .or_else(|| self.pages.iter().map(|p| p.listed_at).min())
+    ) -> Option<ListedAt> {
+        ListedAt::oldest(
+            self.intervals()
+                .filter(|(_, lo, hi)| meets(*lo, *hi))
+                .map(|(page, _, _)| page.listed_at),
+        )
     }
 
     /// The known entries that start with `prefix`, in order.
@@ -224,7 +233,7 @@ impl ListingRecord {
         a: &str,
         question: &Question,
         page_size: usize,
-    ) -> Option<(Answer, Option<SystemTime>)> {
+    ) -> Option<(Answer, Option<ListedAt>)> {
         match question {
             Question::Listing { prefix, delimiter } => {
                 if !self.covers_run(prefix) {
@@ -281,7 +290,7 @@ impl ListingRecord {
         d: &str,
         question: &Question,
         page_size: usize,
-    ) -> Option<(Answer, Option<SystemTime>)> {
+    ) -> Option<(Answer, Option<ListedAt>)> {
         match question {
             Question::Listing {
                 prefix,

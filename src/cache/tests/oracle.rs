@@ -205,7 +205,7 @@ async fn run_case(case: &Case, brk: Break) -> Result<Population, String> {
     let delimiter = |d: bool| d.then_some("/");
     let mut last_list = (0, false);
     // Every inner request, with the step time it was sent at.
-    let mut sent_at: Vec<(FakeRequest, SystemTime)> = Vec::new();
+    let mut sent_at: Vec<(FakeRequest, ListedAt)> = Vec::new();
 
     for (step, op) in case.ops.iter().enumerate() {
         fixture.clock.advance();
@@ -385,10 +385,10 @@ async fn run_case(case: &Case, brk: Break) -> Result<Population, String> {
 /// The entry's `listed_at` against the step time and the request log.
 fn check_age(
     entry: &CoverageEntry,
-    now: SystemTime,
+    now: ListedAt,
     requests: &[FakeRequest],
     fired: bool,
-    earlier: &[(FakeRequest, SystemTime)],
+    earlier: &[(FakeRequest, ListedAt)],
 ) -> Result<(), String> {
     let listed_at = entry.listed_at;
     match entry.mode {
@@ -415,7 +415,7 @@ fn check_age(
             let listed_then = earlier
                 .iter()
                 .any(|(request, at)| *at == t && could_answer(request));
-            if t >= now || !listed_then {
+            if !now.is_after(t) || !listed_then {
                 return Err(format!(
                     "a {:?} at {now:?} reported {t:?}, when nothing that answers it was listed",
                     entry.mode

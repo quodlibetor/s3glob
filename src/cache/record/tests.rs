@@ -7,8 +7,8 @@ use assert2::check;
 
 use super::*;
 
-fn at(secs: u64) -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+fn at(secs: u64) -> ListedAt {
+    ListedAt::from_clock(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
 }
 
 fn object(key: &str) -> Entry {

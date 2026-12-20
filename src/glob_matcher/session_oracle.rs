@@ -58,8 +58,8 @@ use crate::listing::{
 use crate::messaging;
 use crate::run_control::ErrorPolicy;
 use crate::session::{
-    Clock, CoverageReport, PassThrough, PassThroughPages, PassThroughSource, QueryCanceller,
-    Session, SessionCache, SessionOptions, Supersession, TerminalStatus,
+    Clock, CoverageReport, ListedAt, PassThrough, PassThroughPages, PassThroughSource,
+    QueryCanceller, Session, SessionCache, SessionOptions, Supersession, TerminalStatus,
 };
 
 const DELIMITER: &str = "/";
@@ -69,15 +69,17 @@ const DELIMITER: &str = "/";
 struct TestClock(AtomicU64);
 
 impl TestClock {
-    fn advance(&self) -> SystemTime {
+    fn advance(&self) -> ListedAt {
         let secs = self.0.fetch_add(1, Ordering::SeqCst) + 1;
-        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+        ListedAt::from_clock(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
     }
 }
 
 impl Clock for TestClock {
-    fn now(&self) -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(self.0.load(Ordering::SeqCst))
+    fn now(&self) -> ListedAt {
+        ListedAt::from_clock(
+            SystemTime::UNIX_EPOCH + Duration::from_secs(self.0.load(Ordering::SeqCst)),
+        )
     }
 }
 
@@ -323,7 +325,7 @@ async fn run_case_with<C: SessionCache>(
             error_policy: case.policy,
         },
     );
-    let mut last_change: Option<SystemTime> = None;
+    let mut last_change: Option<ListedAt> = None;
     for (i, step) in case.steps.iter().enumerate() {
         let now = clock.advance();
         let glob = match step {
@@ -431,7 +433,7 @@ async fn run_case_with<C: SessionCache>(
         }
         let fresh = |report: &CoverageReport| {
             let listed_at = report.oldest_listed_at();
-            last_change.is_none_or(|t| listed_at.is_some_and(|l| l > t))
+            last_change.is_none_or(|t| listed_at.is_some_and(|l| l.is_after(t)))
         };
         match (injected, &status) {
             (Injected::Nothing, TerminalStatus::Completed { report }) => {
@@ -447,7 +449,7 @@ async fn run_case_with<C: SessionCache>(
                 let Some(listed_at) = report.oldest_listed_at() else {
                     return fail("a completed query reports no listed-at time".to_owned());
                 };
-                if listed_at > now {
+                if listed_at.is_after(now) {
                     return fail(format!("listed at {listed_at:?}, after now ({now:?})"));
                 }
                 if fresh(report) && got != expected {
@@ -522,7 +524,7 @@ async fn run_case_with<C: SessionCache>(
 
 /// A broken cache's record that its query read something listed at
 /// `listed_at`.
-fn record_read(report: &CoverageReport, listed_at: SystemTime) {
+fn record_read(report: &CoverageReport, listed_at: ListedAt) {
     let question = Question::Listing {
         prefix: String::new(),
         delimiter: None,
@@ -892,13 +894,13 @@ type ListingKey = (String, Option<String>);
 struct Stored {
     objects: Vec<S3Object>,
     prefixes: Vec<String>,
-    listed_at: SystemTime,
+    listed_at: ListedAt,
 }
 
 struct Partial {
     pages: Vec<Page>,
     token: String,
-    listed_at: SystemTime,
+    listed_at: ListedAt,
 }
 
 #[derive(Default)]
@@ -960,7 +962,7 @@ fn page(objects: Vec<S3Object>, prefixes: Vec<String>) -> Page {
 }
 
 impl BrokenSource {
-    fn replay(&self, listed_at: SystemTime, pages: Vec<Page>) -> BrokenPages {
+    fn replay(&self, listed_at: ListedAt, pages: Vec<Page>) -> BrokenPages {
         record_read(&self.report, listed_at);
         BrokenPages::Replay(pages.into())
     }
