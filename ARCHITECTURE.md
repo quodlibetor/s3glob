@@ -609,6 +609,385 @@ in-flight future is dropped, so nothing is applied. The cache layer
 spawns no tasks and does no prefetching, so nothing of its own keeps
 listing after a cancel.
 
+### Discovery limits
+
+Discovery (`S3GlobMatcher::find_prefixes`) builds a frontier of
+prefixes one pattern part at a time. A pattern that expands too far,
+such as `*/x/*` over a bucket with millions of top-level directories,
+makes a frontier too big to scan or check. **Discovery stops at the
+limit and reports that the listing may be incomplete.** It never falls back
+to listing everything under the frontier: on a large bucket that turns
+a fast query into a slow, unbounded one without asking.
+
+**The limit applies only to a frontier that a later step will spend
+requests on.** The limit exists to bound requests. A frontier whose only
+remaining consumers are local costs nothing to finish, so it is not
+checked, and it is held as a plain set. Local consumers are regex
+filters, and `get_exact` emitting delimiter-ending candidates without a
+request. So `ls --max-prefixes=2 'prefix/*'` lists every match under
+`prefix/` and exits 0, however many directories it finds.
+
+What consuming a frontier costs, by part kind. One function classifies
+the parts: `step_cost(prev, part, delimiter) -> StepCost { Scans,
+ChecksOwn, Local }`. It reads a `Choice` after part 0 through
+`split_choice(allowed, delimiter) -> (filters, appends)`, the same split
+the `Choice` step builds its regex and candidates from, so the class and
+the step can't disagree:
+
+| Consumer | Cost per prefix of the set it consumes |
+| --- | --- |
+| A scanning `Any` (one whose previous part is not an `Any`) | one delimited listing: requests |
+| An `Any` right after an `Any` | none: it doesn't scan; a negated class is a regex filter |
+| A simple append (`Choice` at part 0) | none for the set it extends. It builds candidates locally, then spends one existence check per candidate, so the candidates are checked (below). |
+| Appends (`Choice` after part 0 with an alternative holding the delimiter) | the same as a simple append: local construction, one check per candidate |
+| A filter-only `Choice` | none: a regex filter |
+| `**` | requests: each prefix is probed or scanned while expanding, and each resulting root is listed in full |
+| `get_exact` at the end (complete patterns) | none for a candidate ending in the delimiter, which it sends as a directory; a head and an existence check for any other candidate |
+
+**When a set is checked.** A set must be a checked `Frontier` before a
+request-spending consumer takes it. Three kinds of set exist:
+
+- **Candidates built by a simple append or appends** are checked when
+  they are built, before any check request. Every check that finds one
+  of them comes from that checked set. Candidates are the only sets that
+  can hold prefixes not ending in the delimiter, apart from the root
+  `""`, which `get_exact` skips. So `get_exact` heads only prefixes that
+  came through a checked set.
+- **The common prefixes an `Any` scan finds** all end in the delimiter,
+  and filters keep the strings as they are. `get_exact` spends nothing
+  on them. The `Any` checks them as they arrive (its unread scans are
+  aborted at the limit) exactly when `S3GlobMatcher::any_output_is_spent`
+  says so. That function reads only the parsed pattern: it walks the
+  parts after the `Any` by `step_cost`, skipping `Local` parts.
+  - It returns true at the first `Scans` part (a scanning `Any` or a
+    `**`).
+  - It returns false at the first `ChecksOwn` part (appends, which check
+    their own candidates), and at the end of the pattern.
+
+  When it returns false, the scan's result is held unchecked.
+- **The `**` roots** are not a frontier: nothing later extends them (see
+  below).
+
+**A request-spending consumer can only take a checked frontier.** The
+scanning `Any` (through `scan_roots(&Frontier, ..)`), the existence
+checks of a simple append or appends (`check_prefixes(.., &Frontier,
+..)`, the candidates) and the `**` expansion
+(`expand_recursive_frontier(.., Frontier, ..)`) take a `Frontier` in
+their signatures. `get_exact` takes the plain set discovery ends with,
+so for it the guarantee rests on the argument above: the only prefixes
+it heads are candidates, which came through a checked set. Discovery holds the current set as a
+`Stage`: `Checked(Frontier)` or `Unchecked(BTreeSet<String>)`. The only
+way from a `Stage` to a `Frontier` is `Stage::into_frontier(limit,
+glob)`, which passes a `Checked` frontier through and puts an
+`Unchecked` set through `Frontier::checked`. So even a set the decider
+held unchecked is checked before any request is spent on it.
+
+That happens in one case. An appends step finds none of its candidates
+while matches are already held, so it keeps the previous set, which may
+be unchecked, and a scanning `Any` or a `**` comes later.
+
+**The limit is "more than N prefixes".** `S3GlobMatcher::max_prefixes`
+is a `NonZeroUsize` N. A frontier of N prefixes is allowed; one of N + 1
+is not. The starting frontier `{""}` holds one prefix, so it never
+exceeds a limit of 1 or more.
+
+**One limit, one knob.** `max_prefixes` is the only discovery limit, and
+on the CLI `--max-prefixes` sets it for `ls` and `dl` alike. Every check
+compares against it, so the knob that raises a limit is always the same
+one. There is no separate limit for checking constructed prefixes. One
+constructed prefix costs one LIST to check, and one scanned prefix costs
+one LIST to scan at the next part. The appends site already checked up
+to `max_prefixes` constructed prefixes, so a separate, lower limit for
+the simple-append site had no cost reason and would need a second knob.
+
+**The frontier is a type, `Frontier`.** It lives in its own module,
+`src/glob_matcher/frontier.rs`, and wraps the prefix set in a private
+field. It has no `DerefMut`, `Extend`, `FromIterator` or
+`From<BTreeSet<_>>`, so code outside the module can't grow it except
+through two operations, and both apply the limit:
+
+- `Frontier::checked(set, limit, glob_so_far) -> Result<Frontier, PrefixLimit>`
+- `Frontier::checked_extend(&mut self, prefixes, limit, glob_so_far) -> Result<(), PrefixLimit>`
+
+It has two infallible constructors:
+
+- `root()`: `{""}`. It can't fail, because a limit is at least 1.
+- `empty()`: the empty frontier that an `Any` step's scans extend.
+
+Shrinking is free, through `retain`, `clear`, and `retain_found`, which
+keeps the prefixes a `check_prefixes` call found. A site that builds a
+fresh set, such as the filter-only path of a `Choice`, has to go
+through `checked` or express itself as a shrink (`retain`). A growing
+step that skips the limit check doesn't compile. So there is no
+backstop check at the top of the loop, because nothing could reach it.
+
+The stop sites:
+
+| Site | When it checks | Glob named in the error |
+| --- | --- | --- |
+| An `Any` scan whose output is spent (`any_output_is_spent`) | `checked_extend` with each finished scan's common prefixes, starting from an empty `Frontier`. On `Err`, its unread scans are aborted. | the pattern through this `Any` |
+| A simple append (a `Choice` at part 0) | `checked` on the constructed prefixes before any is checked, then `retain_found` | the pattern through this `Choice` |
+| Appends (a `Choice` after part 0) | `checked` on the constructed prefixes before any is checked, then `retain_found` | the pattern through this `Choice` |
+| A scanning `Any` or a `**` handed an unchecked set | `Stage::into_frontier`, before its first request | the pattern through this part |
+
+**`stop_discovery`** is called with the `PrefixLimit` from any check
+that returns `Err`. In order, it:
+
+1. Sends the `HeldOutput` from `held_output` (below) through
+   `MatchSender`, with the common prefixes of the stopped step's
+   finished scans passed in. Its objects go out as objects and its
+   directories as prefixes.
+2. Sends the limit error through `MatchSender::send_error`. Matches go
+   first, as before every discovery error, so under `--fail-fast` the
+   matches found before the stop are still delivered.
+3. Ends discovery with an empty frontier, and nothing held.
+
+Because the frontier is empty, `get_exact` heads no stale prefix and
+`get_all_children` lists nothing. So no match is sent twice, and
+nothing more is requested after the stop. The Any's old
+keep-the-previous-prefixes guard is deleted.
+
+**`held_output` decides what held state becomes output.** It returns
+a value and sends nothing:
+
+```text
+held_output(objects, flushed, dir_matches, stopped_scan_prefixes) -> HeldOutput { objects, directories }
+```
+
+- `objects` holds only the held objects not yet sent, `objects[flushed..]`.
+  `send_discovery_error` has already sent the earlier ones. Each one
+  already matched the full regex.
+- `directories` is a set. When the pattern is complete (`is_complete`,
+  no `**`), it holds the `dir_matches`, plus each of
+  `stopped_scan_prefixes` that matches the full regex. That check is a
+  local regex match, with no request. When the pattern is recursive, the
+  set is empty: a recursive pattern never outputs a directory, at a stop
+  or at the end, just as a full run doesn't.
+
+There are two ways out, and each match leaves by exactly one:
+
+- **The normal end** passes no `stopped_scan_prefixes`, because the last
+  step's common prefixes are the frontier.
+  - `HeldOutput.objects` becomes `PrefixSearchResult::objects`.
+  - `HeldOutput.directories` is set-unioned into the final candidate set.
+  - The engine sends both as it does today: the objects from
+    `presult.objects` in `get_exact` and `get_all_children`, and each
+    candidate once.
+  - A prefix that is both a directory match and a frontier member (a
+    child of a covering root) is one element of the union, so it goes
+    out once.
+- **A stop:** `stop_discovery` sends the `HeldOutput` itself, as above,
+  and leaves the engine nothing.
+
+At the normal end, `stopped_scan_prefixes` is empty: the last step's
+common prefixes are the frontier, which `get_exact` resolves.
+
+**The `**` expansion cap is not a stop site.** `expand_recursive_frontier`
+stops expanding once settled plus frontier exceeds `max_prefixes`, and
+it loses nothing:
+
+- It returns every settled prefix and the whole new frontier.
+- Every prefix it drops was resolved first. A probe that wasn't
+  truncated, or a leaf scan, forwarded its matching keys. A branch scan
+  that wasn't truncated replaced its parent with the parent's complete
+  set of sub-prefixes, and carried the parent's direct keys forward.
+- A truncated or failed probe or scan settles its prefix, and
+  `get_all_children` lists it in full.
+
+The cap is only a fan-out target, so it sends no error, and the roots it
+returns may exceed the limit by one round. `full_pipeline_equals_oracle`
+(below) shows the cap is lossless, with a population guard and a
+mutation proof.
+
+**The error is not a failed request.** The match stream carries
+`MatchBatch = Result<Vec<PrefixResult>, ListingError>`. `ListingError`
+is a closed enum: `Request(anyhow::Error)`, which is every error today,
+and `PrefixLimit(PrefixLimit)`. `PrefixLimit` holds the limit and the
+glob so far.
+
+- Its `Display` names no CLI flag: `discovery stopped: "logs/*" expanded
+  to more than 100000 prefixes to search; the listing may be missing
+  matches`. It says only what is true at every stop site. A stop is not
+  always a loss: `{c,d}*` over keys `a` and `b` stops at a limit of 1
+  having built two candidates, yet the full run lists nothing. A stopped
+  run can't vouch for completeness, so it still exits 1.
+  Each surface says how to raise the limit in its own words. The CLI
+  names `--max-prefixes`, and MCP and the daemon name their own
+  parameter.
+- `RunControl` sees both variants as `FailureKind::Listing`, because
+  `MatchSender::send_error` reports every error that way. So the
+  `RunControl` table, keep-going and `--fail-fast` don't change.
+- A session's `TerminalStatus::Failed` carries the limit as data,
+  `limit: Option<PrefixLimit>`, beside its messages.
+
+**The CLI's wording map.** `Failures` (in `src/main.rs`) counts failed
+requests (listing and download alike, as today) and records the limit
+separately. A run has at most one limit error, because discovery stops
+at the first.
+
+- `Failures::record` prints each error from one exhaustive `match` over
+  `ListingError`. A `Request` prints as today. A `PrefixLimit` prints
+  its `Display` and then `. Raise --max-prefixes or narrow the pattern.`
+- `Failures::finish` words the summary from one exhaustive `match` over
+  (requests failed, limit hit, fail-fast stop, reader gone). It never
+  says "request failed" for a limit.
+
+Here `X` is `listing` for `ls` and `download` for `dl`. A failed
+request lost what it was listing or downloading, so a row with one says
+`is incomplete`. The limit alone says `may be incomplete`. `N requests`
+is worded `1 request` when N is 1, as `finish` does today:
+
+| Requests failed | Limit hit | Stop cause | Reader gone | Result |
+| --- | --- | --- | --- | --- |
+| any | any | any | yes | `Ok`, exit 0. The reader chose to stop, as today. This includes a limit hit. |
+| 0 | no | any | no | `Ok`, exit 0 |
+| N | no | not `FailFast` | no | `N requests failed: X is incomplete` (unchanged) |
+| N | no | `FailFast` | no | `N requests failed, stopped early because of --fail-fast: X is incomplete` (unchanged) |
+| 0 | yes | any | no | `discovery stopped at the --max-prefixes limit (100000): X may be incomplete` |
+| N | yes | not `FailFast` | no | `N requests failed and discovery stopped at the --max-prefixes limit (100000): X is incomplete` |
+| N | yes | `FailFast` | no | `N requests failed and discovery stopped at the --max-prefixes limit (100000), stopped early because of --fail-fast: X is incomplete` |
+
+The last row can't happen for `ls`. Under fail-fast the first listing
+error fires the listing token, and `MatchSender` forwards nothing after
+it, so a limit and a failed listing request never both arrive. It can
+happen for `dl`. The limit fires only the listing token, so the
+downloads go on, and a download that then fails is counted. `finish`
+has an arm for it either way.
+
+Output when `ls s3://b/logs/*/*` hits the limit, with exit code 1. The
+directories the stopped scan found (`logs/x/`) match `logs/*/*`
+themselves, so `held_output` sends them; no object directly under
+`logs/` matches:
+
+```text
+PRE logs/0000/
+PRE logs/0001/
+...
+ERROR: discovery stopped: "logs/*" expanded to more than 100000 prefixes to search; the listing may be missing matches. Raise --max-prefixes or narrow the pattern.
+Matched 0 objects and 100437 prefixes in 3.2s
+Error: discovery stopped at the --max-prefixes limit (100000): listing may be incomplete
+```
+
+`dl` prints the same `ERROR:` line, downloads the matches sent before
+it, and ends:
+
+```text
+Error: discovery stopped at the --max-prefixes limit (100000): download may be incomplete
+```
+
+or, with failed requests as well:
+
+```text
+Error: 2 requests failed and discovery stopped at the --max-prefixes limit (100000): download is incomplete
+```
+
+When the stop left nothing to download, `dl` reports the limit error,
+not "No objects found matching the pattern.", because `finish` runs
+first.
+
+**The flag.** `--max-prefixes <N>` is global (`ls` and `dl`), with a
+default of `100000`, and parses as `NonZeroUsize`. `0` is rejected,
+because the starting frontier `{""}` already holds more than 0 prefixes,
+so every run would stop before its first request. The type carries
+through to `S3GlobMatcher::set_max_prefixes`. Help text:
+
+```text
+--max-prefixes <N>
+    Most prefixes one step of pattern discovery may expand to [default: 100000]
+
+    A pattern like `*/x/*` makes s3glob list every prefix that `*`
+    matches. If one step of the pattern expands to more than N
+    prefixes, s3glob stops, prints the matches it has found, and exits
+    non-zero because the listing may be incomplete. Raise this to let it go
+    further, at the cost of one request per prefix.
+```
+
+A session takes the limit per query: it rides on the `S3GlobMatcher`
+the caller hands to `Session::query`, which task 006 sets from the
+query's options.
+
+**What changes for the CLI.**
+
+- A pattern whose last request-spending step is an `Any`, such as
+  `prefix/*` or `*.txt`, never hits the limit. Past 100 000 directories
+  it used to lose them, with exit 0; it now lists every match.
+- A complete pattern (no `**`) that hits a limit used to exit 0 with
+  matches lost or repeated. It now exits 1, with no repeats.
+- A complete pattern whose part-0 alternation reached the old 10 000
+  simple-append limit used to emit nothing, with exit 0. It now checks
+  up to `--max-prefixes` constructed prefixes, and stops with the error
+  past that.
+- A `**` pattern that hit the appends limit or the `Any` stop used to
+  list the previous frontier in full. That gave complete output,
+  sometimes with repeats, and exit 0, unless the next part filtered that
+  frontier out, which lost everything. **It now exits 1 with partial
+  output.**
+- A part-0 alternation that constructs between 10 000 and 100 000
+  prefixes now costs up to 100 000 checks. With `**` it used to cost one
+  listing of the whole bucket.
+- The `Any` stop used to log a hidden `debug!` line, and the top-of-loop
+  stop a `warn!`. Both are now the shown `ERROR:` line.
+
+**Oracle rules.**
+
+- **`full_pipeline_equals_oracle`** runs through `S3Engine` over
+  `FakeKeyspace`.
+  - About half its cases inject a small limit (1 to 8) with
+    `set_max_prefixes`. Of those small-limit cases, a fixed share of at
+    least a fifth set `min_prefixes` above the limit, so that recursive
+    cases reach the `**` cap often enough for the third population
+    guard's tenth to hold by construction.
+  - A run that reports `PrefixLimit` must report no other error. Its
+    output must be a repeat-free sub-multiset of the oracle.
+  - A run that doesn't report it must equal the oracle exactly.
+- **`prefix_limit_populations`** guards those rules against an empty
+  population. It runs the same strategy for a fixed seed and a fixed
+  number of cases, and asserts three things:
+  - At least a quarter of the small-limit cases complete with no error.
+    Mutation: make `Frontier::checked` and `checked_extend` always
+    return `Err`; this assertion fails.
+  - At least a tenth of them report the limit. Mutation: make both
+    always `Ok`; this assertion fails.
+  - At least a tenth of the recursive small-limit cases end with no
+    error and reached the `**` cap (`max_candidate_prefixes` above the
+    limit, which only the cap can reach without an error). Mutation:
+    replace the cap's `frontier = new_frontier` with `frontier.clear()`.
+    `full_pipeline_equals_oracle` then fails on lost keys, while this
+    population stays non-empty.
+- **`prop_session_matches_uncached`**: the case carries an optional
+  small limit, and the oracle's `matcher` builder sets it on every
+  matcher it makes, both the session's and the uncached run's. A query
+  whose uncached, unfaulted run reports `PrefixLimit` must meet three
+  conditions:
+  - It ends `Failed`.
+  - Its `limit` is a `PrefixLimit` naming the same glob and limit.
+  - Its results are a repeat-free sub-multiset of the unlimited oracle.
+
+  They are not required to equal that run's results: the objects held at
+  an `Any` stop depend on the order its scans finish. `Uncached` records
+  the reported limit apart from `failed`, so a limit-reporting run is not
+  "the uncached run failed with no fault injected".
+- The stage-1 characterization test
+  `discovery_stopped_at_max_prefixes_loses_and_repeats_matches_today`
+  becomes `discovery_stopped_at_max_prefixes_reports_the_limit`.
+  - For each fixture, the run reports exactly one error, a `PrefixLimit`
+    naming the expected glob and limit. Its output is repeat-free, a
+    sub-multiset of the default-limit run, and equal to pinned matches.
+  - It has fixtures for the `Any` site (an `Any` followed by a scanning
+    `Any`, by a filter and then a scanning `Any`, and by `**`), the
+    simple-append site, and the appends site (after an `Any` whose
+    output is held unchecked, so the error names the appends' glob).
+  - `a_kept_unchecked_set_is_checked_before_it_is_scanned` pins the
+    `into_frontier` backstop with `*{q,b/x}*`: the appends build two
+    candidates and find none, the five kept directories exceed a limit of
+    2, and the next `Any` reports the stop.
+  - Its no-error fixtures run under a small limit and must equal the
+    default-limit run with no error. They cover an `Any` at the end of
+    the pattern, and an `Any` followed only by filter-only parts
+    (`*.txt`).
+  - Each `Any` fixture has one scan root, so what is held at the stop
+    doesn't depend on scan order.
+
 ### Concurrency
 
 The runtime is multi-threaded (`Runtime::new()` in `main`).
@@ -703,6 +1082,9 @@ wrote.
 | A listing stop never drops an already-found download | the cell (`Running`, `report(Listing)`, `FailFast`) fires only the listing token, checked by its `RunControl` unit test asserting the root is not cancelled. The CLI characterization test `test_dl_listing_failure_exits_nonzero::fail_fast` also covers it, but can't reliably catch firing the root, because downloads usually finish first under `--max-parallelism=1`. |
 | `MatchSender` forwards nothing after its run's listing stops | one check: `RunControl` says the state is not `Running`, made under `RunControl`'s lock together with the send, so no match slips in after the stopping error. An error is forwarded only on `Continue` or `Stopped`. Checked by `match_sender_forwards_nothing_after_the_stopping_error` and `match_sender_keeps_going_until_cancelled`. `match_sender_no_match_after_the_stopping_error_under_contention` races sender threads against the stopping error; a race can't be forced, so it catches a send made after the lock is released only most of the time, and the guarantee is the send under the lock. |
 | A cancel stops a run without requesting more pages | `cancel_mid_listing_requests_no_further_page`: over `FakeKeyspace`, a listing parked on a page is cancelled and then released, and the fake records no page requested afterwards. `dropping_the_receiver_stops_the_listing`: dropping the match stream's receiver cancels the run, and the page in flight is the last one requested |
+| A request-spending step only consumes a checked frontier of at most `max_prefixes` prefixes, and discovery that would exceed it reports the limit and sends no match twice | type: the scanning `Any` (`scan_roots`), `check_prefixes` and the `**` expansion take a `Frontier` (`get_exact` heads only candidates, which `check_prefixes` found in a `Frontier`), a private field in its own module `src/glob_matcher/frontier.rs`. Its only growing operations are `Frontier::checked` and `checked_extend`, each returning `Err(PrefixLimit)` past the limit, which goes to `stop_discovery`. An unchecked set reaches them only through `Stage::into_frontier`, which checks it. Checked by `discovery_stopped_at_max_prefixes_reports_the_limit` (one fixture per stop site), and by `full_pipeline_equals_oracle` under an injected small limit: a run with the error gives a repeat-free sub-multiset of the oracle, a run without it equals the oracle. `prefix_limit_populations` guards both populations |
+| The `**` expansion cap loses nothing | `full_pipeline_equals_oracle` with `min_prefixes` above an injected limit: the cap sends no error, so the output must equal the oracle. `prefix_limit_populations` guards that cases reach the cap, and replacing the cap's frontier retention with `frontier.clear()` turns the oracle red |
+| A limit error is never worded as a failed request | type: `ListingError` is a closed enum, and `Failures::finish` words the summary from one exhaustive `match` |
 | A stopped run reports no missing prefixes | `missing_prefixes_message_only_while_running`: a cancelled check finds nothing, which says nothing about the bucket |
 | Once the root has fired, the download pools refuse work instead of panicking | `DlPools::download_object` returns `Queued::RunStopped`; checked by `stopped_pools_refuse_work` |
 | Every task in a run is tied to its token (the listing token for the matcher, the root for downloads) | one spawn helper, and clippy `disallowed-methods` on `tokio::spawn` and every other task or thread spawn everywhere else |
@@ -725,6 +1107,11 @@ wrote.
 | Whether the bucket is cached at all | `Cache::new` (directory buckets pass through), and row 26 of `apply` (pass-through after an order violation) | `Cache::plan` |
 | How many entries a page holds | `PageSource::page_size`, forwarded by `ListingSource::page_size` | replay cutting, `FirstPage` clamping, `scan_prefixes`'s flat-dense cutoff |
 | Keep going or stop after a failure, and which token a stop fires (listing or root) | `RunControl::report`, the only reader of the `ErrorPolicy`, from the failure's kind and the stop state | `MatchSender` (every producer in a matcher run) and `dl`'s download notification loop |
+| What a discovery step spends requests on (`Scans`, `ChecksOwn`, `Local`) | `step_cost`, reading a `Choice` through `split_choice` | `any_output_is_spent`; `find_prefixes` (whether an `Any` scans, and the `Choice` step's filters and appends) |
+| Whether an `Any`'s output will have requests spent on it, so it is checked as it arrives | `S3GlobMatcher::any_output_is_spent`, from the parsed pattern by `step_cost` | the `Any` step in `find_prefixes`, which builds a `Frontier` or an unchecked set from it |
+| Whether a frontier may grow (more than `max_prefixes` prefixes is a stop) | `Frontier::checked` and `Frontier::checked_extend`, the only growing operations (module privacy in `src/glob_matcher/frontier.rs`) | every growing step in `find_prefixes`, which passes an `Err` to `stop_discovery` |
+| What held state becomes output (unsent objects, directory matches, a stopped step's matching common prefixes, no directories for a recursive pattern) | `held_output`, which returns `HeldOutput` and sends nothing | two ways out: the normal end of `find_prefixes` (objects into `PrefixSearchResult::objects`, directories unioned into the candidate set, both sent by the engine) and `stop_discovery` (sent through `MatchSender`) |
+| How an incomplete run is worded (failed requests, limit hit, fail-fast, reader gone), and how a limit error is printed | `Failures::finish` and `Failures::record`, each one exhaustive `match`; `PrefixLimit`'s `Display` names no flag | `ls` and `dl` in `main` |
 | Why a run stopped (`StopCause`) | `RunControl` (first stop wins), through `report` and `cancel` | `session::terminal_status` and `Failures::finish` |
 | A query's terminal status | `session::terminal_status`, from `RunControl`'s `StopCause` and the forwarded errors | `QueryHandle::finish` |
 | Whether a new query cancels the previous one | `Supersession`, applied in `Session::query` | the daemon, MCP and TUI surfaces, each choosing at construction |

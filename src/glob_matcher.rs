@@ -366,7 +366,11 @@ impl S3GlobMatcher {
                                 break;
                             }
                         }
-                        // don't overwrite if we gave up early, we'll break at the top of the loop
+                        // A scan stopped at the limit keeps the previous
+                        // prefixes and the loop goes on with them: the check
+                        // at the top of the loop reads this kept set, not the
+                        // count that stopped the scan. That loses matches
+                        // (ARCHITECTURE.md, "Discovery limits").
                         if new_prefix_count < self.max_prefixes {
                             prefixes = new_prefixes;
                         }
