@@ -1053,16 +1053,177 @@ is spent, before the step spends any request. Viability is closed under
 prefixes: a prefix of a viable string is viable. So no listed prefix
 extends a carried one, and no key or common prefix is reached twice.
 A common prefix the step's scans return that the step also listed
-beneath leaves the output: that listing's keys and common prefixes are
-already in it. In `{b/,}*{a,c/d}` the root's scan returns `b/`, which is
-also a candidate the `*` listed; kept, the `Choice` would continue it
-into `b/a`, a key the listing of `b/` already found.
+beneath is covered by that listing (*A listing covers its level*,
+below) and leaves the output.
 Checked by `an_any_after_a_filter_stays_within_the_scanned_level` in both
 `cross_delim` modes (the bug, alternatives that extend a prefix, and
 repeats), by `a_run_of_question_marks_is_decided_quickly`, by the
 `viability_*` unit tests (the fallback), by `full_pipeline_equals_oracle`, by the session oracle's
 `delimited_listing_returns_one_level_of_common_prefixes`, and end to end
 by `test_any_after_filter_finds_deep_literal`.
+
+**A listing covers its level, for every later step.** A delimited
+listing of `L` returns every key in `L`'s level: each key `L` + `x`
+where `x` holds no delimiter. A string `c` is *covered* by `L` when
+`c` is `L` + `x` and `x` holds no delimiter (`x` may be empty).
+`level_covers(L, c, delimiter)` is the one predicate. It decides for
+prefixes and for keys alike. The rule is the same with `cross_delim`
+on. A scan is a delimited listing in both modes, so it reaches exactly
+`L`'s level. Text past a delimiter after `L` is a deeper level, which
+the listing reached only through a common prefix, so it is not covered
+(see the proof).
+
+Two sets cover:
+
+- **This step's roots.** These are the prefixes `scan_roots` returns,
+  so an `Any` step knows them before it sends any request. Within the
+  step they cover the step's common prefixes and its carried prefixes,
+  whatever order the scans arrive in. A common prefix equal to a root
+  is dropped even when that root's scan failed. That failure is
+  already reported as a listing error naming the lost subtree
+  (`ListingFailed` in a session), so
+  nothing is lost silently. `scan_roots` applies the same predicate to
+  its own input: a viable `p` + `x` is not scanned when `p` is.
+- **`ListedLevels`.** This holds the roots of every earlier `Any` step.
+  A step records its roots when it ends, and only the roots whose scan
+  returned `Ok`; a root whose scan failed covers nothing for later
+  steps. A carried prefix was not listed, so it never joins.
+
+`ListedLevels` (`record`, `drop_covered`, `covers_key`) decides every
+consumer, so each one goes through the same predicate:
+
+- **Prefixes a step outputs.** These are a scan's common prefixes, a
+  carried prefix, a kept prefix and a continued candidate. The `Any`
+  step drops covered prefixes as each scan arrives, before
+  `checked_extend`. A `Choice` step after part 0 drops them from its
+  kept and continued set before `Frontier::checked`.
+- **Keys a later scan returns.** This is the `match_obj` filter where an
+  `Any` step extends `objects`. A key covered by a listed level is
+  dropped there too.
+- **Keys the `**` path lists.** This covers the probes and scans of
+  `expand_recursive_frontier`, which take `&ListedLevels`. It also
+  covers the engine's full listing of the roots in `get_all_children`.
+  That listing runs after discovery, so `find_prefixes` returns its
+  `ListedLevels` in `PrefixSearchResult::listed`, and
+  `get_all_children` drops a covered key next to its regex filter.
+  `get_exact` needs no filter. It heads only candidates, none of them
+  covered, so the key it finds, the candidate itself, is not covered
+  either.
+
+Examples:
+
+- In `{c,cc/c}*/[c]` over [cc/c/] the `*` lists beneath `c` and `cc/c`.
+  Then `[c]` keeps `cc/c/` and continues `cc/` into `cc/c`. `cc/c` is
+  listed, so it is dropped. Kept, `get_exact` would report `cc/c/` a
+  second time.
+- In `{c,cc/c}*/[c]z` the continued `cc/cz` is `cc/c` + `z`, a key the
+  listing of `cc/c` already returned.
+- In `{b/,}*{a,c/d}` the root's scan returns `b/`, which the `*` also
+  listed. Kept, the `Choice` would continue it into `b/a`, a key the
+  listing of `b/` already found.
+- In the other direction, a later listing of a shorter prefix in the
+  same level sends that level's keys again. In `{c,cc/c}*/**` over
+  [cc/cz, cc/c/a], `**` lists `cc/` in full and meets `cc/cz`, which is
+  covered by the listed `cc/c`. In `{c,cc/c}*[!x]*` with `cross_delim`
+  on, the `[!x]` lists `cc/` and meets `cc/cz` the same way.
+
+Why dropping loses nothing.
+
+**Keys.** A covered key `L` + `x` is in `L`'s level, so `L`'s listing
+returned it. That listing filtered it with the full regex
+(`match_obj`, `self.regex`). The later path filters with the same
+regex: `match_obj` on a scan and on the `**` expansion, and the
+`get_all_children` matcher, which is `self.regex`. So the later path
+would send the key exactly when the listing already did. `L` is in
+`ListedLevels` only if its scan returned `Ok`, so its objects are in
+`objects`, sent at the end or by `stop_discovery`.
+
+**Prefixes.** Say a match `m` (a key, or a directory a complete pattern
+reports) lies under a covered prefix `c` = `L` + `x` in the frontier
+after part `j`, and `L` was listed by the `Any` at part `k < j`.
+
+- A prefix *witnesses* `m` after part `i` when it is a prefix of `m`,
+  and parts `0..i` match a prefix `u_i` of `m` that ends inside it or
+  at its end.
+- Discovery's other rules keep a witness: a step takes a witness to a
+  witness, or sends `m`.
+- `c` witnesses `m` after `j`, so `u_j` is a prefix of `c`. Then
+  `u_{k+1}`, a prefix of `u_j`, is a prefix of `L` + `x`.
+
+There are two cases:
+
+- If `m` is a key in `L`'s level, the argument for keys applies. A
+  directory match ends in the delimiter, so it falls under the next
+  case, with `P` = `m`.
+- Otherwise `m` starts with a common prefix `P` = `L` + `y` + delimiter
+  of that listing. `x` is a prefix of `y`, because `x` holds no
+  delimiter. So `u_{k+1}` is a prefix of `P`, and `P` witnesses `m`
+  after part `k + 1`. `P` joined the `Any`'s output, and its
+  negated-class filter keeps it, since `u_{k+1}` matches. If `P` was
+  itself covered, it was listed at part `k` or earlier, and the same
+  argument moves to `P`'s listing, which reaches a strictly longer
+  prefix of `m`. From `P`, the later steps reach `m` without `c`.
+
+A prefix covered within its own step by a root whose scan failed is the
+one exception, and that failure is reported (above).
+
+If `x` held a delimiter, `u_j` could end past `P`, and `P` would not
+witness `m`. That is why `*{a,a/b}*` still lists `xa/b` beside `xa`.
+
+What dropping does to the rest of discovery:
+
+- **The limit.** A covered prefix is dropped before `checked_extend` or
+  `Frontier::checked`, against a set fixed before the step's first
+  request. It is never checked or counted against `max_prefixes`, and
+  spends no request. So the count does not depend on arrival order.
+- **The keep-previous branch.** An appends step that finds none of its
+  checked candidates, while matches are already held, keeps the
+  previous set. That branch is unchanged when no candidate was covered.
+  When any candidate was covered, the step ends with exactly the
+  candidates it found. If none, the frontier is empty, and the step
+  neither keeps the previous set nor prints "Could not continue
+  search". A covered candidate's matches were already reached, and the
+  uncovered ones were checked and hold no key. Bringing back the
+  previous set would only reach those matches again.
+- **`stop_discovery`.** A dropped prefix is in no frontier and no
+  `stopped_scan_prefixes`. Its keys are in `objects`, held or flushed.
+  A directory match it could stand for equals a root `L` (a covered
+  prefix that ends in the delimiter has an empty `x`), and
+  `scanned_dir_matches` already holds `L`. A stopped run still gives a
+  repeat-free sub-multiset of the oracle.
+- **Viability (`split_reached`).** It decides only whether a prefix is a
+  root. A carried prefix that a root covers (`p` + `x` carried beside a
+  listed `p`) is dropped by the same proof. No root extends a carried
+  prefix, as before.
+
+Checked by:
+
+- `a_listing_covers_its_level_for_later_steps`, in both `cross_delim`
+  modes:
+  - the seed `{c,cc/c}*/[c]` over [cc/c/];
+  - `{c,cc/c}*/[c]*`, `{c,cc/c}*/[c]**`, `{c,cc/c}*/[c]{/x,}` and
+    `{c,cc/c}*/[c]z`;
+  - the other direction: `{c,cc/c}*/**`, `{c,cc/c}*[!x]**` and
+    `{c,cc/c}*?**` over [cc/cz, cc/c/a], and `{c,cc/c}*[!x]*` over
+    [cc/c/, cc/cz, cc/c/q].
+- `a_choice_continues_where_the_pattern_before_it_ends`, for
+  `{b/,}*{a,c/d}`.
+- `level_covers` unit cases: an empty `x`, an `x` with a delimiter, a
+  multi-byte delimiter.
+- `full_pipeline_equals_oracle`.
+
+A population guard keeps the drops from measuring an empty set.
+`ListedLevels` counts what it drops, by consumer: prefixes, keys on a
+scan, and keys on the `**` path. `PrefixSearchResult` carries those
+counts, and the engine adds its own. A guard in the style of
+`prefix_limit_populations` runs the deterministic generator and asserts
+that every consumer's count is above zero. The keys on a scan and on
+`**` are the other direction: a later `Any` or `**` whose input holds a
+shorter prefix in the same level as a listed one. The generator is
+widened until every count is above zero. 20000 generated cases never
+produced the other direction, so `brace_alts_strategy` is biased toward
+two alternatives where one extends the other past a delimiter, followed
+by `[!x]`, `?` or `/**`.
 
 **What a `Choice` makes of a prefix.** After a listing, a prefix `p`
 may hold the end of the pattern so far anywhere inside it, or exactly at
@@ -1080,6 +1241,9 @@ alternatives:
   ending exactly at `p`'s end, partway into the alternative, at whatever
   depth an earlier scan left `p`.
 - Otherwise `p` is dropped: no key under it can match.
+
+A kept or continued prefix that a listing covers is then dropped too
+(*A listing covers its level*, above).
 
 In `*{d,d/e}*/q/r` the second `*` lists beneath `xd/` (an extension
 through `d/e` is viable) and returns `xd/q/`; `/q/r` continues it with
@@ -1906,6 +2070,7 @@ review:
 | Keep going or stop after a failure, and which token a stop fires (listing or root) | `RunControl::report`, the only reader of the `ErrorPolicy`, from the failure's kind and the stop state | `MatchSender` (every producer in a matcher run) and `dl`'s download notification loop |
 | What a discovery step spends requests on (`Scans`, `ChecksOwn`, `Local`) | `step_cost` | `any_output_is_spent`; `find_prefixes` (whether an `Any` scans, and whether a `Choice` step builds candidates) |
 | What a `Choice` after part 0 makes of a prefix: kept, continued into candidates, or dropped | `ChoiceStep` (`keeps`, `continuations`) | the `Choice` step in `find_prefixes` |
+| Whether a listing already reached a prefix or a key: a listed `L` covers `L` + `x`, `x` holding no delimiter | `level_covers`, through `ListedLevels` (`record`, `drop_covered`, `covers_key`) and a step's own roots | `find_prefixes`: every `Any` step (its common prefixes, carried prefixes and the keys its scans return) and every `Choice` step after part 0 (kept and continued prefixes); `scan_roots`; `expand_recursive_frontier` (the keys its probes and scans return); the engine's `get_all_children` (keys of the full listing, through `PrefixSearchResult::listed`) |
 | Whether an `Any`'s output will have requests spent on it, so it is checked as it arrives | `S3GlobMatcher::any_output_is_spent`, from the parsed pattern by `step_cost` | the `Any` step in `find_prefixes`, which builds a `Frontier` or an unchecked set from it |
 | Whether a frontier may grow (more than `max_prefixes` prefixes is a stop) | `Frontier::checked` and `Frontier::checked_extend`, the only growing operations (module privacy in `src/glob_matcher/frontier.rs`) | every growing step in `find_prefixes`, which passes an `Err` to `stop_discovery` |
 | What held state becomes output (unsent objects, directory matches, a stopped step's matching common prefixes, no directories for a recursive pattern) | `held_output`, which returns `HeldOutput` and sends nothing | two ways out: the normal end of `find_prefixes` (objects into `PrefixSearchResult::objects`, directories unioned into the candidate set, both sent by the engine) and `stop_discovery` (sent through `MatchSender`) |
