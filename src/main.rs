@@ -1,5 +1,5 @@
 use std::io::{self, IsTerminal as _, Write as _};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU16, NonZeroUsize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -377,6 +377,14 @@ struct Opts {
     #[clap(long, global = true, default_value = "25", hide = true)]
     min_prefixes: usize,
 
+    /// Keys per listing page, 1 to 1000 (testing only)
+    ///
+    /// Sent as `max-keys` on every listing request that sets none.
+    /// Unset, S3's default of 1000 applies. Lets a test make several
+    /// pages from a few keys.
+    #[clap(long, global = true, hide = true, value_parser = parse_page_size)]
+    page_size: Option<NonZeroU16>,
+
     /// Most prefixes one step of pattern discovery may expand to
     ///
     /// A pattern like `*/x/*` makes s3glob list every prefix that `*`
@@ -698,6 +706,20 @@ fn main() {
     rt.shutdown_timeout(Duration::from_millis(1));
 }
 
+/// `--page-size`: 1 to [`bucket::S3_MAX_KEYS`].
+fn parse_page_size(arg: &str) -> Result<NonZeroU16, String> {
+    let n: NonZeroU16 = arg
+        .parse()
+        .map_err(|e| format!("{arg:?} is not a page size: {e}"))?;
+    if i32::from(n.get()) > bucket::S3_MAX_KEYS {
+        return Err(format!(
+            "{n} is more than S3's maximum of {}",
+            bucket::S3_MAX_KEYS
+        ));
+    }
+    Ok(n)
+}
+
 /// `retrier` is filled in once options are validated, so `main` can report
 /// throttling even when the run fails.
 async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
@@ -738,7 +760,8 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
     ));
     let (client, endpoint) = create_s3_client(&opts, &bucket, retrier).await?;
 
-    let s3_bucket = bucket::Bucket::new(client, retrier.clone(), bucket.clone(), endpoint);
+    let s3_bucket = bucket::Bucket::new(client, retrier.clone(), bucket.clone(), endpoint)
+        .with_page_size(opts.page_size);
     let engine = S3Engine::new(listing::Direct::new(s3_bucket.clone()));
     let matcher = opts.glob_options().matcher(&raw_pattern)?;
     let run = RunControl::new(opts.error_policy());
@@ -1876,5 +1899,15 @@ mod tests {
         assert_eq!(v["uri"], "s3://bkt/dir/");
         assert!(v.get("size").is_none());
         assert!(v.get("last_modified").is_none());
+    }
+
+    #[rstest]
+    #[case("1", Some(1))]
+    #[case("1000", Some(1000))]
+    #[case("0", None)]
+    #[case("1001", None)]
+    #[case("two", None)]
+    fn page_size_is_one_to_s3s_maximum(#[case] arg: &str, #[case] want: Option<u16>) {
+        assert_eq!(parse_page_size(arg).ok().map(NonZeroU16::get), want);
     }
 }

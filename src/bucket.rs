@@ -9,6 +9,8 @@
 //! The functions that turn the SDK's output types into [`S3Object`]s are
 //! private to this module, so nothing else can build one from SDK output.
 
+use std::num::NonZeroU16;
+
 use aws_sdk_s3::Client;
 use aws_sdk_s3::operation::get_object::{GetObjectError, GetObjectOutput};
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
@@ -29,6 +31,9 @@ pub(crate) struct Bucket {
     client: Client,
     retrier: Retrier,
     identity: BucketIdentity,
+    /// The `max-keys` sent on a listing request that sets none, and the
+    /// page size the bucket reports; `None` leaves it to S3 (1000).
+    page_size: Option<NonZeroU16>,
 }
 
 impl Bucket {
@@ -48,7 +53,16 @@ impl Bucket {
                 region,
                 endpoint,
             },
+            page_size: None,
         }
+    }
+
+    /// List `page_size` keys per page wherever a request leaves `max-keys`
+    /// unset, and report that as the page size. For tests that need
+    /// several pages of a few keys (the hidden `--page-size` flag); the
+    /// caller keeps it at most [`S3_MAX_KEYS`].
+    pub(crate) fn with_page_size(self, page_size: Option<NonZeroU16>) -> Self {
+        Self { page_size, ..self }
     }
 
     /// `s3://<bucket>/<key>`, for messages.
@@ -95,7 +109,7 @@ impl PageSource for Bucket {
                     .bucket(&self.identity.name)
                     .prefix(prefix)
                     .set_delimiter(delimiter.clone())
-                    .set_max_keys(*max_keys)
+                    .set_max_keys(max_keys.or(self.page_size.map(|n| i32::from(n.get()))))
                     .set_continuation_token(token.clone())
                     .set_start_after(start_after.clone())
                     .send()
@@ -130,8 +144,11 @@ impl PageSource for Bucket {
     }
 
     fn page_size(&self) -> usize {
-        // A positive constant, so the cast is exact.
-        S3_MAX_KEYS as usize
+        match self.page_size {
+            Some(n) => usize::from(n.get()),
+            // A positive constant, so the cast is exact.
+            None => S3_MAX_KEYS as usize,
+        }
     }
 
     fn identity(&self) -> &BucketIdentity {

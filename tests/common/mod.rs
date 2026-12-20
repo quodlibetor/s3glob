@@ -42,6 +42,9 @@ pub enum FaultTarget {
     ListPrefix(String),
     /// GetObject requests for exactly this key (path-style addressing).
     GetKey(String),
+    /// ListObjectsV2 requests whose `prefix` starts with this and that
+    /// carry a `continuation-token`: the pages after a listing's first.
+    ListToken(String),
 }
 
 impl Fault {
@@ -63,6 +66,16 @@ impl Fault {
         }
     }
 
+    /// Fail the first `times` listings under `prefix` that carry a
+    /// continuation token.
+    pub fn token_times(prefix: &str, times: usize) -> Self {
+        Self {
+            target: FaultTarget::ListToken(prefix.to_owned()),
+            times: Some(times),
+            retry_after_ms: None,
+        }
+    }
+
     /// Fail every download of `key`.
     pub fn get_always(key: &str) -> Self {
         Self {
@@ -73,11 +86,23 @@ impl Fault {
     }
 }
 
+/// One ListObjectsV2 request the proxy saw, in arrival order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListRequest {
+    pub prefix: String,
+    pub delimiter: Option<String>,
+    pub token: bool,
+    pub start_after: Option<String>,
+    /// Whether a fault failed it.
+    pub failed: bool,
+}
+
 #[derive(Default)]
 struct State {
     faults: Vec<Fault>,
     /// Number of requests failed by each fault, by index.
     injected: Vec<usize>,
+    listings: Vec<ListRequest>,
 }
 
 pub struct FaultProxy {
@@ -96,6 +121,7 @@ impl FaultProxy {
         let state = Arc::new(Mutex::new(State {
             injected: vec![0; faults.len()],
             faults,
+            listings: Vec::new(),
         }));
         let client: Client<HttpConnector, Incoming> =
             Client::builder(TokioExecutor::new()).build_http();
@@ -124,6 +150,11 @@ impl FaultProxy {
     /// How many requests each fault (in construction order) has failed.
     pub fn injected(&self) -> Vec<usize> {
         self.state.lock().unwrap().injected.clone()
+    }
+
+    /// Every listing request seen so far, failed or forwarded, in order.
+    pub fn listings(&self) -> Vec<ListRequest> {
+        self.state.lock().unwrap().listings.clone()
     }
 }
 
@@ -180,27 +211,50 @@ fn take_fault(req: &Request<Incoming>, state: &Mutex<State>) -> Option<Fault> {
                 .collect()
         })
         .unwrap_or_default();
-    let list_prefix = query
-        .iter()
-        .find(|(k, _)| k == "list-type")
-        .and_then(|_| query.iter().find(|(k, _)| k == "prefix"))
-        .map(|(_, v)| v.as_str());
+    let param = |name: &str| {
+        query
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    let is_listing = param("list-type").is_some();
+    // A listing of the whole bucket sends no `prefix`.
+    let list_prefix = is_listing.then(|| param("prefix").unwrap_or(""));
+    let has_token = param("continuation-token").is_some();
     // Path style: `/{bucket}/{key}`. A GetObject has no `list-type`.
     let get_key = (req.method() == hyper::Method::GET && list_prefix.is_none())
         .then(|| req.uri().path().trim_start_matches('/').split_once('/'))
         .flatten()
         .map(|(_bucket, key)| key);
     let mut state = state.lock().unwrap();
-    let State { faults, injected } = &mut *state;
+    let State {
+        faults,
+        injected,
+        listings,
+    } = &mut *state;
+    let mut taken = None;
     for (fault, count) in faults.iter().zip(injected.iter_mut()) {
         let hit = match &fault.target {
             FaultTarget::ListPrefix(p) => list_prefix.is_some_and(|lp| lp.starts_with(p.as_str())),
             FaultTarget::GetKey(k) => get_key == Some(k.as_str()),
+            FaultTarget::ListToken(p) => {
+                has_token && list_prefix.is_some_and(|lp| lp.starts_with(p.as_str()))
+            }
         };
         if hit && fault.times.is_none_or(|t| *count < t) {
             *count += 1;
-            return Some(fault.clone());
+            taken = Some(fault.clone());
+            break;
         }
     }
-    None
+    if let Some(prefix) = list_prefix {
+        listings.push(ListRequest {
+            prefix: prefix.to_owned(),
+            delimiter: param("delimiter").map(str::to_owned),
+            token: has_token,
+            start_after: param("start-after").map(str::to_owned),
+            failed: taken.is_some(),
+        });
+    }
+    taken
 }
