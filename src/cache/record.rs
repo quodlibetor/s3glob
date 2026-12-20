@@ -174,6 +174,27 @@ pub(crate) struct RegionView {
     pub newest: Option<ListedAt>,
 }
 
+/// The cache's counts, as one snapshot taken under the records lock.
+/// [`Records::stats`] is the only place they are computed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CacheStats {
+    /// `None` while caching; otherwise why every question passes through.
+    pub pass_through: Option<PassThroughReason>,
+    pub open: usize,
+    pub stopped: usize,
+    pub exhausted: usize,
+    pub heads: usize,
+    /// Stored pages, over every listing record.
+    pub pages: usize,
+    /// Stored entries, over every listing record: an object two records
+    /// share counts twice. What is stored, not distinct keys.
+    pub objects: usize,
+    pub prefixes: usize,
+    /// Over every stored page and head; `None` when there are none.
+    pub oldest: Option<ListedAt>,
+    pub newest: Option<ListedAt>,
+}
+
 /// Where a Resume picks up, and the pages it replays first.
 #[derive(Debug)]
 pub(super) struct Resumption {
@@ -314,6 +335,47 @@ impl Records {
     fn generation(&mut self) -> u64 {
         self.next_generation += 1;
         self.next_generation
+    }
+
+    /// The cache's counts. See [`CacheStats`].
+    pub(super) fn stats(&self) -> CacheStats {
+        let mut stats = CacheStats {
+            pass_through: match self.mode {
+                Mode::Caching => None,
+                Mode::PassThrough(why) => Some(why),
+            },
+            open: 0,
+            stopped: 0,
+            exhausted: 0,
+            heads: self.heads.len(),
+            pages: 0,
+            objects: 0,
+            prefixes: 0,
+            oldest: None,
+            newest: None,
+        };
+        let mut times = Vec::new();
+        for record in self.listings.values() {
+            match record.state.kind() {
+                StateKind::Open => stats.open += 1,
+                StateKind::Stopped => stats.stopped += 1,
+                StateKind::Exhausted => stats.exhausted += 1,
+            }
+            for page in &record.pages {
+                stats.pages += 1;
+                times.push(page.listed_at);
+                for entry in page.entries.iter() {
+                    match entry {
+                        Entry::Object(_) => stats.objects += 1,
+                        Entry::Prefix(_) => stats.prefixes += 1,
+                    }
+                }
+            }
+        }
+        times.extend(self.heads.values().map(|h| h.listed_at));
+        stats.oldest = ListedAt::oldest(times.iter().copied());
+        stats.newest = ListedAt::newest(times);
+        stats
     }
 
     pub(super) fn regions(&self) -> Vec<RegionView> {

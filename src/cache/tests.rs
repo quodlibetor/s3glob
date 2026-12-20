@@ -923,3 +923,62 @@ async fn a_repeated_covered_query_makes_no_inner_requests() {
         );
     }
 }
+
+/// `stats` counts what is stored, by record state, over pages and heads:
+/// a delimited `a/` listed in full at 1 (two pages: three objects and the
+/// prefix `a/d/`), a recursive `a/` dropped after its first page at 2, a
+/// head of a missing key at 3, and a truncated first page of `c/` at 4.
+#[tokio::test]
+async fn stats_count_what_is_stored() {
+    let fixture = Fixture::new(
+        &["a/1", "a/2", "a/3", "a/d/x", "c/1", "c/2"],
+        2,
+        Break::None,
+    );
+    check!(
+        fixture.cache.stats()
+            == CacheStats {
+                pass_through: None,
+                open: 0,
+                stopped: 0,
+                exhausted: 0,
+                heads: 0,
+                pages: 0,
+                objects: 0,
+                prefixes: 0,
+                oldest: None,
+                newest: None,
+            }
+    );
+
+    fixture.clock.set(1);
+    let (source, _) = fixture.source();
+    let _ = ask(&source, &Ask::List("a/", Some("/"))).await;
+    fixture.clock.set(2);
+    let (source, _) = fixture.source();
+    let mut pages = source.list_pages("a/", None);
+    assert!(matches!(pages.next().await, Some(Ok(_))));
+    drop(pages);
+    fixture.clock.set(3);
+    let (source, _) = fixture.source();
+    let _ = ask(&source, &Ask::Head("b")).await;
+    fixture.clock.set(4);
+    let (source, _) = fixture.source();
+    let _ = ask(&source, &Ask::First("c/", 1)).await;
+
+    check!(
+        fixture.cache.stats()
+            == CacheStats {
+                pass_through: None,
+                open: 1,
+                stopped: 1,
+                exhausted: 1,
+                heads: 1,
+                pages: 4,
+                objects: 6,
+                prefixes: 1,
+                oldest: Some(at(1)),
+                newest: Some(at(4)),
+            }
+    );
+}

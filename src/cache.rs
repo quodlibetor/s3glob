@@ -25,7 +25,7 @@ use crate::session::{Clock, CoverageReport, EntryId, ListedAt, SessionCache};
 use record::{
     Answer, Answered, Event, HeadEvent, Lease, ListingEvent, NewPage, Records, Resumption,
 };
-pub(crate) use record::{RegionView, StateKind};
+pub(crate) use record::{CacheStats, RegionView, StateKind};
 
 /// What a listing record is keyed by: the request that produced it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -311,6 +311,12 @@ impl<S: PageSource> Cache<S> {
 
     pub(crate) fn identity(&self) -> &BucketIdentity {
         self.shared.source.identity()
+    }
+
+    /// The cache's counts, one consistent snapshot: the one source of
+    /// them for every surface.
+    pub(crate) fn stats(&self) -> CacheStats {
+        self.shared.records.lock().stats()
     }
 
     /// One view per listing record, for display. A view carries no
