@@ -770,9 +770,7 @@ demand through a mise task.
   - After a mutation, a query whose oldest `listed_at` is later than `T`
     must equal the uncached run exactly. This catches an under-reported
     age. A query with older data may differ, and reports its age, but
-    emits each entry at most once, or as often as the uncached run does,
-    whichever is more (the uncached matcher repeats some keys, task 016).
-    A
+    emits each entry at most once, as the uncached run must too. A
     cancelled query reports no `listed_at`, so after a mutation it is
     checked only for that.
   - The regression cases named in *Invariants* sit beside it, and

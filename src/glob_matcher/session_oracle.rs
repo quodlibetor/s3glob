@@ -16,8 +16,8 @@
 //!   that run's results;
 //! - any other query must end `Completed`, and must equal the uncached run
 //!   unless it reports data listed at or before the last change `T`. A
-//!   query with older data may differ, but emits each entry at most once,
-//!   or as often as the uncached run does, whichever is more.
+//!   query with older data may differ, but emits each entry at most once.
+//!   The uncached run itself must emit each entry at most once.
 //!
 //! The clock is a counter advanced once per step, so the whole run is
 //! deterministic. ARCHITECTURE.md § *Derived state and oracles* has the
@@ -185,14 +185,10 @@ fn is_sub_multiset(got: &Multiset, of: &Multiset) -> bool {
     got.iter().all(|(k, n)| of.get(k).is_some_and(|m| n <= m))
 }
 
-/// The entries `got` emits more than once, or more often than `uncached`
-/// does, whichever is more. The uncached matcher itself emits some entries
-/// twice (a key matched both by discovery and by `get_exact`, task 016),
-/// which is what keeps this rule loose: once that is fixed, any repeat is a
-/// failure.
-fn repeats<'a>(got: &'a Multiset, uncached: &Multiset) -> Vec<&'a (String, String)> {
+/// The entries `got` emits more than once.
+fn repeats(got: &Multiset) -> Vec<&(String, String)> {
     got.iter()
-        .filter(|(k, n)| **n > uncached.get(*k).copied().unwrap_or(0).max(1))
+        .filter(|(_, n)| **n > 1)
         .map(|(k, _)| k)
         .collect()
 }
@@ -253,6 +249,10 @@ async fn uncached(
     } = run_uncached(matcher, fake).await;
     if failed {
         return Err("the uncached run failed with no fault injected".to_owned());
+    }
+    let dups = repeats(&entries);
+    if !dups.is_empty() {
+        return Err(format!("the uncached run repeats {dups:?}"));
     }
     Ok((entries, requests))
 }
@@ -386,7 +386,7 @@ async fn run_case_with<C: SessionCache>(
                 fake.keys()
             ))
         };
-        let dups = repeats(&got, &expected);
+        let dups = repeats(&got);
         if !dups.is_empty() {
             return fail(format!("the session repeats {dups:?}"));
         }

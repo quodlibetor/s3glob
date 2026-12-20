@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc fe0c2709cac9aa0656cc68ebd40ed2504f1f70ee5d3276ffdd7ceb1b855b7a37 # shrinks to case = Case { keys: ["ab/a"], page_size: 1, expand_always: false, policy: KeepGoing, globs: ["*{a,b}*/"], steps: [Query { glob: 0 }] }

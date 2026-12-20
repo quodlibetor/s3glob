@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use anyhow::{Context as _, Result};
-use engine::ScanResult;
 use glob::Glob;
 use itertools::Itertools as _;
 use regex::Regex;
@@ -234,6 +233,12 @@ impl S3GlobMatcher {
         let mut prefixes = BTreeSet::new();
         prefixes.insert("".to_string());
         let mut objects: Vec<S3Object> = Vec::new();
+        // Scanned prefixes that are directory matches themselves (see
+        // `scanned_dir_matches`). Kept out of `prefixes`, which is the
+        // frontier the next part extends: their scan has already put
+        // everything under them into `prefixes` and `objects` (barring a
+        // scan that failed or stopped at `MAX_PREFIXES`).
+        let mut dir_matches: BTreeSet<String> = BTreeSet::new();
         let mut objects_updated = false;
         let delimiter = self.delimiter.to_string();
         let mut regex_so_far = "^".to_string();
@@ -246,6 +251,7 @@ impl S3GlobMatcher {
             if tx.token().is_cancelled() {
                 debug!("run stopped, ending discovery");
                 prefixes.clear();
+                dir_matches.clear();
                 break;
             }
             if prefixes.len() >= MAX_PREFIXES {
@@ -267,7 +273,7 @@ impl S3GlobMatcher {
             match part {
                 glob::Glob::Recursive => {
                     debug!("reached **, beginning bounded BFS expansion");
-                    let initial = std::mem::take(&mut prefixes);
+                    let initial = covering_prefixes(std::mem::take(&mut prefixes));
                     prefixes = self
                         .expand_recursive_frontier(
                             &engine,
@@ -293,25 +299,17 @@ impl S3GlobMatcher {
                         debug!(part = %part.display(), "scanning for keys in an Any");
                         let (scan_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
+                        dir_matches.extend(self.scanned_dir_matches(&prefixes));
                         let mut tasks = Vec::new();
                         let semaphore = Arc::new(Semaphore::new(self.max_parallelism));
-                        for prefix in &prefixes {
+                        for prefix in scan_roots(&prefixes, self.delimiter) {
                             let client_prefix = prefix.clone();
                             let delimiter = delimiter.clone();
                             let scan_tx = scan_tx.clone();
                             let permit = semaphore.clone().acquire_owned().await;
                             let mut engine = engine.clone();
-                            let prefix = prefix.clone();
-                            let regex = self.regex.clone();
 
                             let task = spawn_until_cancelled(tx.token(), async move {
-                                // if the prefix matches the regex, we can return it immediately
-                                if !client_prefix.is_empty() && regex.is_match(&client_prefix) {
-                                    let _ = scan_tx.send(Ok((
-                                        prefix.clone(),
-                                        ScanResult::for_prefix(prefix.clone()),
-                                    )));
-                                }
                                 match engine.scan_prefixes(&client_prefix, &delimiter, None).await {
                                     Ok(results) => {
                                         let _ = scan_tx.send(Ok((prefix, results)));
@@ -617,12 +615,16 @@ impl S3GlobMatcher {
             prev_part = Some(part);
         }
 
-        // For complete patterns, every prefix in the final result must
-        // match the full regex (including the trailing `[delim]?$`). The
-        // Any handler scans subprefixes and adds them all without
-        // verifying, this is the last place we check.
         if self.is_complete {
+            // Every prefix in the final result must match the full regex
+            // (including the trailing `[delim]?$`). The Any handler scans
+            // subprefixes and adds them all without verifying, this is the
+            // last place we check.
             prefixes.retain(|p| self.regex.is_match(p));
+            // `get_exact` reports each as a directory. A recursive pattern
+            // outputs no directories, and everything under a directory
+            // match is already in `prefixes` and `objects`.
+            prefixes.extend(dir_matches);
         }
         let prefix_count = prefixes.len();
         if !self.is_complete && prefix_count < self.min_prefixes {
@@ -714,6 +716,22 @@ impl S3GlobMatcher {
     /// True if no further listing needs to be done by the caller
     pub fn is_complete(&self) -> bool {
         self.is_complete
+    }
+
+    /// The prefixes an `Any` part is about to scan that are directory
+    /// matches of the whole pattern in their own right.
+    ///
+    /// Only a prefix ending in the delimiter qualifies. The scan of any
+    /// other matching prefix `p` lists the key `p` and the common prefix
+    /// `p/`, which reach the output that way.
+    fn scanned_dir_matches<'a>(
+        &'a self,
+        scanned: &'a BTreeSet<String>,
+    ) -> impl Iterator<Item = String> + 'a {
+        scanned
+            .iter()
+            .filter(|p| p.ends_with(self.delimiter) && self.regex.is_match(p))
+            .cloned()
     }
 
     /// True if `obj`'s key matches the full compiled regex.
@@ -1012,6 +1030,45 @@ fn missing_prefixes_message(
         }
     }
     Some(message.join("\n"))
+}
+
+/// The prefixes an `Any` part scans, so that each key and common prefix
+/// at that level is listed once.
+///
+/// A delimited listing of `p` covers that of `p` + `x` when `x` holds no
+/// delimiter: every key under `p` + `x` rolls up to the same entry under
+/// `p`. Such a `p` + `x` is dropped. An extension holding the delimiter
+/// lists a level further down and is kept.
+fn scan_roots(prefixes: &BTreeSet<String>, delimiter: char) -> Vec<String> {
+    prefixes
+        .iter()
+        .filter(|p| {
+            let level_start = p.rfind(delimiter).map_or(0, |i| i + delimiter.len_utf8());
+            !p.char_indices()
+                .map(|(i, _)| i)
+                .filter(|i| *i >= level_start)
+                .any(|i| prefixes.contains(&p[..i]))
+        })
+        .cloned()
+        .collect()
+}
+
+/// The prefixes to list in full, so that each key under them is listed
+/// once: any prefix that extends another in the set is dropped, since
+/// listing the shorter one lists everything under the longer one.
+fn covering_prefixes(prefixes: BTreeSet<String>) -> BTreeSet<String> {
+    let mut covering: BTreeSet<String> = BTreeSet::new();
+    // In sorted order a prefix comes before every string that extends it,
+    // and those come before any string that doesn't.
+    let mut last: Option<String> = None;
+    for p in prefixes {
+        if last.as_ref().is_some_and(|l| p.starts_with(l.as_str())) {
+            continue;
+        }
+        last = Some(p.clone());
+        covering.insert(p);
+    }
+    covering
 }
 
 fn prefix_join(prefix: &str, alt: &str) -> String {
@@ -2797,6 +2854,55 @@ mod tests {
             "requests: {:?}",
             fake.requests()
         );
+        Ok(())
+    }
+
+    /// Each match is emitted once, however many of discovery's paths reach
+    /// it. A folder-marker key `a/` and the directory `a/` are two matches.
+    #[tokio::test]
+    async fn each_match_is_emitted_once() -> Result<()> {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            // The prefix `a` is the key `a`.
+            ("a*", &["a"], &["OBJ a"]),
+            // The prefix `a` is the directory `a/`.
+            ("a*", &["a/x"], &["PRE a/"]),
+            // Both, beside a key the scan finds under the prefix.
+            ("a*", &["a", "a/x", "ab"], &["OBJ a", "OBJ ab", "PRE a/"]),
+            // Prefixes from an alternation.
+            ("{a,b}*", &["a", "b", "b/c"], &["OBJ a", "OBJ b", "PRE b/"]),
+            // Prefixes found by an earlier scan, a level down.
+            ("a*/b*", &["a/b", "a/b/c"], &["OBJ a/b", "PRE a/b/"]),
+            ("a/*", &["a/", "a/x"], &["OBJ a/", "OBJ a/x", "PRE a/"]),
+            // A directory match is not scanned again by a later `Any`.
+            ("*{a,b}*/", &["ab/a"], &["OBJ ab/a", "PRE ab/"]),
+            // Scanning `a` lists everything scanning `aa` would.
+            ("{aa,a}[!b]", &["aa"], &["OBJ aa"]),
+            // Listing `d` lists everything under `dc` too.
+            ("{d,dc}**", &["dc", "dc/x"], &["OBJ dc", "OBJ dc/x"]),
+        ];
+        let mut wrong = Vec::new();
+        for (glob, keys, want) in cases {
+            let scanner = S3GlobMatcher::parse(glob.to_string(), "/", false)?;
+            let fake = FakeKeyspace::new(keys.iter().copied(), 1000);
+            let mut run = scanner
+                .get_objects_keep_going(S3Engine::new(Direct::new(fake)))
+                .await?;
+            let mut got = Vec::new();
+            while let Some(batch) = run.rx.recv().await {
+                got.extend(
+                    batch?
+                        .into_iter()
+                        .map(|r| format!("{} {}", r.kind(), r.key())),
+                );
+            }
+            got.sort();
+            if got != *want {
+                wrong.push(format!(
+                    "{glob:?} over {keys:?}: got {got:?}, want {want:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         Ok(())
     }
 }

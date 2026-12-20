@@ -447,6 +447,40 @@ async fn test_canonical_prefix_output(
     Ok(())
 }
 
+/// `ls` prints each match once when a discovered prefix is itself a key
+/// (`a`) or a directory (`b/`) that matches.
+#[tokio::test]
+async fn test_ls_prints_each_match_once() -> anyhow::Result<()> {
+    let (_node, port, client) = s3_server_and_client().await;
+    let bucket = "test-bucket";
+    client.create_bucket().bucket(bucket).send().await?;
+    // versitygw stores keys as files, so `a` and `a/x` can't both exist.
+    for key in ["a", "ab", "b/x"] {
+        create_object(&client, bucket, key).await?;
+    }
+
+    let pattern = format!("s3://{bucket}/{{a,b}}*");
+    let stdout = run_and_capture_stdout(run_s3glob(
+        port,
+        &["ls", "--output", "ndjson", pattern.as_str()],
+    )?)?;
+    let mut records: Vec<(String, String)> = parse_records(&stdout, "ndjson")?
+        .iter()
+        .map(|r| (r["type"].to_string(), r["key"].to_string()))
+        .collect();
+    records.sort();
+    assert_eq!(
+        records,
+        [
+            (r#""object""#, r#""a""#),
+            (r#""object""#, r#""ab""#),
+            (r#""prefix""#, r#""b/""#),
+        ]
+        .map(|(t, k)| (t.to_owned(), k.to_owned())),
+    );
+    Ok(())
+}
+
 /// The `ls` summary must count objects and logical prefixes
 /// (directories) separately. A pattern ending in `/*` matches the
 /// directories it descends into as well as their contents, so the

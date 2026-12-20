@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f723dc716cf23f6c70f0f7fde3eb983409eeaff29bd416856d431a26b2540f72 # shrinks to (delim, pattern, bucket) = ('/', "{d,dc}**", ["dc"])
+cc 2844241fa0338d6ed28d39b9abff6ae0fa282a51a0cb9fcd2e659192452d533a # shrinks to (delim, pattern, bucket) = ('/', "{aa,a}[!b]", ["aa"])
+cc b48a339be51d987956ce28e27fbfaabf51733b2dc69601f2b4577b072b9cce19 # shrinks to (delim, pattern, bucket) = ('/', "a*", ["a"])

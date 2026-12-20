@@ -313,6 +313,20 @@ proptest! {
         })
         .map_err(|e| TestCaseError::fail(format!("get_objects errored: {e}")))?;
 
+        // Each (kind, key) is emitted once per run. A folder-marker key
+        // `a/` and the directory `a/` are different entries.
+        let mut seen = BTreeSet::new();
+        let repeated: Vec<(String, String)> = collected
+            .iter()
+            .map(|r| (r.kind(), r.key()))
+            .filter(|entry| !seen.insert(entry.clone()))
+            .collect();
+        prop_assert!(
+            repeated.is_empty(),
+            "full pipeline repeats {:?}\n  delim:   {:?}\n  pattern: {}\n  bucket:  {:?}",
+            repeated, delim, pattern, bucket,
+        );
+
         let actual: BTreeSet<String> = collected.iter().map(|r| r.key()).collect();
 
         prop_assert_eq!(
