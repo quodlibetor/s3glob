@@ -321,6 +321,13 @@ impl<S: PageSource> Cache<S> {
 
     /// One view per listing record, for display. A view carries no
     /// continuation token.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "for the TUI's region view (task 011); only tests read it so far"
+        )
+    )]
     pub(crate) fn regions(&self) -> Vec<RegionView> {
         self.shared.records.lock().regions()
     }

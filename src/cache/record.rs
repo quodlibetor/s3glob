@@ -164,6 +164,13 @@ pub(super) struct Records {
 }
 
 /// A record as `regions()` shows it: no continuation token.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "for the TUI's region view (task 011); only tests read it so far"
+    )
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RegionView {
     pub key: RecordKey,
@@ -378,6 +385,13 @@ impl Records {
         stats
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "for the TUI's region view (task 011); only tests read it so far"
+        )
+    )]
     pub(super) fn regions(&self) -> Vec<RegionView> {
         self.listings
             .iter()

@@ -23,13 +23,15 @@ use tracing::debug;
 
 mod bucket;
 #[cfg_attr(
-    not(test),
+    not(any(test, unix)),
     expect(
         dead_code,
-        reason = "no subcommand runs a session yet; task 008 reaches the cache and removes this"
+        reason = "only the daemon reaches the cache, and it is unix-only"
     )
 )]
 mod cache;
+#[cfg(unix)]
+mod daemon;
 mod download;
 mod glob_matcher;
 mod listing;
@@ -39,8 +41,11 @@ mod progress;
 mod retry;
 mod run_control;
 #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no subcommand runs a session yet")
+    not(any(test, unix)),
+    expect(
+        dead_code,
+        reason = "only the daemon runs a session, and it is unix-only"
+    )
 )]
 mod session;
 mod spawn;
@@ -210,6 +215,23 @@ enum Command {
 
         #[clap(short, hide = true)]
         no_sign_requests: bool,
+    },
+
+    /// Serve glob queries over a Unix socket, from one shared cache
+    ///
+    /// For test harnesses: a client sends one JSON request per line
+    /// (`query`, `cancel`, `stats`) and reads one JSON reply per line.
+    /// Only the daemon's own user may connect. SIGINT or SIGTERM shuts it
+    /// down. The protocol is described in ARCHITECTURE.md, § Daemon.
+    #[cfg(unix)]
+    Daemon {
+        /// Path of the Unix socket to listen on
+        #[clap(long)]
+        socket: PathBuf,
+
+        /// The bucket every query lists
+        #[clap(long)]
+        bucket: String,
     },
 }
 
@@ -720,6 +742,52 @@ fn parse_page_size(arg: &str) -> Result<NonZeroU16, String> {
     Ok(n)
 }
 
+fn new_retrier(opts: &Opts) -> Result<retry::Retrier> {
+    let max_backoff = Duration::try_from_secs_f64(opts.max_backoff)
+        .map_err(|e| anyhow!("invalid --max-backoff {}: {e}", opts.max_backoff))?;
+    Ok(retry::Retrier::new(
+        opts.max_parallelism,
+        opts.max_retries,
+        max_backoff,
+    ))
+}
+
+/// The bucket every request goes through, after checking it exists.
+async fn connect_bucket(
+    opts: &Opts,
+    bucket: &String,
+    retrier: &retry::Retrier,
+) -> Result<bucket::Bucket> {
+    let (client, endpoint) = create_s3_client(opts, bucket, retrier).await?;
+    Ok(
+        bucket::Bucket::new(client, retrier.clone(), bucket.clone(), endpoint)
+            .with_page_size(opts.page_size),
+    )
+}
+
+/// `s3glob daemon`.
+#[cfg(unix)]
+async fn run_daemon(
+    opts: &Opts,
+    socket: &std::path::Path,
+    bucket: &String,
+    retrier: &mut Option<retry::Retrier>,
+) -> Result<()> {
+    let retrier = retrier.insert(new_retrier(opts)?);
+    let s3_bucket = connect_bucket(opts, bucket, retrier).await?;
+    let clock: std::sync::Arc<dyn session::Clock> = std::sync::Arc::new(session::WallClock);
+    let cache = std::sync::Arc::new(cache::Cache::new(s3_bucket, clock));
+    daemon::run(
+        socket,
+        cache,
+        daemon::ConnectionConfig {
+            glob_options: opts.glob_options(),
+            error_policy: opts.error_policy(),
+        },
+    )
+    .await
+}
+
 /// `retrier` is filled in once options are validated, so `main` can report
 /// throttling even when the run fails.
 async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
@@ -739,6 +807,10 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
             progressln!("This is just for documentation, run instead: s3glob help parallelism");
             return Ok(());
         }
+        #[cfg(unix)]
+        Command::Daemon { socket, bucket } => {
+            return run_daemon(&opts, socket, bucket, retrier).await;
+        }
     };
     let s3re = Regex::new(r"^(?:s3://)?([^/]+)/(.*)").expect("Static regex is valid");
     let matches = s3re.captures(pat);
@@ -751,17 +823,8 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
         bail!("pattern must have a <bucket>/<pattern> format, with an optional s3:// prefix");
     };
 
-    let max_backoff = Duration::try_from_secs_f64(opts.max_backoff)
-        .map_err(|e| anyhow!("invalid --max-backoff {}: {e}", opts.max_backoff))?;
-    let retrier = retrier.insert(retry::Retrier::new(
-        opts.max_parallelism,
-        opts.max_retries,
-        max_backoff,
-    ));
-    let (client, endpoint) = create_s3_client(&opts, &bucket, retrier).await?;
-
-    let s3_bucket = bucket::Bucket::new(client, retrier.clone(), bucket.clone(), endpoint)
-        .with_page_size(opts.page_size);
+    let retrier = retrier.insert(new_retrier(&opts)?);
+    let s3_bucket = connect_bucket(&opts, &bucket, retrier).await?;
     let engine = S3Engine::new(listing::Direct::new(s3_bucket.clone()));
     let matcher = opts.glob_options().matcher(&raw_pattern)?;
     let run = RunControl::new(opts.error_policy());
@@ -1152,6 +1215,10 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
         }
         Command::Parallelism { .. } => {
             progressln!("This is just for documentation, run instead: s3glob help parallelism");
+        }
+        #[cfg(unix)]
+        Command::Daemon { .. } => {
+            // `run` returned from its first match: a daemon lists no pattern.
         }
     }
 

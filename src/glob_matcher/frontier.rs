@@ -48,8 +48,8 @@ impl PrefixLimit {
 
     /// The pattern up to and including the part that exceeded the limit.
     #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "for session surfaces; only tests read it so far")
+        not(any(test, unix)),
+        expect(dead_code, reason = "only the daemon, unix-only, reads it")
     )]
     pub(crate) fn glob(&self) -> &str {
         &self.glob

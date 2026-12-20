@@ -27,7 +27,7 @@ them to `ls` or `dl`.
 - The session cache (`src/cache.rs`): `Cache<S>` owns a `PageSource` and
   keeps listing and head records; `CachedSource` is the `ListingSource`
   one query lists through. See *Session cache*.
-- The daemon (`src/daemon.rs`, designed, not built): a Unix-socket NDJSON
+- The daemon (`src/daemon.rs`): a Unix-socket NDJSON
   server over one `Cache` shared by every connection, one `Session` per
   connection. See *Daemon*.
 
@@ -2063,7 +2063,7 @@ Render it with `d2 docs/diagrams/session-lifecycle.d2 docs/diagrams/session-life
 
 ## Daemon
 
-**Status: designed, not built.** `s3glob daemon` is a Unix-socket server
+`s3glob daemon` is a Unix-socket server
 that speaks NDJSON. It is a test harness for the session, so its polish
 is low, but its protocol is a boundary: the MCP server (task 009) maps
 the same session outputs, and should reuse the wire types below for
@@ -2740,9 +2740,11 @@ review:
    is cancelled.
 4. **Shutdown by SIGINT/SIGTERM only**, no shutdown op; a 5 s bound;
    exit 0 only when every connection closed in time.
-5. **A hidden `--page-size` global flag** (1 to 1000, default 1000,
-   hidden like `--min-prefixes`): `Bucket` fills an unset `max_keys`
-   with it and reports it from `page_size()`. `Pages` and the fake are
+5. **A hidden `--page-size` global flag** (1 to 1000, hidden like
+   `--min-prefixes`, unset by default): when set, `Bucket` fills an
+   unset `max_keys` with it; when unset, requests carry no `max-keys`
+   and S3 uses its own default of 1000. `page_size()` reports the flag,
+   or 1000 when it is unset. `Pages` and the fake are
    untouched, so the fake's fault addresses don't move. It lets the
    AC 11 test use six objects instead of more than 1000 uploads per
    test.

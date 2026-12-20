@@ -48,8 +48,11 @@ pub(crate) enum Position {
     Token(String),
     /// List the keys that sort after this one.
     #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no production listing resumes from a key yet")
+        not(any(test, unix)),
+        expect(
+            dead_code,
+            reason = "only the daemon, unix-only, reaches the cache that resumes from a key"
+        )
     )]
     StartAfter(String),
 }
@@ -144,10 +147,10 @@ pub(crate) enum PageEnd {
 pub(crate) struct ListedPage {
     pub page: RawPage,
     #[cfg_attr(
-        not(test),
+        not(any(test, unix)),
         expect(
             dead_code,
-            reason = "no production consumer records how a page ended yet"
+            reason = "only the daemon, unix-only, reaches the cache that records how a page ended"
         )
     )]
     pub end: PageEnd,

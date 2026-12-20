@@ -34,6 +34,15 @@ pub(crate) trait Clock: Send + Sync + 'static {
     fn now(&self) -> ListedAt;
 }
 
+/// The wall clock: what a long-lived session reads.
+pub(crate) struct WallClock;
+
+impl Clock for WallClock {
+    fn now(&self) -> ListedAt {
+        ListedAt::from_clock(SystemTime::now())
+    }
+}
+
 /// When a page's or head's request was sent: how old what it listed is.
 ///
 /// Deliberately not `Ord` or `PartialOrd`. Listing ages are compared only
@@ -47,6 +56,12 @@ impl ListedAt {
     /// The age of a request sent at this clock reading.
     pub(crate) fn from_clock(reading: SystemTime) -> Self {
         Self(reading)
+    }
+
+    /// The time as RFC 3339 in UTC, for a surface to show. It exposes no
+    /// value that can be compared.
+    pub(crate) fn rfc3339(self) -> String {
+        crate::fmt_rfc3339(&aws_smithy_types::DateTime::from(self.0))
     }
 
     /// The oldest of `times`; `None` if there are none.
@@ -99,6 +114,13 @@ pub(crate) struct CoverageEntry {
 pub(crate) enum EntryReason {
     Cache(Recording),
     /// Served by [`PassThrough`], which stores nothing.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "PassThrough serves no surface yet; only tests run it"
+        )
+    )]
     NotCached(NotCached),
 }
 
@@ -117,6 +139,13 @@ impl CoverageReport {
         self.push(question, mode, EntryReason::Cache(reason))
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "PassThrough serves no surface yet; only tests run it"
+        )
+    )]
     fn begin_not_cached(&self, question: Question) -> EntryId {
         self.push(
             question,
@@ -172,12 +201,26 @@ pub(crate) trait SessionCache: Send + Sync + 'static {
 }
 
 /// The cache that stores nothing: every question is a request to `S`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "PassThrough serves no surface yet; only tests run it"
+    )
+)]
 pub(crate) struct PassThrough<S> {
     direct: Direct<S>,
     clock: Arc<dyn Clock>,
 }
 
 impl<S: PageSource> PassThrough<S> {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "PassThrough serves no surface yet; only tests run it"
+        )
+    )]
     pub(crate) fn new(source: S, clock: Arc<dyn Clock>) -> Self {
         Self {
             direct: Direct::new(source),
@@ -199,6 +242,13 @@ impl<S: PageSource> SessionCache for PassThrough<S> {
 }
 
 /// One query's handle on a [`PassThrough`].
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "PassThrough serves no surface yet; only tests run it"
+    )
+)]
 pub(crate) struct PassThroughSource<S> {
     direct: Direct<S>,
     clock: Arc<dyn Clock>,
@@ -219,6 +269,13 @@ impl<S> Clone for PassThroughSource<S> {
 impl<S: PageSource> PassThroughSource<S> {
     /// Run one request for `question`, recording the time it was sent if
     /// it succeeds.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "PassThrough serves no surface yet; only tests run it"
+        )
+    )]
     async fn timed<T>(
         &self,
         question: Question,
@@ -283,6 +340,13 @@ impl<S: PageSource> ListingSource for PassThroughSource<S> {
 
 /// A [`PassThroughSource`] listing: each page records when its request
 /// was sent.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "PassThrough serves no surface yet; only tests run it"
+    )
+)]
 pub(crate) struct PassThroughPages<S> {
     pages: DirectPages<S>,
     clock: Arc<dyn Clock>,
@@ -313,6 +377,10 @@ pub(crate) enum Supersession {
     /// `Cancelled`. A query that has already ended keeps its outcome.
     CancelPrevious,
     /// Queries run side by side; a new query leaves the others running.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "for MCP (task 009); only tests run it so far")
+    )]
     RunConcurrently,
 }
 
@@ -368,6 +436,13 @@ impl<C: SessionCache> Session<C> {
 
     /// Start a parsed `matcher` over the cache. Must be called inside a
     /// tokio runtime: the query runs as a task on its own listing token.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the daemon starts queries from a glob; only tests start one from a matcher"
+        )
+    )]
     pub(crate) fn query(&self, matcher: S3GlobMatcher) -> QueryHandle {
         self.start(Ok(matcher))
     }
