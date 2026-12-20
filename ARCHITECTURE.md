@@ -925,9 +925,11 @@ it; nothing else about the run changes.**
   A site that caught a panic itself would swallow it before the helper
   saw it, and a `JoinError` of a helper task carries a panic only for
   the helper's own defects (above). With the spawn lint, every task's
-  panic passes the helper's catch. CI's clippy step
-  (`.github/workflows/rust.yml`) runs `cargo clippy --all-targets -- -D
-  warnings`, so these entries and the spawn lint cover test code too.
+  panic passes the helper's catch. CI's clippy steps
+  (`.github/workflows/rust.yml`, on `ubuntu-latest` and on
+  `windows-latest`) run `cargo clippy --all-targets -- -D warnings`, so
+  these entries and the spawn lint cover test code too, and Windows-only
+  build breaks show.
 
 **The panic hook stays, as the backstop.** `main` installs a global
 hook that sets `PANICKED` on every panic, caught ones included: the hook
@@ -1929,9 +1931,8 @@ Every status of a query that ran carries its `CoverageReport`,
 partial matches (task 010 decides whether MCP does) can show their age.
 `InvalidGlob` read nothing and has no report. The three top-level
 statuses are the requirement's completed, cancelled and error; the error
-kinds are a closed enum, so the TUI (task 012) can render a parse error
-at the input and a listing failure in the results without matching on
-message text.
+kinds are a closed enum, so the TUI renders a parse error and a listing
+failure in its status line without matching on message text.
 
 **At most one terminal status per query**, by type: `finish(self)`
 consumes the handle, so no query gets two. A handle dropped without
@@ -2771,7 +2772,7 @@ has nothing to cut short. The socket path is unlinked under the lock
 It is computed under the records lock by a `Records` method beside
 `regions()`, so the counts are one consistent snapshot, and no consumer
 re-derives them from `regions()`. The daemon's `stats` op, MCP's
-`cache_stats` (task 009) and the TUI's stats pane (task 011) all call
+`cache_stats` (task 009) and the TUI's status line all call
 it. `CacheStats` is a dedicated type, mapped field by field to the wire:
 
 | Wire field | Meaning |
@@ -2783,6 +2784,7 @@ it. `CacheStats` is a dedicated type, mapped field by field to the wire:
 | `pages` | stored pages, over all listing records |
 | `objects`, `prefixes` | stored entries, over all listing records. An object in two records (a delimited and a recursive listing that share it) counts twice: this counts what is stored, not distinct keys. |
 | `oldest_listed_at`, `newest_listed_at` | over every stored page and head; `null` when there are none |
+| `bytes` | `stored_bytes`: over every stored entry of every page and head, the entry's inline size plus the bytes of the strings it owns. A lower bound on the heap the cache holds: allocator, `Arc` and map overhead are left out. |
 
 The stats describe the shared cache, so every connection sees the same
 counts.
@@ -2819,7 +2821,7 @@ counts.
 | Why a daemon query was cancelled | `Connection::cancel_live(cause)`, the only writer of a cause; the first set wins | the driver's `cancel`, supersession and shutdown paths, `send`'s grace and notice; read by the `status` map |
 | When a slow reader's queries are cancelled, and when its connection is closed | `Connection::send`, with deadline `max(last_progress, wait_start) + SLOW_READER_GRACE` (and the same rule from the first expiry for the second) | every send of the driver |
 | Whether a peer is served | `daemon::peer_is_owner` | the accept loop |
-| The cache's counts | `Cache::stats()` | the daemon's `stats`; MCP `cache_stats`; the TUI's stats pane |
+| The cache's counts | `Cache::stats()` | the daemon's `stats`; MCP `cache_stats`; the TUI's status line |
 | A query's matcher settings | `Opts::glob_options()` (flags to settings), `GlobOptions::matcher` (settings to matcher) | the daemon, `ls`, `dl`, `Session::query_glob` |
 | Whether the socket path may be taken | the daemon's bind step under `flock(<path>.lock)` (lock, probe, temporary bind and rename) | — |
 | When the daemon exits, and with what status | the shutdown sequence, bounded by `SHUTDOWN_BOUND` | `main` |
@@ -2965,8 +2967,14 @@ what matches, download the matched set.
 s3glob tui --bucket <name> [global flags]
 ```
 
-It does not yet run queries: the pattern box edits text, and every other
-pane shows placeholder content.
+The global flags set the queries' `GlobOptions` and `ErrorPolicy`, as
+they do for the daemon. `main` connects the bucket (so a missing bucket
+or bad credentials are reported on the normal screen, before the TUI
+opens), builds one `Cache` over it with the wall clock, and awaits
+`tui::run` inside its `block_on`. The TUI owns one `Session` over that
+cache with `Supersession::CancelPrevious`. Downloading (task 026) and the
+history pane (task 013) are placeholders: the Download button is
+disabled and history says "No queries yet".
 
 ### Layout
 
@@ -2974,11 +2982,11 @@ pane shows placeholder content.
 ┏ Pattern ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌──────────┐
 ┃ s3://bucket/<glob>                                  ┃│ Download │
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────┘
-┌ Results ─────────────────────────────┐┌ History ────────────────┐
-│ matched keys, with size and date     ││ past queries            │
+┌ Results: <glob> · 42 ────────────────┐┌ History ────────────────┐
+│ date   size   key                    ││ past queries            │
 └──────────────────────────────────────┘└─────────────────────────┘
 ┌ s3://bucket ──────────────────────────────────────────────────────┐
-│ query state                         cache size · listing age      │
+│ query state                    cache 1.2 MB · listed 3m ago       │
 │ key hints for the focused control                                 │
 └───────────────────────────────────────────────────────────────────┘
 ```
@@ -2987,28 +2995,269 @@ pane shows placeholder content.
   height, so it adds no row. It is always a Download button; it is
   disabled until downloads are wired.
 - Results fill the middle; history is a fixed-width pane to their right.
-- The status block is one status line (state left, cache size and
+- The status block is one status line (query state left, cache size and
   listing age right) and one line of key hints.
 
 ### Focus and keys
 
 Keys go to the focused control, which draws a thick border; without
 colour, focus is still visible. `input::handle_key` is the one decider
-for what a key does:
+for what a key does, and returns a `KeyOutcome`:
 
-- Tab and Shift-Tab move focus between the pattern box and the button.
-  Right at the end of the pattern moves to the button and Left on the
-  button moves back; inside the pattern the arrows move the cursor.
-- Ctrl-C quits from anywhere. `q` quits while focus is outside the
-  pattern box; in it, `q` is part of a glob.
+| Key | Focus | `KeyOutcome` |
+| --- | --- | --- |
+| any key whose kind is not `Press` | any | `Nothing` (some terminals also report releases; a key acts once) |
+| Ctrl-C | any | `Quit` |
+| Tab, Shift-Tab | any | `Nothing`; focus moves |
+| Right, cursor at the end of the text | pattern | `Nothing`; focus moves to Download |
+| Enter | pattern | `RunNow` |
+| any other key that changes the text | pattern | `Edited` |
+| any other key (cursor moves, a key the input ignores) | pattern | `Nothing` |
+| Left | Download | `Nothing`; focus moves to the pattern |
+| `q` | Download | `Quit` |
+| any other key | Download | `Nothing` (the button is disabled) |
 
-### Modules
+`Edited` comes from `tui-input`'s `StateChanged::value`, so a key that
+only moves the cursor never arms the debounce. In the pattern box `q` is
+part of a glob.
 
-- `tui::state`: `App`, what is shown, and `Focus`.
-- `tui::render`: draws an `App` into a frame. It reads state only, so
-  tests render it into a `TestBackend`.
-- `tui::input`: maps a key onto `App` and says whether to quit.
-- `tui`: owns the terminal and the event loop.
+### Queries
+
+The person types; the TUI waits for a pause, then asks the session. The
+state machine lives in `tui::driver`: `Driver` holds the `Session`, the
+debounce deadline, the current query and the queries still finishing,
+and `Driver::apply(input)` is **the one decider** for what every input
+does. The query view (`Phase`, `Rows`, the query log, the deadline and
+whether the cache size is stale) is `QueryView`, a struct defined in
+`tui::driver` whose fields are private to that module; `App` holds one,
+and render reads it through read-only accessors (`phase()`, `rows()`,
+`log()`, `typing()`). So module privacy enforces that only `apply`
+writes them.
+
+**The debounce.** An `Edited` key that leaves the pattern non-empty sets
+the deadline to now + `DEBOUNCE` (200 ms), replacing any deadline
+already set, so the deadline is always the last edit plus `DEBOUNCE`.
+When it passes, the pattern is issued, unless it equals the last issued
+pattern, in a phase other than `Idle` (in `Idle` the rows are empty, so
+the pattern is issued even if an earlier query had it). Enter issues at once, even the same pattern again. 200 ms is
+about the pause between words for a quick typist, long enough not to
+issue every keystroke, short enough to feel live; the choice would be
+the same at 150 or 300 ms, since a needless query costs a cancel and a
+cache-served replan, never a wrong answer.
+
+**Issuing** is `Session::query_glob(pattern, &glob_options)`. The
+session cancels the query in flight (`CancelPrevious`) and parses the
+glob; a glob that fails to parse still comes back as a handle, which
+ends `Failed(InvalidGlob)`. The TUI never parses a glob itself: the
+session's parser is the one judge of a valid pattern. Each issued query
+gets a `QueryId` from a counter in `Driver`.
+
+**Phases.** `Phase` is a closed enum:
+
+| Phase | Holds | Meaning |
+| --- | --- | --- |
+| `Idle` | nothing | The pattern is empty, or nothing has been issued. |
+| `Running` | the current query's id, pattern, `QueryHandle`, match count, listing failures and limit | The current query's events are read. |
+| `Ending` | the id, pattern, counts | The current query's stream has ended; its `finish` is in the finishing set. |
+| `Ended` | the id, pattern, counts and its `Outcome` | The current query has its terminal status. |
+
+`Outcome` is `Complete`, `Incomplete { messages, lost, limit }`,
+`Cancelled`, or `ParseError { message }`, mapped from `TerminalStatus`
+field by field. The debounce deadline is a second, independent part of
+the state: `Option<Instant>`, set by an edit and cleared by issuing, by
+Enter and by an edit that empties the pattern.
+
+**Finishing.** Every handle is finished: a superseded or emptied query's
+handle moves, with its id, into `finishing`, a `FuturesUnordered` of
+`finish()` futures that the loop polls; so does the current query's once
+its stream ends. `finish` reads and drops what is left of a superseded
+query's stream, so **only the current query's events reach the
+results**: the handle whose `next()` is polled is the one inside
+`Phase::Running`, and no other. Each resolved finish is `Finished(id,
+status)`; it is *the current one* when `id` is the `Ending` phase's id,
+and *another* otherwise.
+
+**Rows.** The results pane shows `Rows`: the matches of one query, its
+owner, with the owner's pattern, its state (`Live`, `Complete`,
+`Incomplete`, `Cancelled`) and its `listed_at`, which is
+`CoverageReport::oldest_listed_at` of the report in its terminal status.
+The rows change hands when the current query sends its first `Matches`,
+or ends (other than by a parse error) having sent none, which leaves
+them empty and owned by it; an edit that empties the pattern clears
+them. So a parse error never touches them, and between issuing a query
+and its first match the previous rows stay, dimmed and titled
+"previous results: <their pattern>", while the status line says the new
+query is listing. When the rows' owner finishes, current or not, its outcome and
+report set their state and `listed_at`.
+
+**The query log.** Every `Finished` appends its id, pattern, match count
+and outcome to `App::log`, current and superseded alike. Task 013 renders
+it as the history; in this task only tests read it.
+
+Transitions. "Issue" is the issuing step above; "deadline" is the
+debounce deadline passing; "edit" is a key whose outcome is `Edited`.
+Every row's test is named; the exhaustiveness guard is under *Tests*.
+
+| # | Phase | Input | Guard | Does | To | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | any | edit | pattern non-empty | deadline = now + `DEBOUNCE` | unchanged | `an_edit_arms_the_debounce_and_the_next_edit_resets_it` |
+| 2 | `Idle`, `Ended` | edit | pattern empty | clears the deadline and the rows | `Idle` | `an_edit_that_empties_the_pattern_clears_the_results` |
+| 3 | `Running` | edit | pattern empty | clears the deadline and the rows; cancels the query through its `QueryCanceller` and moves its handle to `finishing` | `Idle` | `an_edit_that_empties_the_pattern_clears_the_results` |
+| 4 | `Ending` | edit | pattern empty | clears the deadline and the rows; its finish becomes another's | `Idle` | `an_edit_that_empties_the_pattern_clears_the_results` |
+| 5 | any | a key whose outcome is `Nothing` | — | no query effect | unchanged | `keys_that_leave_the_text_alone_change_no_query` |
+| 6 | `Idle` | deadline | (the pattern is non-empty: row 2 cleared the deadline otherwise) | issue | `Running` | `typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys` |
+| 7 | `Running`, `Ending`, `Ended` | deadline | pattern equals the last issued | clears the deadline | unchanged | `a_deadline_on_the_issued_pattern_issues_nothing` |
+| 8 | `Running`, `Ending` | deadline | pattern differs | issue; the old handle (`Running`) moves to `finishing`, or the old finish (`Ending`) becomes another's | `Running` | `a_refining_key_cancels_the_running_query_and_issues_the_next` |
+| 9 | `Ended` | deadline | pattern differs | issue | `Running` | `a_cache_hit_shows_its_listing_age` |
+| 10 | any | Enter | pattern non-empty | clears the deadline; issue, even when it equals the last issued; as in row 8, a `Running` query's handle moves to `finishing`, and an `Ending` query's finish, already in `finishing`, becomes another's | `Running` | `enter_issues_at_once_even_for_the_same_pattern` |
+| 11 | any | Enter | pattern empty | nothing | unchanged | `enter_issues_at_once_even_for_the_same_pattern` |
+| 12 | `Running` | `Matches` | another query owns the rows | the rows become this query's, `Live`, holding the batch; count += batch | `Running` | `the_first_matches_replace_the_rows_and_later_ones_append` |
+| 13 | `Running` | `Matches` | this query owns the rows | appends the batch; count += batch | `Running` | `the_first_matches_replace_the_rows_and_later_ones_append` |
+| 14 | `Running` | `ListingFailed` | — | records the message | `Running` | `listing_failures_and_the_limit_show_while_listing` |
+| 15 | `Running` | `LimitReached` | — | records the limit | `Running` | `listing_failures_and_the_limit_show_while_listing` |
+| 16 | `Running` | stream end (`next()` is `None`) | — | moves the handle to `finishing` | `Ending` | `typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys` |
+| 17 | `Ending` | the current `Finished` | `Completed` | outcome `Complete`; if it sent no match, the rows become its, empty; logs it; marks the cache size stale | `Ended` | `typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys`, and `a_query_with_no_matches_empties_the_results` |
+| 18 | `Ending` | the current `Finished` | `Failed(Incomplete)` | as row 17, outcome `Incomplete` | `Ended` | `an_incomplete_query_says_why` |
+| 19 | `Ending` | the current `Finished` | `Failed(InvalidGlob)` | outcome `ParseError`; the rows are untouched; logs it | `Ended` | `a_parse_error_shows_in_the_status_line_and_keeps_the_results` |
+| 20 | `Ending` | the current `Finished` | `Cancelled` | as row 17, outcome `Cancelled` | `Ended` | none: unreachable, since nothing cancels the current query without replacing it (row 3 moves it out first) and the TUI never drops a current handle; mapped anyway, its words pinned by `every_status_has_words` |
+| 21 | any | another's `Finished` | — | logs it; if it owns the rows, sets their state and `listed_at`; marks the cache size stale | unchanged | `a_refining_key_cancels_the_running_query_and_issues_the_next` |
+| 22 | `Idle`, `Ending`, `Ended` | `Matches`, `ListingFailed`, `LimitReached`, stream end | — | unreachable by type: only `Phase::Running` holds a handle, and the loop reads events only from it | — | — |
+| 23 | `Idle`, `Running`, `Ended` | the current `Finished` | — | unreachable: only `Ending` has a current finish; a finish that resolves after its query was replaced is another's | — | — |
+| 24 | any | tick | — | if the cache size is stale, reads `Cache::stats()` and clears the mark; redraw | unchanged | `ticks_and_resizes_only_redraw` |
+| 25 | any | terminal resize | — | redraw only | unchanged | `ticks_and_resizes_only_redraw` |
+| 26 | any | any other terminal event (`Mouse`, `Paste`, `FocusGained`, `FocusLost`) | — | nothing; redraw | unchanged | `other_terminal_events_change_nothing` |
+| 27 | any | Quit (Ctrl-C anywhere, `q` on Download) | — | returns; dropping the driver drops every unfinished handle, which cancels its query | — | `ctrl_c_quits_from_the_download_button`, `quitting_cancels_the_running_query`, and 011's `q_is_text_in_the_pattern_and_quits_elsewhere_and_ctrl_c_always_quits` |
+| 28 | any | the terminal's event stream ends | — | returns, as Quit | — | `the_input_ending_quits` |
+| 29 | any | the terminal's event stream errors | — | returns the error; the guard restores the terminal | — | `an_input_error_ends_the_loop_with_it` |
+
+Quit does not wait for the queries' drains: a cancelled task holds
+nothing that outlives the process, and waiting would delay the exit.
+
+### The status line
+
+`status::line(&App, now: ListedAt) -> StatusLine` is **the one decider**
+for what the status line says; `status::words(&StatusLine)` is the one
+wording map, an exhaustive `match` with no `_` arm. Render calls both
+and nothing else words a query's state.
+
+```text
+StatusLine = { state: QueryState, cache_bytes: u64, age: Age }
+QueryState = Prompt                                   empty pattern
+           | Typing                                   the deadline is set
+           | Listing    { matches, failures, limit }  Running or Ending
+           | Complete   { matches }
+           | Incomplete { matches, why }
+           | Cancelled  { matches }
+           | ParseError { message }
+Age        = NotListed | Listing | Listed(Duration)
+```
+
+The left side, decided in this order:
+
+1. `Ended` with `ParseError` gives `ParseError`, even while the deadline
+   is set: the error stays until the next query replaces it.
+2. A set deadline gives `Typing`.
+3. Otherwise the phase: `Idle` gives `Prompt`, `Running` and `Ending`
+   give `Listing`, `Ended` gives its outcome's state.
+
+`Incomplete`'s `why` is worded from the outcome: a limit names the flag
+that raises it (`--max-prefixes`, per *A discovery limit is reported,
+never silent*); listing failures give their count and the first message;
+losses give `Lost`'s `Display`. A message is cut to the line's width,
+first line only.
+
+The right side describes **the rows**, so the age always belongs to the
+results on screen. `cache_bytes` is `App::cache_bytes`. `Age` is
+`NotListed` with no owner, or an owner whose report read nothing;
+`Listing` while the owner is `Live`; otherwise `Listed(age)`, with age
+`listed_at.age_at(now)`. Words: "not listed yet", "listing", "listed just
+now" under 10 s, then "listed 42s ago", "7m ago", "5h ago", "3d ago".
+`ListedAt::age_at` is a new named function beside `oldest` and `newest`
+(it saturates at zero when `now` is earlier), keeping listing times
+uncomparable elsewhere.
+
+The results pane's title comes from the same module:
+`status::results_title(&QueryView)` gives, when the rows belong to the
+query of the current phase, "Results: <pattern> · <count>" and, for a
+state other than `Complete`, "· listing", "· incomplete" or
+"· cancelled"; when they belong to an earlier query (a new query has
+sent no match yet, or ended in a parse error), the dim "previous results:
+<their pattern>". Its state words and the status line's share one map.
+
+**Cache size.** `CacheStats` has no size. It gains `stored_bytes`,
+computed in `Records::stats` with the other counts: over every stored
+page's entries and every head record, the entry's inline size plus the
+bytes of the strings it owns (key, etag, storage class, checksum
+algorithms, restore expiry). It omits allocator, `Arc` and map overhead,
+so it is a lower bound on the heap the cache holds. The daemon's `stats`
+reply gains `bytes` from it (*Daemon § Stats*). The TUI reads
+`Cache::stats()` at start; after that, each `Finished` only marks the
+size stale, and the next one-second tick reads it. The cache changes only
+while a query lists, and `stats()` walks the whole cache under the
+records lock, so it runs at most once a second however fast queries end,
+and never on a typing pause.
+
+**Matches.** A row shows the date, size and key as `ls`'s text output
+does; a common prefix shows `PRE` and the key. Both surfaces read the
+columns from one function in `main.rs`, `match_columns(&PrefixResult)`,
+and `ls` keeps its line layout exactly. Rows are in arrival order, as `ls`
+prints them. The pane shows as many rows as fit; when there are more,
+its last line says how many more. Scrolling the results waits for a
+results focus (tasks 013 and 026).
+
+### The event loop
+
+`tui::run(cache, config)` is async. It enters the terminal, builds the
+`Driver`, and loops: draw, then `Driver::next_input`, then `apply`, until
+`apply` says to stop. `next_input` is one biased `tokio::select!` over:
+
+1. the terminal: crossterm's `EventStream`;
+2. the debounce deadline, `sleep_until`, only while it is set;
+3. `finishing.next()`, only while it is non-empty;
+4. the current query's `next()`, only in `Running`;
+5. a one-second tick, for the age's words and a stale cache size.
+
+Input comes first so typing stays responsive under a stream of matches;
+the deadline comes before query events so a long stream can't delay a
+refinement. Every arm is cancel-safe, which a losing arm in a `select!`
+must be: `EventStream::next`, `FuturesUnordered::next` and
+`Interval::tick` are documented so, the sleep is rebuilt each pass, and
+`QueryHandle::next` changes the handle's state only after its channel's
+`recv` returns (its doc comment will say it is cancel-safe, since the
+loop relies on it).
+
+**The TUI spawns nothing.** Every future it drives is polled by this one
+loop on `main`'s `block_on` thread; the queries' tasks are the session's,
+spawned through `crate::spawn`. Nothing on the loop blocks: input comes
+from `EventStream`, which runs its own reader thread inside crossterm.
+That thread is crossterm's, outside the crate's spawn rule, which covers
+the crate's own tasks and threads; it ends when the stream is dropped.
+
+**`FuturesUnordered` is on every platform.** `futures-util` moves from
+`[target.'cfg(unix)'.dependencies]` to `[dependencies]`, since `tui` is
+not unix-only. CI gains a `windows-latest` job that runs `cargo clippy
+--all-targets -- -D warnings`, so a unix-only dependency used by
+cross-platform code fails CI. A cross `cargo check` from Linux was not
+used: it would need a Windows target and the C dependencies built for it.
+
+`EventStream` needs crossterm's `event-stream` feature, which ratatui
+does not forward. `Cargo.toml` gains a direct `crossterm` dependency at
+the version ratatui uses, with that one feature and no default features,
+only to turn it on; the code keeps using `ratatui::crossterm`. If ratatui
+moves to another crossterm version, the feature lands on a crate the code
+doesn't use and `ratatui::crossterm::event::EventStream` stops compiling.
+
+Tests drive the same `Driver` with the event stream replaced by a
+channel of `Event`s and the terminal by `TestBackend`.
+
+### The pattern box
+
+The visible text starts at `visual_scroll`, which counts display
+columns, so the render skips characters by their display width
+(`unicode-width`, the version ratatui uses), not by count; a wide
+character cut by the scroll edge shows as a space. The text area keeps
+its last column free for the cursor, so a cursor at the end of a long
+pattern sits inside the box, not on its border.
 
 ### The terminal
 
@@ -3020,12 +3269,136 @@ restores only for a panic on the TUI's own thread: a task's panic on a
 runtime worker is caught and recorded by `crate::spawn`, and the TUI
 keeps running.
 
-The event loop runs on the thread that called `run` (inside `main`'s
-`block_on`) and blocks on terminal input.
+**Other threads' output is held while the TUI is up.** `crate::stderr_capture`
+holds a bounded buffer of the last `CAPTURE_LINES` (1000) lines:
+
+- `setup_logging` writes through `stderr_capture::Writer`, which sends a
+  line to stderr normally and into the buffer while a capture is active,
+  so a session's `warn!` from a runtime worker can't draw over the TUI;
+- `main`'s panic hook still sets `PANICKED`, and, while a capture is
+  active, puts the panic's thread name and `PanicHookInfo` into the buffer
+  instead of printing it. It formats the message before it takes the
+  buffer's lock, so a panic inside a `Display` can't happen with the lock
+  held;
+- the crate's own stderr writers go through it. `Progress::print` (the
+  throttle notices from `Retrier`, through `progress::get().error`, and
+  `progressln!`) writes through `stderr_capture`'s writer. For `tui`,
+  `main` initialises `progress` hidden, so `find_prefixes`'s indicatif
+  spinner, which every query makes, is `ProgressBar::hidden()` and draws
+  nothing;
+- `TerminalGuard::enter` starts the capture, and restoring the terminal
+  ends it and writes the buffer to stderr, oldest first, after a line
+  saying how many older lines were dropped if any were. On a panic of the
+  TUI's thread the restore runs first, so the held lines and then that
+  panic's message reach the normal screen in order.
+
+**No other stderr writer is allowed.** clippy's `disallowed-macros` lists
+`std::eprintln` and `std::eprint`. The sanctioned exceptions each carry
+`#[expect(clippy::disallowed_macros, reason = ...)]`: `setup_logging`'s
+report of a bad logging directive (it runs before tracing exists and
+before any capture can start) and `messaging`'s one write function behind
+`message_err!` (`main`'s final error report, written after `run` has
+returned and the terminal is restored). Today's other users are test
+diagnostics (`glob_matcher::proptests` and `tests/integration.rs`), which
+are parked with `#[expect(..., reason = "untriaged: ...")]`. An `expect`
+that stops firing is itself an error, so both lists can only shrink, and a
+new raw `eprintln!` fails the lint. `stderr_capture` writes to stderr
+through `std::io::Write`, not the macros. The capture is process-global;
+its tests rely on nextest's one process per test.
+
+### Invariants
+
+| Invariant | Enforced by |
+| --- | --- |
+| Only the current query's events reach the rows and the phase | type: only `Phase::Running` holds a `QueryHandle` whose `next()` the loop polls; issuing moves the old handle into a `finish()` future, which drops its events. `a_refining_key_cancels_the_running_query_and_issues_the_next` parks the old query mid-listing and asserts no row of it appears after the refinement |
+| A parse error never changes the rows | `apply`'s `InvalidGlob` arm writes no rows; `a_parse_error_shows_in_the_status_line_and_keeps_the_results` |
+| The deadline is the last edit plus `DEBOUNCE`, and issuing clears it | `apply` is its only writer; `an_edit_arms_the_debounce_and_the_next_edit_resets_it` on a paused clock: no request at the old deadline, one at the new |
+| Every issued query is finished, or dropped (and so cancelled) at quit | a handle leaves `Phase::Running` only into `finishing`, and the driver owns both |
+| The age shown is the age of the rows shown | `status::line` reads `Age` from `Rows` only |
+| A key acts once | the `Press` filter in `handle_key`; `keys_that_leave_the_text_alone_change_no_query` sends a release |
+| The TUI spawns no task or thread | the spawn lint, with no exception in `tui` |
+| Nothing the crate writes to stderr reaches the terminal while the TUI is up: no log line, no panic message, no progress output | `stderr_capture`'s active flag, read by its writer and by `main`'s panic hook; `Progress::print` writes through it and `progress` is hidden for `tui`; clippy `disallowed-macros` on `std::eprintln` and `std::eprint`, with the sanctioned and untriaged `expect`s above. `held_output_is_written_after_the_capture_ends` writes a log line and reports a panic during a capture, and asserts nothing reached the sink until the capture ended, then both in order. `a_throttle_during_a_capture_writes_nothing_to_the_sink` drives `Retrier` through a throttled request (as `retry`'s own throttle tests do) with `progress` hidden and a capture active, and asserts the sink is empty until the capture ends, which then replays the notice |
+
+### Deciders
+
+| Rule | Decider | Consumers |
+| --- | --- | --- |
+| What a key does | `input::handle_key`, returning `KeyOutcome` | `Driver::apply` |
+| What any input does to the query state, rows, log and deadline | `Driver::apply` | the event loop in `tui::run`, and the tests |
+| Whether a glob is valid | the session (`Session::query_glob`, through `GlobOptions::matcher`) | the TUI, which renders its `InvalidGlob` |
+| What the status line says | `status::line`, worded by `status::words` | `render` |
+| The results pane's title | `status::results_title` | `render` |
+| How a match is shown as text columns | `match_columns` | `ls`'s text output and `render` |
+| How old a listing is at a given time | `ListedAt::age_at` | `status::line` |
+| The cache's size | `Records::stats` (`stored_bytes`) | the TUI's status line, the daemon's `stats` |
+| Whether a log line, panic message or progress line goes to stderr or the buffer | `stderr_capture`'s active flag | its `Writer`, `Progress::print` and `main`'s panic hook |
+
+### Tests
+
+All in `src/tui/tests.rs`, on `#[tokio::test(start_paused = true)]`
+(current-thread, paused tokio clock), each driving a `Driver` through
+its real `next_input` and `apply` over a `Session` on a `Cache` over the
+fake keyspace, with keys sent through the event channel and assertions
+on the `TestBackend` buffer and the fake's request log. The paused clock
+makes the debounce exact: `tokio::time::advance` moves time, and a step
+polled with `now_or_never` shows that nothing is ready yet. A test that
+needs a query held mid-listing uses the daemon tests' `Parked` source,
+which moves to a shared test module beside the fake. Listing ages come
+from a settable test `Clock` shared by the cache and the driver.
+
+- One named test per transition row, as listed in the table; a row
+  marked "any" runs its input in every phase it can be reached in.
+- `query_table_is_exhaustive`: the exhaustiveness guard. It enumerates
+  every (`Phase` kind, input kind, guard case) triple through exhaustive
+  `match`es with no `_` arm: over `Phase`, over `Input`, and over each
+  guard that splits a row. Those guards are whether the pattern is empty
+  (edit, Enter), whether it equals the last issued (deadline), who owns
+  the rows (`Matches`), and the terminal status of the current `Finished`
+  (`TerminalStatus` × `Failure`: `Completed`, `Cancelled`, `Incomplete`,
+  `InvalidGlob`). A new phase, input or status fails to compile there. It
+  asserts that each triple is classified in the test's table, as a named
+  test or as unreachable (rows 20, 22 and 23), so a split row such as
+  17–20 or 7/8 can't lose its test while the guard stays green.
+- The acceptance criterion: `typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys`,
+  `a_refining_key_cancels_the_running_query_and_issues_the_next` (the
+  log records the old query `Cancelled`),
+  `a_parse_error_shows_in_the_status_line_and_keeps_the_results`, and
+  `a_cache_hit_shows_its_listing_age` (list `foo/*`, move the test clock
+  three minutes, issue it again: a Hit, and "listed 3m ago").
+- 011's deferrals: `keys_that_leave_the_text_alone_change_no_query`
+  (the `Press` filter), `ctrl_c_quits_from_the_download_button`, and
+  `a_long_wide_pattern_keeps_the_cursor_inside_the_box`.
+- Unit tests: `every_status_has_words` (one case per `QueryState` and
+  `Age` variant), `age_at_saturates_at_zero`,
+  `stored_bytes_counts_every_stored_entry` beside the cache's stats test,
+  `held_output_is_written_after_the_capture_ends`, and
+  `a_throttle_during_a_capture_writes_nothing_to_the_sink`.
+
+### Modules
+
+- `tui::state`: `App`, what is shown: focus, pattern, the cache size,
+  and the `QueryView`.
+- `tui::driver`: `Driver`, the session, the current and finishing
+  queries; `next_input` and `apply`; and `QueryView` (`Phase`, `Rows`, the
+  query log, the deadline, the stale-size mark), with fields private to
+  this module and read-only accessors.
+- `tui::status`: the status line's and results title's decider and
+  wording.
+- `tui::render`: draws an `App` into a frame. It reads state only, so
+  tests render it into a `TestBackend`.
+- `tui::input`: maps a key onto `App`'s focus and pattern and returns a
+  `KeyOutcome`.
+- `tui`: owns the terminal, the panic hook and the event loop.
+- `stderr_capture` (crate level, since `main`'s hook, `setup_logging` and
+  `progress` use it): the held-output buffer.
 
 ### Diagrams
 
-![TUI: modules, and one key through the event loop](docs/diagrams/tui.svg)
+![TUI: modules, and the inputs the event loop multiplexes](docs/diagrams/tui.svg)
 
-Source: [`docs/diagrams/tui.d2`](docs/diagrams/tui.d2).
-Render it with `d2 docs/diagrams/tui.d2 docs/diagrams/tui.svg`.
+![TUI: the query phases](docs/diagrams/tui-query.svg)
+
+Sources: [`docs/diagrams/tui.d2`](docs/diagrams/tui.d2) and
+[`docs/diagrams/tui-query.d2`](docs/diagrams/tui-query.d2). Render them
+with `d2 docs/diagrams/tui.d2 docs/diagrams/tui.svg` and
+`d2 docs/diagrams/tui-query.d2 docs/diagrams/tui-query.svg`.
