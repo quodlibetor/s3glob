@@ -217,6 +217,8 @@ pub(crate) enum Break {
     SwallowError,
     /// No record ever answers.
     NeverAnswer,
+    /// Forward a recursive listing's second live page with no objects.
+    DropSecondLivePage,
 }
 
 /// Behaviour switches a test can set. Outside test builds it is empty, and
@@ -661,6 +663,10 @@ impl<S: PageSource> ListingSource for CachedSource<S> {
                 cache: self.cache.clone(),
                 report: self.report.clone(),
                 id,
+                #[cfg(test)]
+                recursive: delimiter.is_none(),
+                #[cfg(test)]
+                forwarded: 0,
             }),
             pending: None,
         }
@@ -779,6 +785,12 @@ struct Live<S> {
     cache: Cache<S>,
     report: CoverageReport,
     id: EntryId,
+    /// The listing has no delimiter; only `Break::DropSecondLivePage` asks.
+    #[cfg(test)]
+    recursive: bool,
+    /// Live pages forwarded so far; only `Break::DropSecondLivePage` asks.
+    #[cfg(test)]
+    forwarded: usize,
 }
 
 impl<S> CachedPages<S> {
@@ -853,6 +865,14 @@ impl<S: PageSource> PageStream for CachedPages<S> {
             is_truncated: _,
             next_token: _,
         } = page;
+        #[cfg(test)]
+        let objects = {
+            live.forwarded += 1;
+            let broken = shared.tweaks.is(Break::DropSecondLivePage)
+                && live.recursive
+                && live.forwarded == 2;
+            if broken { Vec::new() } else { objects }
+        };
         Some(Ok(Page {
             objects,
             common_prefixes,

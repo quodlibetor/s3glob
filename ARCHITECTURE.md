@@ -1346,8 +1346,12 @@ mark a delimited listing as covering its subtree, replay nested
 prefixes, emit a cached object twice, and drop the rest of a page on
 resume. The session oracle also has its own: report replayed data as
 listed now, end a failed listing quietly on a page with no matching
-entries, and a session that reports a cancelled query as completed. Task 005 applies each one to the real `CachedSource`, and adds
-`answer` always returning `None`.
+entries, and a session that reports a cancelled query as completed.
+Task 005 applies each one to the real `CachedSource`. It adds
+`Break::NeverAnswer` (no record ever answers), the hit tests' negative
+control, and `Break::DropSecondLivePage` (a recursive listing's second
+live page forwarded empty), the control for a fault the matcher
+recovers from (AC 15).
 
 ### Boundaries
 

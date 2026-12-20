@@ -26,9 +26,11 @@
 //! deterministic. ARCHITECTURE.md § *Derived state and oracles* has the
 //! design.
 //!
-//! [`BrokenCache`] holds deliberately wrong caches, and [`SessionBreak`] a
-//! deliberately wrong session. The named `oracle_catches_*` cases show the
-//! oracle fails against each one.
+//! The property runs every case over [`PassThrough`] and over the real
+//! [`Cache`]. [`BrokenCache`] holds deliberately wrong stand-in caches,
+//! the same breaks are applied to the real cache through `cache::Break`,
+//! and [`SessionBreak`] is a deliberately wrong session. The named
+//! `oracle_catches_*` cases show the oracle fails against each one.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
@@ -44,7 +46,7 @@ use super::{
     DEFAULT_MAX_PREFIXES, ListingError, PrefixLimit, PrefixResult, S3Engine, S3GlobMatcher,
 };
 use crate::S3Object;
-use crate::cache::{Question, Recording, ServeMode};
+use crate::cache::{self, Cache, Question, Recording, ServeMode};
 use crate::listing::fake::{FakeKeyspace, FakeRequest};
 use crate::listing::{
     BucketIdentity, Direct, FirstPage, ListedPage, ListingSource, Page, PageEnd, PageError,
@@ -533,6 +535,16 @@ fn pass_through(source: Hooked, clock: Arc<TestClock>) -> PassThrough<Hooked> {
     PassThrough::new(source, clock)
 }
 
+/// The real cache.
+fn real_cache(source: Hooked, clock: Arc<TestClock>) -> Cache<Hooked> {
+    Cache::new(source, clock)
+}
+
+/// The real cache with one deliberate break.
+fn broken_real_cache(brk: cache::Break) -> impl FnOnce(Hooked, Arc<TestClock>) -> Cache<Hooked> {
+    move |source, clock| Cache::with_break(source, clock, brk)
+}
+
 // --- generators ---
 
 /// Keys with shared prefixes, folder markers (`a/`), doubled delimiters
@@ -645,7 +657,10 @@ proptest! {
     #[test]
     fn prop_session_matches_uncached(case in case_strategy()) {
         messaging::silence_for_tests();
-        run_async(run_case(&case, pass_through)).map_err(TestCaseError::fail)?;
+        run_async(run_case(&case, pass_through))
+            .map_err(|e| TestCaseError::fail(format!("pass-through: {e}")))?;
+        run_async(run_case(&case, real_cache))
+            .map_err(|e| TestCaseError::fail(format!("real cache: {e}")))?;
     }
 }
 
@@ -754,14 +769,20 @@ fn check_eq(got: Multiset, want: Multiset) {
     assert2::check!(got == want);
 }
 
-/// `case` passes against the pass-through cache, and the oracle reports
-/// `why` against the `kind` break.
+/// `case` passes against the pass-through cache and the real cache, and
+/// the oracle reports `why` against the `kind` break, both as a stand-in
+/// cache and applied to the real cache.
 async fn assert_catches(case: &Case, kind: Break, why: &str) {
     messaging::silence_for_tests();
     run_case(case, pass_through).await.unwrap();
+    run_case(case, real_cache).await.unwrap();
     let err = run_case(case, BrokenCache::maker(kind))
         .await
-        .expect_err("the oracle should catch the break");
+        .expect_err("the oracle should catch the stand-in break");
+    assert!(err.contains(why), "{err}");
+    let err = run_case(case, broken_real_cache(kind.on_real_cache()))
+        .await
+        .expect_err("the oracle should catch the break on the real cache");
     assert!(err.contains(why), "{err}");
 }
 
@@ -841,6 +862,20 @@ enum Break {
     FreshAge,
     /// End a listing quietly where it failed.
     SwallowError,
+}
+
+impl Break {
+    /// The same break, applied to the real cache.
+    fn on_real_cache(self) -> cache::Break {
+        match self {
+            Self::Subtree => cache::Break::Subtree,
+            Self::NestedPrefixes => cache::Break::NestedPrefixes,
+            Self::DuplicateKey => cache::Break::DuplicateKey,
+            Self::DropRestOfPageOnResume => cache::Break::DropRestOfPageOnResume,
+            Self::FreshAge => cache::Break::FreshAge,
+            Self::SwallowError => cache::Break::SwallowError,
+        }
+    }
 }
 
 type ListingKey = (String, Option<String>);
@@ -1242,4 +1277,36 @@ async fn oracle_catches_a_swallowed_error_on_a_page_with_no_matches() {
         "the uncached run reports the same fault",
     )
     .await;
+}
+
+/// A failed `**` expansion falls back to listing the prefix whole, so the
+/// query completes and the uncached run given the same fault completes
+/// too. A cache that loses a page of that fallback listing must still be
+/// caught: the recovered query must give exactly the faulted run's
+/// results.
+#[tokio::test]
+async fn oracle_catches_a_recovered_fault_that_loses_a_page() {
+    messaging::silence_for_tests();
+    let mut recovered = case(
+        &["a", "a/a/a", "ab"],
+        1,
+        &["**"],
+        vec![Step::Fault {
+            glob: 0,
+            request: 1,
+        }],
+    );
+    recovered.expand_always = false;
+    run_case(&recovered, pass_through).await.unwrap();
+    run_case(&recovered, real_cache).await.unwrap();
+    let err = run_case(
+        &recovered,
+        broken_real_cache(cache::Break::DropSecondLivePage),
+    )
+    .await
+    .expect_err("the oracle should catch a page lost after a recovered fault");
+    assert!(
+        err.contains("a fault was swallowed and the results differ"),
+        "{err}"
+    );
 }
