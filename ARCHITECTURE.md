@@ -26,8 +26,10 @@ them to `ls` or `dl`.
   `Retrier` (`src/retry.rs`), which retries and adapts parallelism.
 - The session cache (`src/cache.rs`): `Cache<S>` owns a `PageSource` and
   keeps listing and head records; `CachedSource` is the `ListingSource`
-  one query lists through. No subcommand reaches it yet. See *Session
-  cache*.
+  one query lists through. See *Session cache*.
+- The daemon (`src/daemon.rs`, designed, not built): a Unix-socket NDJSON
+  server over one `Cache` shared by every connection, one `Session` per
+  connection. See *Daemon*.
 
 ## Session cache
 
@@ -1483,10 +1485,11 @@ deliberately broken `SessionCache`s.
   - `CancelPrevious`: a new query cancels every query of the session
     that is still running, through each one's `RunControl::cancel()`,
     and they end `Cancelled`. A query that has already ended keeps its
-    outcome (*The query's lifecycle*). The TUI uses this.
+    outcome (*The query's lifecycle*). The TUI and each daemon
+    connection use this.
   - `RunConcurrently`: a new query leaves the others running. This is
-    for clients that run queries in parallel (MCP, the daemon), so they
-    don't cancel themselves.
+    for clients that run queries in parallel (MCP), so they don't
+    cancel themselves.
 - `error_policy: ErrorPolicy`, used to build each query's `RunControl`.
 
 The session has no coverage logic. It never inspects records. Whether a
@@ -2057,3 +2060,710 @@ Render it with `d2 docs/diagrams/session-cache.d2 docs/diagrams/session-cache.sv
 
 Source: [`docs/diagrams/session-lifecycle.d2`](docs/diagrams/session-lifecycle.d2).
 Render it with `d2 docs/diagrams/session-lifecycle.d2 docs/diagrams/session-lifecycle.svg`.
+
+## Daemon
+
+**Status: designed, not built.** `s3glob daemon` is a Unix-socket server
+that speaks NDJSON. It is a test harness for the session, so its polish
+is low, but its protocol is a boundary: the MCP server (task 009) maps
+the same session outputs, and should reuse the wire types below for
+them rather than serialize session types.
+
+```text
+s3glob daemon --socket <path> --bucket <name> [global flags]
+```
+
+The global flags (`--region`, `--delimiter`, `--max-parallelism`,
+`--max-retries`, `--max-prefixes`, `--fail-fast`, ...) mean what they
+mean for `ls`, and apply to every query of the daemon's life. The
+subcommand exists only on Unix (`#[cfg(unix)]`): it needs Unix sockets.
+
+### Scope
+
+What this design adds:
+
+- a **wire protocol**: closed request and reply types, each built field
+  by field from a session or cache type, and the only types that reach
+  the socket;
+- a **connection lifecycle**, one state machine per connection, over one
+  `Session` with `CancelPrevious`;
+- **one cache shared by all connections**;
+- **backpressure** between a query's events and a slow socket;
+- a **clean shutdown** on a signal, with a bound;
+- `Cache::stats()`, the one source of the cache's counts, for the
+  daemon's `stats` op and later the MCP `cache_stats` tool and the TUI's
+  stats pane;
+- `Opts::glob_options()` and `GlobOptions::matcher` (both new): the one
+  place flags become matcher settings, and the one place those settings
+  reach a matcher, for the daemon and `ls`/`dl` alike. Today the settings
+  are copied in `Session::query_glob` and in `main`'s `run`, and only
+  `main` applies `--no-recursive-auto-parallel`;
+- a **peer check** at accept: only the daemon's own user is served.
+
+Out of scope: history. Task 007 owns what history annotations mean, and
+it waits until the maintainer has tried the TUI, so the daemon has no
+`history` op and no stub of one; a `history` request gets `unknown_op`
+like any other unknown op. Also out of scope: authentication beyond the
+peer's uid, and per-query options (every query uses the daemon's
+flags).
+
+### Processes, sessions and the cache
+
+The daemon builds one `Bucket` and one `Cache<Bucket>` at start, keyed
+by the bucket identity like any `Cache`, and holds it in an `Arc`. Each
+accepted connection gets its own `Session::new(Arc::clone(&cache),
+SessionOptions { supersession: CancelPrevious, error_policy })`, with
+the error policy from `--fail-fast`.
+
+**One cache for all connections, one session per connection.** The
+cache is the reason the daemon exists; a cache per connection would
+throw away everything a client listed when it reconnects, and two
+clients of one daemon would list the same bucket twice. Sharing is
+already safe: `Session<C>` holds an `Arc<C>`, and the cache is built for
+concurrent queries (one lease per record key; a query that meets a held
+lease lists without recording, row 28, which is correct). What a second
+connection sees: every record any connection has written. The same glob
+on a second connection is served from the first connection's records,
+and its terminal status reports their `listed_at`. Supersession and the
+drain wait stay per session, so one connection never cancels another's
+query, and a connection's new query never waits for another
+connection's stopped query (it may meet `LeaseHeld` and re-list, which
+costs requests but is never wrong).
+
+A client that wants queries in parallel opens more connections.
+Rejected: `RunConcurrently` on one connection. It would let a client
+start queries it never reads, and every client would need its own
+cancel discipline; `CancelPrevious` matches how the TUI uses a session,
+so the daemon exercises the session the way its main surface does.
+
+**What a query is configured with.** The daemon turns its flags into a
+`GlobOptions` once, through `Opts::glob_options()`, the one place flags
+become matcher settings (including `--no-recursive-auto-parallel`
+forcing `min_prefixes` to 0). `GlobOptions` moves into
+`crate::glob_matcher`, and `GlobOptions::matcher(&self, glob)` is the
+one place those settings reach a matcher: it parses the glob with the
+options' delimiter and `cross_delim`, then sets parallelism and the
+prefix limits. `Session::query_glob` and `ls`/`dl` in `main` both call
+it, so the daemon and the CLI can't configure the same glob
+differently. The matcher's setters (`set_max_parallelism`,
+`set_max_prefixes`, `set_min_prefixes`) become
+`pub(in crate::glob_matcher)`, so a caller outside the module that
+configures a matcher by hand is a compile error. The session oracle,
+which tunes `min_prefixes`, lives inside the module.
+
+**No task is spawned outside the session.** The accept loop and every
+connection run in the daemon's main task: the listener and a
+`futures_util::stream::FuturesUnordered` of connection futures, polled
+together. Each connection future runs its driver and its writer joined
+in one future. Only the session's queries spawn, through the spawn
+helper as always. This keeps the spawn lint without an exception.
+Rejected: spawning a task per connection through `spawn_until_cancelled`
+under a daemon-wide `RunControl`. That helper drops the future when its
+token fires, which is the opposite of a graceful shutdown (the
+connection must keep running to write its terminal status), and a
+connection is not a run: it has no error policy, stop cause or `Lost`.
+A panic in a connection future therefore panics the daemon's main task
+and the process exits non-zero; a stale socket file is left behind, and
+the next start removes it under the lock (below). A connection bug is
+loud, never a silently dead connection.
+
+Because every connection runs on that one task, anything that blocks
+its thread delays them all. `Cache::stats()` takes the records lock
+(a `parking_lot` mutex, never held across an `.await`), so while a
+query's page is being applied a `stats` request blocks the main task's
+thread for that long. Timers on that task, the slow-reader grace
+included, then fire late, but they fire.
+
+### The socket
+
+Anyone who can connect can list the bucket with the daemon's
+credentials, so the socket is a trust boundary. Two rules hold it: one
+daemon per path, decided under a lock, and one user per daemon, decided
+at accept.
+
+- **The daemon holds `flock(<path>.lock)`, exclusive, for its whole
+  life.** It opens or creates `<path>.lock` (mode `0600`) with
+  `O_NOFOLLOW`, so a symlink planted at that path is refused rather than
+  followed, and it refuses a lock file not owned by its effective uid
+  (exit 1, naming the path). So another user who can write the
+  directory can at most stop the daemon from starting, never take it
+  over or make it lock a file of theirs. It takes the lock without
+  waiting; if another process holds it, the daemon exits 1 naming the
+  path. The OS drops the lock when the process dies, so a
+  crash never leaves it held. The lock file is never removed: removing
+  it would let a racing daemon lock a new inode at the same path. Every
+  step that touches the socket path happens under the lock, so two
+  daemons starting together can't both probe, bind and rename, and a
+  stale socket is never removed while another daemon is binding:
+  1. **Probe.** If the path exists, the daemon connects to it. A
+     connection that succeeds means a daemon is listening that doesn't
+     hold the lock (one started by an older build): it exits 1 naming
+     the path. `ECONNREFUSED` on a socket file means a stale socket: it
+     is removed. Anything else at the path (a regular file, a
+     directory) is refused and left alone.
+  2. **Bind.** It binds `<path>.<pid>.tmp` (removing a leftover of that
+     name first), sets its mode to `0600`, and renames it onto `<path>`.
+     The rename is atomic, so the final path never has a looser mode.
+     Rejected: `umask` around `bind`; the umask is process-wide and the
+     runtime's threads are already running.
+  3. **Unlink at exit.** At shutdown, still under the lock, the path is
+     removed only if it still names this daemon's socket (same device
+     and inode as the one bound).
+- **Only the daemon's own user is served.** At accept the daemon reads
+  the peer's credentials (`UnixStream::peer_cred()`) and asks
+  `daemon::peer_is_owner(peer_uid, daemon_euid)`, the one decider, with
+  the daemon's effective uid read once at start. A mismatch, or
+  credentials that can't be read, closes the connection with no reply
+  and a warning in the log. This closes the window in which a client
+  could connect through `<path>.<pid>.tmp` before its mode is set, and
+  the boundary no longer depends on the mode of a directory the daemon
+  doesn't own. The socket's `0600` mode stays as a second layer.
+- `sun_path` is short (about 104–108 bytes); a longer path fails at bind
+  with the OS error, which the daemon reports with the path.
+
+### The protocol
+
+#### Framing
+
+One JSON object per line, UTF-8, ended by `\n`, in both directions. A
+request line longer than `MAX_REQUEST_LINE` (64 KiB; a request is an op,
+an id and a glob, so any legitimate one is far shorter) is discarded up
+to its newline and answered with `request_too_long`; reading continues
+with the next line. Bounding the line bounds what one connection's
+reader can buffer.
+
+Lines are cut by `daemon::LineFramer`, a `tokio_util::codec::Decoder`
+whose item is `Frame::Line(bytes)` or `Frame::TooLong`. Past
+`MAX_REQUEST_LINE` bytes without a newline it yields `TooLong` once and
+skips to the next newline. It never fails on content: only an I/O error
+or EOF ends the stream, and an unterminated line at EOF is dropped (the
+client is gone). UTF-8 is checked by `wire::parse_request`, not the
+framer. Rejected: `LinesCodec` with a maximum length. On an over-long
+line or invalid UTF-8 it returns `Err`, and `FramedRead` then ends the
+stream with `None`, which the driver would read as EOF and close the
+connection.
+
+#### Requests
+
+`wire::Request` is a closed enum, internally tagged by `op`, with
+`deny_unknown_fields` on every variant. Every request carries `id`: a
+JSON string of 1 to 128 bytes, chosen by the client. Every reply that
+answers a request echoes its `id`, and every event of a query carries
+the query's `id`. That is the only correlation: the daemon does not
+check that ids are unique (they are the client's), and the ordering
+rules below keep a reused id readable.
+
+| `op` | Fields | Does |
+| --- | --- | --- |
+| `query` | `id`, `glob` | Starts the glob (the key pattern, without bucket or `s3://`) as the connection's query, superseding the connection's previous query if it is still running. |
+| `cancel` | `id`, `query` | Cancels the connection's current query if its id equals `query` and its terminal status has not been written. |
+| `stats` | `id` | Answers with the shared cache's counts. |
+
+`cancel` names its target so a late cancel can't hit the next query: a
+client that sees `q1` end, sends `q2`, and then a cancel meant for `q1`
+gets `not_running`, and `q2` runs on.
+
+#### Replies
+
+`wire::Reply` is the only type the writer accepts, so it is the only
+thing that reaches the socket. Every line has `id` (a string, or `null`
+where no id applies) and `kind`.
+
+| `kind` | Answers | Fields |
+| --- | --- | --- |
+| `matches` | a query's `QueryEvent::Matches` | `matches`: array of `Match`, never empty |
+| `listing_failed` | `QueryEvent::ListingFailed` | `message` |
+| `limit_reached` | `QueryEvent::LimitReached` | `limit`: `Limit` |
+| `status` | the query's `TerminalStatus`, at most one per query (*Invariants* says when it is written) | see below |
+| `cancel` | a `cancel` request | `outcome`: `accepted` or `not_running` |
+| `stats` | a `stats` request | `stats`: `Stats` (below) |
+| `error` | a line that is not a valid request | `code`, `message` |
+| `shutdown` | nothing: the daemon is shutting down; the last line before EOF | none (`id` is `null`) |
+
+One `matches` line per `QueryEvent::Matches`, so a line carries at most
+one page's matches and the writer's capacity counts session events.
+
+`Match` is one of (the `type` tag first):
+
+- `{"type": "object", "key", "size", "last_modified", "etag",
+  "storage_class"}`: from `PrefixResult::Object`'s `S3Object`.
+  `last_modified` is RFC 3339 in UTC; `etag` and `storage_class` are
+  `null` when S3 sent none. `checksum_algorithms` and `restore_status`
+  do not cross: nothing reads them yet, and a field is added to the
+  wire on purpose, never by default.
+- `{"type": "prefix", "prefix"}`: from `PrefixResult::Prefix`.
+
+`Limit` is `{"max_prefixes", "glob", "message", "remedy"}`: the limit
+and the glob so far from `PrefixLimit` (through accessors; its fields
+are private), its `Display` as `message`, and `remedy`, the daemon's
+own wording of how to raise it: `"restart the daemon with a higher
+--max-prefixes"` (*Discovery limits*: each surface names its own
+parameter).
+
+`status` lines, one shape per `TerminalStatus` variant:
+
+| Session status | Wire fields |
+| --- | --- |
+| `Completed { report }` | `"status": "completed"`, `served` |
+| `Cancelled { report }` | `"status": "cancelled"`, `cause`, `served` |
+| `Failed(InvalidGlob { message })` | `"status": "failed"`, `"failure": "invalid_glob"`, `message`; no `served`: it read nothing |
+| `Failed(Incomplete { messages, lost, limit, report })` | `"status": "failed"`, `"failure": "incomplete"`, `messages`, `lost`: array of `Lost`, `limit`: `Limit` or `null`, `served` |
+
+- `cause` says who cancelled: `client` (a `cancel` request),
+  `superseded` (a newer `query` on the connection), `slow_reader`
+  (*Backpressure*), or `shutdown`. `Connection::cancel_live` records the cause of
+  the first cancel it makes on a query; later ones don't change it, as
+  `RunControl` keeps the first stop. It is read only when the status is
+  `Cancelled`: a cancel that found the query already ended changed
+  nothing, so its cause is not reported. The session cancels a daemon
+  query only through the connection's calls (its handle's drop cancel
+  fires only once the client is gone and nothing is written), so a
+  `Cancelled` status with no recorded cause is unreachable; it is
+  written as `"cause": null` rather than a guessed cause.
+- `Lost` is `{"lost": <kind>, "uri"?, "message"}` with kind `subtree`
+  or `candidate` (with `uri`), `download` (with `uri`),
+  `pending_downloads` or `query`, and `message` from `Lost`'s `Display`.
+  The download kinds can't occur in a session; they are mapped because
+  the map is an exhaustive `match`.
+- `served` is the `CoverageReport`, and is how a client sees that a
+  query was served from cache and how old it is:
+  `{"oldest_listed_at": time or null, "questions": [...]}`, one element
+  per `CoverageEntry`, in the report's order (the order questions were
+  planned): `question` (`listing` with `prefix` and `delimiter` or
+  `null`; `first_page` with `prefix` and `max_keys`; `any_key_under`
+  with `prefix`; `head` with `key`), `mode` (`hit`, `resume`, `miss`),
+  `recording` (`recorded`, `no_page`, `not_newer`, `order_violation`,
+  `stale_lease`, `lease_held`, `directory_bucket`, `not_applicable`,
+  `not_cached`) and `listed_at` (time or `null`). No continuation token
+  or record generation crosses: neither is in a `CoverageEntry`.
+- A time is RFC 3339 in UTC, sub-second digits when nonzero. A
+  `ListedAt` is formatted by a named `ListedAt` method, so `ListedAt`
+  still exposes nothing that can be compared.
+- **Free-text fields cross unfiltered**: `listing_failed`'s `message`,
+  `Lost`'s `message`, `invalid_glob`'s `message`, an incomplete status's
+  `messages`, and `Limit`'s `message`. They can carry SDK error text,
+  bucket paths and keys. That is acceptable because the peer is the
+  daemon's own user (*The socket*). They are for people, not a contract:
+  a client must not parse them, and the closed fields beside them carry
+  every distinction a client acts on.
+
+Each wire type is built by a `From` (or a function) that destructures
+its source without `..` and matches without `_`, so a new field or
+variant of a session or cache type is a compile error in the map until
+someone decides whether it crosses.
+
+#### Malformed requests
+
+A line that is not a valid request gets one `error` reply, and the
+connection stays open: the next line is read as usual. `code` is a
+closed enum:
+
+| `code` | When |
+| --- | --- |
+| `invalid_json` | the line is not UTF-8 or not JSON |
+| `unknown_op` | a JSON object whose `op` is a string naming no request (`history` included) |
+| `invalid_request` | anything else that is not a request: not an object, no `op` or a non-string `op`, a missing, extra or mistyped field, an `id` empty or over 128 bytes |
+| `request_too_long` | the line exceeded `MAX_REQUEST_LINE` |
+
+`id` echoes the line's `id` when the line is a JSON object whose `id` is
+a valid id, otherwise `null`. `message` is the parser's description of
+the client's own line; it names wire fields and ops, nothing internal.
+
+`unknown_op` is its own code so a client can tell an older daemon from
+its own mistake.
+
+### The connection lifecycle
+
+A connection is one driver loop. It owns the connection's `Session`, the
+read half, and a `Connection`. `Connection` holds the writer channel's
+sending side and the connection's live queries, oldest first: each
+one's `QueryHandle`, its id, and its cause slot (the cause of the first
+cancel the connection made on it). **`Connection::cancel_live(cause)`
+is the only writer of a cause**: it cancels every live query and sets
+the cause of each one whose slot is empty. The driver's paths (a
+`cancel` request, supersession, the shutdown notice) and `send`'s rules
+are all `Connection` methods that go through it, so "the first cause
+wins" has one owner. For supersession the driver calls
+`cancel_live(superseded)` just before `session.query_glob`; the
+session's own `CancelPrevious` cancel then finds the query already
+cancelled. The writer
+owns the write half and the receiving side, writes each `Reply` it
+receives as one line, and records the time it finished each line (its
+last progress).
+
+**Every send is `Connection::send(&mut self, reply) -> Sent |
+WriterGone`.** `Connection` is the only holder of the channel's
+`Sender`, so no other code can put a reply on the channel, and `send`
+takes `&mut self`, so with one owner two sends can't overlap. While the
+channel is full, `send` waits, selecting on three things, and applies
+each one's rule itself:
+
+- **capacity**: the reply is queued; `Sent`;
+- **the no-progress grace** (*Backpressure*): the first expiry calls
+  `cancel_live(slow_reader)`; a second expiry, a further
+  `SLOW_READER_GRACE` with still no progress, gives up: `WriterGone`,
+  and the connection goes to `Closing`;
+- **the shutdown notice**: `cancel_live(shutdown)` (*Shutdown*), and
+  keeps waiting. From then on this send runs no grace: the queries are
+  already cancelled, and `SHUTDOWN_BOUND` governs.
+
+`WriterGone` also comes back at once when the writer has ended because a
+write failed.
+
+States:
+
+| State | Meaning |
+| --- | --- |
+| `Idle` | No query whose status is unwritten. Requests are read. |
+| `Streaming(q)` | Query `q`'s status is unwritten. Requests and `q`'s events are read, whichever is ready first. |
+| `Superseding(old, new)` | Transient, inside the handling of a `query` request: `new` has started (which cancelled `old`), and the driver forwards `old`'s remaining events and writes `old`'s status before it reads `new`'s first event. Requests are not read. |
+| `ShuttingDown(qs)` | The daemon is shutting down. `qs` is the connection's live queries in order, oldest first (none, one, or the two of `Superseding`). Each is cancelled with cause `shutdown`; their remaining events and statuses are written in that order, then `shutdown`, then the write half closes. Requests are not read. |
+| `Closing(qs)` | The client is gone. `qs` is ordered as for `ShuttingDown`. Each is cancelled and finished (waited for), and its events are discarded. Nothing is written. |
+| `Closed` | Terminal. The connection future has returned: no query of this connection has a task left. |
+
+Transitions. "Read" means the driver's read of the next request line;
+"event" means `q.next()` yielding; "send" means `Connection::send`. A
+row whose send returns `WriterGone` takes the "writer gone" row
+instead.
+
+| From | Input | Guard | Does | To |
+| --- | --- | --- | --- | --- |
+| (accept) | connection accepted | `peer_is_owner` true | builds the connection's `Session` | `Idle` |
+| (accept) | connection accepted | `peer_is_owner` false, or credentials unreadable | closes the connection with no reply, logs a warning | `Closed` |
+| `Idle` | `query` | — | `session.query_glob(glob, &glob_options)` | `Streaming(new)` |
+| `Idle` | `cancel` | — | sends `cancel` `not_running` | `Idle` |
+| `Idle` | `stats` | — | sends `stats` from `Cache::stats()` | `Idle` |
+| `Idle`, `Streaming` | malformed line, or line too long | — | sends `error` with its code | unchanged |
+| `Streaming(q)` | `query` | — | `cancel_live(superseded)`, then `session.query_glob` starts `new` (its `CancelPrevious` cancel finds `q` already cancelled). An invalid glob supersedes too (session decision 2). | `Superseding(q, new)` |
+| `Superseding(old, new)` | `old.next()` yields | — | sends it | `Superseding` |
+| `Superseding(old, new)` | `old.next()` is `None` | — | `old.finish()`, sends `old`'s `status` | `Streaming(new)` |
+| `Streaming(q)` | `cancel` | `query` equals `q`'s id | `cancel_live(client)` (`q` is the only live query); sends `cancel` `accepted` (it precedes `q`'s status) | `Streaming(q)` |
+| `Streaming(q)` | `cancel` | `query` differs | sends `cancel` `not_running` | `Streaming(q)` |
+| `Streaming(q)` | `stats` | — | sends `stats` (it may fall between `q`'s events) | `Streaming(q)` |
+| `Streaming(q)` | event | — | sends it | `Streaming(q)` |
+| `Idle`, `Streaming(q)`, `Superseding(old, new)` | a send waits, and its deadline passes (*Backpressure*) | first expiry | `cancel_live(slow_reader)`: `q`, or both `old` and `new` (the same reader is behind both); keeps waiting on the same send. In `Idle` there is nothing to cancel. | unchanged |
+| `Idle`, `Streaming(q)`, `Superseding(old, new)` | the same send still waits, and its second deadline passes | second expiry | `send` returns `WriterGone`; the queries are already cancelled | `Closing(qs)` |
+| `Idle`, `Streaming(q)`, `Superseding(old, new)` | the shutdown notice while a send waits | — | `cancel_live(shutdown)`; keeps waiting on the same send with no grace | `ShuttingDown(qs)` once the send returns |
+| `Streaming(q)` | `q.next()` is `None` | — | `q.finish()`, sends `q`'s `status` | `Idle` |
+| `Idle` | read returns EOF or an error | — | — | `Closed` |
+| `Streaming(q)` | read returns EOF or an error | — | cancels `q` | `Closing([q])` |
+| `Idle`, `Streaming`, `Superseding`, `ShuttingDown` | writer gone (a write failed, or the second no-progress expiry) | — | cancels every live query of the connection | `Closing(qs)` |
+| `Closing(qs)` | — | — | `finish()`es each query in order, discarding events and statuses | `Closed` |
+| `Idle`, `Streaming(q)` | shutdown notice | — | `cancel_live(shutdown)` | `ShuttingDown([]` or `[q])` |
+| `Superseding(old, new)` | shutdown notice | — | `cancel_live(shutdown)`: `new` gets cause `shutdown`; `old` keeps `superseded` | `ShuttingDown([old, new])` |
+| `ShuttingDown(qs)` | the first query's events, then `None` | — | sends each, then its status; then the next query | `ShuttingDown` |
+| `ShuttingDown(qs)` | a send waits | — | keeps waiting, with no grace: the queries are already cancelled, and `SHUTDOWN_BOUND` ends the wait (*Shutdown*) | `ShuttingDown` |
+| `ShuttingDown([])` | no query left | — | sends `shutdown`, closes the write half once the writer has drained | `Closed` |
+| `ShuttingDown`, `Closing` | a request line | — | not read | unchanged |
+| `ShuttingDown`, `Closing` | shutdown notice | — | ignored: `ShuttingDown` has already acted on it, and `Closing` writes nothing | unchanged |
+
+Decisions behind particular rows:
+
+- **A superseded query's events are written, then its status, before
+  the next query's first event.** Events of two queries never
+  interleave on a connection, so a client can read the stream as a
+  sequence of whole queries, and a superseded query still ends with its
+  status (`cancelled`, cause `superseded`, unless it had already ended:
+  then its own outcome). After the cancel, `MatchSender` forwards
+  nothing more, so `old` has only what was already queued, and
+  `finish` waits for its drain, which is one scheduler pass in normal
+  running (*Draining a stopped query*). Requests wait meanwhile.
+- **EOF on the read half means the client is gone.** A client keeps its
+  write half open until it has read every status it wants. Rejected:
+  treating a half-close as "no more requests, but keep writing". A
+  stream socket can't tell a half-close from a client that has gone
+  until a write fails, so a vanished client whose query matches nothing
+  for a long listing would keep spending requests until the query
+  ended. `nc -U` keeps stdin open in interactive use; a script pipes
+  requests and keeps the pipe open until it has read the status.
+- **Disconnecting cancels and drains.** The connection future returns
+  only after `finish` has returned for every query of the connection,
+  so when a connection is `Closed`, none of its queries has a task, a
+  lease or a request in flight. Dropping the handle alone would cancel
+  but not wait, and shutdown's bound counts connection futures.
+- **A cancel or stats reply is written when it is processed**, in the
+  order of the requests, so its place among a query's events is the
+  order the driver saw them.
+
+### Backpressure
+
+The writer channel is a bounded `tokio::sync::mpsc` of `Reply`, with
+capacity `WRITER_CAPACITY` = 64. A send that finds the channel full
+waits (`Connection::send`, above).
+
+**The slow-reader rule measures no progress while a send waits.**
+Progress is the writer finishing a line. A send that finds the channel
+full notes when it started waiting; its deadline is
+`max(last_progress, wait_start) + SLOW_READER_GRACE`, with
+`SLOW_READER_GRACE` = 10 s, recomputed each time the writer makes
+progress. So only time spent waiting counts: a writer that sat idle
+for a minute with nothing to write does not leave the next send's
+deadline already past. When the deadline passes, `cancel_live(slow_reader)`
+cancels the connection's live queries and the send goes on waiting.
+Nothing is dropped: the client gets every event the queries sent before
+the cancel took effect, then their statuses, `cancelled` with cause
+`slow_reader`. The second deadline is
+`max(last_progress, first_expiry) + SLOW_READER_GRACE` by the same
+rule; when it passes, the connection is closed (`Closing`). A send that
+has seen the shutdown notice runs neither deadline. A reader that is
+slow but keeps reading is never cancelled: each line it takes is
+progress, and moves the deadline. The rule catches a reader that has
+stopped.
+
+Why neither of the two obvious choices:
+
+- **Blocking alone does not bound memory, and can't stall the listing.**
+  `MatchSender` sends into an unbounded channel, synchronously, under
+  `RunControl`'s lock (so no match slips past a stopping error;
+  *Invariants*), so the matcher can't await a full channel. A driver
+  blocked on the writer stops reading the handle, and the matcher's
+  batches pile up in the unbounded channel instead. Making that channel
+  bounded would mean an async send under a lock, or sends outside it
+  and the race the lock closes; it would also stall tasks that hold
+  leases, which the drain wait assumes drop quickly.
+- **Dropping the connection on a full channel** would cut off the main
+  path: a Hit replays stored pages from memory in a tight loop, faster
+  than any socket drains, so a large cache hit fills 64 slots at once.
+  A grace that only a reader that has stopped reading can exceed keeps
+  hits intact.
+
+**What it bounds, and what it doesn't.** Per connection, memory is at
+most the writer's `WRITER_CAPACITY` replies (each at most one page of
+matches) plus the current query's undelivered results, which sit in the
+session's unbounded match channel. Nothing caps that second part below
+the query's whole match set. A Hit puts its whole answer into that
+channel at once, whatever the reader does, so for a cache hit it is the
+same order of size as what the cache already holds for that answer; a
+live listing adds to it as fast as S3 answers, until the query ends or
+a stopped reader trips the grace. Rejected: a cap on that backlog. A Hit
+enqueues everything at once, so a cap would cancel large cache hits for
+readers that are keeping up. A real bound would need a paced replay
+through a bounded session channel, out of scope for a harness.
+
+The values would not change at half or double: 64 events is enough
+slack for a hit to stream while the writer drains; 10 s is far beyond
+any pause of a client that is reading, and short enough that a client
+that stopped reading stops costing requests soon. Measured: nothing.
+Both are constants beside the driver, and REQUIREMENTS.md's *Daemon
+back-pressure* entry records them.
+
+### Shutdown
+
+**SIGINT or SIGTERM starts a clean shutdown.** There is no shutdown op:
+any client could stop a daemon other clients use, and a harness test
+can send a signal (`kill -TERM <pid>`).
+
+1. The daemon stops accepting: it drops the listener and removes the
+   socket path (if still its own, above), so no new client connects to
+   a daemon that is going away.
+2. It sends every connection the shutdown notice (one
+   `tokio_util::sync::CancellationToken` that each driver selects on;
+   it cancels no run, it is a notice). Each connection goes to
+   `ShuttingDown`: its live query is cancelled with cause `shutdown`,
+   its events and status are written, then `shutdown`, then EOF.
+   A connection parked in `Connection::send` sees the notice too:
+   `send` selects on it, cancels with cause `shutdown`, and keeps
+   waiting.
+3. The daemon waits for every connection future, bounded by
+   `SHUTDOWN_BOUND` = 5 s. Clients that read finish in milliseconds; the
+   bound exists for a client that has stopped reading, whose writer
+   would otherwise block shutdown forever (its queries are already
+   cancelled, so it costs no requests while it waits). `ShuttingDown`
+   applies no slow-reader grace, and the grace (10 s) is longer than the
+   bound anyway, so the bound is what ends a stuck connection here. When
+   it expires the daemon drops the remaining connection futures; their
+   queries were cancelled when the notice arrived.
+4. If every connection closed, the daemon exits 0: **a clean exit**. If
+   the bound expired, it says how many connections were still open and
+   exits 1. A second SIGINT or SIGTERM during the wait ends it at once,
+   exit 1.
+
+On a clean exit every query was cancelled and `finish`ed by its
+connection, so no task of any query is left; `main`'s runtime shutdown
+has nothing to cut short. The socket path is unlinked under the lock
+(*The socket*), and the lock is released when the process exits.
+
+### Stats
+
+`Cache::stats() -> CacheStats` is the one source of the cache's counts.
+It is computed under the records lock by a `Records` method beside
+`regions()`, so the counts are one consistent snapshot, and no consumer
+re-derives them from `regions()`. The daemon's `stats` op, MCP's
+`cache_stats` (task 009) and the TUI's stats pane (task 011) all call
+it. `CacheStats` is a dedicated type, mapped field by field to the wire:
+
+| Wire field | Meaning |
+| --- | --- |
+| `mode` | `caching` or `pass_through` |
+| `pass_through_reason` | `directory_bucket` or `order_violation` when `mode` is `pass_through`, else `null` |
+| `listings` | `{"open", "stopped", "exhausted"}`: listing records by state |
+| `heads` | head records |
+| `pages` | stored pages, over all listing records |
+| `objects`, `prefixes` | stored entries, over all listing records. An object in two records (a delimited and a recursive listing that share it) counts twice: this counts what is stored, not distinct keys. |
+| `oldest_listed_at`, `newest_listed_at` | over every stored page and head; `null` when there are none |
+
+The stats describe the shared cache, so every connection sees the same
+counts.
+
+### Invariants
+
+| Invariant | Enforced by |
+| --- | --- |
+| Only `wire::Reply` reaches the socket, and no session, cache or SDK type is serialized | type: the writer's channel carries `Reply`, and the writer is the only code that writes to the socket. Serde derives in the daemon are on `wire` types only. Each map destructures its source without `..` and matches without `_`. Golden tests: one per `Reply` kind, per `TerminalStatus` and `Failure` variant, per `Lost` variant |
+| A query's `status` is written at most once. It is written exactly once unless the connection reaches `Closing` first (client gone, write failed, or a stopped reader's second expiry) or `SHUTDOWN_BOUND` expires before it is sent | type: `QueryHandle::finish(self)`; the driver writes a status only from `finish`'s result, on every path but `Closing`. A test per lifecycle row that ends a query |
+| Two queries' events never interleave on a connection, and a superseded query's status precedes the next query's first event | the driver holds one current query and finishes the superseded one before it reads the new one; the `Streaming` × `query` row's test, over a fake that parks the old query mid-listing |
+| When a connection future returns, none of its queries has a task left | the driver `finish`es every query on every path to `Closed`; a test that drops the client mid-listing over a parked fake page and asserts the connection future returns, the fake records no further page, and a query from another session over the same prefix Resumes (the lease is free) rather than meeting `LeaseHeld` |
+| A reader that stops reading stops costing requests, and then loses its connection; per connection, memory is at most `WRITER_CAPACITY` replies plus the current query's undelivered results (nothing caps the second) | `Connection::send`'s no-progress grace, with deadline `max(last_progress, wait_start) + SLOW_READER_GRACE`, so only time spent waiting counts. Paused-clock tests: a connection idle for 30 s that then gets a Hit of more than `WRITER_CAPACITY` pages, read by a client that keeps reading, ends `completed` (the false-expiry case); a reader that stops reading entirely gets its queries cancelled once `SLOW_READER_GRACE` passes with no line written, and, reading afterwards, gets every sent event once and the status `cancelled`, cause `slow_reader`; a reader that never resumes is closed after the second grace; a reader that takes a line every 9 s is never cancelled. In `Superseding`, both queries end `cancelled` with cause `slow_reader` (unless `old` already had `superseded`) |
+| A cancel cause is reported only for a `Cancelled` status, and the first cancel's cause wins | `Connection::cancel_live` is the only writer of a cause and sets it only when none is set; the map reads it only in the `Cancelled` arm. Tests: supersede then client cancel reports `superseded`; a cancel of an ended query leaves its status unchanged |
+| A malformed line is answered and never ends the connection | the request table test: one case per error code, each followed by a valid request on the same connection that is answered |
+| Only the daemon's own user is served | `daemon::peer_is_owner(peer_uid, daemon_euid)` at accept; a mismatch or unreadable credentials close the connection with no reply. Unit test of the decider (equal uids, different uids), and a test over a real socket that a matching peer is served. The socket's `0600` mode (bind under a temporary name, `chmod`, rename) is a second layer, with a unit test that the bound path has mode `0600` |
+| One daemon per socket path, and a live daemon's socket is never removed or replaced | `flock(<path>.lock)` held for the daemon's life, opened with `O_NOFOLLOW` and refused unless owned by the daemon's euid, taken without waiting; probe, stale removal, rename and the exit unlink all run under it. Unit tests: a second daemon on a locked path exits 1 and leaves the first's socket in place; a live socket without the lock is refused; a stale socket is replaced; a regular file is refused and left in place; the exit unlink leaves a path that no longer names its socket; a symlinked lock path and a lock file owned by another uid each make the daemon exit 1 naming the path |
+| A malformed line never ends the connection | `LineFramer` yields `TooLong` rather than an error and never fails on content; `parse_request` checks UTF-8. Covered by the request table test above (over-long line, invalid UTF-8, each followed by an answered request) |
+| A send never ignores the shutdown notice or the slow-reader grace | type: `Connection` is the only holder of the channel's `Sender`, and `send` selects on capacity, the grace and the notice. Paused-clock tests: a send parked on a full channel when the notice arrives cancels with cause `shutdown`; `SHUTDOWN_BOUND` then ends the daemon's wait |
+| The cache's counts have one source | `Cache::stats()`; `CacheStats` is built only by `Records`. A unit test over a fake checks the counts after one listing of known shape |
+| Every daemon query is configured exactly as `ls` would configure it | `Opts::glob_options()` and `GlobOptions::matcher`, each the one place; `main`'s `ls`/`dl` and `Session::query_glob` both call `matcher`. Visibility: the matcher's setters are `pub(in crate::glob_matcher)`, so configuring a matcher by hand outside the module doesn't compile |
+| A clean exit means every connection closed and every query drained | the shutdown sequence; a unit test with a query parked mid-listing that triggers shutdown and reads `cancelled` (cause `shutdown`), `shutdown`, EOF, then sees the server future return; a paused-clock test whose client never reads sees the bound expire and the server report the open connection |
+| No task is spawned by the daemon outside a session | the spawn lint, with no exception for the daemon |
+
+### Deciders
+
+| Rule | Decider | Consumers |
+| --- | --- | --- |
+| Where a request line ends, and whether it is too long (`request_too_long`) | `daemon::LineFramer` | the driver |
+| What a line is (a request, or which other error, UTF-8 included) | `wire::parse_request` | the driver |
+| What crosses the wire for each session and cache type | the `From` maps in `daemon::wire` | the driver; MCP (task 009) should call the same maps for the same outputs |
+| What the connection does with each input in each state | the driver loop, one `match` over (state, input) with no `_` arm | — |
+| Which queries a new query cancels | `Session::supersede` under `CancelPrevious` (unchanged) | the driver, through `query_glob` |
+| Why a daemon query was cancelled | `Connection::cancel_live(cause)`, the only writer of a cause; the first set wins | the driver's `cancel`, supersession and shutdown paths, `send`'s grace and notice; read by the `status` map |
+| When a slow reader's queries are cancelled, and when its connection is closed | `Connection::send`, with deadline `max(last_progress, wait_start) + SLOW_READER_GRACE` (and the same rule from the first expiry for the second) | every send of the driver |
+| Whether a peer is served | `daemon::peer_is_owner` | the accept loop |
+| The cache's counts | `Cache::stats()` | the daemon's `stats`; MCP `cache_stats`; the TUI's stats pane |
+| A query's matcher settings | `Opts::glob_options()` (flags to settings), `GlobOptions::matcher` (settings to matcher) | the daemon, `ls`, `dl`, `Session::query_glob` |
+| Whether the socket path may be taken | the daemon's bind step under `flock(<path>.lock)` (lock, probe, temporary bind and rename) | — |
+| When the daemon exits, and with what status | the shutdown sequence, bounded by `SHUTDOWN_BOUND` | `main` |
+
+### Tests
+
+Each check sits at the lowest layer that can see it.
+
+- **Unit, in `src/daemon/tests.rs`**, over `FakeKeyspace` through a real
+  `Cache` and `Session`, driving a connection over `tokio::io::duplex`
+  (the driver is generic over `AsyncRead + AsyncWrite`), with a paused
+  clock where a bound is involved:
+  - the wire maps' golden JSON, one case per variant (above);
+  - `parse_request`'s table, one case per error code and id-echo rule;
+  - one test per row of the lifecycle table, named for its (state,
+    input), with an exhaustiveness guard: the test module lists the
+    (state, input) pairs it covers, and a test enumerates every state
+    and input (each through an exhaustive `match`) and fails until a new
+    one is classified;
+  - the socket rules, with a real `UnixListener` in a temp directory.
+- **Integration, in `tests/integration/daemon.rs`**, a module of the
+  `integration` test binary (not a new `tests/daemon.rs` binary: `mise
+  run test-unit` selects `not binary(integration)` to keep the S3
+  container out, and the container helpers live in that binary). Two
+  tests drive the real binary against the container:
+
+**The acceptance test.** A bucket with `ac/a.txt`, `ac/b.txt` and
+`ac/c.log`. The daemon starts with `--socket <short tempdir>/s3.sock
+--bucket <bucket>`; the test waits for the socket to accept.
+
+1. `query` `q1` `ac/*.txt`: the events end in exactly one `status`,
+   `completed`, and the matches are exactly `ac/a.txt` and `ac/b.txt`.
+2. `stats`: the counts equal what `q1` listed. The expected numbers
+   come from the glob's plan, which the implementer pins first in a unit
+   test over the fake (which questions `ac/*.txt` asks, and so which
+   records it leaves); for a plan of one delimited listing of `ac/`, that
+   is `listings.exhausted` 1, `pages` 1, `objects` 3 (`c.log` was
+   listed, not matched).
+3. `query` `q2` `ac/*.txt` again: `completed`, the same matches, every
+   `served.questions[].mode` is `hit`, and `served.oldest_listed_at`
+   equals `q1`'s: served from cache, with its listed-at time. A second
+   `stats` is unchanged (a hit writes nothing).
+4. `kill -TERM <pid>`: the connection reads `shutdown` then EOF, the
+   daemon exits 0, and the socket path is gone.
+
+**Task 005's AC 11: a `StartAfter` resume through `Bucket`.** It needs a
+recursive record left `Open(Token(t))`, a resume whose token fails on
+its first use (row 16, which turns the record into
+`Open(StartAfter(f))`), and then a resume with `StartAfter = f` that
+S3 answers.
+
+- Fixture: six objects `resume/k0` … `resume/k5`.
+- The daemon runs with `--max-retries=0` (so one fault fails one
+  request), `--no-recursive-auto-parallel` (so `resume/**` is one
+  recursive listing of `resume/`, which the implementer confirms on the
+  fake), `--page-size=2` (decision 5 below), and its endpoint through the
+  `FaultProxy`.
+- The proxy gains a fault target for ListObjectsV2 requests under a
+  prefix that carry a `continuation-token`, failing the first two, and
+  a log of every listing request it saw (prefix, delimiter, whether it
+  had a token, `start-after`).
+- **The fault count of two is load-bearing.** The first failure is
+  `q1`'s page-1 request (row 12, which leaves the record `Open(Token)`),
+  the second is `q2`'s resumed token request (row 16, the one under
+  test). With one, `q2` resumes via the token and succeeds, and row 16
+  never runs; with three, `q3`'s own token request for its second live
+  page fails, and `q3` doesn't complete. The test asserts the proxy
+  injected exactly two.
+- `q1` `resume/**`: page 0 (`k0`, `k1`) arrives; the token request for
+  page 1 fails. Row 12 keeps the record `Open(Token(t))`. `q1` ends
+  `failed` / `incomplete` with one message and matches `k0`, `k1`.
+- `q2` `resume/**`: resumes via the token: replays `k0`, `k1`; the
+  resumed token request is the lineage's first and fails. Row 16: the
+  record becomes `Open(StartAfter(resume/k1))`. `q2` ends `incomplete`;
+  its listing question's `mode` is `resume` and `recording` is
+  `no_page`.
+- `q3` `resume/**`: resumes with `StartAfter = resume/k1`: replays
+  `k0`, `k1`, then S3 answers `k2` … `k5`. `q3` ends `completed` with
+  each of the six keys exactly once; its question's `mode` is `resume`,
+  `recording` `recorded`. The proxy log shows exactly one request with
+  `start-after=resume/k1` and no token, after the two failed token
+  requests, and no request for `resume/` from the beginning after
+  `q1`'s first.
+- `q4` `resume/**`: `completed`, every question a `hit`, and the proxy
+  log has grown by nothing.
+
+### Decisions
+
+Accepted by the supervisor for the maintainer in task 008's design
+review:
+
+1. **One cache shared by every connection**, one session per connection
+   with `CancelPrevious` (*Processes, sessions and the cache*). The task
+   file said each connection owns its session; this design keeps that
+   and shares the cache.
+2. **Backpressure**: a full writer channel blocks; 10 s with no writer
+   progress cancels the connection's queries (cause `slow_reader`) and
+   drops nothing; another 10 s closes the connection; `WRITER_CAPACITY`
+   64 replies. The bound is honest, not a hard cap: 64 replies plus the
+   current query's undelivered results.
+3. **Read EOF means the client is gone**: a half-closed client's query
+   is cancelled.
+4. **Shutdown by SIGINT/SIGTERM only**, no shutdown op; a 5 s bound;
+   exit 0 only when every connection closed in time.
+5. **A hidden `--page-size` global flag** (1 to 1000, default 1000,
+   hidden like `--min-prefixes`): `Bucket` fills an unset `max_keys`
+   with it and reports it from `page_size()`. `Pages` and the fake are
+   untouched, so the fake's fault addresses don't move. It lets the
+   AC 11 test use six objects instead of more than 1000 uploads per
+   test.
+6. **The cancel cause on the wire** (`client`, `superseded`,
+   `slow_reader`, `shutdown`), which the session does not know.
+7. **No limit on connections, and no check that ids are unique.** The
+   socket is owner-only, and the ordering rules keep a reused id
+   readable.
+8. **Unix only**: no `daemon` subcommand on Windows.
+9. **The integration tests live in the `integration` binary**, in
+   `tests/integration/daemon.rs`, not the task file's `tests/daemon.rs`.
+10. **One daemon per path by `flock`, and a peer-uid check at accept**
+    (*The socket*).
+11. **In `Superseding`, the no-progress grace cancels both queries**:
+    the same reader is behind both.
+
+### Diagrams
+
+![Daemon: the connection lifecycle, and a connection's query, supersession, stats and shutdown](docs/diagrams/daemon.svg)
+
+Source: [`docs/diagrams/daemon.d2`](docs/diagrams/daemon.d2).
+Render it with `d2 docs/diagrams/daemon.d2 docs/diagrams/daemon.svg`.

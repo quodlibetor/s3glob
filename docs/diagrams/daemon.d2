@@ -1,0 +1,68 @@
+# The daemon: one connection's lifecycle, and a connection's flow.
+# ARCHITECTURE.md § Daemon is the design.
+
+vars: {d2-config: {layout-engine: elk}}
+
+direction: right
+
+states: "Connection lifecycle (one driver loop per connection)" {
+  direction: down
+
+  accept: "connection accepted\n(own Session, CancelPrevious;\nshared Cache)" {shape: circle; style.stroke-dash: 3}
+  idle: "Idle\nrequests read"
+  streaming: "Streaming(q)\nrequests and q's events read"
+  superseding: "Superseding(old, new)\nold's remaining events, then old's status;\nrequests not read"
+  shutting: "ShuttingDown(qs)\nquery cancelled (cause shutdown);\nevents, status, then 'shutdown'"
+  closing: "Closing(qs)\nclient gone: cancel, finish,\ndiscard; nothing written"
+  closed: "Closed\nno query of the connection\nhas a task left" {style.double-border: true}
+
+  accept -> idle: "peer_is_owner"
+  accept -> closed: "peer_is_owner false or\ncredentials unreadable:\nclose, log"
+  idle -> idle: "cancel → not_running;\nstats; malformed → error;\nsend waits: grace expiry\n(nothing to cancel)"
+  idle -> streaming: "query → query_glob"
+  streaming -> streaming: "event → sent; stats; cancel\n(accepted / not_running);\nmalformed → error;\nsend deadline passes\n→ cancel_live(slow_reader)"
+  streaming -> superseding: "query → query_glob\ncancels q (cause superseded)"
+  superseding -> superseding: "old's event → sent;\nsend deadline passes\n→ cancel_live(slow_reader): old and new"
+  superseding -> streaming: "old's stream ends:\nfinish, old's status sent"
+  streaming -> idle: "q's stream ends:\nfinish, status sent"
+  idle -> closed: "read EOF / error"
+  streaming -> closing: "read EOF / error"
+  idle -> closing: "writer gone (write failed,\nor second no-progress expiry)"
+  streaming -> closing: "writer gone"
+  superseding -> closing: "writer gone"
+  shutting -> closing: "writer gone (write failed)"
+  closing -> closing: "shutdown notice: ignored"
+  closing -> closed: "every query finished, in order"
+  idle -> shutting: "shutdown notice\n(also while a send waits)"
+  streaming -> shutting: "shutdown notice\n(also while a send waits)"
+  superseding -> shutting: "shutdown notice\n(also while a send waits)"
+  shutting -> shutting: "each query's events and status,\noldest first; a send waits with\nno grace; notice ignored"
+  shutting -> closed: "statuses and 'shutdown' written,\nwrite half closed"
+}
+
+flow: "One connection: a query, a refinement that supersedes it, stats, and shutdown" {
+  shape: sequence-diagram
+
+  client: Client
+  driver: "Connection driver"
+  writer: "Writer\n(bounded channel of wire::Reply)"
+  session: "Session\n(this connection's)"
+  cache: "Cache\n(shared by every connection)"
+
+  client -> driver: "{op: query, id: q1, glob: a/*}"
+  driver -> session: "query_glob(a/*, glob_options)"
+  session -> cache: "q1 lists a/"
+  driver -> writer: "matches (id q1)"
+  writer -> client: "one line per Reply"
+  client -> driver: "{op: query, id: q2, glob: a/b*}"
+  driver -> session: "cancel_live(superseded) cancels q1,\nthen query_glob(a/b*)"
+  driver -> writer: "q1's queued matches, then\nstatus cancelled (superseded) with served"
+  session -> cache: "q2 waits for q1's drain, then plans a/ → Resume"
+  driver -> writer: "q2's matches"
+  client -> driver: "{op: stats, id: s1}"
+  driver -> cache: "Cache::stats()"
+  driver -> writer: "stats (id s1)"
+  driver -> writer: "status completed (id q2):\nserved.questions[].mode, oldest_listed_at"
+  driver -> driver: "SIGTERM → shutdown notice"
+  driver -> writer: "shutdown, then EOF"
+}
