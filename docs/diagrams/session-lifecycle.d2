@@ -1,0 +1,51 @@
+# The session's query lifecycle and supersession.
+# ARCHITECTURE.md § Session cache › Session and supersession is the design.
+
+vars: {d2-config: {layout-engine: elk}}
+
+direction: right
+
+states: "Query lifecycle (states read off RunControl and the run's task tracker)" {
+  direction: down
+
+  start: "query / query_glob" {shape: circle; style.stroke-dash: 3}
+  planned: "Planned\nroot task waits for the drain set\n(≤ DRAIN_BOUND)"
+  streaming: "Streaming\nnext() yields Matches,\nListingFailed, LimitReached"
+  stopping: "Stopping\nlisting token fired;\ntasks dropping"
+  ended: "Ended\nsealed, no task live; finish not called;\noutcome fixed (a cancel records Ended)"
+  completed: Completed {style.double-border: true}
+  cancelled: Cancelled {style.double-border: true}
+  failed: "Failed\nInvalidGlob | Incomplete" {style.double-border: true}
+
+  start -> failed: "glob fails to parse\n(no task)"
+  start -> planned: parsed
+  planned -> streaming: "drained, or bound elapsed"
+  planned -> stopping: cancel
+  streaming -> streaming: "matches; error or limit\nunder KeepGoing"
+  streaming -> stopping: "cancel; error or limit\nunder FailFast"
+  streaming -> ended: "every task gone"
+  stopping -> ended: "every task gone"
+  ended -> ended: "supersede, cancel:\nnothing fired"
+  ended -> completed: "finish: no error,\nroot did not panic"
+  ended -> cancelled: "finish:\nStopCause Cancelled"
+  ended -> failed: "finish: an error forwarded,\nor the root panicked"
+}
+
+supersede: "CancelPrevious: a refinement after a cancel mid-listing" {
+  shape: sequence-diagram
+
+  tui: TUI
+  session: Session
+  q1: "query 1 tasks"
+  q2: "query 2 root task"
+  cache: Cache
+
+  q1 -> cache: "lists a/ (holds a/'s lease)"
+  tui -> session: "query_glob(a/b*)"
+  session -> q1: "supersede: RunControl::cancel()"
+  session -> q2: "spawn with drain set {query 1}"
+  session -> tui: "QueryHandle (returns at once)"
+  q1 -> q1: "dropped at next poll;\nLease::drop releases a/"
+  q2 -> q1: "await drained() ≤ DRAIN_BOUND"
+  q2 -> cache: "plan a/ → Resume (lease free)"
+}

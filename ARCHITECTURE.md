@@ -612,9 +612,14 @@ running. Every task the matcher, the engine and the download pipeline
 start goes through one spawn helper that ties the task to its token:
 once the token has fired, the task's future is never polled again, so it
 is dropped at its next `.await` and makes no request after the cancel.
+The helper also counts the task in its run's task tracker
+(*Session and supersession § Draining a stopped query*). A panic in a
+task the matcher detaches is not observed yet; task 022 records it on
+the run.
 Clippy `disallowed-methods` rejects `tokio::spawn` everywhere else, and
 with it every other way to start a task or a thread (`spawn_blocking`,
-`spawn_local`, `JoinSet::spawn`, `Handle::spawn`, `std::thread::spawn`);
+`spawn_local`, `JoinSet::spawn`, `Handle::spawn`, `std::thread::spawn`,
+and the `tokio-util` spawn paths listed in *Draining a stopped query*);
 scoped threads (`std::thread::scope`) are not banned. Everything outside `RunControl`
 sees a run's tokens as `RunToken`, which can be watched (`is_cancelled`,
 `cancelled`) and spawned on but has no way to fire.
@@ -646,7 +651,10 @@ Its vocabulary is closed enums:
 - `StopCause { None, FailFast(FailureKind), Cancelled }`, why the run
   stopped. The first stop wins and is never overwritten.
 - The stop state: `Running`, `ListingStopped` (the listing token has
-  fired), `AllStopped` (the root has fired).
+  fired), `AllStopped` (the root has fired), `Ended` (a cancel found the
+  run sealed and its task tracker empty: every task is gone, so there is
+  nothing to stop). Only a sealed run reaches `Ended`, and only the
+  session seals, so only session queries can; `ls` and `dl` never do.
 
 The policy is fixed for the run, so `ListingStopped` is reached only
 under `FailFast`. Every transition happens under one lock, so concurrent
@@ -658,13 +666,39 @@ reports and a concurrent cancel are ordered.
 | `Running` | `report(Download)` | `KeepGoing` | none | `Running` | `Continue` | `None` |
 | `Running` | `report(Listing)` | `FailFast` | listing | `ListingStopped` | `Stopped` | `FailFast(Listing)` |
 | `Running` | `report(Download)` | `FailFast` | root | `AllStopped` | `Stopped` | `FailFast(Download)` |
-| `Running` | `cancel()` | either | root | `AllStopped` | (none) | `Cancelled` |
+| `Running` | `cancel()`, unsealed or a task live | either | root | `AllStopped` | (none) | `Cancelled` |
+| `Running` | `cancel()`, sealed and no task live | either | none | `Ended` | (none) | unchanged (`None`) |
 | `ListingStopped` | `report(Listing)` | `FailFast` | none | `ListingStopped` | `AlreadyStopped` | unchanged (`FailFast(Listing)`) |
 | `ListingStopped` | `report(Download)` | `FailFast` | root | `AllStopped` | `Stopped` | unchanged (`FailFast(Listing)`) |
-| `ListingStopped` | `cancel()` | `FailFast` | root | `AllStopped` | (none) | unchanged (`FailFast(Listing)`) |
-| `ListingStopped` | any | `KeepGoing` | unreachable: `KeepGoing` never leaves `Running` except by `cancel()` | | | |
+| `ListingStopped` | `cancel()`, unsealed or a task live | `FailFast` | root | `AllStopped` | (none) | unchanged (`FailFast(Listing)`) |
+| `ListingStopped` | `cancel()`, sealed and no task live | `FailFast` | none | `Ended` | (none) | unchanged (`FailFast(Listing)`) |
+| `ListingStopped` | any | `KeepGoing` | none (unreachable: `KeepGoing` never leaves `Running` except by `cancel()`; `transition` returns `already(ListingStopped)`) | `ListingStopped` | `AlreadyStopped` for a report, (none) for a cancel | unchanged |
 | `AllStopped` | `report(_)` | either | none | `AllStopped` | `AlreadyStopped` | unchanged |
 | `AllStopped` | `cancel()` | either | none | `AllStopped` | (none) | unchanged |
+| `Ended` | `report(_)` | either | none (unreachable: `Ended` needs a sealed run, whose every report comes from a tracked task, and none is live; `transition` returns `already(Ended)`) | `Ended` | `AlreadyStopped` | unchanged |
+| `Ended` | `cancel()` | either | none | `Ended` | (none) | unchanged |
+
+**Sealing.** `RunControl::seal()` closes the run's task tracker. It
+says that every task outside a tracked task has been spawned: from then
+on, new tasks come only from live tracked tasks. The session's start
+calls it under the session's lock right after spawning the query's root
+task, and the root task is the only place the session's run calls into
+the matcher, so every report and every spawn of a sealed run comes from
+a tracked task. "Sealed and no task live" is the tracker being closed
+and empty, read under `RunControl`'s lock. It is final: no tracked task
+is left to spawn another, and nothing untracked spawns after the seal.
+A cancel that finds a task still live wins over a run that was about to
+end.
+
+The CLI never seals. Its root is `main` itself, which nothing tracks: it
+awaits `get_objects` directly, discovery's and the listing's fan-outs
+are spawned one after the other from it, `send_discovery_error` reports
+from it, and `dl` starts its download pools from it after listing ends.
+Between those fan-outs the tracker is empty while `main` will spawn
+more, so an empty tracker means nothing there. Unsealed, every cancel
+is a real cancel, as it has always been, and a future ctrl-c handler
+cannot lose one. `drained()` is for sealed runs only: on an unsealed run
+the tracker never closes and it never resolves.
 
 So each token is fired at most once and **at most one report answers
 `Stopped` per token**: the listing token only from `Running`, the root
@@ -1111,8 +1145,7 @@ through to `S3GlobMatcher::set_max_prefixes`. Help text:
 ```
 
 A session takes the limit per query: it rides on the `S3GlobMatcher`
-the caller hands to `Session::query`, which task 006 sets from the
-query's options.
+that `Session::query_glob` builds from the query's `GlobOptions`.
 
 **What changes for the CLI.**
 
@@ -1236,39 +1269,325 @@ deliberately broken `SessionCache`s.
 
 - `supersession: Supersession`. It is required and has no default, so
   every surface chooses:
-  - `CancelPrevious`: a new query calls the previous query's
-    `RunControl::cancel()`, and the previous query ends `Cancelled`. The TUI uses this.
-  - `RunConcurrently`: each query has its own `RunControl`, and a new query
-    leaves the others running. This is for clients that run queries in
-    parallel (MCP, the daemon), so they don't cancel themselves.
+  - `CancelPrevious`: a new query cancels every query of the session
+    that is still running, through each one's `RunControl::cancel()`,
+    and they end `Cancelled`. A query that has already ended keeps its
+    outcome (*The query's lifecycle*). The TUI uses this.
+  - `RunConcurrently`: a new query leaves the others running. This is
+    for clients that run queries in parallel (MCP, the daemon), so they
+    don't cancel themselves.
 - `error_policy: ErrorPolicy`, used to build each query's `RunControl`.
-
-`Session::query(matcher)` asks the cache for the query's source, builds
-an `S3Engine` over it, and runs the matcher as a task on the query's
-listing token. It returns a `QueryHandle`: a stream of matches and
-errors, a `QueryCanceller` for an explicit cancel (it calls
-`RunControl::cancel()`), and `finish(self) -> TerminalStatus`. It takes
-a parsed `S3GlobMatcher` because the oracle tunes it
-(`set_min_prefixes`); task 006 adds a `query(glob)` entry point, where
-a glob that fails to parse ends the query with an error status. Because
-`finish` consumes the handle,
-each query has exactly one terminal status. `session::terminal_status`
-decides which, reading the query's `RunControl` `StopCause` and the
-errors forwarded:
-
-- `Cancelled` if the `StopCause` is `Cancelled` (supersession or an
-  explicit cancel, both through `RunControl::cancel()`);
-- otherwise `Failed` (carrying the errors' messages) if any error was
-  forwarded, which includes every `FailFast(_)` stop;
-- otherwise `Completed`.
-
-Because the first stop wins, a cancel that lands after a fail-fast stop
-leaves the query `Failed`, and a fail-fast report after a cancel leaves
-it `Cancelled`. `Completed` and `Failed` carry the `CoverageReport`.
 
 The session has no coverage logic. It never inspects records. Whether a
 query was served from cache is in its `CoverageReport`, which the cache
 wrote.
+
+#### Starting a query
+
+There are two entry points, and both go through one private start:
+
+- `Session::query_glob(glob, &GlobOptions)` is the surfaces' entry
+  point. `GlobOptions` holds what the CLI's flags set on a matcher
+  (delimiter, `cross_delim`, `max_prefixes`, `max_parallelism`), built
+  by the surface per query, so the discovery limit rides on the query.
+  It parses the glob; a glob that fails to parse still makes a query,
+  one that is rejected at the start: it runs no task and its `finish`
+  returns `Failed(InvalidGlob)` with the parser's message.
+- `Session::query(matcher)` takes a parsed `S3GlobMatcher`, because the
+  session oracle tunes it (`set_min_prefixes`).
+
+The start, under the session's lock:
+
+1. Builds the query's `RunControl` from the `ErrorPolicy`.
+2. Applies the supersession policy (`Session::supersede`): under
+   `CancelPrevious` it calls `RunControl::cancel()` on every registered
+   query; under `RunConcurrently` it calls nothing. Whether that cancel
+   fires anything is `RunControl`'s decision: a sealed query with no
+   live task has ended, and its cancel records `Ended` and fires nothing (the
+   `RunControl` table in *Errors and cancellation*). **An invalid glob
+   supersedes like any other query**: the person's intent has moved on,
+   so the old listing would spend requests on an abandoned pattern, and
+   the pages it saw stay cached either way.
+3. Takes the **drain set** (`Session::drain_set`): every registered
+   query whose listing token has fired, by cancel or by a fail-fast
+   stop, and which still has a live task. Queries with no live task are
+   dropped from the registry here.
+4. For a parsed glob, spawns the query's root task on its listing token
+   and registers the query. The root task first waits for the drain
+   set, bounded by `DRAIN_BOUND` (below), and only then runs the
+   matcher, so no question of the new query is planned before the wait
+   ends. A rejected glob is not registered: it has no run to cancel or
+   wait for.
+
+`query` and `query_glob` are synchronous and never wait: the TUI's
+keystroke handler returns at once, and the wait happens inside the new
+query's task, on its own token, so a further supersession drops a query
+that is still waiting.
+
+The root task runs `get_objects` with a clone of the run's
+`MatchSender` kept back. **When `get_objects` returns `Err`, the root
+task sends it through `MatchSender::send_error`**, as every other
+producer does: `RunControl` hears it as a `Listing` failure and applies
+the policy, and the handle sees it as a `ListingFailed` event. The root
+task's output therefore carries no error; `finish` reads only whether
+it panicked.
+
+#### Draining a stopped query
+
+A cancelled query's tasks are dropped at their next poll, which the
+token's wake schedules. Until then they hold their `Lease`s. A query
+that plans in that window finds `LeaseHeld` (row 28): it lists from the
+beginning and records nothing, and a Resume degrades to a Miss. That is
+correct, but under `CancelPrevious` it is the TUI's main path: each
+refining keystroke would re-list what the previous keystroke's query was
+in the middle of listing, and record none of it.
+
+**Each run counts its live tasks.** A run has one `tokio_util`
+`TaskTracker`, shared by its listing and root `RunToken`s, so the
+matcher's tasks and `dl`'s downloads count in the same run. The spawn
+helper (`spawn_until_cancelled`) wraps the whole cancel-select future
+in `TaskTracker::track_future` before spawning it, so a task leaves the
+count only after its inner future, and with it every `Lease` that
+future held, has been dropped. The helper never closes the tracker:
+closing is the start's explicit act, `RunControl::seal()`, made under
+the session's lock right after it spawns the root task, so every task
+is tracked before the close (*Errors and cancellation § Sealing*).
+`RunControl::drained()` resolves once the run is sealed and the tracker
+empty.
+
+The match stream's end is not this signal: a task drops its
+`MatchSender` and its leases in one drop, and the receiver can see the
+channel close on another thread before the lease's drop has run.
+
+Membership is enforced by the spawn lint: the only way to start a task
+is the helper, which tracks it. Enabling `tokio-util`'s `rt` feature
+adds spawn paths, so clippy's `disallowed-methods` also lists
+`tokio_util::task::TaskTracker::{spawn, spawn_on, spawn_local,
+spawn_blocking, spawn_blocking_on}`, `tokio_util::task::JoinMap`'s
+`spawn*` methods and `tokio_util::task::LocalPoolHandle::spawn_pinned`,
+along with tokio's `JoinSet::{spawn_on, spawn_local, spawn_local_on,
+spawn_blocking_on}` and `LocalSet::spawn_local`, which the list lacked.
+The lint is shown failing once against a `TaskTracker::spawn` call
+before it is relied on.
+
+**A new task of a session's run is spawned only by a live task of that
+run, or by the start before it seals the run.** So a sealed run whose
+tracker is empty will never spawn again: it has ended, and pruning it
+from the registry loses nothing. This is held by convention today
+(the start is the only spawn site outside a task); a typed spawn handle
+that only a running task of the run can hold is the mechanism that
+would make it a compile error.
+
+**A new query waits for the drain set, bounded by `DRAIN_BOUND`
+(100 ms).** The wait normally ends within one scheduler pass, because
+every task of a stopped run is already woken by its token (not
+measured; the bound is what makes this safe if it is wrong). The bound
+matters only when a task doesn't yield or the runtime is saturated; when
+it expires, the query plans anyway and may meet `LeaseHeld`, which costs
+a re-listing but never a wrong answer. The value would not change at
+half or double: it is the order of a typing debounce, short enough that
+an expiry is a hiccup, long enough never to expire in normal running.
+
+**`QueryHandle::finish` waits for the query's own drain, unbounded.**
+A terminal status therefore means the query has no task left: it holds
+no lease and makes no further request. A task of a stopped run that
+never reaches its next poll would already be blocking a runtime worker;
+bounding this wait would hide that bug and make the terminal status
+lie. This is what makes AC 4's test deterministic: cancel, `finish`,
+re-issue, and the re-issued query Resumes. "No page requested twice"
+means no page the cancelled query *received*: a page whose request was
+in flight at the cancel was never applied, so the resume asks for it
+again. The test cancels between pages to make that case not arise, and
+asserts on the pages that were delivered.
+
+**The drain test has to force the race.** On a current-thread runtime
+(paused clock or not), the cancel wakes the old query's tasks before
+the new root task is spawned, and FIFO scheduling drops them first, so
+a test there passes with the wait removed. The test runs on a
+multi-thread runtime over a fake whose page poll for the old query
+blocks on a barrier. The barrier is released when a test hook shows
+the new root task inside its drain wait, or when the new query finishes,
+whichever comes first; so with the wait removed the hook never fires,
+the new query plans, finishes, and releases the barrier, and the red
+arm fails instead of hanging the runtime's shutdown. With the wait, the new
+query plans after the old lease is dropped and Resumes; with the wait
+removed, it plans while the lease is still held, its report shows
+`LeaseHeld`, and the test fails.
+
+Rejected alternatives:
+
+- **The cache hands a cancelled query's lease to the next query.** The
+  cache would have to know which leases belong to a stopped run, but
+  tokens never cross `ListingSource`, and planning is synchronous under
+  the records lock, so waiting there would mean a second async path into
+  `Cache::plan`. Waiting on a lease held by a *running* query instead
+  would serialize concurrent queries over one prefix behind a whole
+  listing.
+- **`Session::query` itself awaits the drain.** It would make `query`
+  async and put the wait on the TUI's input path; a query superseded
+  while waiting could not be dropped by its token.
+- **No wait.** Correct, but the TUI loses its cache hits on refinement,
+  the main reason the session exists.
+
+Under `RunConcurrently` a running query is never waited for, so
+`LeaseHeld` still happens when two live queries list one prefix; the
+second records nothing, which is correct.
+
+#### The query's lifecycle
+
+The states below are not stored by the session: each is read off the
+query's `RunControl` stop state and its task tracker. `RunControl`'s
+own states (`Running`, `ListingStopped`, `AllStopped`, `Ended`) are in
+*Errors and cancellation*.
+
+| State | `RunControl` state, tracker | Meaning |
+| --- | --- | --- |
+| `Planned` | `Running`, root task live and in its drain wait | Nothing is planned yet, no event has been sent. |
+| `Streaming` | `Running`, a task live | The matcher runs; `next()` yields events. |
+| `Stopping` | `ListingStopped` or `AllStopped`, a task live | The listing token has fired (cancel or fail-fast). Tasks are being dropped; no event is sent after the stopping error. |
+| `Ended` | `Ended` or any other, run sealed and tracker empty; `finish` not called | Every task is gone and the stream has closed, but the client has not called `finish`. The outcome is fixed: a later cancel records `Ended` in `RunControl` and changes nothing. |
+| `Completed`, `Cancelled`, `Failed` | — | Terminal: `finish` has returned and the handle is consumed. |
+
+A query rejected at the start (an invalid glob) has none of these
+states: its handle holds the rejection, and `finish` returns it.
+
+| From | Event | Guard | To | Terminal status when it ends |
+| --- | --- | --- | --- | --- |
+| (start) | `query_glob`, glob fails to parse | — | rejected at the start, no task | `Failed(InvalidGlob)` |
+| (start) | `query` / `query_glob` | parsed | `Planned` | — |
+| `Planned` | drain set drained, or `DRAIN_BOUND` elapsed | — | `Streaming` | — |
+| `Planned` | cancel (supersession, `QueryCanceller`, handle dropped) | — | `Stopping` | `Cancelled` |
+| `Streaming` | matches found | — | `Streaming` | — |
+| `Streaming` | request error, or `get_objects` returns `Err` | `KeepGoing` | `Streaming` | `Failed(Incomplete)` |
+| `Streaming` | request error, or `get_objects` returns `Err` | `FailFast` | `Stopping` | `Failed(Incomplete)` |
+| `Streaming` | discovery limit | `KeepGoing` | `Streaming` (discovery stops, so nothing more is listed) | `Failed(Incomplete)` with `limit` |
+| `Streaming` | discovery limit | `FailFast` | `Stopping` | `Failed(Incomplete)` with `limit` |
+| `Streaming` | cancel | — | `Stopping` | `Cancelled` |
+| `Streaming` | the root task panics | — | `Streaming` (child tasks it already spawned go on); `finish` reads the panic from the root's `JoinError` | `Failed(Incomplete)`, with a message naming no payload |
+| `Streaming` | a child task panics | — | `Streaming`; the panic is lost and the run can look complete (task 022) | as if the task had finished |
+| `Streaming` | every task gone | — | `Ended` | — |
+| `Stopping` | cancel after a fail-fast stop | — | `Stopping` | unchanged: `Failed(Incomplete)` |
+| `Stopping` | fail-fast report after a cancel | — | `Stopping` | unchanged: `Cancelled` |
+| `Stopping` | every task gone | — | `Ended` | — |
+| `Ended` | supersession | — | `Ended` (`RunControl` records `Ended`, fires nothing; the query is pruned) | unchanged |
+| `Ended` | `QueryCanceller::cancel` | — | `Ended` | unchanged |
+| `Ended` | handle dropped | — | no terminal status; nothing to cancel | none |
+| `Ended` | `finish` | — | terminal | `terminal_status` |
+| `Planned`, `Streaming`, `Stopping` | `finish` | — | waits for `Ended`, then terminal | `terminal_status` |
+| terminal | anything | — | refused: `finish` consumed the handle | — |
+
+A cancel that reaches `RunControl` while a task is still live wins,
+even if that task was about to end: the first stop wins, and the run
+had not ended yet. A `QueryCanceller` outlives its handle; a cancel
+after `finish` finds no live task and records `Ended`.
+
+**The terminal status.** A query's handle holds either a run or a
+rejection (`Ran` or `RejectedAtStart`, private to the session). For a
+run, `session::terminal_status` is the one decider, from the query's
+`StopCause`, the errors forwarded (each `ListingFailed` and
+`LimitReached` the handle passed on) and whether the root task
+panicked:
+
+- `Cancelled` if the `StopCause` is `Cancelled`;
+- otherwise `Incomplete` if any error was forwarded or the root task
+  panicked, which includes every `FailFast(_)` stop;
+- otherwise `Completed`.
+
+`terminal_status` returns a `RunOutcome` with exactly those three
+variants, so it cannot produce `InvalidGlob`: that comes only from
+`RejectedAtStart`, by type. `finish` maps the two into
+`TerminalStatus`. The first stop wins in `RunControl`, so a cancel that
+lands after a fail-fast stop leaves the query `Failed`, and a fail-fast
+report after a cancel leaves it `Cancelled`.
+
+```text
+TerminalStatus = Completed { report }
+               | Cancelled { report }
+               | Failed(Failure)
+Failure        = InvalidGlob { message }
+               | Incomplete  { messages, limit: Option<PrefixLimit>, report }
+```
+
+Every status of a query that ran carries its `CoverageReport`,
+`Cancelled` included, so a surface that shows a cancelled query's
+partial matches (task 010 decides whether MCP does) can show their age.
+`InvalidGlob` read nothing and has no report. The three top-level
+statuses are the requirement's completed, cancelled and error; the error
+kinds are a closed enum, so the TUI (task 012) can render a parse error
+at the input and a listing failure in the results without matching on
+message text.
+
+**At most one terminal status per query**, by type: `finish(self)`
+consumes the handle, so no query gets two. A handle dropped without
+`finish` gets none. `QueryHandle` is `#[must_use]`. **Dropping an
+unfinished handle cancels its query**: its `Drop` calls
+`RunControl::cancel()`, so a client that goes away stops its listing at
+once rather than at the query's next send. `finish` disarms that cancel
+only after `drained()` has returned, so a `finish` future dropped while
+it waits still cancels the query.
+
+#### Error policy
+
+The session reads no policy. It builds each query's `RunControl` from
+`SessionOptions::error_policy`, and `RunControl::report` decides, as for
+the CLI (*Errors and cancellation*). How each failure maps:
+
+| Failure | How it reaches the session | `KeepGoing` | `FailFast` |
+| --- | --- | --- | --- |
+| `ListingError::Request` | `MatchSender::send_error`, reported as `Listing` | forwarded as a `ListingFailed` event; sibling prefixes go on listing and their matches follow; ends `Failed(Incomplete)` | the listing token fires; the matches found before it were sent first; nothing after it; ends `Failed(Incomplete)` |
+| `ListingError::PrefixLimit` | `stop_discovery` sends the held matches, then `send_limit`, reported as `Listing` | forwarded as `LimitReached`; discovery has stopped, so no more prefixes are listed; ends `Failed(Incomplete)` with `limit` | as keep-going, and the listing token fires; ends `Failed(Incomplete)` with `limit` |
+| The matcher's own `Err` (from `get_objects`) | the root task sends it through `MatchSender::send_error`, reported as `Listing` | forwarded as `ListingFailed`; ends `Failed(Incomplete)` | the listing token fires; it is the last event; ends `Failed(Incomplete)` |
+| A panic in the root task | its `JoinError`, read by `finish` | ends `Failed(Incomplete)` with a message naming no payload | the same; fires no token |
+| A panic in a child task | not observed: the fan-out detaches its tasks, so the run can end `Completed` with that prefix missing. Task 022 records it on the run. | — | — |
+| The glob doesn't parse | `query_glob`, before any run | `Failed(InvalidGlob)` with the parser's message | the same |
+
+#### Events
+
+`QueryHandle::next()` yields `QueryEvent`, a session-owned type built
+from the run's `MatchBatch`es, so no matcher type crosses to the
+surfaces, and `None` once the query sends nothing more. Then `finish`
+gives the terminal status.
+
+- `Matches(Vec<PrefixResult>)`: objects and, for a pattern that ends in
+  a delimiter, common prefixes that match. Each one is sent once. None
+  is sent after the stopping error of a fail-fast stop, or after a
+  cancel.
+- `ListingFailed { message }`: part of the keyspace could not be listed,
+  so the results will be incomplete. Under `KeepGoing` more `Matches`
+  may follow; under `FailFast` it is the last event.
+- `LimitReached(PrefixLimit)`: discovery stopped at `max_prefixes`; the
+  matches it held were sent just before. Nothing more is discovered, so
+  **a query sends at most one `LimitReached`, and it is the last
+  event**. The handle's `limit` field would silently keep the second of
+  two, so the session oracle checks this on every query.
+
+**Freshness is reported per query, not per match.** The terminal
+status's `CoverageReport::oldest_listed_at()` is a bound that holds for
+every match the query sent: no match is older than that time. Its
+entries give the age and serve mode of each question. A per-match time
+would need `Page` to carry its `listed_at` through the engine, a change
+to the seam for a figure no surface has asked for; the TUI (task 012)
+and MCP (task 009) show the query's age. This is how AC 5's "each
+result" is read.
+
+#### Decisions
+
+Decided by the supervisor for the maintainer during task 006's design
+review:
+
+1. **The drain wait**: a new query waits for every stopped query's tasks
+   to drop, bounded at 100 ms, inside its own task; `finish` waits for
+   the query's own drain without a bound.
+2. **An invalid glob supersedes** the running query under
+   `CancelPrevious`.
+3. **`Cancelled` carries the `CoverageReport`.**
+4. **Freshness is per query**, as above.
+5. **Dropping an unfinished handle cancels its query.**
+6. **A query that has ended keeps its outcome when superseded**:
+   `RunControl` records `Ended` and fires nothing.
+7. **A panic in a child task is task 022's**, on the glob-fix line.
+   Task 006 ships only the root task's panic, read from its
+   `JoinError`.
 
 ### Invariants
 
@@ -1284,7 +1603,7 @@ wrote.
 | A replay never repeats or nests common prefixes | page equality in `prop_cached_source_matches_direct`, and the regression case `delimited_listing_returns_one_level_of_common_prefixes` |
 | No entry is emitted twice | the multiset comparison in `prop_session_matches_uncached`, and the after-`f` check in `apply` |
 | A resume loses nothing from the page that was cut short | `prop_cached_source_matches_direct` with drops after every page count |
-| Pages delivered before a cancel stay cached | task 006's test that a re-issued cancelled query requests no page twice |
+| Pages delivered before a cancel stay cached | task 006's test that a query cancelled between pages, finished, and re-issued Resumes and requests none of the delivered pages again |
 | Every non-`None` cell of the answer table produces Hits | one named test per cell, each asserting a Hit with zero inner calls, plus an exhaustiveness guard over (question kind × record key kind) that fails until a new combination is classified. A cache whose `answer` always returns `None` fails these. |
 | A Hit makes no call to the inner source | the per-cell tests above, and the inner-call count in `prop_cached_source_matches_direct` (task 005) |
 | Every item from the inner source is forwarded, in order | `prop_cached_source_matches_direct` with faults injected |
@@ -1306,10 +1625,21 @@ wrote.
 | A limit error is never worded as a failed request | type: `ListingError` is a closed enum, and `Failures::finish` words the summary from one exhaustive `match` |
 | A stopped run reports no missing prefixes | `missing_prefixes_message_only_while_running`: a cancelled check finds nothing, which says nothing about the bucket |
 | Once the root has fired, the download pools refuse work instead of panicking | `DlPools::download_object` returns `Queued::RunStopped`; checked by `stopped_pools_refuse_work` |
-| Every task in a run is tied to its token (the listing token for the matcher, the root for downloads) | one spawn helper, and clippy `disallowed-methods` on `tokio::spawn` and every other task or thread spawn everywhere else |
+| Every task in a run is tied to its token (the listing token for the matcher, the root for downloads), and counted in its run's task tracker | one spawn helper, and clippy `disallowed-methods` on `tokio::spawn` and every other task or thread spawn everywhere else |
 | The CLI's error behaviour is unchanged: keep-going delivers every sibling, `--fail-fast` shows the matches found before the first error, `dl` downloads the matches found before a listing error, and `dl --fail-fast` stops at the first failed download, also after a listing stop | characterization integration tests of the CLI, each with default and `--fail-fast` cases: `test_ls_discovery_fail_fast_keeps_earlier_matches`, `test_dl_listing_failure_exits_nonzero`, `test_dl_download_failure` (including `fail_fast_after_listing_fault`). The table cells are checked by the unit tests above. |
 | A session reaches S3 only through its `SessionCache` | `Session<C>` holds an `Arc<C>` and no `S`, and the cache owns its source |
-| Each query ends with exactly one terminal status | type: `QueryHandle::finish(self) -> TerminalStatus` consumes the handle |
+| Each query gets at most one terminal status | type: `QueryHandle::finish(self) -> TerminalStatus` consumes the handle; `QueryHandle` is `#[must_use]` |
+| `terminal_status` cannot produce `InvalidGlob` | type: it returns `RunOutcome`, which has no such variant; `InvalidGlob` comes only from the handle's `RejectedAtStart` |
+| A glob that fails to parse ends `Failed(InvalidGlob)`, never a panic, and supersedes like any query | `query_glob`'s parse result goes through the same start as a parsed matcher; a test per supersession policy with an invalid glob |
+| When `finish` returns, no task of the query remains, so it holds no lease and makes no request | `finish` awaits `RunControl::drained()`, and disarms the handle's drop-cancel only after it returns; every task of a run is tracked by the spawn helper, the only spawn site by lint |
+| A query plans nothing until the stopped queries before it have drained, or `DRAIN_BOUND` has elapsed | the root task awaits the drain set before `get_objects`; a multi-thread-runtime test whose fake holds the old query's page poll on a barrier until a hook shows the new root task in its drain wait or the new query finishes, whichever is first, asserting the refinement Resumes (not `LeaseHeld`); shown red with the wait removed |
+| A panic in the root task makes the query `Failed(Incomplete)` | `finish` reads the root's `JoinError`; a test that panics in the root task. (A child task's panic is task 022's.) |
+| A query that has ended keeps its outcome when superseded or cancelled | `RunControl`'s (`Running`, `cancel()`, sealed and no task live) and (`ListingStopped`, `cancel()`, sealed and no task live) cells, each with a `table_cell` case; a session test that lets a keep-going query with a failed prefix end, supersedes it under `CancelPrevious`, then finishes it and gets `Failed(Incomplete)` with its message |
+| Every task of a run is counted in its tracker until its future, and its leases, are dropped | the spawn helper wraps the whole cancel-select in `track_future`; clippy `disallowed-methods` on every other spawn path, `TaskTracker::spawn*`, `JoinMap::spawn*` and `LocalPoolHandle::spawn_pinned` included, shown failing once against `TaskTracker::spawn` |
+| A new task of a session's run is spawned only by a live task of that run or by the start, before it seals the run | convention: the start is the only spawn site outside a task, and it calls `RunControl::seal()` right after spawning the root task. An unsealed run (the CLI's) never reaches `Ended`, so the rule matters only for sealed runs. A `table_cell` case pins that a cancel on an unsealed run with an empty tracker still fires the root. A typed spawn handle that only a live task of the run can hold is the mechanism that would enforce it. |
+| The matcher's own `Err` reaches `RunControl` and the event stream | the root task sends it through `MatchSender::send_error`; a test under `FailFast` that it is the last event and fires the listing token |
+| A query sends at most one `LimitReached`, as its last event | a check in the session oracle on every query, shown red by sending the limit twice |
+| Dropping an unfinished `QueryHandle` cancels its query | its `Drop`; a test that drops a handle parked mid-listing and sees no further page requested |
 | A session's results equal an uncached run's | `prop_session_matches_uncached` |
 | The session oracle's faulted rerun injects the same fault the session met | the fake's fault address is (prefix, delimiter, `max_keys`, lineage, page), pinned by the fake's unit tests (distinct `max_keys`, lineages kept apart); a `CachedSource` Miss sends `Direct`'s request; the oracle requires the rerun to fire the fault |
 | A Resume always holds its record's lease | type: `Plan::Resume(Lease, Replay)` |
@@ -1339,8 +1669,12 @@ wrote.
 | What held state becomes output (unsent objects, directory matches, a stopped step's matching common prefixes, no directories for a recursive pattern) | `held_output`, which returns `HeldOutput` and sends nothing | two ways out: the normal end of `find_prefixes` (objects into `PrefixSearchResult::objects`, directories unioned into the candidate set, both sent by the engine) and `stop_discovery` (sent through `MatchSender`) |
 | How an incomplete run is worded (failed requests, limit hit, fail-fast, reader gone), and how a limit error is printed | `Failures::finish` and `Failures::record`, each one exhaustive `match`; `PrefixLimit`'s `Display` names no flag | `ls` and `dl` in `main` |
 | Why a run stopped (`StopCause`) | `RunControl` (first stop wins), through `report` and `cancel` | `session::terminal_status` and `Failures::finish` |
-| A query's terminal status | `session::terminal_status`, from `RunControl`'s `StopCause` and the forwarded errors | `QueryHandle::finish` |
-| Whether a new query cancels the previous one | `Supersession`, applied in `Session::query` | the daemon, MCP and TUI surfaces, each choosing at construction |
+| A query's terminal status | `session::terminal_status` returns the `RunOutcome`, from `RunControl`'s `StopCause`, the forwarded errors and whether the root task panicked; a rejected glob's `InvalidGlob` comes from the handle's `RejectedAtStart` | `QueryHandle::finish` |
+| Whether a cancel stops a run or finds it ended | `RunControl::cancel`, reading whether the run is sealed and its task tracker empty, under its lock | `Session::supersede`, `QueryCanceller`, the handle's drop |
+| When a run's set of untracked spawns is complete | `RunControl::seal()`, called only by the session's start, right after it spawns the root task | `RunControl::cancel`, `RunControl::drained()` |
+| Which registered queries a new query cancels | `Session::supersede`, from the `Supersession` chosen at construction (whether that cancel stops anything is `RunControl::cancel`'s) | `query` and `query_glob`, through the one start; the daemon, MCP and TUI surfaces choose the policy |
+| Which earlier queries a new query waits for before it plans | `Session::drain_set`: listing token fired and a task still live | the new query's root task, bounded by `DRAIN_BOUND` |
+| Whether a run's tasks are all gone | `RunControl::drained()`, over the run's task tracker, which only the spawn helper adds to | `QueryHandle::finish`, the drain wait, and registry pruning |
 
 ### Derived state and oracles
 
@@ -1391,7 +1725,7 @@ demand through a mise task.
     must equal the uncached run exactly. This catches an under-reported
     age. A query with older data may differ, and reports its age, but
     emits each entry at most once, as the uncached run must too. A
-    cancelled query reports no `listed_at`, so after a mutation it is
+    cancelled query's results are partial, so after a mutation it is
     checked only for that.
   - The regression cases named in *Invariants* sit beside it, and
     `oracle_catches_*` cases run it against a broken `SessionCache` for
@@ -1478,3 +1812,8 @@ output by accident.
 
 Source: [`docs/diagrams/session-cache.d2`](docs/diagrams/session-cache.d2).
 Render it with `d2 docs/diagrams/session-cache.d2 docs/diagrams/session-cache.svg`.
+
+![Session: the query lifecycle, and a refinement that waits for the superseded query to drain](docs/diagrams/session-lifecycle.svg)
+
+Source: [`docs/diagrams/session-lifecycle.d2`](docs/diagrams/session-lifecycle.d2).
+Render it with `d2 docs/diagrams/session-lifecycle.d2 docs/diagrams/session-lifecycle.svg`.
