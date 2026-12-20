@@ -121,9 +121,52 @@ impl FakeKeyspace {
         });
     }
 
+    /// Remove every fault that has not fired yet, and say how many there
+    /// were.
+    pub(crate) fn clear_faults(&self) -> usize {
+        std::mem::take(&mut self.lock().faults).len()
+    }
+
+    /// Add `key` to the bucket. Later requests, including ones resumed by
+    /// a token, see it.
+    pub(crate) fn insert(&self, key: &str) {
+        self.lock().keys.insert(key.to_owned());
+    }
+
+    /// Remove `key` from the bucket.
+    pub(crate) fn remove(&self, key: &str) {
+        self.lock().keys.remove(key);
+    }
+
+    /// The bucket's keys, in order.
+    pub(crate) fn keys(&self) -> Vec<String> {
+        self.lock().keys.iter().cloned().collect()
+    }
+
     /// Every request received so far, including failed ones.
     pub(crate) fn requests(&self) -> Vec<FakeRequest> {
         self.lock().requests.clone()
+    }
+
+    /// Fail this request the next time it is made: the page of its listing
+    /// it asks for, or the head of its key.
+    pub(crate) fn fail_request(&self, request: &FakeRequest) -> Result<(), PageError> {
+        match request {
+            FakeRequest::List(PageRequest {
+                prefix,
+                delimiter,
+                max_keys: _,
+                position,
+            }) => {
+                let page = match position {
+                    None | Some(Position::StartAfter(_)) => 0,
+                    Some(Position::Token(token)) => parse_token(token)?.0,
+                };
+                self.fail_page(prefix, delimiter.as_deref(), page);
+            }
+            FakeRequest::Head(key) => self.fail_head(key),
+        }
+        Ok(())
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

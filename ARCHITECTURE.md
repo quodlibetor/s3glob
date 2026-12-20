@@ -27,9 +27,10 @@ them to `ls` or `dl`.
 
 ## Session cache
 
-**Status: the seam, the fake keyspace and the run's cancellation and
-error control (`RunControl`) are built; the cache and the session are
-designed, not built.** This section is the design for the
+**Status: the seam, the fake keyspace, the run's cancellation and error
+control (`RunControl`), a minimal session (`src/session.rs`) over a cache
+that stores nothing (`PassThrough`), and the session oracle are built;
+the page cache is designed, not built.** This section is the design for the
 persistent-mode work: a long-lived session that caches what it has
 listed. Implementation tasks build against it. A rule decided during
 implementation is changed here first.
@@ -56,13 +57,13 @@ not rule out on-disk storage later (see *Freshness and storage*).
 ### The seam
 
 ```
-Session ──► S3GlobMatcher ──► S3Engine<L: ListingSource>
-   │                                  │
-   │                    ┌─────────────┴─────────────┐
-   │               Direct<S>                 CachedSource<S> (per-query handle)
-   │            (ls, dl, oracles)                   │
-   └──────── Arc<Cache<S>> ◄────────────────────────┘
-                        │      (owns S)
+Session<C> ──► S3GlobMatcher ──► S3Engine<L: ListingSource>
+   │                                     │
+   │                       ┌─────────────┴─────────────┐
+   │                  Direct<S>                 CachedSource<S> (per-query handle)
+   │               (ls, dl, oracles)                   │
+   └── Arc<C: SessionCache> = Arc<Cache<S>> ◄──────────┘
+                           │      (owns S)
                   S: PageSource
             ┌───────────┴────────────┐
          Bucket                 FakeKeyspace (tests)
@@ -144,8 +145,10 @@ Two types implement `ListingSource`:
   `Arc<Cache<S>>` plus that query's `CoverageReport`.
 
 **`Cache<S>` owns its source.** It is keyed by the `BucketIdentity` it
-takes from `S`. `Session` holds an `Arc<Cache<S>>` and no `S`, so a
-session has no way to make an uncached request.
+takes from `S`. A session reaches S3 only through its `SessionCache`:
+`Session<C>` holds an `Arc<C>` and no `S`. `Cache<S>` is that cache in
+a session that caches; `PassThrough<S>`, which sends every question to
+`S`, is another (see *Session and supersession*).
 
 **S3 Express directory buckets are not cached.** They don't list in byte
 order, so `covers_run` is unsound for them. For a bucket whose name ends
@@ -443,8 +446,9 @@ the cache against a copy of itself.
 
 ### Freshness and storage
 
-Every page keeps the time it was listed, from an injected clock (wall
-time, so it means something after a restart). **An answer reports the
+Every page keeps the time it was listed, from the cache's injected
+`Clock` (wall time, so it means something after a restart), read just
+before the request is sent. **An answer reports the
 oldest `listed_at` of the pages it reads**: the pages whose proven
 intervals (see *Listing records*) meet the run or key it asks about. A
 page's `listed_at` is the time its request was sent, the same rule as for
@@ -625,7 +629,13 @@ The runtime is multi-threaded (`Runtime::new()` in `main`).
 
 ### Session and supersession
 
-`Session::new` takes an `Arc<Cache<S>>` and `SessionOptions`:
+`Session::new` takes an `Arc<C>` of a `SessionCache` and `SessionOptions`.
+A `SessionCache` makes one `ListingSource` per query, which records in
+that query's `CoverageReport` what it served. `Cache<S>` is one, its
+per-query source being a `CachedSource`; `PassThrough<S>` is another,
+which stores nothing and sends every question to `S`, reading its
+`Clock` just before each request. The session oracle also runs against
+deliberately broken `SessionCache`s.
 
 - `supersession: Supersession`. It is required and has no default, so
   every surface chooses:
@@ -636,10 +646,15 @@ The runtime is multi-threaded (`Runtime::new()` in `main`).
     parallel (MCP, the daemon), so they don't cancel themselves.
 - `error_policy: ErrorPolicy`, used to build each query's `RunControl`.
 
-`Session::query(glob)` builds a `CachedSource` and an
-`S3Engine<CachedSource<S>>` and runs the matcher. It returns a
-`QueryHandle`: a stream of matches and errors, and
-`finish(self) -> TerminalStatus`. Because `finish` consumes the handle,
+`Session::query(matcher)` asks the cache for the query's source, builds
+an `S3Engine` over it, and runs the matcher as a task on the query's
+listing token. It returns a `QueryHandle`: a stream of matches and
+errors, a `QueryCanceller` for an explicit cancel (it calls
+`RunControl::cancel()`), and `finish(self) -> TerminalStatus`. It takes
+a parsed `S3GlobMatcher` because the oracle tunes it
+(`set_min_prefixes`); task 006 adds a `query(glob)` entry point, where
+a glob that fails to parse ends the query with an error status. Because
+`finish` consumes the handle,
 each query has exactly one terminal status. `session::terminal_status`
 decides which, reading the query's `RunControl` `StopCause` and the
 errors forwarded:
@@ -668,8 +683,8 @@ wrote.
 | A record's entries strictly increase in byte order and lie in its request's run. A delimited record's entries are one level. A resumed page's entries are all after `f`. | checked by `apply` **in release builds**. A violation takes row 26: the record is removed, the cache switches to pass-through for the rest of the process, and the listing forwards the page, then an error, then ends. |
 | A cancel never takes a `Failed` row | `PageError` has no cancelled variant, and task 004 cancels by dropping the future |
 | `answer` answers only when the record determines S3's entries | `prop_cached_source_matches_direct` |
-| A delimited record answers one level only, and only for prefixes that add no delimiter | regression cases in `prop_session_matches_uncached`: `data/*` then `data/a/*` (a miss that lists `data/a/`), `data/*` then `data/a*` (a hit) |
-| A replay never repeats or nests common prefixes | page equality in `prop_cached_source_matches_direct`, and the regression case "a hit replaying a level that has nested common prefixes" |
+| A delimited record answers one level only, and only for prefixes that add no delimiter | the regression case `data_star_then_data_a_star_returns_the_data_a_keys` beside `prop_session_matches_uncached` (a miss that lists `data/a/`), and the per-cell hit tests (`data/*` then `data/a*` is a hit) |
+| A replay never repeats or nests common prefixes | page equality in `prop_cached_source_matches_direct`, and the regression case `delimited_listing_returns_one_level_of_common_prefixes` |
 | No entry is emitted twice | the multiset comparison in `prop_session_matches_uncached`, and the after-`f` check in `apply` |
 | A resume loses nothing from the page that was cut short | `prop_cached_source_matches_direct` with drops after every page count |
 | Pages delivered before a cancel stay cached | task 006's test that a re-issued cancelled query requests no page twice |
@@ -692,7 +707,7 @@ wrote.
 | Once the root has fired, the download pools refuse work instead of panicking | `DlPools::download_object` returns `Queued::RunStopped`; checked by `stopped_pools_refuse_work` |
 | Every task in a run is tied to its token (the listing token for the matcher, the root for downloads) | one spawn helper, and clippy `disallowed-methods` on `tokio::spawn` and every other task or thread spawn everywhere else |
 | The CLI's error behaviour is unchanged: keep-going delivers every sibling, `--fail-fast` shows the matches found before the first error, `dl` downloads the matches found before a listing error, and `dl --fail-fast` stops at the first failed download, also after a listing stop | characterization integration tests of the CLI, each with default and `--fail-fast` cases: `test_ls_discovery_fail_fast_keeps_earlier_matches`, `test_dl_listing_failure_exits_nonzero`, `test_dl_download_failure` (including `fail_fast_after_listing_fault`). The table cells are checked by the unit tests above. |
-| A session cannot make an uncached request | `Session` holds an `Arc<Cache<S>>` and no `S`, and `Cache<S>` owns its source |
+| A session reaches S3 only through its `SessionCache` | `Session<C>` holds an `Arc<C>` and no `S`, and the cache owns its source |
 | Each query ends with exactly one terminal status | type: `QueryHandle::finish(self) -> TerminalStatus` consumes the handle |
 | A session's results equal an uncached run's | `prop_session_matches_uncached` |
 
@@ -732,14 +747,37 @@ demand through a mise task.
     through, or a mutation of the fake at clock time `T`.
   - After **every step**, one long-lived session's results are compared
     with `S3GlobMatcher::get_objects` over `Direct<FakeKeyspace>`, **as a
-    multiset**.
-  - A step with a fault or cancel must end `Failed` or `Cancelled`, and
-    its results must be a sub-multiset of the oracle's: nothing invented,
-    nothing duplicated.
+    multiset** of (kind, key): object or common prefix, and its name.
+    Sizes, times and the rest of an `S3Object` are not compared here;
+    the page equality of `prop_cached_source_matches_direct` guards
+    them.
+  - The clock is a counter the test advances once per step, so a case
+    replays exactly.
+  - A fault is injected on one of the requests the uncached run of the
+    same query made; a cancel fires at the query's `n`th request. A query
+    whose fault or cancel took effect must end `Failed` or `Cancelled`,
+    and its results must be a sub-multiset of the oracle's: nothing
+    invented, nothing duplicated. The one exception is a fault the
+    matcher recovers from with nothing lost (a failed `**` expansion
+    falls back to listing the prefix whole, and reports nothing). To
+    tell, the oracle runs the uncached matcher again with the same fault
+    (the same page of the same listing, or the same key's head). The
+    session may end `Completed` only if that faulted uncached run also
+    completes, and then, if its report is fresh, with exactly that run's
+    results; if its report is stale, the stale rules below apply.
+  - Any other query must end `Completed` with a `listed_at` no later than
+    now.
   - After a mutation, a query whose oldest `listed_at` is later than `T`
     must equal the uncached run exactly. This catches an under-reported
-    age. A query with older data may differ, and reports its age.
-  - It includes the regression cases named in *Invariants*.
+    age. A query with older data may differ, and reports its age, but
+    emits each entry at most once, or as often as the uncached run does,
+    whichever is more (the uncached matcher repeats some keys, task 016).
+    A
+    cancelled query reports no `listed_at`, so after a mutation it is
+    checked only for that.
+  - The regression cases named in *Invariants* sit beside it, and
+    `oracle_catches_*` cases run it against a broken `SessionCache` for
+    each deliberate break below, so each break stays shown red.
 - **`prop_cached_source_matches_direct`** (task 005) is the seam oracle.
   - It runs random sequences of `ListingSource` calls against a
     `CachedSource` and a `Direct` over the same fake: listings dropped
@@ -782,7 +820,9 @@ shares no code with them.
 All of these must be shown red. Task 003 lists the deliberate breaks:
 mark a delimited listing as covering its subtree, replay nested
 prefixes, emit a cached object twice, and drop the rest of a page on
-resume. Task 005 applies each one to the real `CachedSource`, and adds
+resume. The session oracle also has its own: report replayed data as
+listed now, end a failed listing quietly on a page with no matching
+entries, and a session that reports a cancelled query as completed. Task 005 applies each one to the real `CachedSource`, and adds
 `answer` always returning `None`.
 
 ### Boundaries

@@ -27,6 +27,11 @@ mod platform_tls;
 mod progress;
 mod retry;
 mod run_control;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no subcommand runs a session yet")
+)]
+mod session;
 mod spawn;
 
 #[derive(Debug, Subcommand)]

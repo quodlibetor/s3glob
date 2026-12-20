@@ -25,6 +25,8 @@ mod glob;
 
 #[cfg(test)]
 mod proptests;
+#[cfg(test)]
+mod session_oracle;
 
 pub(crate) const GLOB_CHARS: &[char] = &['*', '?', '[', '{'];
 

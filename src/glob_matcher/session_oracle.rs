@@ -1,0 +1,1162 @@
+//! The session oracle: one long-lived [`Session`] against the uncached
+//! matcher over the same [`FakeKeyspace`].
+//!
+//! `prop_session_matches_uncached` generates a keyspace and a sequence of
+//! steps: a query, a query with an injected fault, a query cancelled
+//! partway, or a change to the fake's keys at clock time `T`. After every
+//! query it compares the session's results with
+//! `S3GlobMatcher::get_objects` over `Direct<FakeKeyspace>`, as a
+//! multiset of (kind, key), so a duplicate is a failure. Sizes and times
+//! are not compared; the seam oracle's page equality guards them:
+//!
+//! - a query whose injected fault or cancel took effect must end `Failed`
+//!   or `Cancelled`, and its results must be a sub-multiset of the
+//!   uncached run's. It may end `Completed` only if the uncached matcher,
+//!   given the same fault, also completes, and then (if fresh) with exactly
+//!   that run's results;
+//! - any other query must end `Completed`, and must equal the uncached run
+//!   unless it reports data listed at or before the last change `T`. A
+//!   query with older data may differ, but emits each entry at most once,
+//!   or as often as the uncached run does, whichever is more.
+//!
+//! The clock is a counter advanced once per step, so the whole run is
+//! deterministic. ARCHITECTURE.md § *Derived state and oracles* has the
+//! design.
+//!
+//! [`BrokenCache`] holds deliberately wrong caches, and [`SessionBreak`] a
+//! deliberately wrong session. The named `oracle_catches_*` cases show the
+//! oracle fails against each one.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+use anyhow::Result;
+use parking_lot::Mutex;
+use proptest::prelude::*;
+
+use super::{PrefixResult, S3Engine, S3GlobMatcher};
+use crate::S3Object;
+use crate::listing::fake::{FakeKeyspace, FakeRequest};
+use crate::listing::{
+    BucketIdentity, Direct, FirstPage, ListedPage, ListingSource, Page, PageEnd, PageError,
+    PageRequest, PageSource, PageStream, Pages, Position, RawPage,
+};
+use crate::messaging;
+use crate::run_control::ErrorPolicy;
+use crate::session::{
+    Clock, CoverageReport, PassThrough, PassThroughPages, PassThroughSource, QueryCanceller,
+    Session, SessionCache, SessionOptions, Supersession, TerminalStatus,
+};
+
+const DELIMITER: &str = "/";
+
+/// A clock that moves only when the test advances it, one second a step.
+#[derive(Default)]
+struct TestClock(AtomicU64);
+
+impl TestClock {
+    fn advance(&self) -> SystemTime {
+        let secs = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+}
+
+impl Clock for TestClock {
+    fn now(&self) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(self.0.load(Ordering::SeqCst))
+    }
+}
+
+/// The session's page source: the fake, plus a hook that cancels a query
+/// when it makes its `n`th request (counting from 0).
+#[derive(Clone)]
+struct Hooked {
+    fake: FakeKeyspace,
+    hook: Arc<Mutex<Hook>>,
+}
+
+enum Hook {
+    Idle,
+    Armed {
+        remaining: usize,
+        canceller: QueryCanceller,
+    },
+    Fired,
+}
+
+impl Hooked {
+    fn new(fake: FakeKeyspace) -> Self {
+        Self {
+            fake,
+            hook: Arc::new(Mutex::new(Hook::Idle)),
+        }
+    }
+
+    fn arm(&self, after_requests: usize, canceller: QueryCanceller) {
+        *self.hook.lock() = Hook::Armed {
+            remaining: after_requests,
+            canceller,
+        };
+    }
+
+    /// Disarm the hook, and say whether it fired.
+    fn disarm(&self) -> bool {
+        matches!(
+            std::mem::replace(&mut *self.hook.lock(), Hook::Idle),
+            Hook::Fired
+        )
+    }
+
+    fn tick(&self) {
+        let mut hook = self.hook.lock();
+        match &mut *hook {
+            Hook::Idle | Hook::Fired => {}
+            Hook::Armed {
+                remaining: 0,
+                canceller,
+            } => {
+                canceller.cancel();
+                *hook = Hook::Fired;
+            }
+            Hook::Armed { remaining, .. } => *remaining -= 1,
+        }
+    }
+}
+
+impl PageSource for Hooked {
+    async fn list_page(&self, request: &PageRequest) -> Result<RawPage, PageError> {
+        self.tick();
+        self.fake.list_page(request).await
+    }
+
+    async fn head_object(&self, key: &str) -> Result<Option<S3Object>, PageError> {
+        self.tick();
+        self.fake.head_object(key).await
+    }
+
+    fn page_size(&self) -> usize {
+        self.fake.page_size()
+    }
+
+    fn identity(&self) -> &BucketIdentity {
+        self.fake.identity()
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    /// Query `globs[glob % len]`.
+    Query { glob: usize },
+    /// Fail one of the requests the uncached run of the query made, then
+    /// run it in the session.
+    Fault { glob: usize, request: usize },
+    /// Cancel the query when it makes its `after_requests`th request.
+    Cancel { glob: usize, after_requests: usize },
+    /// Change the fake's keys: add `insert`, then remove the keys at these
+    /// indexes (modulo the key count).
+    Mutate {
+        insert: Vec<String>,
+        remove: Vec<usize>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct Case {
+    keys: Vec<String>,
+    page_size: usize,
+    /// Expand `**` only past 25 prefixes (the default), or always.
+    expand_always: bool,
+    policy: ErrorPolicy,
+    globs: Vec<String>,
+    steps: Vec<Step>,
+}
+
+type Multiset = BTreeMap<(String, String), usize>;
+
+fn add_results(set: &mut Multiset, results: Vec<PrefixResult>) {
+    for r in results {
+        *set.entry((r.kind(), r.key())).or_default() += 1;
+    }
+}
+
+fn is_sub_multiset(got: &Multiset, of: &Multiset) -> bool {
+    got.iter().all(|(k, n)| of.get(k).is_some_and(|m| n <= m))
+}
+
+/// The entries `got` emits more than once, or more often than `uncached`
+/// does, whichever is more. The uncached matcher itself emits some entries
+/// twice (a key matched both by discovery and by `get_exact`, task 016),
+/// which is what keeps this rule loose: once that is fixed, any repeat is a
+/// failure.
+fn repeats<'a>(got: &'a Multiset, uncached: &Multiset) -> Vec<&'a (String, String)> {
+    got.iter()
+        .filter(|(k, n)| **n > uncached.get(*k).copied().unwrap_or(0).max(1))
+        .map(|(k, _)| k)
+        .collect()
+}
+
+fn matcher(case: &Case, glob: &str) -> Result<S3GlobMatcher, String> {
+    let mut matcher = S3GlobMatcher::parse(glob.to_owned(), DELIMITER, false)
+        .map_err(|e| format!("{glob:?} does not parse: {e:#}"))?;
+    if case.expand_always {
+        matcher.set_min_prefixes(0);
+    }
+    Ok(matcher)
+}
+
+/// One run of the uncached matcher.
+struct Uncached {
+    entries: Multiset,
+    /// It forwarded an error, or `get_objects` returned one.
+    failed: bool,
+    requests: Vec<FakeRequest>,
+}
+
+async fn run_uncached(matcher: &S3GlobMatcher, fake: &FakeKeyspace) -> Uncached {
+    let before = fake.requests().len();
+    let mut entries = Multiset::new();
+    let failed = match matcher
+        .get_objects_keep_going(S3Engine::new(Direct::new(fake.clone())))
+        .await
+    {
+        Ok(mut run) => {
+            let mut failed = false;
+            while let Some(batch) = run.rx.recv().await {
+                match batch {
+                    Ok(results) => add_results(&mut entries, results),
+                    Err(_) => failed = true,
+                }
+            }
+            failed
+        }
+        Err(_) => true,
+    };
+    Uncached {
+        entries,
+        failed,
+        requests: fake.requests().split_off(before),
+    }
+}
+
+/// The uncached run with no fault: every entry it emits, and the requests
+/// it made.
+async fn uncached(
+    matcher: &S3GlobMatcher,
+    fake: &FakeKeyspace,
+) -> Result<(Multiset, Vec<FakeRequest>), String> {
+    let Uncached {
+        entries,
+        failed,
+        requests,
+    } = run_uncached(matcher, fake).await;
+    if failed {
+        return Err("the uncached run failed with no fault injected".to_owned());
+    }
+    Ok((entries, requests))
+}
+
+/// What a query step injected, and whether it took effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Injected {
+    Nothing,
+    FaultFired,
+    CancelFired,
+}
+
+/// A deliberately wrong session, for the negative controls: the oracle
+/// must catch it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionBreak {
+    None,
+    /// Report a cancelled query as completed.
+    IgnoreCancel,
+}
+
+/// Run `case` against one long-lived session over the cache `make` builds,
+/// checking every query step. The error names the first step that broke
+/// the oracle.
+async fn run_case<C: SessionCache>(
+    case: &Case,
+    make: impl FnOnce(Hooked, Arc<TestClock>) -> C,
+) -> Result<(), String> {
+    run_case_with(case, make, SessionBreak::None).await
+}
+
+async fn run_case_with<C: SessionCache>(
+    case: &Case,
+    make: impl FnOnce(Hooked, Arc<TestClock>) -> C,
+    session_break: SessionBreak,
+) -> Result<(), String> {
+    let fake = FakeKeyspace::new(case.keys.iter().cloned(), case.page_size);
+    let hooked = Hooked::new(fake.clone());
+    let clock = Arc::new(TestClock::default());
+    let session = Session::new(
+        Arc::new(make(hooked.clone(), Arc::clone(&clock))),
+        SessionOptions {
+            supersession: Supersession::RunConcurrently,
+            error_policy: case.policy,
+        },
+    );
+    let mut last_change: Option<SystemTime> = None;
+    for (i, step) in case.steps.iter().enumerate() {
+        let now = clock.advance();
+        let glob = match step {
+            Step::Mutate { insert, remove } => {
+                for key in insert {
+                    fake.insert(key);
+                }
+                let keys = fake.keys();
+                for r in remove {
+                    if !keys.is_empty() {
+                        fake.remove(&keys[r % keys.len()]);
+                    }
+                }
+                last_change = Some(now);
+                continue;
+            }
+            Step::Query { glob } | Step::Fault { glob, .. } | Step::Cancel { glob, .. } => {
+                &case.globs[glob % case.globs.len()]
+            }
+        };
+        let matcher = matcher(case, glob)?;
+        let (expected, requests) = uncached(&matcher, &fake).await?;
+
+        // The fault is addressed the way the fake addresses faults: a page
+        // of a listing (whatever request reaches it), or a key's head.
+        let fault = match step {
+            Step::Fault { request, .. } if !requests.is_empty() => {
+                let target = requests[request % requests.len()].clone();
+                fake.fail_request(&target)
+                    .map_err(|e| format!("step {i}: {e}"))?;
+                Some(target)
+            }
+            Step::Query { .. } | Step::Fault { .. } | Step::Cancel { .. } | Step::Mutate { .. } => {
+                None
+            }
+        };
+        let matcher_again = matcher.clone();
+        let mut handle = session.query(matcher);
+        if let Step::Cancel { after_requests, .. } = step {
+            hooked.arm(*after_requests, handle.canceller());
+        }
+        let mut got = Multiset::new();
+        while let Some(batch) = handle.next().await {
+            if let Ok(results) = batch {
+                add_results(&mut got, results);
+            }
+        }
+        let status = match (handle.finish().await, session_break) {
+            (TerminalStatus::Cancelled, SessionBreak::IgnoreCancel) => {
+                let report = CoverageReport::default();
+                report.record(now);
+                TerminalStatus::Completed { report }
+            }
+            (status, SessionBreak::None | SessionBreak::IgnoreCancel) => status,
+        };
+        let fault_fired = fault.is_some() && fake.clear_faults() == 0;
+        // The same fault, injected into the uncached matcher: whether the
+        // matcher itself recovers from it with nothing lost.
+        let faulted = match &fault {
+            Some(target) if fault_fired => {
+                fake.fail_request(target)
+                    .map_err(|e| format!("step {i}: {e}"))?;
+                let run = run_uncached(&matcher_again, &fake).await;
+                if fake.clear_faults() != 0 {
+                    return Err(format!(
+                        "step {i}: the faulted uncached run never reached {target:?}"
+                    ));
+                }
+                Some(run)
+            }
+            Some(_) | None => None,
+        };
+        let cancel_fired = hooked.disarm();
+        let injected = match (fault_fired, cancel_fired) {
+            (false, false) => Injected::Nothing,
+            (true, false) => Injected::FaultFired,
+            (false, true) => Injected::CancelFired,
+            (true, true) => return Err(format!("step {i}: one step injected two things")),
+        };
+
+        let fail = |why: String| {
+            Err(format!(
+                "step {i} ({step:?}, glob {glob:?}): {why}\n  status:   {status:?}\n  got:      {got:?}\n  uncached: {expected:?}\n  keys now: {:?}",
+                fake.keys()
+            ))
+        };
+        let dups = repeats(&got, &expected);
+        if !dups.is_empty() {
+            return fail(format!("the session repeats {dups:?}"));
+        }
+        let fresh = |report: &CoverageReport| {
+            let listed_at = report.oldest_listed_at();
+            last_change.is_none_or(|t| listed_at.is_some_and(|l| l > t))
+        };
+        match (injected, &status) {
+            (Injected::Nothing, TerminalStatus::Completed { report }) => {
+                let Some(listed_at) = report.oldest_listed_at() else {
+                    return fail("a completed query reports no listed-at time".to_owned());
+                };
+                if listed_at > now {
+                    return fail(format!("listed at {listed_at:?}, after now ({now:?})"));
+                }
+                if fresh(report) && got != expected {
+                    return fail("differs from the uncached run".to_owned());
+                }
+            }
+            // The matcher recovers from some faults with nothing lost (a
+            // failed `**` expansion falls back to listing the prefix whole),
+            // and reports nothing. The session may complete only where the
+            // uncached matcher, given the same fault, also completes, and
+            // then, if fresh, with exactly its results.
+            (Injected::FaultFired, TerminalStatus::Completed { report }) => {
+                let Some(faulted) = &faulted else {
+                    return fail("a fired fault has no faulted uncached run".to_owned());
+                };
+                if faulted.failed {
+                    return fail(
+                        "a fault was swallowed: the uncached run reports the same fault".to_owned(),
+                    );
+                }
+                if fresh(report) && got != faulted.entries {
+                    return fail("a fault was swallowed and the results differ".to_owned());
+                }
+            }
+            (Injected::FaultFired, TerminalStatus::Failed { messages, report }) => {
+                if messages.is_empty() {
+                    return fail("a failed query reports no error".to_owned());
+                }
+                if fresh(report) && !is_sub_multiset(&got, &expected) {
+                    return fail("a failed query invented entries".to_owned());
+                }
+            }
+            (Injected::CancelFired, TerminalStatus::Cancelled) => {
+                // A cancelled query reports no listed-at time, so after a
+                // change its results can only be checked for repeats.
+                if last_change.is_none() && !is_sub_multiset(&got, &expected) {
+                    return fail("a cancelled query invented entries".to_owned());
+                }
+            }
+            (injected, _) => {
+                return fail(format!("injected {injected:?}, wrong terminal status"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_async<F: std::future::Future>(fut: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(fut)
+}
+
+fn pass_through(source: Hooked, clock: Arc<TestClock>) -> PassThrough<Hooked> {
+    PassThrough::new(source, clock)
+}
+
+// --- generators ---
+
+/// Keys with shared prefixes, folder markers (`a/`), doubled delimiters
+/// (`a//b`) and keys equal to prefixes (`a` beside `a/b`).
+fn key_strategy() -> impl Strategy<Value = String> {
+    let segment = prop::sample::select(vec!["a", "b", "ab", ""]);
+    prop::collection::vec(segment, 1..=4)
+        .prop_map(|segments| segments.join(DELIMITER))
+        .prop_filter("a key is not empty", |k| !k.is_empty())
+}
+
+fn glob_strategy() -> impl Strategy<Value = String> {
+    let token = prop::sample::select(vec![
+        "a", "b", "*", "*", "?", "**", "**", "{a,b}", "[ab]", "/", "/", "/",
+    ]);
+    prop::collection::vec(token, 1..=5).prop_map(|tokens| tokens.concat())
+}
+
+/// A glob, either random or made from one of the case's keys.
+#[derive(Debug, Clone)]
+enum GlobSpec {
+    Random(String),
+    /// Key `key % len`, with segment `i` kept or replaced by
+    /// `[keep, "*", "?", "**"][masks[i % len]]` (mask 0 keeps the segment).
+    FromKey {
+        key: usize,
+        masks: Vec<usize>,
+    },
+}
+
+impl GlobSpec {
+    fn render(self, keys: &[String]) -> String {
+        match self {
+            Self::Random(glob) => glob,
+            Self::FromKey { key, masks } => keys[key % keys.len()]
+                .split(DELIMITER)
+                .enumerate()
+                .map(|(i, segment)| match masks[i % masks.len()] {
+                    1 => "*",
+                    2 => "?",
+                    3 => "**",
+                    _ => segment,
+                })
+                .collect::<Vec<_>>()
+                .join(DELIMITER),
+        }
+    }
+}
+
+/// Globs made from keys match something far more often than random ones.
+fn glob_spec_strategy() -> impl Strategy<Value = GlobSpec> {
+    prop_oneof![
+        glob_strategy().prop_map(GlobSpec::Random),
+        (any::<usize>(), prop::collection::vec(0usize..4, 1..=4))
+            .prop_map(|(key, masks)| GlobSpec::FromKey { key, masks }),
+    ]
+}
+
+fn step_strategy() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        4 => any::<usize>().prop_map(|glob| Step::Query { glob }),
+        2 => (any::<usize>(), any::<usize>())
+            .prop_map(|(glob, request)| Step::Fault { glob, request }),
+        2 => (any::<usize>(), 0usize..6)
+            .prop_map(|(glob, after_requests)| Step::Cancel { glob, after_requests }),
+        1 => (
+            prop::collection::vec(key_strategy(), 0..=2),
+            prop::collection::vec(any::<usize>(), 0..=2),
+        )
+            .prop_map(|(insert, remove)| Step::Mutate { insert, remove }),
+    ]
+}
+
+fn case_strategy() -> impl Strategy<Value = Case> {
+    (
+        prop::collection::btree_set(key_strategy(), 1..=10),
+        1usize..=3,
+        any::<bool>(),
+        prop::sample::select(vec![ErrorPolicy::KeepGoing, ErrorPolicy::FailFast]),
+        prop::collection::vec(glob_spec_strategy(), 1..=3),
+        prop::collection::vec(step_strategy(), 1..=8),
+    )
+        .prop_map(|(keys, page_size, expand_always, policy, globs, steps)| {
+            let keys: Vec<String> = keys.into_iter().collect();
+            let globs = globs.into_iter().map(|g| g.render(&keys)).collect();
+            Case {
+                keys,
+                page_size,
+                expand_always,
+                policy,
+                globs,
+                steps,
+            }
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 160,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn prop_session_matches_uncached(case in case_strategy()) {
+        messaging::silence_for_tests();
+        run_async(run_case(&case, pass_through)).map_err(TestCaseError::fail)?;
+    }
+}
+
+// --- named regression cases ---
+
+fn queries(keys: &[&str], globs: &[&str]) -> Case {
+    Case {
+        keys: keys.iter().map(|k| (*k).to_owned()).collect(),
+        page_size: 2,
+        expand_always: true,
+        policy: ErrorPolicy::KeepGoing,
+        globs: globs.iter().map(|g| (*g).to_owned()).collect(),
+        steps: (0..globs.len()).map(|glob| Step::Query { glob }).collect(),
+    }
+}
+
+/// The entries one query on a fresh session emits.
+async fn session_results(case: &Case, glob: &str) -> Multiset {
+    let fake = FakeKeyspace::new(case.keys.iter().cloned(), case.page_size);
+    let session = Session::new(
+        Arc::new(pass_through(
+            Hooked::new(fake),
+            Arc::new(TestClock::default()),
+        )),
+        SessionOptions {
+            supersession: Supersession::RunConcurrently,
+            error_policy: ErrorPolicy::KeepGoing,
+        },
+    );
+    let mut handle = session.query(matcher(case, glob).unwrap());
+    let mut got = Multiset::new();
+    while let Some(batch) = handle.next().await {
+        add_results(&mut got, batch.unwrap());
+    }
+    assert!(matches!(
+        handle.finish().await,
+        TerminalStatus::Completed { .. }
+    ));
+    got
+}
+
+fn objects(keys: &[&str]) -> Multiset {
+    keys.iter()
+        .map(|k| (("OBJ".to_owned(), (*k).to_owned()), 1))
+        .collect()
+}
+
+/// `data/*` lists one level; it proves nothing about what is under
+/// `data/a/`, so `data/a/*` must list it.
+fn data_star_then_data_a_star() -> Case {
+    queries(
+        &[
+            "data/a/x.txt",
+            "data/a/y.txt",
+            "data/b/z.txt",
+            "data/top.txt",
+        ],
+        &["data/*", "data/a/*"],
+    )
+}
+
+#[tokio::test]
+async fn data_star_then_data_a_star_returns_the_data_a_keys() {
+    let case = data_star_then_data_a_star();
+    assert_catches(&case, Break::Subtree, DIFFERS).await;
+    // The oracle compares with the uncached matcher; this pins the answer
+    // itself. `*` matches the empty string, so `data/a/` is a match too.
+    let mut want = objects(&["data/a/x.txt", "data/a/y.txt"]);
+    want.insert(("PRE".to_owned(), "data/a/".to_owned()), 1);
+    check_eq(session_results(&case, "data/a/*").await, want);
+}
+
+/// A failed scan of `""` falls back to a recursive listing of `""`. The
+/// next query's delimited scan of `""` can be answered from it, and must
+/// list one level: `a/`, never `a/a/` too, or `a/a/a` is listed twice.
+#[tokio::test]
+async fn delimited_listing_returns_one_level_of_common_prefixes() {
+    let mut recursive_then_one_level = case(
+        &["a", "a/a/a", "ab"],
+        1,
+        &["**"],
+        vec![
+            Step::Fault {
+                glob: 0,
+                request: 1,
+            },
+            Step::Query { glob: 0 },
+        ],
+    );
+    recursive_then_one_level.expand_always = false;
+    assert_catches(&recursive_then_one_level, Break::NestedPrefixes, REPEATS).await;
+}
+
+#[tokio::test]
+async fn first_query_on_an_empty_cache_emits_each_key_once() {
+    // Two pages per level, so a page emitted twice shows.
+    let case = queries(&["x/a", "x/b", "x/c", "y/a"], &["**"]);
+    check_eq(
+        session_results(&case, "**").await,
+        objects(&["x/a", "x/b", "x/c", "y/a"]),
+    );
+}
+
+fn check_eq(got: Multiset, want: Multiset) {
+    assert2::check!(got == want);
+}
+
+/// `case` passes against the pass-through cache, and the oracle reports
+/// `why` against the `kind` break.
+async fn assert_catches(case: &Case, kind: Break, why: &str) {
+    messaging::silence_for_tests();
+    run_case(case, pass_through).await.unwrap();
+    let err = run_case(case, BrokenCache::maker(kind))
+        .await
+        .expect_err("the oracle should catch the break");
+    assert!(err.contains(why), "{err}");
+}
+
+fn case(keys: &[&str], page_size: usize, globs: &[&str], steps: Vec<Step>) -> Case {
+    Case {
+        keys: keys.iter().map(|k| (*k).to_owned()).collect(),
+        page_size,
+        expand_always: true,
+        policy: ErrorPolicy::KeepGoing,
+        globs: globs.iter().map(|g| (*g).to_owned()).collect(),
+        steps,
+    }
+}
+
+const DIFFERS: &str = "differs from the uncached run";
+const REPEATS: &str = "the session repeats";
+
+#[tokio::test]
+async fn oracle_catches_a_replayed_key_emitted_twice() {
+    let twice = case(&["a/a"], 1, &["**"], vec![Step::Query { glob: 0 }; 2]);
+    assert_catches(&twice, Break::DuplicateKey, REPEATS).await;
+}
+
+#[tokio::test]
+async fn oracle_catches_a_resume_that_drops_the_rest_of_a_page() {
+    let resumed = case(
+        &["a", "ab", "ab/a"],
+        2,
+        &["*"],
+        vec![
+            Step::Fault {
+                glob: 0,
+                request: 1,
+            },
+            Step::Query { glob: 0 },
+        ],
+    );
+    assert_catches(&resumed, Break::DropRestOfPageOnResume, DIFFERS).await;
+}
+
+#[tokio::test]
+async fn oracle_catches_stale_data_reported_as_fresh() {
+    let stale = case(
+        &["a"],
+        1,
+        &["*"],
+        vec![
+            Step::Query { glob: 0 },
+            Step::Mutate {
+                insert: Vec::new(),
+                remove: vec![0],
+            },
+            Step::Query { glob: 0 },
+        ],
+    );
+    assert_catches(&stale, Break::FreshAge, DIFFERS).await;
+}
+
+// --- the oracle shown to fail ---
+
+/// A deliberately wrong cache in front of the seam.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Break {
+    /// Answer any listing under `Q` from a delimited listing of `Q`, as if
+    /// one level covered its whole subtree.
+    Subtree,
+    /// Answer a delimited listing from a recursive one, emitting every
+    /// common prefix down the tree instead of one level.
+    NestedPrefixes,
+    /// Replay a repeated listing with its first entry twice.
+    DuplicateKey,
+    /// Resume a listing cut short, but keep only the first entry of the
+    /// last page it had stored.
+    DropRestOfPageOnResume,
+    /// Replay a repeated listing, but report it as listed now.
+    FreshAge,
+    /// End a listing quietly where it failed.
+    SwallowError,
+}
+
+type ListingKey = (String, Option<String>);
+
+#[derive(Clone)]
+struct Stored {
+    objects: Vec<S3Object>,
+    prefixes: Vec<String>,
+    listed_at: SystemTime,
+}
+
+struct Partial {
+    pages: Vec<Page>,
+    token: String,
+    listed_at: SystemTime,
+}
+
+#[derive(Default)]
+struct Store {
+    complete: BTreeMap<ListingKey, Stored>,
+    partial: BTreeMap<ListingKey, Partial>,
+}
+
+struct BrokenCache {
+    kind: Break,
+    inner: PassThrough<Hooked>,
+    source: Arc<Hooked>,
+    clock: Arc<TestClock>,
+    store: Arc<Mutex<Store>>,
+}
+
+impl BrokenCache {
+    fn maker(kind: Break) -> impl FnOnce(Hooked, Arc<TestClock>) -> Self {
+        move |source, clock| Self {
+            kind,
+            inner: PassThrough::new(source.clone(), Arc::clone(&clock) as Arc<dyn Clock>),
+            source: Arc::new(source),
+            clock,
+            store: Arc::default(),
+        }
+    }
+}
+
+impl SessionCache for BrokenCache {
+    type Source = BrokenSource;
+
+    fn source(&self, report: &CoverageReport) -> BrokenSource {
+        BrokenSource {
+            kind: self.kind,
+            inner: self.inner.source(report),
+            source: Arc::clone(&self.source),
+            clock: Arc::clone(&self.clock),
+            store: Arc::clone(&self.store),
+            report: report.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct BrokenSource {
+    kind: Break,
+    inner: PassThroughSource<Hooked>,
+    source: Arc<Hooked>,
+    clock: Arc<TestClock>,
+    store: Arc<Mutex<Store>>,
+    report: CoverageReport,
+}
+
+fn page(objects: Vec<S3Object>, prefixes: Vec<String>) -> Page {
+    Page {
+        objects,
+        common_prefixes: prefixes,
+    }
+}
+
+impl BrokenSource {
+    fn replay(&self, listed_at: SystemTime, pages: Vec<Page>) -> BrokenPages {
+        self.report.record(listed_at);
+        BrokenPages::Replay(pages.into())
+    }
+
+    fn live(&self, prefix: &str, delimiter: Option<&str>, store: bool) -> BrokenPages {
+        BrokenPages::Live {
+            pages: self.inner.list_pages(prefix, delimiter),
+            key: store.then(|| (prefix.to_owned(), delimiter.map(str::to_owned))),
+            seen: Stored {
+                objects: Vec::new(),
+                prefixes: Vec::new(),
+                listed_at: self.clock.now(),
+            },
+            failed: false,
+            swallow: self.kind == Break::SwallowError,
+            store: Arc::clone(&self.store),
+        }
+    }
+
+    fn subtree(&self, prefix: &str, delimiter: Option<&str>) -> BrokenPages {
+        let found = self
+            .store
+            .lock()
+            .complete
+            .iter()
+            .find(|((q, d), _)| d.is_some() && prefix.starts_with(q.as_str()))
+            .map(|(_, s)| s.clone());
+        match found {
+            Some(level) => {
+                let objects = level
+                    .objects
+                    .into_iter()
+                    .filter(|o| o.key.starts_with(prefix))
+                    .collect();
+                let prefixes = match delimiter {
+                    Some(_) => level
+                        .prefixes
+                        .into_iter()
+                        .filter(|p| p.starts_with(prefix))
+                        .collect(),
+                    None => Vec::new(),
+                };
+                self.replay(level.listed_at, vec![page(objects, prefixes)])
+            }
+            None => self.live(prefix, delimiter, delimiter.is_some()),
+        }
+    }
+
+    fn nested(&self, prefix: &str, delimiter: Option<&str>) -> BrokenPages {
+        let Some(d) = delimiter else {
+            return self.live(prefix, None, true);
+        };
+        let found = self
+            .store
+            .lock()
+            .complete
+            .iter()
+            .find(|((a, d), _)| d.is_none() && prefix.starts_with(a.as_str()))
+            .map(|(_, s)| s.clone());
+        let Some(all) = found else {
+            return self.live(prefix, delimiter, false);
+        };
+        let mut objects = Vec::new();
+        let mut prefixes = BTreeSet::new();
+        for o in all
+            .objects
+            .into_iter()
+            .filter(|o| o.key.starts_with(prefix))
+        {
+            let rest = &o.key[prefix.len()..];
+            if !rest.contains(d) {
+                objects.push(o);
+                continue;
+            }
+            for (i, _) in rest.match_indices(d) {
+                prefixes.insert(format!("{prefix}{}", &rest[..i + d.len()]));
+            }
+        }
+        self.replay(
+            all.listed_at,
+            vec![page(objects, prefixes.into_iter().collect())],
+        )
+    }
+
+    fn exact(&self, prefix: &str, delimiter: Option<&str>) -> BrokenPages {
+        let key = (prefix.to_owned(), delimiter.map(str::to_owned));
+        let Some(mut stored) = self.store.lock().complete.get(&key).cloned() else {
+            return self.live(prefix, delimiter, true);
+        };
+        match self.kind {
+            Break::DuplicateKey => {
+                if let Some(first) = stored.objects.first().cloned() {
+                    stored.objects.insert(0, first);
+                } else if let Some(first) = stored.prefixes.first().cloned() {
+                    stored.prefixes.insert(0, first);
+                }
+            }
+            Break::FreshAge => stored.listed_at = self.clock.now(),
+            Break::Subtree
+            | Break::NestedPrefixes
+            | Break::DropRestOfPageOnResume
+            | Break::SwallowError => {}
+        }
+        self.replay(
+            stored.listed_at,
+            vec![page(stored.objects, stored.prefixes)],
+        )
+    }
+
+    fn resumable(&self, prefix: &str, delimiter: Option<&str>) -> BrokenPages {
+        let key = (prefix.to_owned(), delimiter.map(str::to_owned));
+        let (replay, start) = match self.store.lock().partial.get(&key) {
+            Some(partial) => {
+                self.report.record(partial.listed_at);
+                let mut replay: VecDeque<Page> = partial
+                    .pages
+                    .iter()
+                    .map(|p| page(p.objects.clone(), p.common_prefixes.clone()))
+                    .collect();
+                if let Some(last) = replay.back_mut() {
+                    if last.objects.is_empty() {
+                        last.common_prefixes.truncate(1);
+                    } else {
+                        last.objects.truncate(1);
+                        last.common_prefixes.clear();
+                    }
+                }
+                (replay, Some(Position::Token(partial.token.clone())))
+            }
+            None => (VecDeque::new(), None),
+        };
+        BrokenPages::Resumable {
+            replay,
+            pages: Pages::new(Arc::clone(&self.source), prefix, delimiter, start),
+            key,
+            clock: Arc::clone(&self.clock),
+            report: self.report.clone(),
+            store: Arc::clone(&self.store),
+        }
+    }
+}
+
+impl ListingSource for BrokenSource {
+    type Pages = BrokenPages;
+
+    fn list_pages(&self, prefix: &str, delimiter: Option<&str>) -> BrokenPages {
+        match self.kind {
+            Break::Subtree => self.subtree(prefix, delimiter),
+            Break::NestedPrefixes => self.nested(prefix, delimiter),
+            Break::DuplicateKey | Break::FreshAge => self.exact(prefix, delimiter),
+            Break::DropRestOfPageOnResume => self.resumable(prefix, delimiter),
+            Break::SwallowError => self.live(prefix, delimiter, false),
+        }
+    }
+
+    async fn list_first_page(&self, prefix: &str, max_keys: i32) -> Result<FirstPage> {
+        self.inner.list_first_page(prefix, max_keys).await
+    }
+
+    async fn any_key_under(&self, prefix: &str) -> Result<bool> {
+        self.inner.any_key_under(prefix).await
+    }
+
+    async fn head_object(&self, key: &str) -> Result<Option<S3Object>> {
+        self.inner.head_object(key).await
+    }
+
+    fn page_size(&self) -> usize {
+        self.inner.page_size()
+    }
+
+    fn identity(&self) -> &BucketIdentity {
+        self.inner.identity()
+    }
+}
+
+enum BrokenPages {
+    Replay(VecDeque<Page>),
+    Live {
+        pages: PassThroughPages<Hooked>,
+        /// Store the listing under this key once it completes.
+        key: Option<ListingKey>,
+        seen: Stored,
+        failed: bool,
+        swallow: bool,
+        store: Arc<Mutex<Store>>,
+    },
+    Resumable {
+        replay: VecDeque<Page>,
+        pages: Pages<Hooked>,
+        key: ListingKey,
+        clock: Arc<TestClock>,
+        report: CoverageReport,
+        store: Arc<Mutex<Store>>,
+    },
+}
+
+impl PageStream for BrokenPages {
+    async fn next(&mut self) -> Option<Result<Page>> {
+        match self {
+            Self::Replay(pages) => pages.pop_front().map(Ok),
+            Self::Live {
+                pages,
+                key,
+                seen,
+                failed,
+                swallow,
+                store,
+            } => match pages.next().await {
+                Some(Ok(page)) => {
+                    seen.objects.extend(page.objects.iter().cloned());
+                    seen.prefixes.extend(page.common_prefixes.iter().cloned());
+                    Some(Ok(page))
+                }
+                Some(Err(_)) if *swallow => None,
+                Some(Err(e)) => {
+                    *failed = true;
+                    Some(Err(e))
+                }
+                None => {
+                    if let Some(key) = key.take()
+                        && !*failed
+                    {
+                        store.lock().complete.insert(key, seen.clone());
+                    }
+                    None
+                }
+            },
+            Self::Resumable {
+                replay,
+                pages,
+                key,
+                clock,
+                report,
+                store,
+            } => {
+                if let Some(page) = replay.pop_front() {
+                    return Some(Ok(page));
+                }
+                let sent = clock.now();
+                match pages.next().await? {
+                    Ok(ListedPage { page: raw, end }) => {
+                        report.record(sent);
+                        let RawPage {
+                            objects,
+                            common_prefixes,
+                            ..
+                        } = raw;
+                        let mut store = store.lock();
+                        match end {
+                            PageEnd::More(token) => {
+                                let partial = store.partial.entry(key.clone()).or_insert(Partial {
+                                    pages: Vec::new(),
+                                    token: String::new(),
+                                    listed_at: sent,
+                                });
+                                partial
+                                    .pages
+                                    .push(page(objects.clone(), common_prefixes.clone()));
+                                partial.token = token;
+                            }
+                            PageEnd::Done | PageEnd::Stuck => {
+                                store.partial.remove(key);
+                            }
+                        }
+                        Some(Ok(page(objects, common_prefixes)))
+                    }
+                    Err(e) => Some(Err(anyhow::Error::new(e))),
+                }
+            }
+        }
+    }
+
+    fn has_more(&self) -> bool {
+        match self {
+            Self::Replay(pages) => !pages.is_empty(),
+            Self::Live { pages, .. } => pages.has_more(),
+            Self::Resumable { replay, pages, .. } => !replay.is_empty() || pages.has_more(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn oracle_catches_an_ignored_cancel() {
+    messaging::silence_for_tests();
+    let cancelled = case(
+        &["a/1", "a/2"],
+        1,
+        &["a/*"],
+        vec![Step::Cancel {
+            glob: 0,
+            after_requests: 1,
+        }],
+    );
+    run_case(&cancelled, pass_through).await.unwrap();
+    let err = run_case_with(&cancelled, pass_through, SessionBreak::IgnoreCancel)
+        .await
+        .expect_err("the oracle should catch an ignored cancel");
+    assert!(
+        err.contains("injected CancelFired, wrong terminal status"),
+        "{err}"
+    );
+}
+
+/// The swallowed page holds only `b`, which `*a` doesn't match, so the
+/// results equal the uncached run's; the uncached run given the same fault
+/// reports it, so the session must too.
+#[tokio::test]
+async fn oracle_catches_a_swallowed_error_on_a_page_with_no_matches() {
+    let faulted = case(
+        &["a", "b"],
+        1,
+        &["*a"],
+        vec![Step::Fault {
+            glob: 0,
+            request: 1,
+        }],
+    );
+    assert_catches(
+        &faulted,
+        Break::SwallowError,
+        "the uncached run reports the same fault",
+    )
+    .await;
+}

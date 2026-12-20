@@ -10,7 +10,7 @@ components: Components {
   direction: down
 
   main: "main (ls, dl)"
-  session: "Session\n(holds Arc<Cache<S>>, no S)"
+  session: "Session<C: SessionCache>\n(holds Arc<C>, no S)"
   runcontrol: "RunControl (one per run)\nonly holder of ErrorPolicy\nfires listing token or root\nrecords StopCause"
   matchsender: "MatchSender\n(reports Listing failures)"
   dlloop: "dl download notification loop\n(reports Download failures)"
@@ -30,7 +30,7 @@ components: Components {
   fake: "FakeKeyspace\n(tests)"
   s3: S3 {shape: cloud}
 
-  session -> matcher: "query(glob)"
+  session -> matcher: "query(matcher)"
   main -> matcher: "get_objects(MatchSender)"
   main -> runcontrol: "builds (ErrorPolicy, root token)"
   session -> runcontrol: "builds per query;\ncancel() on supersession"

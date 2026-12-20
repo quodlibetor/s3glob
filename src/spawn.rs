@@ -8,7 +8,7 @@
 use std::future::Future;
 
 use crate::run_control::RunToken;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 
 /// Spawn `fut`, dropping it when `token` fires: once the token has fired,
 /// `fut` is never polled again.
@@ -35,4 +35,55 @@ where
             out = fut => Some(out),
         }
     })
+}
+
+/// Why a spawned task ended without its output, as an error that carries
+/// no panic payload: a payload can hold user data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskFailed {
+    Panicked,
+    Cancelled,
+}
+
+impl From<JoinError> for TaskFailed {
+    fn from(e: JoinError) -> Self {
+        if e.is_panic() {
+            Self::Panicked
+        } else {
+            Self::Cancelled
+        }
+    }
+}
+
+impl std::fmt::Display for TaskFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Panicked => f.write_str("task panicked"),
+            Self::Cancelled => f.write_str("task cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for TaskFailed {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run_control::{ErrorPolicy, RunControl};
+
+    #[tokio::test]
+    async fn task_failed_drops_the_panic_payload() {
+        let control = RunControl::new(ErrorPolicy::KeepGoing);
+        let handle = spawn_until_cancelled(control.listing_token(), async {
+            panic!("payload-with-user-data");
+        });
+        let Err(e) = handle.await else {
+            panic!("the task should have panicked");
+        };
+        // The payload is there to leak.
+        assert!(format!("{e}").contains("payload-with-user-data"));
+        let failed = TaskFailed::from(e);
+        assert_eq!(failed, TaskFailed::Panicked);
+        assert_eq!(failed.to_string(), "task panicked");
+    }
 }
