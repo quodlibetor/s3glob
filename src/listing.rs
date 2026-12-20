@@ -265,7 +265,9 @@ impl<S: PageSource> Pages<S> {
     }
 }
 
-fn page_end(page: &RawPage, sent_token: Option<&str>) -> PageEnd {
+/// How a page ended, from its truncation and token: the one rule, used by
+/// [`Pages`] and, for single pages, by the cache.
+pub(crate) fn page_end(page: &RawPage, sent_token: Option<&str>) -> PageEnd {
     match page.next_token.as_deref().filter(|t| !t.is_empty()) {
         None if page.is_truncated => PageEnd::Stuck,
         None => PageEnd::Done,

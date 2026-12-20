@@ -19,6 +19,10 @@ use super::{Entry, OrderViolation, PassThroughReason, RecordKey, Recording};
 use crate::S3Object;
 use crate::listing::{PageEnd, Position};
 
+mod answer;
+
+pub(crate) use answer::{Answer, Answered};
+
 /// One page of a record: its entries in S3 order, when its request was
 /// sent, and whether it was fetched at the source's full page size.
 #[derive(Debug, Clone)]
@@ -35,10 +39,6 @@ impl StoredPage {
 
     pub(super) fn listed_at(&self) -> SystemTime {
         self.listed_at
-    }
-
-    pub(super) fn full(&self) -> bool {
-        self.full
     }
 
     /// The last entry's name, if the page has any.
@@ -124,10 +124,6 @@ pub(super) struct ListingRecord {
 }
 
 impl ListingRecord {
-    pub(super) fn pages(&self) -> &[StoredPage] {
-        &self.pages
-    }
-
     pub(super) fn state_kind(&self) -> StateKind {
         self.state.kind()
     }
@@ -147,16 +143,6 @@ impl ListingRecord {
 pub(super) struct HeadRecord {
     found: Option<S3Object>,
     listed_at: SystemTime,
-}
-
-impl HeadRecord {
-    pub(super) fn found(&self) -> Option<&S3Object> {
-        self.found.as_ref()
-    }
-
-    pub(super) fn listed_at(&self) -> SystemTime {
-        self.listed_at
-    }
 }
 
 /// Whether the cache caches. There is no way back from pass-through.
@@ -371,12 +357,6 @@ pub(super) struct Lease {
     home: Weak<Mutex<Records>>,
     /// False once `apply` has released the key itself.
     armed: bool,
-}
-
-impl Lease {
-    pub(super) fn kind(&self) -> LeaseKind {
-        self.kind
-    }
 }
 
 impl fmt::Debug for Lease {

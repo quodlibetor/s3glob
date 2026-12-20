@@ -193,6 +193,11 @@ impl FakeKeyspace {
         std::mem::take(&mut self.lock().faults).len()
     }
 
+    /// How many injected faults have not fired yet.
+    pub(crate) fn pending_faults(&self) -> usize {
+        self.lock().faults.len()
+    }
+
     /// Add `key` to the bucket. Later requests, including ones resumed by
     /// a token, see it.
     pub(crate) fn insert(&self, key: &str) {

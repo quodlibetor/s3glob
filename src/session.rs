@@ -4,8 +4,9 @@
 //! ARCHITECTURE.md § *Session cache* has the design. The session holds no
 //! coverage logic: what it lists through is a [`SessionCache`], which makes
 //! one [`ListingSource`] per query and records in that query's
-//! [`CoverageReport`] the `listed_at` of everything it served.
-//! [`PassThrough`] is the cache that stores nothing.
+//! [`CoverageReport`] how it served each question and how old the answer
+//! is. [`PassThrough`] is the cache that stores nothing; `crate::cache`'s
+//! `Cache` is the one that caches.
 
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -16,6 +17,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 
 use crate::S3Object;
+use crate::cache::{Question, Recording, ServeMode};
 use crate::glob_matcher::{
     ListResult, ListingError, MatchBatch, MatchSender, PrefixLimit, S3Engine, S3GlobMatcher,
 };
@@ -31,25 +33,90 @@ pub(crate) trait Clock: Send + Sync + 'static {
     fn now(&self) -> SystemTime;
 }
 
-/// What one query was served from. Every page or head the query's source
-/// reads records the time its request was sent.
+/// What one query was served from: one entry per question its source
+/// served, in the order the questions were planned. Clones share the
+/// entries.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct CoverageReport {
-    oldest: Arc<Mutex<Option<SystemTime>>>,
+    entries: Arc<Mutex<Vec<CoverageEntry>>>,
 }
 
+/// How one question was served.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CoverageEntry {
+    pub question: Question,
+    pub mode: ServeMode,
+    pub reason: EntryReason,
+    /// The oldest `listed_at` of the pages or head the answer read; `None`
+    /// if it read nothing.
+    pub listed_at: Option<SystemTime>,
+}
+
+/// Why a question did or did not change what is cached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryReason {
+    Cache(Recording),
+    /// Served by [`PassThrough`], which stores nothing.
+    NotCached(NotCached),
+}
+
+/// The reason only [`PassThrough`] gives: its field is private to this
+/// module, so no cache can produce it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NotCached(());
+
+/// One entry of a [`CoverageReport`], to update as its answer arrives.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EntryId(usize);
+
 impl CoverageReport {
-    /// Record that the query read a page or head whose request was sent at
-    /// `listed_at`.
-    pub(crate) fn record(&self, listed_at: SystemTime) {
-        let mut oldest = self.oldest.lock();
-        *oldest = Some(oldest.map_or(listed_at, |o| o.min(listed_at)));
+    /// Start an entry for a question a cache has just planned.
+    pub(crate) fn begin(&self, question: Question, mode: ServeMode, reason: Recording) -> EntryId {
+        self.push(question, mode, EntryReason::Cache(reason))
+    }
+
+    fn begin_not_cached(&self, question: Question) -> EntryId {
+        self.push(
+            question,
+            ServeMode::Miss,
+            EntryReason::NotCached(NotCached(())),
+        )
+    }
+
+    fn push(&self, question: Question, mode: ServeMode, reason: EntryReason) -> EntryId {
+        let mut entries = self.entries.lock();
+        entries.push(CoverageEntry {
+            question,
+            mode,
+            reason,
+            listed_at: None,
+        });
+        EntryId(entries.len() - 1)
+    }
+
+    /// The entry's answer read a page or head whose request was sent at
+    /// `listed_at`, applied or not.
+    pub(crate) fn observe(&self, id: EntryId, listed_at: SystemTime) {
+        if let Some(entry) = self.entries.lock().get_mut(id.0) {
+            entry.listed_at = Some(entry.listed_at.map_or(listed_at, |t| t.min(listed_at)));
+        }
+    }
+
+    /// The reason the cache's `apply` decided for the entry.
+    pub(crate) fn set_reason(&self, id: EntryId, reason: Recording) {
+        if let Some(entry) = self.entries.lock().get_mut(id.0) {
+            entry.reason = EntryReason::Cache(reason);
+        }
     }
 
     /// The oldest `listed_at` of everything the query read: its results
     /// are no newer than this. `None` if it read nothing.
     pub(crate) fn oldest_listed_at(&self) -> Option<SystemTime> {
-        *self.oldest.lock()
+        self.entries.lock().iter().filter_map(|e| e.listed_at).min()
+    }
+
+    pub(crate) fn entries(&self) -> Vec<CoverageEntry> {
+        self.entries.lock().clone()
     }
 }
 
@@ -57,8 +124,8 @@ impl CoverageReport {
 pub(crate) trait SessionCache: Send + Sync + 'static {
     type Source: ListingSource;
 
-    /// The source one query lists through. It records in `report` the
-    /// `listed_at` of every page and head it serves, replayed or live.
+    /// The source one query lists through. It adds an entry to `report`
+    /// for every question it serves.
     fn source(&self, report: &CoverageReport) -> Self::Source;
 }
 
@@ -108,11 +175,17 @@ impl<S> Clone for PassThroughSource<S> {
 }
 
 impl<S: PageSource> PassThroughSource<S> {
-    /// Run one request, recording the time it was sent if it succeeds.
-    async fn timed<T>(&self, request: impl Future<Output = Result<T>>) -> Result<T> {
+    /// Run one request for `question`, recording the time it was sent if
+    /// it succeeds.
+    async fn timed<T>(
+        &self,
+        question: Question,
+        request: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let id = self.report.begin_not_cached(question);
         let sent = self.clock.now();
         let out = request.await?;
-        self.report.record(sent);
+        self.report.observe(id, sent);
         Ok(out)
     }
 }
@@ -121,24 +194,40 @@ impl<S: PageSource> ListingSource for PassThroughSource<S> {
     type Pages = PassThroughPages<S>;
 
     fn list_pages(&self, prefix: &str, delimiter: Option<&str>) -> PassThroughPages<S> {
+        let id = self.report.begin_not_cached(Question::Listing {
+            prefix: prefix.to_owned(),
+            delimiter: delimiter.map(str::to_owned),
+        });
         PassThroughPages {
             pages: self.direct.list_pages(prefix, delimiter),
             clock: Arc::clone(&self.clock),
             report: self.report.clone(),
+            id,
         }
     }
 
     async fn list_first_page(&self, prefix: &str, max_keys: i32) -> Result<FirstPage> {
-        self.timed(self.direct.list_first_page(prefix, max_keys))
+        let question = Question::FirstPage {
+            prefix: prefix.to_owned(),
+            max_keys,
+        };
+        self.timed(question, self.direct.list_first_page(prefix, max_keys))
             .await
     }
 
     async fn any_key_under(&self, prefix: &str) -> Result<bool> {
-        self.timed(self.direct.any_key_under(prefix)).await
+        let question = Question::AnyKeyUnder {
+            prefix: prefix.to_owned(),
+        };
+        self.timed(question, self.direct.any_key_under(prefix))
+            .await
     }
 
     async fn head_object(&self, key: &str) -> Result<Option<S3Object>> {
-        self.timed(self.direct.head_object(key)).await
+        let question = Question::Head {
+            key: key.to_owned(),
+        };
+        self.timed(question, self.direct.head_object(key)).await
     }
 
     fn page_size(&self) -> usize {
@@ -156,6 +245,7 @@ pub(crate) struct PassThroughPages<S> {
     pages: DirectPages<S>,
     clock: Arc<dyn Clock>,
     report: CoverageReport,
+    id: EntryId,
 }
 
 impl<S: PageSource> PageStream for PassThroughPages<S> {
@@ -163,7 +253,7 @@ impl<S: PageSource> PageStream for PassThroughPages<S> {
         let sent = self.clock.now();
         let page = self.pages.next().await?;
         if page.is_ok() {
-            self.report.record(sent);
+            self.report.observe(self.id, sent);
         }
         Some(page)
     }

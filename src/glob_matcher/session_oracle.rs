@@ -44,6 +44,7 @@ use super::{
     DEFAULT_MAX_PREFIXES, ListingError, PrefixLimit, PrefixResult, S3Engine, S3GlobMatcher,
 };
 use crate::S3Object;
+use crate::cache::{Question, Recording, ServeMode};
 use crate::listing::fake::{FakeKeyspace, FakeRequest};
 use crate::listing::{
     BucketIdentity, Direct, FirstPage, ListedPage, ListingSource, Page, PageEnd, PageError,
@@ -383,7 +384,7 @@ async fn run_case_with<C: SessionCache>(
         let status = match (handle.finish().await, session_break) {
             (TerminalStatus::Cancelled, SessionBreak::IgnoreCancel) => {
                 let report = CoverageReport::default();
-                report.record(now);
+                record_read(&report, now);
                 TerminalStatus::Completed { report }
             }
             (status, SessionBreak::None | SessionBreak::IgnoreCancel) => status,
@@ -507,6 +508,17 @@ async fn run_case_with<C: SessionCache>(
         }
     }
     Ok(())
+}
+
+/// A broken cache's record that its query read something listed at
+/// `listed_at`.
+fn record_read(report: &CoverageReport, listed_at: SystemTime) {
+    let question = Question::Listing {
+        prefix: String::new(),
+        delimiter: None,
+    };
+    let id = report.begin(question, ServeMode::Hit, Recording::NotApplicable);
+    report.observe(id, listed_at);
 }
 
 fn run_async<F: std::future::Future>(fut: F) -> F::Output {
@@ -906,7 +918,7 @@ fn page(objects: Vec<S3Object>, prefixes: Vec<String>) -> Page {
 
 impl BrokenSource {
     fn replay(&self, listed_at: SystemTime, pages: Vec<Page>) -> BrokenPages {
-        self.report.record(listed_at);
+        record_read(&self.report, listed_at);
         BrokenPages::Replay(pages.into())
     }
 
@@ -1019,7 +1031,7 @@ impl BrokenSource {
         let key = (prefix.to_owned(), delimiter.map(str::to_owned));
         let (replay, start) = match self.store.lock().partial.get(&key) {
             Some(partial) => {
-                self.report.record(partial.listed_at);
+                record_read(&self.report, partial.listed_at);
                 let mut replay: VecDeque<Page> = partial
                     .pages
                     .iter()
@@ -1148,7 +1160,7 @@ impl PageStream for BrokenPages {
                 let sent = clock.now();
                 match pages.next().await? {
                     Ok(ListedPage { page: raw, end }) => {
-                        report.record(sent);
+                        record_read(report, sent);
                         let RawPage {
                             objects,
                             common_prefixes,
