@@ -8,11 +8,12 @@ use aws_config::meta::region::RegionProviderChain;
 use aws_sdk_s3::primitives::DateTime;
 use aws_sdk_s3::{Client, config::BehaviorVersion, config::Region};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
-use glob_matcher::{ListResult, PrefixResult, S3Engine, S3GlobMatcher};
+use glob_matcher::{ListResult, MatchSender, PrefixResult, S3Engine, S3GlobMatcher};
 use humansize::{DECIMAL, FormatSizeOptions, SizeFormatter};
 use messaging::{MESSAGE_LEVEL, MessageLevel};
 use num_format::{Locale, ToFormattedString};
 use regex::Regex;
+use run_control::{ErrorPolicy, FailureKind, ReportOutcome, RunControl, StopCause};
 use serde::Serialize;
 use tokio::runtime::Runtime;
 use tracing::debug;
@@ -25,6 +26,8 @@ mod messaging;
 mod platform_tls;
 mod progress;
 mod retry;
+mod run_control;
+mod spawn;
 
 #[derive(Debug, Subcommand)]
 enum Command {
@@ -454,9 +457,14 @@ impl Opts {
         }
     }
 
-    /// Resolve the effective `fail_fast` value; see [`Self::cross_delim`].
-    fn fail_fast(&self) -> bool {
-        self.fail_fast && !self.no_fail_fast
+    /// Resolve the effective error policy from `--fail-fast` and
+    /// `--no-fail-fast`; see [`Self::cross_delim`].
+    fn error_policy(&self) -> ErrorPolicy {
+        if self.fail_fast && !self.no_fail_fast {
+            ErrorPolicy::FailFast
+        } else {
+            ErrorPolicy::KeepGoing
+        }
     }
 }
 
@@ -464,39 +472,38 @@ impl Opts {
 ///
 /// Each error is printed when it is recorded, so a long run shows problems
 /// as they happen rather than only at exit.
+///
+/// Whether to stop is the run's `RunControl`'s decision, not this one's.
 struct Failures {
-    fail_fast: bool,
     count: usize,
 }
 
 impl Failures {
-    fn new(fail_fast: bool) -> Self {
-        Self {
-            fail_fast,
-            count: 0,
-        }
+    fn new() -> Self {
+        Self { count: 0 }
     }
 
-    /// Print and count `err`. Returns `true` if the caller should stop.
-    fn record(&mut self, err: &anyhow::Error) -> bool {
+    /// Print and count `err`.
+    fn record(&mut self, err: &anyhow::Error) {
         self.count += 1;
         progress::get().error(format_args!("ERROR: {err:#}"));
-        self.fail_fast
     }
 
-    /// `Err` if anything failed, naming what is incomplete.
+    /// `Err` if anything failed, naming what is incomplete, and saying so
+    /// when fail-fast is what stopped the run (`cause`).
     ///
     /// `reader_gone` is true when stdout was closed early (e.g. `| head`):
     /// the reader chose to stop, so a missing tail of output is not an
     /// error. The errors themselves were already printed.
-    fn finish(self, incomplete: &str, reader_gone: bool) -> Result<()> {
+    fn finish(self, cause: StopCause, incomplete: &str, reader_gone: bool) -> Result<()> {
         if self.count == 0 || reader_gone {
             return Ok(());
         }
-        let stopped = if self.fail_fast {
-            ", stopped early because of --fail-fast"
-        } else {
-            ""
+        let stopped = match cause {
+            StopCause::FailFast(FailureKind::Listing | FailureKind::Download) => {
+                ", stopped early because of --fail-fast"
+            }
+            StopCause::None | StopCause::Cancelled => "",
         };
         bail!(
             "{} {} failed{stopped}: {incomplete} incomplete",
@@ -617,19 +624,16 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
         opts.cross_delim(),
     )?;
     matcher.set_max_parallelism(opts.max_parallelism);
-    matcher.set_fail_fast(opts.fail_fast());
     let effective_min_prefixes = if opts.no_recursive_auto_parallel {
         0
     } else {
         opts.min_prefixes
     };
     matcher.set_min_prefixes(effective_min_prefixes);
-    let ListResult {
-        status,
-        totals,
-        mut rx,
-    } = matcher.get_objects(engine).await?;
-    let mut failures = Failures::new(opts.fail_fast());
+    let run = RunControl::new(opts.error_policy());
+    let (sender, mut rx) = MatchSender::channel(&run);
+    let ListResult { status, totals } = matcher.get_objects(engine, sender).await?;
+    let mut failures = Failures::new();
 
     match opts.command {
         Command::List {
@@ -673,9 +677,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                 let results = match results {
                     Ok(results) => results,
                     Err(err) => {
-                        if failures.record(&err) {
-                            break 'recv;
-                        }
+                        failures.record(&err);
                         continue;
                     }
                 };
@@ -702,6 +704,8 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                             OutputFormat::Json => unreachable!(),
                         };
                         if !keep_writing(written)? {
+                            // Nobody reads the rest: stop listing it.
+                            run.cancel();
                             reader_gone = true;
                             break 'recv;
                         }
@@ -723,10 +727,8 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                     ));
                 }
             }
-            // Done receiving. Dropping the receiver lets the matcher's senders
-            // fail fast if we broke out early on a closed pipe or
-            // --fail-fast. In-flight S3 list calls still finish their
-            // current page, but nothing new is queued.
+            // Done receiving. If we broke out early on a closed pipe, the
+            // run is already cancelled.
             drop(rx);
             if let Some(matches_progress) = &matches_progress {
                 matches_progress.finish_and_clear();
@@ -781,7 +783,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                     elapsed,
                 );
             }
-            failures.finish("listing is", reader_gone)?;
+            failures.finish(run.stop_cause(), "listing is", reader_gone)?;
         }
         Command::Download {
             dest,
@@ -791,7 +793,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
             ..
         } => {
             let mut total_matches = 0;
-            let pools = download::DlPools::new(opts.max_parallelism);
+            let pools = download::DlPools::new(opts.max_parallelism, run.root_token());
             let prefix_to_strip = download::extract_prefix_to_strip(&raw_pattern, path_mode, &[]);
             let (ntfctn_tx, mut ntfctn_rx) =
                 tokio::sync::mpsc::unbounded_channel::<download::Notification>();
@@ -814,11 +816,9 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                 let result = match result {
                     Ok(result) => result,
                     Err(err) => {
-                        // On --fail-fast stop discovering, but still
-                        // download what was already found.
-                        if failures.record(&err) {
-                            break;
-                        }
+                        // A listing stop ends this stream; what was
+                        // already found is still downloaded.
+                        failures.record(&err);
                         continue;
                     }
                 };
@@ -832,7 +832,13 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                             if matches!(path_mode, PathMode::Shortest | PathMode::S) {
                                 objects_to_download.push(obj);
                             } else {
-                                pools.download_object(dl.fresh(), obj);
+                                match pools.download_object(dl.fresh(), obj) {
+                                    download::Queued::Yes => {}
+                                    // Unreachable from the CLI today: dl's
+                                    // root fires only from the notification
+                                    // loop, which runs after queuing ends.
+                                    download::Queued::RunStopped => break,
+                                }
                             }
                         }
                         PrefixResult::Prefix(prefix) => {
@@ -878,9 +884,12 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                     base_path,
                     ntfctn_tx,
                 );
-                let pools = download::DlPools::new(opts.max_parallelism);
+                let pools = download::DlPools::new(opts.max_parallelism, run.root_token());
                 for obj in objects_to_download {
-                    pools.download_object(dl.fresh(), obj);
+                    match pools.download_object(dl.fresh(), obj) {
+                        download::Queued::Yes => {}
+                        download::Queued::RunStopped => break,
+                    }
                 }
             } else {
                 drop(ntfctn_tx);
@@ -907,6 +916,9 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                                 record: JsonDlObject::new(&bucket, &record),
                             };
                             if !keep_writing(write_json_line(out, &event))? {
+                                // Deliberately no `run.cancel()`: dl's output
+                                // is the downloaded files, so a closed stdout
+                                // stops the printing, not the downloads.
                                 ndjson_stdout = None;
                                 reader_gone = true;
                             }
@@ -918,10 +930,12 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                         bytes_progress.set_position(total_bytes as u64);
                     }
                     download::Notification::Failed(err) => {
-                        // Downloads still in flight are abandoned on
-                        // --fail-fast; what finished is reported below.
-                        if failures.record(&err) {
-                            break;
+                        failures.record(&err);
+                        // A stop fires the root, dropping the downloads
+                        // still in flight; what finished is reported below.
+                        match run.report(FailureKind::Download) {
+                            ReportOutcome::Continue => {}
+                            ReportOutcome::Stopped | ReportOutcome::AlreadyStopped => break,
                         }
                     }
                 }
@@ -931,7 +945,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
             downloads_progress.finish_and_clear();
             bytes_progress.finish_and_clear();
             if records.is_empty() {
-                failures.finish("download is", reader_gone)?;
+                failures.finish(run.stop_cause(), "download is", reader_gone)?;
                 bail!("No objects found matching the pattern.");
             }
             let dl_ms = start_time.elapsed().as_millis() as u64;
@@ -984,7 +998,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                     reader_gone = !keep_writing(write_json_line(&mut stdout, &wrapper))?;
                 }
             }
-            failures.finish("download is", reader_gone)?;
+            failures.finish(run.stop_cause(), "download is", reader_gone)?;
         }
         Command::Parallelism { .. } => {
             progressln!("This is just for documentation, run instead: s3glob help parallelism");

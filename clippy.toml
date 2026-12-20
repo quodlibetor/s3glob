@@ -1,0 +1,11 @@
+disallowed-methods = [
+  { path = "tokio::task::spawn", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token" },
+  { path = "tokio::task::spawn_blocking", reason = "a blocking task can't be cancelled by its run's token; add a sanctioned helper in crate::spawn if one is needed" },
+  { path = "tokio::task::spawn_local", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token" },
+  { path = "tokio::task::JoinSet::spawn", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token" },
+  { path = "tokio::task::JoinSet::spawn_blocking", reason = "a blocking task can't be cancelled by its run's token" },
+  { path = "tokio::runtime::Handle::spawn", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token" },
+  { path = "tokio::runtime::Handle::spawn_blocking", reason = "a blocking task can't be cancelled by its run's token" },
+  { path = "std::thread::spawn", reason = "a thread can't be cancelled by its run's token; scoped threads (std::thread::scope) are not banned" },
+  { path = "std::thread::Builder::spawn", reason = "a thread can't be cancelled by its run's token; scoped threads (std::thread::scope) are not banned" },
+]

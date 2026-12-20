@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Context as _, Result};
 use num_format::{Locale, ToFormattedString as _};
 use tokio::sync::Semaphore;
-use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, trace};
 
 #[cfg(test)]
@@ -14,12 +13,14 @@ use std::sync::Mutex;
 use tracing::info;
 
 use crate::listing::{FirstPage, ListingSource, Page, PageStream as _};
+use crate::run_control::RunToken;
+use crate::spawn::spawn_until_cancelled;
 use crate::{S3Object, add_atomic, progressln};
 
 #[cfg(test)]
 use aws_sdk_s3::types::Object;
 
-use super::{LiveStatus, MatchBatch, PrefixResult, PrefixSearchResult};
+use super::{LiveStatus, MatchSender, PrefixResult, PrefixSearchResult};
 
 #[async_trait::async_trait]
 pub trait Engine: Send + Sync + 'static {
@@ -49,8 +50,14 @@ pub trait Engine: Send + Sync + 'static {
     /// Keep the `prefixes` that have at least one key under them.
     ///
     /// A prefix whose check fails is left out of `found` and its error is
-    /// returned in `errors`, so one failure doesn't discard the rest.
-    async fn check_prefixes<P>(&mut self, prefixes: P, max_parallelism: usize) -> CheckedPrefixes
+    /// returned in `errors`, so one failure doesn't discard the rest. The
+    /// checks run on `token`; once it fires, unfinished checks are dropped.
+    async fn check_prefixes<P>(
+        &mut self,
+        prefixes: P,
+        max_parallelism: usize,
+        token: &RunToken,
+    ) -> CheckedPrefixes
     where
         P: IntoIterator<Item = String> + Send + Sync + 'static,
         P::IntoIter: Send + Sync + 'static;
@@ -69,7 +76,7 @@ pub trait Engine: Send + Sync + 'static {
         delimiter: char,
         status: &LiveStatus,
         matcher: &regex::Regex,
-        tx: &UnboundedSender<MatchBatch>,
+        tx: &MatchSender,
         permit: Arc<Semaphore>,
     ) -> Result<()>;
 
@@ -81,7 +88,7 @@ pub trait Engine: Send + Sync + 'static {
         presult: PrefixSearchResult,
         matcher: Arc<regex::Regex>,
         status: &LiveStatus,
-        tx: &UnboundedSender<MatchBatch>,
+        tx: &MatchSender,
         permit: Arc<Semaphore>,
     ) -> Result<()>;
 }
@@ -103,20 +110,26 @@ async fn list_matching_objects<L: ListingSource>(
     prefix: String,
     matcher: Arc<regex::Regex>,
     total_objects: Arc<AtomicUsize>,
-    tx: UnboundedSender<MatchBatch>,
+    tx: MatchSender,
 ) -> Result<()> {
     let mut pages = engine.source.list_pages(&prefix, None);
-    while let Some(page) = pages.next().await {
+    // Checked before each request: a send below can cancel the run (the
+    // reader went away) without this task yielding in between.
+    while !tx.token().is_cancelled()
+        && let Some(page) = pages.next().await
+    {
         let Page {
             objects,
             common_prefixes: _,
         } = page?;
         total_objects.fetch_add(objects.len(), Ordering::Relaxed);
-        tx.send(Ok(objects
-            .into_iter()
-            .filter(|o| matcher.is_match(&o.key))
-            .map(PrefixResult::Object)
-            .collect::<Vec<_>>()))?;
+        tx.send_matches(
+            objects
+                .into_iter()
+                .filter(|o| matcher.is_match(&o.key))
+                .map(PrefixResult::Object)
+                .collect::<Vec<_>>(),
+        );
     }
     Ok(())
 }
@@ -240,7 +253,12 @@ impl<L: ListingSource> Engine for S3Engine<L> {
 
     // TODO: convert this to take &mut prefixes so that we don't have to
     // reallocate the vector on each call
-    async fn check_prefixes<P>(&mut self, prefixes: P, max_parallelism: usize) -> CheckedPrefixes
+    async fn check_prefixes<P>(
+        &mut self,
+        prefixes: P,
+        max_parallelism: usize,
+        token: &RunToken,
+    ) -> CheckedPrefixes
     where
         P: IntoIterator<Item = String> + Send + Sync + 'static,
         P::IntoIter: Send + Sync + 'static,
@@ -257,7 +275,7 @@ impl<L: ListingSource> Engine for S3Engine<L> {
             let prefix = prefix.clone();
             let permit = permit.clone().acquire_owned().await;
 
-            tokio::spawn(async move {
+            spawn_until_cancelled(token, async move {
                 let result = engine.source.any_key_under(&prefix).await;
                 drop(permit);
 
@@ -302,7 +320,7 @@ impl<L: ListingSource> Engine for S3Engine<L> {
         delimiter: char,
         status: &LiveStatus,
         matcher: &regex::Regex,
-        tx: &UnboundedSender<MatchBatch>,
+        tx: &MatchSender,
         permit: Arc<Semaphore>,
     ) -> Result<()> {
         for prefix in &presult.prefixes {
@@ -313,15 +331,16 @@ impl<L: ListingSource> Engine for S3Engine<L> {
             let permit = permit.clone().acquire_owned().await;
             let engine = self.clone();
             let prefix = prefix.clone();
+            let token = tx.token();
             let tx = tx.clone();
 
             status.total_objects.fetch_add(1, Ordering::Relaxed);
-            tokio::spawn(async move {
+            spawn_until_cancelled(token, async move {
                 // Prefixes that already end with the delimiter came from
                 // Engine::scan_prefixes and are verified directories.
                 if prefix.ends_with(delimiter) {
                     drop(permit);
-                    let _ = tx.send(Ok(vec![PrefixResult::Prefix(prefix)]));
+                    tx.send_matches(vec![PrefixResult::Prefix(prefix)]);
                     return;
                 }
 
@@ -345,10 +364,10 @@ impl<L: ListingSource> Engine for S3Engine<L> {
                     // only a directory, or neither.
                     Ok(None) => {}
                     Err(e) => {
-                        let _ = tx.send(Err(e.context(format!(
+                        tx.send_error(e.context(format!(
                             "checking whether {} is an object",
                             identity.uri(&prefix)
-                        ))));
+                        )));
                     }
                 }
                 match dir_check {
@@ -357,13 +376,13 @@ impl<L: ListingSource> Engine for S3Engine<L> {
                     }
                     Ok(false) => {}
                     Err(e) => {
-                        let _ = tx.send(Err(
-                            e.context(format!("listing {}", identity.uri(&directory_form)))
-                        ));
+                        tx.send_error(
+                            e.context(format!("listing {}", identity.uri(&directory_form))),
+                        );
                     }
                 }
                 if !out.is_empty() {
-                    let _ = tx.send(Ok(out));
+                    tx.send_matches(out);
                 }
             });
         }
@@ -371,12 +390,14 @@ impl<L: ListingSource> Engine for S3Engine<L> {
             total_prefixes = presult.prefixes.len(),
             "filtered prefixes from the result set"
         );
-        tx.send(Ok(presult
-            .objects
-            .into_iter()
-            .filter(|o| matcher.is_match(&o.key))
-            .map(PrefixResult::Object)
-            .collect()))?;
+        tx.send_matches(
+            presult
+                .objects
+                .into_iter()
+                .filter(|o| matcher.is_match(&o.key))
+                .map(PrefixResult::Object)
+                .collect(),
+        );
         Ok(())
     }
 
@@ -385,7 +406,7 @@ impl<L: ListingSource> Engine for S3Engine<L> {
         presult: PrefixSearchResult,
         matcher: Arc<regex::Regex>,
         status: &LiveStatus,
-        tx: &UnboundedSender<MatchBatch>,
+        tx: &MatchSender,
         permit: Arc<Semaphore>,
     ) -> Result<()> {
         for prefix in presult.prefixes {
@@ -393,28 +414,29 @@ impl<L: ListingSource> Engine for S3Engine<L> {
             let total_objects = Arc::clone(&status.total_objects);
             let seen_prefixes = Arc::clone(&status.seen_prefixes);
             let matcher = matcher.clone();
+            let token = tx.token();
             let tx = tx.clone();
             let permit = permit.clone().acquire_owned().await;
 
-            tokio::spawn(async move {
+            spawn_until_cancelled(token, async move {
                 let result =
                     list_matching_objects(engine, prefix, matcher, total_objects, tx.clone()).await;
                 drop(permit);
                 add_atomic(&seen_prefixes, 1);
                 if let Err(e) = result {
-                    // The error already names the prefix (see `Pages`). The
-                    // receiver is gone only when the consumer stopped
-                    // reading on purpose, so there is nobody to tell.
-                    let _ = tx.send(Err(e));
+                    // The error already names the prefix (see `Pages`).
+                    tx.send_error(e);
                 }
             });
         }
-        tx.send(Ok(presult
-            .objects
-            .into_iter()
-            .filter(|o| matcher.is_match(&o.key))
-            .map(PrefixResult::Object)
-            .collect()))?;
+        tx.send_matches(
+            presult
+                .objects
+                .into_iter()
+                .filter(|o| matcher.is_match(&o.key))
+                .map(PrefixResult::Object)
+                .collect(),
+        );
         Ok(())
     }
 }
@@ -501,7 +523,12 @@ impl Engine for MockS3Engine {
         Ok(result)
     }
 
-    async fn check_prefixes<P>(&mut self, prefixes: P, _max_parallelism: usize) -> CheckedPrefixes
+    async fn check_prefixes<P>(
+        &mut self,
+        prefixes: P,
+        _max_parallelism: usize,
+        _token: &RunToken,
+    ) -> CheckedPrefixes
     where
         P: IntoIterator<Item = String> + Send + Sync + 'static,
         P::IntoIter: Send + Sync + 'static,
@@ -531,7 +558,7 @@ impl Engine for MockS3Engine {
         delimiter: char,
         _status: &LiveStatus,
         matcher: &regex::Regex,
-        tx: &UnboundedSender<MatchBatch>,
+        tx: &MatchSender,
         _permit: Arc<Semaphore>,
     ) -> Result<()> {
         for prefix in &presult.prefixes {
@@ -541,7 +568,7 @@ impl Engine for MockS3Engine {
             // Prefixes ending with delimiter are verified directories
             // from Engine::scan_prefixes
             if prefix.ends_with(delimiter) {
-                tx.send(Ok(vec![PrefixResult::Prefix(prefix.clone())]))?;
+                tx.send_matches(vec![PrefixResult::Prefix(prefix.clone())]);
                 continue;
             }
             // For non-delim-suffixed prefixes, emit Object if it's an
@@ -559,15 +586,17 @@ impl Engine for MockS3Engine {
                 out.push(PrefixResult::Prefix(directory_form));
             }
             if !out.is_empty() {
-                tx.send(Ok(out))?;
+                tx.send_matches(out);
             }
         }
-        tx.send(Ok(presult
-            .objects
-            .into_iter()
-            .filter(|o| matcher.is_match(&o.key))
-            .map(PrefixResult::Object)
-            .collect()))?;
+        tx.send_matches(
+            presult
+                .objects
+                .into_iter()
+                .filter(|o| matcher.is_match(&o.key))
+                .map(PrefixResult::Object)
+                .collect(),
+        );
         Ok(())
     }
 
@@ -576,7 +605,7 @@ impl Engine for MockS3Engine {
         presult: PrefixSearchResult,
         matcher: Arc<regex::Regex>,
         _status: &LiveStatus,
-        tx: &UnboundedSender<MatchBatch>,
+        tx: &MatchSender,
         _permit: Arc<Semaphore>,
     ) -> Result<()> {
         for prefix in &presult.prefixes {
@@ -590,14 +619,16 @@ impl Engine for MockS3Engine {
                     ))
                 })
                 .collect();
-            tx.send(Ok(matching))?;
+            tx.send_matches(matching);
         }
-        tx.send(Ok(presult
-            .objects
-            .into_iter()
-            .filter(|o| matcher.is_match(&o.key))
-            .map(PrefixResult::Object)
-            .collect()))?;
+        tx.send_matches(
+            presult
+                .objects
+                .into_iter()
+                .filter(|o| matcher.is_match(&o.key))
+                .map(PrefixResult::Object)
+                .collect(),
+        );
         Ok(())
     }
 }

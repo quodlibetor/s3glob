@@ -10,13 +10,15 @@ use glob::Glob;
 use itertools::Itertools as _;
 use regex::Regex;
 use tokio::sync::Semaphore;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::{debug, trace, warn};
 
 mod engine;
 pub use engine::{Engine, S3Engine};
 
 use crate::progress;
+use crate::run_control::{FailureKind, RunControl, RunToken};
+use crate::spawn::spawn_until_cancelled;
 use crate::{S3Object, progressln};
 
 mod glob;
@@ -68,18 +70,14 @@ pub struct S3GlobMatcher {
     /// When `false`, both are restricted to a single segment by including
     /// the delimiter in their negated set.
     cross_delim: bool,
-    /// Stop discovering at the first failed request (`--fail-fast`)
-    /// instead of dropping the failed prefix and carrying on.
-    fail_fast: bool,
 }
 
 #[derive(Debug)]
 pub(crate) struct PrefixSearchResult {
     pub prefixes: Vec<String>,
+    /// Matches discovery found and has not yet sent through the run's
+    /// `MatchSender`.
     pub objects: Vec<S3Object>,
-    /// Requests that failed during discovery. Each one lost the part of
-    /// the keyspace under its prefix, so the result is incomplete.
-    pub errors: Vec<anyhow::Error>,
     /// Peak size of the candidate prefix set across the whole search,
     /// including intermediate sets pruned away before the next pattern
     /// part. A measure of how wide the search had to fan out; surfaced
@@ -158,7 +156,6 @@ impl S3GlobMatcher {
             probe_max_keys: PROBE_MAX_KEYS,
             is_complete,
             cross_delim,
-            fail_fast: false,
         })
     }
 
@@ -166,10 +163,6 @@ impl S3GlobMatcher {
     // all the tests right now
     pub fn set_max_parallelism(&mut self, max_parallelism: usize) {
         self.max_parallelism = max_parallelism;
-    }
-
-    pub fn set_fail_fast(&mut self, fail_fast: bool) {
-        self.fail_fast = fail_fast;
     }
 
     /// True if `key` matches this pattern's compiled regex.
@@ -224,9 +217,14 @@ impl S3GlobMatcher {
     /// 4. Search for all folders in ["foo/bar", "foo/baz"]
     /// 4. Append "qux" -> ["foo/bar/qux", "foo/baz/qux"]
     /// 5. Filter by "*" -> keep prefixes whose last component starts with "qux"
-    pub async fn find_prefixes(
+    ///
+    /// Each failed request is sent through `tx` when it happens, after the
+    /// matches found so far (see [`Self::send_discovery_error`]).
+    /// Discovery ends early once the run's listing token has fired.
+    pub(crate) async fn find_prefixes(
         &self,
         mut engine: impl Engine + Clone,
+        tx: &MatchSender,
     ) -> Result<PrefixSearchResult> {
         debug!("finding prefixes for {}", self.raw);
         let prefix_progress = progress::get().spinner(progress::prefix_spinner_style());
@@ -240,10 +238,11 @@ impl S3GlobMatcher {
         let mut prev_part = None;
         let mut part_iter = self.parts.iter().enumerate();
         let mut max_candidate_prefixes = 0;
-        let mut errors = Vec::new();
+        // `objects[..flushed]` have already been sent through `tx`.
+        let mut flushed = 0;
         for (part_idx, part) in &mut part_iter {
-            if self.fail_fast && !errors.is_empty() {
-                debug!("discovery failed with --fail-fast, stopping");
+            if tx.token().is_cancelled() {
+                debug!("run stopped, ending discovery");
                 prefixes.clear();
                 break;
             }
@@ -274,6 +273,7 @@ impl S3GlobMatcher {
                             initial,
                             &mut objects,
                             &mut max_candidate_prefixes,
+                            tx.token(),
                         )
                         .await?;
                     max_candidate_prefixes = max_candidate_prefixes.max(prefixes.len());
@@ -289,34 +289,33 @@ impl S3GlobMatcher {
                     // might have no prefixes if we only found objects before any prefixes
                     if scan_might_help && !prefixes.is_empty() {
                         debug!(part = %part.display(), "scanning for keys in an Any");
-                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                        let (scan_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
                         let mut tasks = Vec::new();
                         let semaphore = Arc::new(Semaphore::new(self.max_parallelism));
                         for prefix in &prefixes {
                             let client_prefix = prefix.clone();
                             let delimiter = delimiter.clone();
-                            let tx = tx.clone();
+                            let scan_tx = scan_tx.clone();
                             let permit = semaphore.clone().acquire_owned().await;
                             let mut engine = engine.clone();
                             let prefix = prefix.clone();
                             let regex = self.regex.clone();
 
-                            let task = tokio::spawn(async move {
+                            let task = spawn_until_cancelled(tx.token(), async move {
                                 // if the prefix matches the regex, we can return it immediately
                                 if !client_prefix.is_empty() && regex.is_match(&client_prefix) {
-                                    tx.send(Ok((
+                                    let _ = scan_tx.send(Ok((
                                         prefix.clone(),
                                         ScanResult::for_prefix(prefix.clone()),
-                                    )))
-                                    .expect("send to unbounded channel always works");
+                                    )));
                                 }
                                 match engine.scan_prefixes(&client_prefix, &delimiter, None).await {
                                     Ok(results) => {
-                                        let _ = tx.send(Ok((prefix, results)));
+                                        let _ = scan_tx.send(Ok((prefix, results)));
                                     }
                                     Err(e) => {
-                                        let _ = tx.send(Err(e));
+                                        let _ = scan_tx.send(Err(e));
                                     }
                                 }
                                 drop(permit);
@@ -324,7 +323,7 @@ impl S3GlobMatcher {
                             tasks.push(task);
                         }
 
-                        drop(tx);
+                        drop(scan_tx);
 
                         let mut new_prefixes = BTreeSet::new();
                         let mut new_prefix_count = 0;
@@ -334,11 +333,8 @@ impl S3GlobMatcher {
                                 Err(e) => {
                                     // This prefix's subtree is lost; the
                                     // error makes the run fail at the end.
-                                    errors.push(e);
-                                    if self.fail_fast {
-                                        for task in &tasks {
-                                            task.abort();
-                                        }
+                                    self.send_discovery_error(tx, &objects, &mut flushed, e);
+                                    if tx.token().is_cancelled() {
                                         break;
                                     }
                                     continue;
@@ -421,14 +417,18 @@ impl S3GlobMatcher {
                             break;
                         }
                         max_candidate_prefixes = max_candidate_prefixes.max(new_prefixes.len());
-                        prefixes = check_prefixes(
+                        let (found, errors) = check_prefixes(
                             &mut engine,
                             &prefixes,
                             new_prefixes,
                             self.max_parallelism,
-                            &mut errors,
+                            tx.token(),
                         )
                         .await;
+                        for e in errors {
+                            self.send_discovery_error(tx, &objects, &mut flushed, e);
+                        }
+                        prefixes = found;
                     } else {
                         // Build up the filters and appends
                         let mut filters = BTreeSet::new();
@@ -539,14 +539,17 @@ impl S3GlobMatcher {
                             }
                             trace!(new_prefixes = ?new_prefixes, new_prefix_count = new_prefixes.len(), "checking appended prefixes");
                             max_candidate_prefixes = max_candidate_prefixes.max(new_prefixes.len());
-                            let new_prefixes = check_prefixes(
+                            let (new_prefixes, errors) = check_prefixes(
                                 &mut engine,
                                 &prefixes,
                                 new_prefixes,
                                 self.max_parallelism,
-                                &mut errors,
+                                tx.token(),
                             )
                             .await;
+                            for e in errors {
+                                self.send_discovery_error(tx, &objects, &mut flushed, e);
+                            }
                             if new_prefixes.is_empty() {
                                 if objects.is_empty() {
                                     debug!("no prefixes matched and no objects exist");
@@ -635,14 +638,40 @@ impl S3GlobMatcher {
         }
         Ok(PrefixSearchResult {
             prefixes: prefixes.into_iter().collect(),
-            objects,
-            errors,
+            objects: objects.split_off(flushed),
             max_candidate_prefixes,
         })
     }
 
-    pub(crate) async fn get_objects<E: Engine + Clone>(&self, engine: E) -> Result<ListResult> {
-        let mut presult = self.find_prefixes(engine.clone()).await?;
+    /// Send the matches discovery holds and has not sent yet, then `err`.
+    ///
+    /// The matches go first so that a fail-fast stop, which drops
+    /// everything after the error, keeps what was found before it.
+    fn send_discovery_error(
+        &self,
+        tx: &MatchSender,
+        objects: &[S3Object],
+        flushed: &mut usize,
+        err: anyhow::Error,
+    ) {
+        let held = objects.get(*flushed..).unwrap_or_default();
+        if !held.is_empty() {
+            tx.send_matches(held.iter().cloned().map(PrefixResult::Object).collect());
+        }
+        *flushed = objects.len();
+        tx.send_error(err);
+    }
+
+    /// Discover, then list what matches, sending everything through `tx`.
+    ///
+    /// The stream on `tx`'s receiver ends once every task of the run has
+    /// finished or been cancelled.
+    pub(crate) async fn get_objects<E: Engine + Clone>(
+        &self,
+        engine: E,
+        tx: MatchSender,
+    ) -> Result<ListResult> {
+        let presult = self.find_prefixes(engine.clone(), &tx).await?;
         trace!(?presult.prefixes, "matcher generated prefixes");
         debug!(
             prefix_count = presult.prefixes.len(),
@@ -654,26 +683,11 @@ impl S3GlobMatcher {
         };
         let total_prefixes = presult.prefixes.len();
         let max_candidate_prefixes = presult.max_candidate_prefixes;
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<MatchBatch>();
         let re = self.regex.clone();
         debug!(regex = %re.as_str(), "full regex");
-        let errors = std::mem::take(&mut presult.errors);
-        if self.fail_fast && !errors.is_empty() {
-            // Hand over what discovery already found, then the errors, and
-            // list nothing more: the consumer stops at the first error.
-            tx.send(Ok(presult
-                .objects
-                .into_iter()
-                .filter(|o| self.match_obj(o))
-                .map(PrefixResult::Object)
-                .collect()))?;
-            for e in errors {
-                tx.send(Err(e))?;
-            }
+        if tx.token().is_cancelled() {
+            debug!("run stopped during discovery, listing nothing more");
         } else {
-            for e in errors {
-                tx.send(Err(e))?;
-            }
             let permit = Arc::new(Semaphore::new(self.max_parallelism));
             if self.is_complete() {
                 engine
@@ -692,7 +706,6 @@ impl S3GlobMatcher {
                 max_candidate_prefixes,
             },
             status,
-            rx,
         })
     }
 
@@ -732,6 +745,7 @@ impl S3GlobMatcher {
         initial: BTreeSet<String>,
         objects: &mut Vec<S3Object>,
         max_candidate_prefixes: &mut usize,
+        token: &RunToken,
     ) -> Result<BTreeSet<String>> {
         let probe_max_keys = self.probe_max_keys;
         let mut settled: BTreeSet<String> = BTreeSet::new();
@@ -748,7 +762,7 @@ impl S3GlobMatcher {
             // Phase 1: parallel probe of the frontier.
             let probe_results = {
                 let engine = engine.clone();
-                fan_out_per_prefix(&frontier, self.max_parallelism, move |prefix| {
+                fan_out_per_prefix(&frontier, self.max_parallelism, token, move |prefix| {
                     let mut engine = engine.clone();
                     async move { engine.probe_prefix(&prefix, probe_max_keys).await }
                 })
@@ -787,7 +801,7 @@ impl S3GlobMatcher {
             let scan_results = {
                 let engine = engine.clone();
                 let delimiter = delimiter.to_string();
-                fan_out_per_prefix(&to_scan, self.max_parallelism, move |prefix| {
+                fan_out_per_prefix(&to_scan, self.max_parallelism, token, move |prefix| {
                     let mut engine = engine.clone();
                     let delimiter = delimiter.clone();
                     async move {
@@ -895,14 +909,16 @@ impl S3GlobMatcher {
 }
 
 /// Run `make` over each prefix in parallel, bounded by
-/// `max_parallelism`, and return one `(prefix, Result)` per input.
+/// `max_parallelism`, and return one `(prefix, Result)` per input that
+/// finished before `token` fired.
 ///
 /// `make` is called once per prefix with the owned `String` and must
-/// produce a `Send + 'static` future — the helper does the
-/// `tokio::spawn` and `Semaphore`-bounded channel collection.
+/// produce a `Send + 'static` future — the helper does the spawning and
+/// `Semaphore`-bounded channel collection.
 async fn fan_out_per_prefix<T, F, Fut>(
     prefixes: &BTreeSet<String>,
     max_parallelism: usize,
+    token: &RunToken,
     mut make: F,
 ) -> Vec<(String, Result<T>)>
 where
@@ -920,7 +936,7 @@ where
         let tx = tx.clone();
         let permit = semaphore.clone().acquire_owned().await;
         let fut = make(prefix.clone());
-        tokio::spawn(async move {
+        spawn_until_cancelled(token, async move {
             let result = fut.await;
             drop(permit);
             let _ = tx.send((prefix, result)).await;
@@ -934,47 +950,66 @@ where
     out
 }
 
+/// The `new_prefixes` that exist, and the checks that failed.
 async fn check_prefixes(
     engine: &mut (impl Engine + Clone),
     prefixes: &BTreeSet<String>,
     new_prefixes: BTreeSet<String>,
     max_parallelism: usize,
-    errors: &mut Vec<anyhow::Error>,
-) -> BTreeSet<String> {
+    token: &RunToken,
+) -> (BTreeSet<String>, Vec<anyhow::Error>) {
     if prefixes.is_empty() || new_prefixes.is_empty() {
         debug!("check_prefixes called with no prefixes to build off of or none to check");
-        return BTreeSet::new();
+        return (BTreeSet::new(), Vec::new());
     }
     let checked = engine
-        .check_prefixes(new_prefixes.clone(), max_parallelism)
+        .check_prefixes(new_prefixes.clone(), max_parallelism, token)
         .await;
-    let checked_prefixes = checked.found;
-    let any_failed = !checked.errors.is_empty();
-    errors.extend(checked.errors);
-    // When checks failed we can't claim the prefixes don't exist.
-    if checked_prefixes.is_empty() && !any_failed {
-        let mut message = vec!["Searched for prefixes do not exist in the bucket:".to_string()];
-        let new_prefixes = new_prefixes.iter().collect::<Vec<_>>();
-        let mut new_idx = 0;
-        for prefix in prefixes {
-            message.push(format!("  {}", prefix));
-            let mut new_prefix = new_prefixes.get(new_idx);
-            while new_prefix.is_some()
-                && &prefix <= new_prefix.unwrap()
-                && new_prefix.unwrap().starts_with(prefix)
-            {
-                message.push(format!(
-                    "    INVALID: {}",
-                    &new_prefixes[new_idx][prefix.len()..]
-                ));
-                new_idx += 1;
-                new_prefix = new_prefixes.get(new_idx);
-            }
-        }
-
-        progressln!("{}", message.join("\n"));
+    if let Some(message) = missing_prefixes_message(
+        prefixes,
+        &new_prefixes,
+        &checked.found,
+        &checked.errors,
+        token,
+    ) {
+        progressln!("{message}");
     }
-    checked_prefixes
+    (checked.found, checked.errors)
+}
+
+/// The "do not exist" report, when every checked prefix came back absent.
+/// None when a check failed (we can't claim the prefixes don't exist) or
+/// the run has stopped (a cancelled check finds nothing, which says
+/// nothing about the bucket).
+fn missing_prefixes_message(
+    prefixes: &BTreeSet<String>,
+    new_prefixes: &BTreeSet<String>,
+    found: &BTreeSet<String>,
+    errors: &[anyhow::Error],
+    token: &RunToken,
+) -> Option<String> {
+    if !found.is_empty() || !errors.is_empty() || token.is_cancelled() {
+        return None;
+    }
+    let mut message = vec!["Searched for prefixes do not exist in the bucket:".to_string()];
+    let new_prefixes = new_prefixes.iter().collect::<Vec<_>>();
+    let mut new_idx = 0;
+    for prefix in prefixes {
+        message.push(format!("  {}", prefix));
+        let mut new_prefix = new_prefixes.get(new_idx);
+        while new_prefix.is_some()
+            && &prefix <= new_prefix.unwrap()
+            && new_prefix.unwrap().starts_with(prefix)
+        {
+            message.push(format!(
+                "    INVALID: {}",
+                &new_prefixes[new_idx][prefix.len()..]
+            ));
+            new_idx += 1;
+            new_prefix = new_prefixes.get(new_idx);
+        }
+    }
+    Some(message.join("\n"))
 }
 
 fn prefix_join(prefix: &str, alt: &str) -> String {
@@ -982,12 +1017,65 @@ fn prefix_join(prefix: &str, alt: &str) -> String {
 }
 // Final listing code
 
-/// One message on the [`ListResult::rx`] channel.
+/// One message on a run's match stream.
 ///
 /// An `Err` means some part of the keyspace could not be listed, so the
-/// stream as a whole is incomplete. Listing continues past it; the consumer
-/// decides whether to stop.
+/// stream as a whole is incomplete. Whether listing continues past it is
+/// the run's `RunControl`'s decision; the consumer reads to the end.
 pub(crate) type MatchBatch = Result<Vec<PrefixResult>>;
+
+/// The only way a matcher run's producers send matches and errors.
+///
+/// Built from the run's [`RunControl`]: each error is reported to it as a
+/// listing failure, and nothing is forwarded once it says the listing has
+/// stopped, so the error that stopped it is the last item.
+#[derive(Clone)]
+pub(crate) struct MatchSender {
+    tx: UnboundedSender<MatchBatch>,
+    control: RunControl,
+}
+
+impl MatchSender {
+    pub(crate) fn channel(control: &RunControl) -> (Self, UnboundedReceiver<MatchBatch>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Self {
+                tx,
+                control: control.clone(),
+            },
+            rx,
+        )
+    }
+
+    pub(crate) fn send_matches(&self, matches: Vec<PrefixResult>) {
+        self.control.forward_while_listing(|| {
+            // A closed receiver is handled below.
+            let _ = self.tx.send(Ok(matches));
+        });
+        self.cancel_if_reader_gone();
+    }
+
+    pub(crate) fn send_error(&self, err: anyhow::Error) {
+        self.control.report_and_forward(FailureKind::Listing, || {
+            // A closed receiver is handled below.
+            let _ = self.tx.send(Err(err));
+        });
+        self.cancel_if_reader_gone();
+    }
+
+    /// The reader going away (e.g. `ls | head` closing stdout) is an
+    /// outside cancel: nobody will read what the run finds.
+    fn cancel_if_reader_gone(&self) {
+        if self.tx.is_closed() {
+            self.control.cancel();
+        }
+    }
+
+    /// The listing token every matcher task runs on.
+    pub(crate) fn token(&self) -> &RunToken {
+        self.control.listing_token()
+    }
+}
 
 #[derive(Debug)]
 pub(crate) enum PrefixResult {
@@ -1013,7 +1101,6 @@ impl PrefixResult {
 pub(crate) struct ListResult {
     pub(crate) status: LiveStatus,
     pub(crate) totals: Totals,
-    pub(crate) rx: UnboundedReceiver<MatchBatch>,
 }
 
 pub(crate) struct Totals {
@@ -1025,6 +1112,45 @@ pub(crate) struct Totals {
 pub(crate) struct LiveStatus {
     pub(crate) total_objects: Arc<AtomicUsize>,
     pub(crate) seen_prefixes: Arc<AtomicUsize>,
+}
+
+/// A run made for a test, and its match stream.
+#[cfg(test)]
+pub(crate) struct TestRun {
+    pub(crate) rx: UnboundedReceiver<MatchBatch>,
+}
+
+#[cfg(test)]
+impl S3GlobMatcher {
+    /// [`Self::find_prefixes`] in a keep-going run whose stream nobody reads.
+    pub(crate) async fn find_prefixes_keep_going(
+        &self,
+        engine: impl Engine + Clone,
+    ) -> Result<PrefixSearchResult> {
+        let control = RunControl::new(crate::run_control::ErrorPolicy::KeepGoing);
+        let (tx, _rx) = MatchSender::channel(&control);
+        self.find_prefixes(engine, &tx).await
+    }
+
+    /// [`Self::get_objects`] in a fresh run under `policy`.
+    pub(crate) async fn get_objects_with<E: Engine + Clone>(
+        &self,
+        engine: E,
+        policy: crate::run_control::ErrorPolicy,
+    ) -> Result<TestRun> {
+        let control = RunControl::new(policy);
+        let (tx, rx) = MatchSender::channel(&control);
+        self.get_objects(engine, tx).await?;
+        Ok(TestRun { rx })
+    }
+
+    pub(crate) async fn get_objects_keep_going<E: Engine + Clone>(
+        &self,
+        engine: E,
+    ) -> Result<TestRun> {
+        self.get_objects_with(engine, crate::run_control::ErrorPolicy::KeepGoing)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -1049,7 +1175,10 @@ mod tests {
         scanner.set_min_prefixes(0);
         let engine = MockS3Engine::new(vec!["src/foo/bar".to_string()]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         assert!(prefixes == vec!["src/foo/bar"]);
         let e: &[(&str, &str)] = &[];
         engine.assert_calls(e);
@@ -1067,7 +1196,10 @@ mod tests {
             "src/qux/baz".to_string(), // Should be filtered out
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         assert!(prefixes == vec!["src/bar/baz", "src/foo/baz"]);
         let e: &[(&str, &str)] = &[];
         engine.assert_calls(e);
@@ -1087,7 +1219,10 @@ mod tests {
             "src/qux/baz".to_string(), // Should be filtered out
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         engine.assert_calls(&[("src/bar", "/"), ("src/foo", "/")]);
         assert!(prefixes == vec!["src/bar/baz", "src/foo-quux/baz", "src/foo/baz"]);
         Ok(())
@@ -1105,14 +1240,17 @@ mod tests {
         ]);
         info!(?engine.paths);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         assert!(prefixes == vec!["src/bar/main.rs", "src/foo/main.rs"]);
         engine.assert_calls(&[("src/", "/")]);
         Ok(())
     }
 
     /// Drain a `get_objects` stream into (matched keys, error count).
-    async fn collect_list(mut result: ListResult) -> (Vec<String>, usize) {
+    async fn collect_list(mut result: TestRun) -> (Vec<String>, usize) {
         let mut keys = Vec::new();
         let mut errors = 0;
         while let Some(batch) = result.rx.recv().await {
@@ -1137,7 +1275,7 @@ mod tests {
 
         let (keys, errors) = collect_list(
             scanner
-                .get_objects(S3Engine::new(Direct::new(fake)))
+                .get_objects_keep_going(S3Engine::new(Direct::new(fake)))
                 .await?,
         )
         .await;
@@ -1160,7 +1298,7 @@ mod tests {
         let scanner = S3GlobMatcher::parse("src/*/*.rs".to_string(), "/", false)?;
         let engine = three_dirs().with_failures(["src/b/"]);
 
-        let (keys, errors) = collect_list(scanner.get_objects(engine).await?).await;
+        let (keys, errors) = collect_list(scanner.get_objects_keep_going(engine).await?).await;
         // src/b/ is lost and reported; the rest is still found.
         assert!(keys == vec!["src/a/x.rs", "src/c/x.rs"]);
         assert!(errors == 1);
@@ -1170,11 +1308,15 @@ mod tests {
     #[tokio::test]
     async fn test_discovery_scan_failure_fail_fast_lists_nothing_more() -> Result<()> {
         setup_logging(Some("s3glob=trace"));
-        let mut scanner = S3GlobMatcher::parse("src/*/*.rs".to_string(), "/", false)?;
-        scanner.set_fail_fast(true);
+        let scanner = S3GlobMatcher::parse("src/*/*.rs".to_string(), "/", false)?;
         let engine = three_dirs().with_failures(["src/b/"]);
 
-        let (keys, errors) = collect_list(scanner.get_objects(engine).await?).await;
+        let (keys, errors) = collect_list(
+            scanner
+                .get_objects_with(engine, crate::run_control::ErrorPolicy::FailFast)
+                .await?,
+        )
+        .await;
         // Only what discovery had already found is handed over (at most
         // the siblings scanned before the failure), then the error.
         assert!(!keys.contains(&"src/b/x.rs".to_string()));
@@ -1190,7 +1332,7 @@ mod tests {
         let engine = MockS3Engine::new(vec!["a/x.rs".to_string(), "b/x.rs".to_string()])
             .with_failures(["b/"]);
 
-        let (keys, errors) = collect_list(scanner.get_objects(engine).await?).await;
+        let (keys, errors) = collect_list(scanner.get_objects_keep_going(engine).await?).await;
         assert!(keys == vec!["a/x.rs"]);
         assert!(errors == 1);
         Ok(())
@@ -1207,7 +1349,7 @@ mod tests {
         // is lost, so nothing is reported.
         let engine = three_dirs().with_failures(["src/"]);
 
-        let (keys, errors) = collect_list(scanner.get_objects(engine).await?).await;
+        let (keys, errors) = collect_list(scanner.get_objects_keep_going(engine).await?).await;
         assert!(keys == vec!["src/a/x.rs", "src/b/x.rs", "src/c/x.rs"]);
         assert!(errors == 0);
         Ok(())
@@ -1225,7 +1367,10 @@ mod tests {
             "src/other.rs".to_string(),
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         // Should stop at src/ since ** matches anything after
         assert!(prefixes == vec!["src/"]);
         let e: &[(&str, &str)] = &[];
@@ -1247,7 +1392,10 @@ mod tests {
             "src/foo/test.rs".to_string(),
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         // src/ has 3 sub-dirs: bar/, baz/, foo/ — one expansion round reaches min_prefixes
         assert!(prefixes == vec!["src/bar/", "src/baz/", "src/foo/"]);
         engine.assert_calls(&[("src/", "/")]);
@@ -1267,7 +1415,10 @@ mod tests {
             "src/foo/c/test.rs".to_string(),
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         // Round 1: src/ → src/foo/ (1 prefix < 3)
         // Round 2: src/foo/ → src/foo/a/, src/foo/b/, src/foo/c/ (3 prefixes >= 3)
         assert!(prefixes == vec!["src/foo/a/", "src/foo/b/", "src/foo/c/"]);
@@ -1297,7 +1448,7 @@ mod tests {
         ];
         let engine = MockS3Engine::new(paths.clone());
 
-        let presult = scanner.find_prefixes(engine.clone()).await?;
+        let presult = scanner.find_prefixes_keep_going(engine.clone()).await?;
         // Round 1: scan(src/) → branch into {src/bar/, src/foo/}.
         // Round 2: scan(src/bar/) → branch (src/bar/a/);
         //          scan(src/foo/) → leaf → forward two .rs files.
@@ -1329,7 +1480,7 @@ mod tests {
         // listing work and just forwards the already-collected objects.
         // Each matching key is emitted exactly once.
         let mut result = scanner
-            .get_objects(MockS3Engine::new(paths.clone()))
+            .get_objects_keep_going(MockS3Engine::new(paths.clone()))
             .await?;
         let mut keys: Vec<String> = Vec::new();
         while let Some(batch) = result.rx.recv().await {
@@ -1360,7 +1511,10 @@ mod tests {
             "c/test.rs".to_string(),
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         // Already 3 prefixes (a/, b/, c/) — no expansion calls needed
         assert!(prefixes == vec!["a/", "b/", "c/"]);
         // check_prefixes is called (for the Choice part), but no scan_prefixes for **
@@ -1384,7 +1538,7 @@ mod tests {
             "src/foo/test.rs".to_string(),
         ]);
 
-        let presult = scanner.find_prefixes(engine.clone()).await?;
+        let presult = scanner.find_prefixes_keep_going(engine.clone()).await?;
         // Probe returned 2 keys, not truncated → both resolved directly.
         assert!(presult.prefixes.is_empty());
         let object_keys: Vec<String> = presult.objects.iter().map(|o| o.key.clone()).collect();
@@ -1416,7 +1570,7 @@ mod tests {
             "src/skip.txt".to_string(),
         ]);
 
-        let mut result = scanner.get_objects(engine).await?;
+        let mut result = scanner.get_objects_keep_going(engine).await?;
 
         let mut keys: Vec<String> = Vec::new();
         while let Some(batch) = result.rx.recv().await {
@@ -1480,7 +1634,7 @@ mod tests {
         // — the truncated parent c/ stays in prefixes, the leaves go
         // to objects.
         let presult = scanner
-            .find_prefixes(MockS3Engine::new(paths.clone()))
+            .find_prefixes_keep_going(MockS3Engine::new(paths.clone()))
             .await?;
         assert!(
             presult.prefixes == vec!["c/".to_string()],
@@ -1517,7 +1671,7 @@ mod tests {
         // once. A bug that admitted overlapping prefixes would surface
         // here as duplicate emissions even if invariant 1 missed it.
         let mut result = scanner
-            .get_objects(MockS3Engine::new(paths.clone()))
+            .get_objects_keep_going(MockS3Engine::new(paths.clone()))
             .await?;
         let mut keys: Vec<String> = Vec::new();
         while let Some(batch) = result.rx.recv().await {
@@ -1558,7 +1712,7 @@ mod tests {
             "src/e/x.rs".to_string(),
         ]);
 
-        let presult = scanner.find_prefixes(engine.clone()).await?;
+        let presult = scanner.find_prefixes_keep_going(engine.clone()).await?;
         assert!(
             presult.prefixes == vec!["src/"],
             "expected fallback to parent, got prefixes={:?}",
@@ -1584,7 +1738,7 @@ mod tests {
         ];
 
         let presult = scanner
-            .find_prefixes(MockS3Engine::new(paths.clone()))
+            .find_prefixes_keep_going(MockS3Engine::new(paths.clone()))
             .await?;
 
         // After expansion, src/foo/ is replaced by src/foo/sub/. For
@@ -1604,7 +1758,7 @@ mod tests {
         // BFS scheduling; either path is correct, but neither file may
         // be missing or duplicated in the output.
         let mut result = scanner
-            .get_objects(MockS3Engine::new(paths.clone()))
+            .get_objects_keep_going(MockS3Engine::new(paths.clone()))
             .await?;
         let mut keys: Vec<String> = Vec::new();
         while let Some(batch) = result.rx.recv().await {
@@ -1650,7 +1804,7 @@ mod tests {
             .collect();
         let engine = MockS3Engine::new(paths);
 
-        let presult = scanner.find_prefixes(engine).await?;
+        let presult = scanner.find_prefixes_keep_going(engine).await?;
 
         // The cap fired and kept the full new_frontier of 10 sub-dirs.
         assert!(
@@ -1704,7 +1858,7 @@ mod tests {
         ];
         let engine = MockS3Engine::new(paths.clone()).with_forced_truncation(["src/dense/"]);
 
-        let presult = scanner.find_prefixes(engine).await?;
+        let presult = scanner.find_prefixes_keep_going(engine).await?;
 
         // src/dense/ must end up settled (not expanded into children
         // and not dropped); src/sparse/ probe-resolves to objects.
@@ -1760,7 +1914,7 @@ mod tests {
         // a/'s probe produced 1 key (objects forwarded); b/ scan empty
         // (settled); c/ scan branched. Round 1 probes all three; later
         // rounds may probe further descendants (c/x/, c/y/, c/z/).
-        let presult = scanner.find_prefixes(engine.clone()).await?;
+        let presult = scanner.find_prefixes_keep_going(engine.clone()).await?;
         let probes: Vec<String> = engine
             .probe_calls
             .lock()
@@ -1793,7 +1947,7 @@ mod tests {
 
         // End-to-end: every matching key emitted exactly once.
         let mut result = scanner
-            .get_objects(MockS3Engine::new(paths.clone()))
+            .get_objects_keep_going(MockS3Engine::new(paths.clone()))
             .await?;
         let mut keys: Vec<String> = Vec::new();
         while let Some(batch) = result.rx.recv().await {
@@ -1837,7 +1991,10 @@ mod tests {
             "src/dog/zebra.rs".to_string(), // Should be filtered out
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         engine.assert_calls(&[("src/a", "/"), ("src/b", "/"), ("src/c", "/")]);
         assert!(prefixes == vec!["src/abc/zebra.rs", "src/baz/zebra.rs", "src/cat/zebra.rs"]);
         Ok(())
@@ -1863,7 +2020,10 @@ mod tests {
             "literal/other/baz".to_string(), // Should be filtered out
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         engine.assert_calls(&[("literal/bar", "/"), ("literal/foo", "/")]);
         assert!(
             prefixes
@@ -1899,7 +2059,10 @@ mod tests {
             "literal/foo-quux-bar/baz".to_string(),
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         assert!(prefixes == vec!["literal/bar-quux/baz", "literal/foo-quux/baz"]);
         engine.assert_calls(&[("literal/bar", "/"), ("literal/foo", "/")]);
         Ok(())
@@ -1920,7 +2083,10 @@ mod tests {
             "literal/not-match/baz".to_string(), // Should be filtered out
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         engine.assert_calls(&[("literal/", "/")]);
         assert!(prefixes == vec!["literal/other-bar/baz", "literal/something-foo/baz"]);
         Ok(())
@@ -1943,7 +2109,10 @@ mod tests {
             "literal/quux-other/baz".to_string(), // Should be filtered out
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         engine.assert_calls(&[("literal/quux", "/")]);
         assert!(prefixes == vec!["literal/quux-foo/baz", "literal/quux-something-bar/baz"]);
         Ok(())
@@ -1965,7 +2134,10 @@ mod tests {
             "literal/other/a.rs".to_string(), // Should be filtered out
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         engine.assert_calls(&[("literal/baz", "/")]);
         assert!(
             prefixes
@@ -1994,7 +2166,10 @@ mod tests {
             "literal/baz-c/1.rs".to_string(), // Should be filtered out
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         engine.assert_calls(&[("literal/baz", "/")]);
         assert!(prefixes == vec!["literal/baz-a/1.rs", "literal/baz-extra-b/1.rs"]);
         Ok(())
@@ -2011,7 +2186,10 @@ mod tests {
             "src/other/file".to_string(), // Should be filtered out
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         assert!(prefixes == vec!["src/tmp/file"]);
         let e: &[(&str, &str)] = &[];
         engine.assert_calls(e);
@@ -2029,7 +2207,10 @@ mod tests {
             "src/other/file".to_string(), // Should be filtered out
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         assert!(prefixes == vec!["src/file", "src/tmp/file"]);
         let e: &[(&str, &str)] = &[];
         engine.assert_calls(e);
@@ -2053,7 +2234,10 @@ mod tests {
             "src/foo/baz/test".to_string(), // Should be filtered out
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         assert!(prefixes == vec!["src/baz/test", "src/foo/bar/test"]);
         let e: &[(&str, &str)] = &[]; // No API calls needed since alternation is static
         engine.assert_calls(e);
@@ -2072,7 +2256,10 @@ mod tests {
             "a/foo".to_string(), // Should be filtered out
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         assert!(prefixes == vec!["b/foo", "c/foo", "xyz/foo"]);
         engine.assert_calls(&[("", "/")]);
         Ok(())
@@ -2091,7 +2278,7 @@ mod tests {
         ]);
 
         let objects = scanner
-            .find_prefixes(engine.clone())
+            .find_prefixes_keep_going(engine.clone())
             .await?
             .objects
             .into_iter()
@@ -2114,7 +2301,10 @@ mod tests {
             "other/baz".to_string(), // Should be filtered out
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         assert!(prefixes == vec!["bar-def/baz", "foo-abc/baz"]);
         engine.assert_calls(&[("bar", "/"), ("foo", "/")]);
         Ok(())
@@ -2134,7 +2324,10 @@ mod tests {
             "c-b/foo".to_string(), // (second part starts with b)
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         assert!(prefixes == vec!["c-x/foo", "d-y/foo"]);
         engine.assert_calls(&[("", "/")]);
         Ok(())
@@ -2157,7 +2350,10 @@ mod tests {
             "foo///bar".to_string(),   // Should be filtered out (the excluded char)
         ]);
 
-        let prefixes = scanner.find_prefixes(engine.clone()).await?.prefixes;
+        let prefixes = scanner
+            .find_prefixes_keep_going(engine.clone())
+            .await?
+            .prefixes;
         assert!(prefixes == vec!["foo/a/bar", "foo/x/bar"]);
         engine.assert_calls(&[("foo/", "/")]);
         Ok(())
@@ -2178,7 +2374,7 @@ mod tests {
         ]);
 
         let objects = scanner
-            .find_prefixes(engine.clone())
+            .find_prefixes_keep_going(engine.clone())
             .await?
             .objects
             .into_iter()
@@ -2200,7 +2396,7 @@ mod tests {
         ]);
 
         let objects = scanner
-            .find_prefixes(engine.clone())
+            .find_prefixes_keep_going(engine.clone())
             .await?
             .objects
             .into_iter()
@@ -2222,7 +2418,7 @@ mod tests {
         ]);
 
         let objects = scanner
-            .find_prefixes(engine.clone())
+            .find_prefixes_keep_going(engine.clone())
             .await?
             .objects
             .into_iter()
@@ -2317,5 +2513,288 @@ mod tests {
             let ednm: &[&str] = &[];
             assert_scanner_part!($part, Choice($expected), em, !ednm);
         }};
+    }
+
+    /// Drain whatever is already on a match stream: (keys, errors).
+    fn drain_now(rx: &mut UnboundedReceiver<MatchBatch>) -> (Vec<String>, Vec<String>) {
+        let mut keys = Vec::new();
+        let mut errors = Vec::new();
+        while let Ok(batch) = rx.try_recv() {
+            match batch {
+                Ok(batch) => keys.extend(batch.into_iter().map(|r| r.key())),
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+        (keys, errors)
+    }
+
+    fn object(key: &str) -> PrefixResult {
+        PrefixResult::Object(crate::bucket::s3_object_for_test(
+            aws_sdk_s3::types::Object::builder().key(key).build(),
+        ))
+    }
+
+    /// Under fail-fast the stopping error is the last item forwarded:
+    /// later matches and errors are dropped.
+    #[test]
+    fn match_sender_forwards_nothing_after_the_stopping_error() {
+        use crate::run_control::ErrorPolicy;
+        let control = RunControl::new(ErrorPolicy::FailFast);
+        let (tx, mut rx) = MatchSender::channel(&control);
+        tx.send_matches(vec![object("before")]);
+        tx.send_error(anyhow::anyhow!("first"));
+        tx.send_matches(vec![object("after")]);
+        tx.send_error(anyhow::anyhow!("second"));
+        let (keys, errors) = drain_now(&mut rx);
+        check!(keys == vec!["before"]);
+        check!(errors == vec!["first"]);
+        check!(tx.token().is_cancelled());
+    }
+
+    /// Keep-going forwards every error, and a cancel stops forwarding.
+    #[test]
+    fn match_sender_keeps_going_until_cancelled() {
+        use crate::run_control::ErrorPolicy;
+        let control = RunControl::new(ErrorPolicy::KeepGoing);
+        let (tx, mut rx) = MatchSender::channel(&control);
+        tx.send_error(anyhow::anyhow!("first"));
+        tx.send_matches(vec![object("between")]);
+        tx.send_error(anyhow::anyhow!("second"));
+        control.cancel();
+        tx.send_matches(vec![object("after")]);
+        tx.send_error(anyhow::anyhow!("third"));
+        let (keys, errors) = drain_now(&mut rx);
+        check!(keys == vec!["between"]);
+        check!(errors == vec!["first", "second"]);
+    }
+
+    /// A stopped run's empty prefix check reports no missing prefixes; a
+    /// running one does.
+    #[test]
+    fn missing_prefixes_message_only_while_running() {
+        use crate::run_control::ErrorPolicy;
+        let prefixes = BTreeSet::from(["src/".to_string()]);
+        let new_prefixes = BTreeSet::from(["src/a".to_string()]);
+        let control = RunControl::new(ErrorPolicy::KeepGoing);
+        let message = |control: &RunControl| {
+            missing_prefixes_message(
+                &prefixes,
+                &new_prefixes,
+                &BTreeSet::new(),
+                &[],
+                control.listing_token(),
+            )
+        };
+        check!(message(&control).is_some());
+        control.cancel();
+        check!(message(&control) == None);
+    }
+
+    /// A page source that, like a real request, is made at once and
+    /// answers only after the caller yields.
+    struct YieldingSource {
+        fake: FakeKeyspace,
+    }
+
+    impl crate::listing::PageSource for YieldingSource {
+        async fn list_page(
+            &self,
+            request: &crate::listing::PageRequest,
+        ) -> Result<crate::listing::RawPage, crate::listing::PageError> {
+            let page = self.fake.list_page(request).await;
+            tokio::task::yield_now().await;
+            page
+        }
+
+        async fn head_object(
+            &self,
+            key: &str,
+        ) -> Result<Option<S3Object>, crate::listing::PageError> {
+            self.fake.head_object(key).await
+        }
+
+        fn page_size(&self) -> usize {
+            self.fake.page_size()
+        }
+
+        fn identity(&self) -> &crate::listing::BucketIdentity {
+            self.fake.identity()
+        }
+    }
+
+    /// Dropping the match stream's receiver (`ls | head`) cancels the run:
+    /// the page in flight when the reader went away is the last request.
+    #[tokio::test]
+    async fn dropping_the_receiver_stops_the_listing() -> Result<()> {
+        use crate::run_control::{ErrorPolicy, StopCause};
+
+        let mut scanner = S3GlobMatcher::parse("src/**".to_string(), "/", false)?;
+        scanner.set_min_prefixes(0);
+        let keys: Vec<String> = (0..10).map(|i| format!("src/{i:02}")).collect();
+        let fake = FakeKeyspace::new(keys, 1);
+        let control = RunControl::new(ErrorPolicy::KeepGoing);
+        let (tx, mut rx) = MatchSender::channel(&control);
+        scanner
+            .get_objects(
+                S3Engine::new(Direct::new(YieldingSource { fake: fake.clone() })),
+                tx,
+            )
+            .await?;
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await?;
+        check!(let Some(Ok(_)) = first);
+        drop(rx);
+        // Long enough for the listing to request every remaining page if
+        // nothing stops it.
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+
+        check!(control.stop_cause() == StopCause::Cancelled);
+        // The first page (which also proved `src/` exists) and the page in
+        // flight when the receiver was dropped. Nothing after.
+        check!(
+            fake.requests().len() == 2,
+            "requests: {:?}",
+            fake.requests()
+        );
+        Ok(())
+    }
+
+    /// Threads sending matches race a fail-fast error: no match arrives
+    /// after the error that stopped the listing. A race can't be forced,
+    /// so this catches a send made after the lock is released only most
+    /// of the time; the guarantee is that the send happens under the lock.
+    #[test]
+    fn match_sender_no_match_after_the_stopping_error_under_contention() {
+        use crate::run_control::ErrorPolicy;
+        const SENDERS: usize = 4;
+        for _round in 0..200 {
+            let control = RunControl::new(ErrorPolicy::FailFast);
+            let (tx, mut rx) = MatchSender::channel(&control);
+            let barrier = std::sync::Barrier::new(SENDERS + 1);
+            std::thread::scope(|s| {
+                for _ in 0..SENDERS {
+                    let tx = tx.clone();
+                    let barrier = &barrier;
+                    s.spawn(move || {
+                        barrier.wait();
+                        for _ in 0..50 {
+                            tx.send_matches(vec![object("m")]);
+                        }
+                    });
+                }
+                let tx = tx.clone();
+                let barrier = &barrier;
+                s.spawn(move || {
+                    barrier.wait();
+                    tx.send_error(anyhow::anyhow!("stop"));
+                });
+            });
+            let mut seen_error = false;
+            let mut after_error = 0;
+            while let Ok(batch) = rx.try_recv() {
+                match batch {
+                    Ok(_) if seen_error => after_error += 1,
+                    Ok(_) => {}
+                    Err(_) => seen_error = true,
+                }
+            }
+            check!(seen_error);
+            check!(after_error == 0);
+        }
+    }
+
+    /// A page source that parks its `park_at`-th list request (counting
+    /// from 0) until `release` is notified, before passing it to the fake.
+    struct ParkingSource {
+        fake: FakeKeyspace,
+        calls: std::sync::atomic::AtomicUsize,
+        park_at: usize,
+        reached: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl crate::listing::PageSource for ParkingSource {
+        async fn list_page(
+            &self,
+            request: &crate::listing::PageRequest,
+        ) -> Result<crate::listing::RawPage, crate::listing::PageError> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == self.park_at {
+                self.reached.notify_one();
+                self.release.notified().await;
+            }
+            self.fake.list_page(request).await
+        }
+
+        async fn head_object(
+            &self,
+            key: &str,
+        ) -> Result<Option<S3Object>, crate::listing::PageError> {
+            self.fake.head_object(key).await
+        }
+
+        fn page_size(&self) -> usize {
+            self.fake.page_size()
+        }
+
+        fn identity(&self) -> &crate::listing::BucketIdentity {
+            self.fake.identity()
+        }
+    }
+
+    /// A cancel mid-listing drops the parked request, and no further page
+    /// is requested, even once the request is released.
+    #[tokio::test]
+    async fn cancel_mid_listing_requests_no_further_page() -> Result<()> {
+        use crate::run_control::ErrorPolicy;
+
+        let mut scanner = S3GlobMatcher::parse("src/**".to_string(), "/", false)?;
+        scanner.set_min_prefixes(0);
+        let keys: Vec<String> = (0..10).map(|i| format!("src/{i:02}")).collect();
+        let fake = FakeKeyspace::new(keys, 1);
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        // Request 0 is discovery's existence check of `src/`; requests 1
+        // and 2 are the first two pages of the listing of `src/`.
+        let park_at = 3;
+        let source = ParkingSource {
+            fake: fake.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            park_at,
+            reached: Arc::clone(&reached),
+            release: Arc::clone(&release),
+        };
+        let control = RunControl::new(ErrorPolicy::KeepGoing);
+        let (tx, mut rx) = MatchSender::channel(&control);
+        scanner
+            .get_objects(S3Engine::new(Direct::new(source)), tx)
+            .await?;
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), reached.notified()).await?;
+        control.cancel();
+        // A listing that was not dropped would carry on from here.
+        release.notify_one();
+        let mut keys_seen = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(batch) = rx.recv().await {
+                keys_seen.extend(batch.into_iter().flatten().map(|r| r.key()));
+            }
+        })
+        .await?;
+
+        // The pages before the cancel were listed and delivered.
+        check!(
+            keys_seen == vec!["src/00", "src/01"],
+            "requests: {:?}",
+            fake.requests()
+        );
+        check!(
+            fake.requests().len() == park_at,
+            "requests: {:?}",
+            fake.requests()
+        );
+        Ok(())
     }
 }

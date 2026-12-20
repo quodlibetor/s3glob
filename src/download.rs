@@ -4,6 +4,7 @@ use super::PathMode;
 use super::S3Object;
 use super::add_atomic;
 use crate::bucket::Bucket;
+use crate::run_control::RunToken;
 use anyhow::{Context as _, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,6 +12,8 @@ use std::sync::atomic::AtomicUsize;
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
+
+use crate::spawn::spawn_until_cancelled;
 
 /// A collection of pools for downloading objects
 ///
@@ -32,22 +35,23 @@ pub(crate) struct DlPools {
 }
 
 impl DlPools {
-    /// Create a new set of downloader pools
-    pub(crate) fn new(max_parallelism: usize) -> DlPools {
+    /// Create a new set of downloader pools, whose downloads are dropped
+    /// when `token` fires.
+    pub(crate) fn new(max_parallelism: usize, token: &RunToken) -> DlPools {
         let (two_hundred_kb, rx) = tokio::sync::mpsc::unbounded_channel();
         let semaphore = Arc::new(tokio::sync::Semaphore::new(max_parallelism.min(500)));
-        start_threadpool(semaphore, rx);
+        start_threadpool(semaphore, rx, token);
         let (one_mb, rx) = tokio::sync::mpsc::unbounded_channel();
         let semaphore = Arc::new(tokio::sync::Semaphore::new(max_parallelism.min(50)));
-        start_threadpool(semaphore, rx);
+        start_threadpool(semaphore, rx, token);
 
         let (ten_mb, rx) = tokio::sync::mpsc::unbounded_channel();
         let semaphore = Arc::new(tokio::sync::Semaphore::new(max_parallelism.min(10)));
-        start_threadpool(semaphore, rx);
+        start_threadpool(semaphore, rx, token);
 
         let (more, rx) = tokio::sync::mpsc::unbounded_channel();
         let semaphore = Arc::new(tokio::sync::Semaphore::new(max_parallelism.min(5)));
-        start_threadpool(semaphore, rx);
+        start_threadpool(semaphore, rx, token);
 
         Self {
             two_hundred_kb,
@@ -57,7 +61,11 @@ impl DlPools {
         }
     }
 
-    pub(crate) fn download_object(&self, dl: Downloader, object: S3Object) {
+    /// Queue `object` for download. Answers `RunStopped` once the pools'
+    /// task has stopped taking work after its token fired; a call made just
+    /// after the token fires, before that task has stopped, can still
+    /// answer `Yes`.
+    pub(crate) fn download_object(&self, dl: Downloader, object: S3Object) -> Queued {
         let size = object.size;
         let tx = if size < 200_000 {
             &self.two_hundred_kb
@@ -68,19 +76,33 @@ impl DlPools {
         } else {
             &self.more
         };
-        tx.send((dl, object))
-            .expect("send on channel should succeed");
+        // The pool's receiver is dropped only when its token fired.
+        match tx.send((dl, object)) {
+            Ok(()) => Queued::Yes,
+            Err(_) => Queued::RunStopped,
+        }
     }
+}
+
+/// Whether [`DlPools::download_object`] took the object.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Queued {
+    Yes,
+    /// The run stopped; nothing more will be downloaded.
+    RunStopped,
 }
 
 pub(crate) fn start_threadpool(
     semaphore: Arc<tokio::sync::Semaphore>,
     mut rx: UnboundedReceiver<(Downloader, S3Object)>,
+    token: &RunToken,
 ) {
-    tokio::spawn(async move {
+    let inner = token.clone();
+    spawn_until_cancelled(token, async move {
         while let Some((dl, obj)) = rx.recv().await {
             let permit = semaphore.clone().acquire_owned().await;
-            tokio::spawn(async move {
+            spawn_until_cancelled(&inner, async move {
                 dl.download_object(obj).await;
                 drop(permit);
             });
@@ -247,6 +269,46 @@ pub(crate) fn extract_prefix_to_strip(
 
 #[cfg(test)]
 mod tests {
+    use super::{DlPools, Downloader, Queued};
+    use crate::run_control::{ErrorPolicy, RunControl};
+
+    /// Once the run's root has fired, the pools refuse work instead of
+    /// panicking on their closed queue.
+    #[tokio::test]
+    async fn stopped_pools_refuse_work() {
+        let control = RunControl::new(ErrorPolicy::KeepGoing);
+        let pools = DlPools::new(1, control.root_token());
+        let client = aws_sdk_s3::Client::from_conf(
+            aws_sdk_s3::config::Builder::new()
+                .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+                .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                .build(),
+        );
+        let bucket = crate::bucket::Bucket::new(
+            client,
+            crate::retry::Retrier::new(1, 0, std::time::Duration::from_millis(1)),
+            "bucket".to_string(),
+            None,
+        );
+        let (notifier, _notifications) = tokio::sync::mpsc::unbounded_channel();
+        let dl = Downloader::new(bucket, String::new(), false, "unused".into(), notifier);
+        control.cancel();
+        // Let the pools' tasks see the cancel and drop their queues.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let object = crate::S3Object {
+            key: "k".to_string(),
+            size: 0,
+            last_modified: aws_sdk_s3::primitives::DateTime::from_millis(0),
+            etag: None,
+            storage_class: None,
+            checksum_algorithms: None,
+            restore_status: None,
+        };
+        assert2::check!(pools.download_object(dl.fresh(), object) == Queued::RunStopped);
+    }
+
     use aws_sdk_s3::primitives::DateTime;
 
     use super::*;

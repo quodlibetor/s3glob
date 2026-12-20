@@ -235,7 +235,7 @@ proptest! {
             .collect();
 
         let engine = MockS3Engine::new(bucket.clone());
-        let result = run_async(matcher.find_prefixes(engine))
+        let result = run_async(matcher.find_prefixes_keep_going(engine))
             .map_err(|e| TestCaseError::fail(format!("find_prefixes errored: {e}")))?;
 
         let actual: BTreeSet<String> = result
@@ -303,7 +303,7 @@ proptest! {
 
         let engine = MockS3Engine::new(bucket.clone());
         let collected = run_async(async {
-            let list = matcher.get_objects(engine).await?;
+            let list = matcher.get_objects_keep_going(engine).await?;
             let mut rx = list.rx;
             let mut out: Vec<PrefixResult> = Vec::new();
             while let Some(batch) = rx.recv().await {

@@ -86,6 +86,10 @@ pub struct FaultProxy {
 }
 
 impl FaultProxy {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test infrastructure that lives for the whole test, not part of any s3glob run"
+    )]
     pub async fn start(backend_port: u16, faults: Vec<Fault>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
         let port = listener.local_addr().unwrap().port();

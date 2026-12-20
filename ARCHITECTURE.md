@@ -27,9 +27,9 @@ them to `ls` or `dl`.
 
 ## Session cache
 
-**Status: the seam and the fake keyspace are built; the run's
-cancellation and error control (`RunControl`), the cache and the session
-are designed, not built.** This section is the design for the
+**Status: the seam, the fake keyspace and the run's cancellation and
+error control (`RunControl`) are built; the cache and the session are
+designed, not built.** This section is the design for the
 persistent-mode work: a long-lived session that caches what it has
 listed. Implementation tasks build against it. A rule decided during
 implementation is changed here first.
@@ -489,25 +489,39 @@ life of the process.
 
 **A run** is one matcher run and, for `dl`, the downloads of what it
 found. Each run has a root `CancellationToken`, which is required, not
-an `Option`: a plain `ls` run gets a token nobody fires. The matcher
+an `Option`: a plain `ls` run has one too, fired only if its reader goes
+away. The matcher
 (discovery and listing) runs on `root.child_token()`, the listing token;
 the downloads hold the root. Firing the root also cancels the listing
 token; firing the listing token leaves the root and the downloads
 running. Every task the matcher, the engine and the download pipeline
 start goes through one spawn helper that ties the task to its token:
-when the token fires, the task's future is dropped at its next `.await`.
-Clippy `disallowed-methods` rejects `tokio::spawn` everywhere else.
+once the token has fired, the task's future is never polled again, so it
+is dropped at its next `.await` and makes no request after the cancel.
+Clippy `disallowed-methods` rejects `tokio::spawn` everywhere else, and
+with it every other way to start a task or a thread (`spawn_blocking`,
+`spawn_local`, `JoinSet::spawn`, `Handle::spawn`, `std::thread::spawn`);
+scoped threads (`std::thread::scope`) are not banned. Everything outside `RunControl`
+sees a run's tokens as `RunToken`, which can be watched (`is_cancelled`,
+`cancelled`) and spawned on but has no way to fire.
 
 **One owner for keep-going, fail-fast and cancel: the run's
 `RunControl`.** The caller (`main`, or the `Session` for a query) builds
-one `RunControl` per run from the `ErrorPolicy` and the run's root
-token, and passes it to the run: `get_objects` takes the run's
+one `RunControl` per run from the `ErrorPolicy`; `RunControl::new` makes
+the run's root token itself, so no caller holds a token it could fire.
+The caller passes the `RunControl` to the run: `get_objects` takes the run's
 `MatchSender`, which holds the `RunControl`, never a policy.
 `RunControl::new` is the only function that accepts an `ErrorPolicy`,
 and `RunControl` never hands the policy out. Nothing else fires a run's
 tokens: a failure is reported with `RunControl::report(FailureKind)`,
-and an outside cancel (session supersession or an explicit cancel) calls
-`RunControl::cancel()`, never `root.cancel()`.
+and an outside cancel calls `RunControl::cancel()`. The outside cancels
+are session supersession, an explicit cancel, and the reader going away
+(closed stdout: `ls | head`). For `ls` the reader going away is noticed
+twice: `main` cancels when `ls`'s streaming write finds the pipe closed
+(sorted output is written after listing has already finished), and
+`MatchSender` cancels when a send finds the match stream's receiver
+dropped. `dl` never cancels on a closed stdout: the downloaded files are
+its output, so downloads go on and only the printing stops.
 
 Its vocabulary is closed enums:
 
@@ -667,14 +681,16 @@ wrote.
 | No lock is held across an `.await` | clippy `await_holding_lock = "deny"`. `Cargo.toml` has no `[lints]` table today, and task 005 adds it. |
 | The cache layer spawns nothing | task 004's spawn lint, with no exception for `cache` |
 | Tokens never cross `ListingSource` or `RegionView` | types: `Page`, `FirstPage`, `RegionView` and the trait's methods have no token |
-| Only `RunControl` reads the error policy and fires a run's tokens, for the matcher run and the downloads alike | `ErrorPolicy` is accepted only by `RunControl::new`, and `RunControl` has no accessor for it. Outside cancels go through `RunControl::cancel()`. The matcher has no fail-fast flag, and `Failures` takes no policy: `Failures::record` returns `()`, and `Failures::finish` reads `RunControl`'s `StopCause`. |
-| Every cell of `RunControl`'s transition table does what it says | `RunControl` unit tests, one per cell, each asserting which token was cancelled (listing, root, or none), the next state and the outcome, plus an exhaustive `match` over (state, event) with no `_` arm |
-| At most one report answers `Stopped` per token | a `RunControl` unit test: many concurrent reports of both kinds under `FailFast` give exactly one `Stopped` per token fired |
-| A run has one `StopCause`, and the first stop wins | a `RunControl` unit test racing `cancel()` against a fail-fast report: exactly one `StopCause` is recorded, matching whichever transition won, and the loser records nothing |
+| Only `RunControl` reads the error policy and fires a run's tokens, for the matcher run and the downloads alike | `ErrorPolicy` is accepted only by `RunControl::new`, and `RunControl` has no accessor for it. Type: `RunControl::new` makes the root token, and the token accessors (`listing_token`, `root_token`, `MatchSender::token`) return `RunToken`, whose `CancellationToken` field is private to `run_control` and which has no `cancel`. Outside cancels go through `RunControl::cancel()`. The matcher has no fail-fast flag, and `Failures` takes no policy: `Failures::record` returns `()`, and `Failures::finish` reads `RunControl`'s `StopCause`. |
+| Every cell of `RunControl`'s transition table does what it says | `run_control::tests::table_cell`, one case per cell, each asserting which token was cancelled (listing, root, or none), the next state, the outcome and the stop cause, plus `keep_going_reports_never_leave_running` for the unreachable cells and an exhaustive `match` in `transition` over (state, event, policy) with no `_` arm |
+| At most one report answers `Stopped` per token | `concurrent_reports_stop_each_token_once`: many concurrent reports of both kinds under `FailFast` give exactly one `Stopped` per token fired |
+| A run has one `StopCause`, and the first stop wins | only transitions out of `Running` carry a cause. `fail_fast_then_cancel_keeps_fail_fast` and `cancel_then_fail_fast_keeps_cancelled` drive both orders deterministically, and `cancel_racing_fail_fast_records_one_cause` races them, checking that exactly one `StopCause` is recorded and that it agrees with the report's outcome |
 | A listing stop never drops an already-found download | the cell (`Running`, `report(Listing)`, `FailFast`) fires only the listing token, checked by its `RunControl` unit test asserting the root is not cancelled. The CLI characterization test `test_dl_listing_failure_exits_nonzero::fail_fast` also covers it, but can't reliably catch firing the root, because downloads usually finish first under `--max-parallelism=1`. |
-| `MatchSender` forwards nothing after its run's listing stops | one check: `RunControl` says the state is not `Running`. An error is forwarded only on `Continue` or `Stopped`. |
-| A cancel stops a run without requesting more pages | AC 6's test over `FakeKeyspace`: a listing parked on a page is cancelled, and the fake records no page requested afterwards |
-| Every task in a run is tied to its token (the listing token for the matcher, the root for downloads) | one spawn helper, and clippy `disallowed-methods` on `tokio::spawn` everywhere else |
+| `MatchSender` forwards nothing after its run's listing stops | one check: `RunControl` says the state is not `Running`, made under `RunControl`'s lock together with the send, so no match slips in after the stopping error. An error is forwarded only on `Continue` or `Stopped`. Checked by `match_sender_forwards_nothing_after_the_stopping_error` and `match_sender_keeps_going_until_cancelled`. `match_sender_no_match_after_the_stopping_error_under_contention` races sender threads against the stopping error; a race can't be forced, so it catches a send made after the lock is released only most of the time, and the guarantee is the send under the lock. |
+| A cancel stops a run without requesting more pages | `cancel_mid_listing_requests_no_further_page`: over `FakeKeyspace`, a listing parked on a page is cancelled and then released, and the fake records no page requested afterwards. `dropping_the_receiver_stops_the_listing`: dropping the match stream's receiver cancels the run, and the page in flight is the last one requested |
+| A stopped run reports no missing prefixes | `missing_prefixes_message_only_while_running`: a cancelled check finds nothing, which says nothing about the bucket |
+| Once the root has fired, the download pools refuse work instead of panicking | `DlPools::download_object` returns `Queued::RunStopped`; checked by `stopped_pools_refuse_work` |
+| Every task in a run is tied to its token (the listing token for the matcher, the root for downloads) | one spawn helper, and clippy `disallowed-methods` on `tokio::spawn` and every other task or thread spawn everywhere else |
 | The CLI's error behaviour is unchanged: keep-going delivers every sibling, `--fail-fast` shows the matches found before the first error, `dl` downloads the matches found before a listing error, and `dl --fail-fast` stops at the first failed download, also after a listing stop | characterization integration tests of the CLI, each with default and `--fail-fast` cases: `test_ls_discovery_fail_fast_keeps_earlier_matches`, `test_dl_listing_failure_exits_nonzero`, `test_dl_download_failure` (including `fail_fast_after_listing_fault`). The table cells are checked by the unit tests above. |
 | A session cannot make an uncached request | `Session` holds an `Arc<Cache<S>>` and no `S`, and `Cache<S>` owns its source |
 | Each query ends with exactly one terminal status | type: `QueryHandle::finish(self) -> TerminalStatus` consumes the handle |
