@@ -24,13 +24,18 @@ them to `ls` or `dl`.
 - `Bucket` (`src/bucket.rs`) is the only holder of the S3 client and the
   `PageSource` for real S3. Every request goes through the shared
   `Retrier` (`src/retry.rs`), which retries and adapts parallelism.
+- The session cache (`src/cache.rs`): `Cache<S>` owns a `PageSource` and
+  keeps listing and head records; `CachedSource` is the `ListingSource`
+  one query lists through. No subcommand reaches it yet. See *Session
+  cache*.
 
 ## Session cache
 
 **Status: the seam, the fake keyspace, the run's cancellation and error
-control (`RunControl`), a minimal session (`src/session.rs`) over a cache
-that stores nothing (`PassThrough`), and the session oracle are built;
-the page cache is designed, not built.** This section is the design for the
+control (`RunControl`), a minimal session (`src/session.rs`), the cache
+that stores nothing (`PassThrough`), the page cache (`src/cache.rs`) and
+the session oracle over both are built. No subcommand runs a session
+yet.** This section is the design for the
 persistent-mode work: a long-lived session that caches what it has
 listed. Implementation tasks build against it. A rule decided during
 implementation is changed here first.
@@ -280,13 +285,16 @@ only entries after `f`. `apply` checks that (see *Invariants*).
 Candidate records for a question about `P` are: the recursive records of
 every prefix of `P` (including `P` and `""`), the delimited records of
 every prefix of `P`, and, for `Head`, the head record of the key.
-Finding them takes one map lookup per prefix length. A replay snapshot
-clones the `Arc` page chunks under the lock, so it costs O(pages), not
-O(entries).
+Finding them takes one map lookup per prefix length. An exact replay
+(the record's own request, every page full) clones the `Arc` page chunks
+under the lock, so it costs O(pages), not O(entries). A derived answer (a
+narrower prefix, one level of a recursive record, or pages re-cut to the
+page size) filters the record's run under the lock, so it costs
+O(entries in the run).
 
 ### How a listing ends, and what it records
 
-`Cache::record` is the **only writer of records**. Its logic lives in the
+`cache::record::apply` is the **only writer of records**. Its logic lives in the
 `cache::record` submodule, and that submodule exposes one mutating entry
 point, `pub(super) fn apply(lease, event) -> Applied`. `plan` lives in
 the parent module and cannot write. `Applied` is `#[must_use]`: it

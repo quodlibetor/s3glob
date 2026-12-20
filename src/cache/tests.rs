@@ -826,3 +826,52 @@ async fn a_failed_token_resumes_by_key() {
     );
     check!(got == fixture.direct(&Ask::List("a/", None)).await);
 }
+
+/// Repeating a query the cache fully covers makes no request to the inner
+/// source, and gives the same results.
+#[tokio::test]
+async fn a_repeated_covered_query_makes_no_inner_requests() {
+    use crate::glob_matcher::S3GlobMatcher;
+    use crate::run_control::ErrorPolicy;
+    use crate::session::{Session, SessionOptions, Supersession, TerminalStatus};
+
+    crate::messaging::silence_for_tests();
+    let fixture = Fixture::new(&["a/1", "a/2", "a/x/1", "b/1", "b/2/3"], 2, Break::None);
+    let session = Session::new(
+        Arc::new(fixture.cache.clone()),
+        SessionOptions {
+            supersession: Supersession::RunConcurrently,
+            error_policy: ErrorPolicy::KeepGoing,
+        },
+    );
+    for glob in ["**", "a/*", "*/2/*", "b/?"] {
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let before = fixture.fake.requests().len();
+            let matcher = S3GlobMatcher::parse(glob.to_owned(), "/", false).unwrap();
+            let mut handle = session.query(matcher);
+            let mut got = Vec::new();
+            while let Some(batch) = handle.next().await {
+                got.extend(batch.unwrap().into_iter().map(|r| (r.kind(), r.key())));
+            }
+            got.sort();
+            let TerminalStatus::Completed { report } = handle.finish().await else {
+                panic!("{glob:?} did not complete");
+            };
+            runs.push((
+                got,
+                fixture.fake.requests().len() - before,
+                report.entries(),
+            ));
+        }
+        let [(first, _, _), (again, requests, entries)] = runs.as_slice() else {
+            unreachable!("two runs");
+        };
+        check!(requests == &0, "{glob:?} repeated made inner requests");
+        check!(again == first, "{glob:?}");
+        check!(
+            entries.iter().all(|e| e.mode == ServeMode::Hit),
+            "{glob:?}: {entries:?}"
+        );
+    }
+}
