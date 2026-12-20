@@ -22,6 +22,8 @@ use crate::retry::RetryError;
 #[cfg(test)]
 pub(crate) mod fake;
 #[cfg(test)]
+pub(crate) mod parked;
+#[cfg(test)]
 mod tests;
 
 /// Which bucket a source lists: what a cache of its listings is keyed by.

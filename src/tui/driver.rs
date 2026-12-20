@@ -234,7 +234,10 @@ impl QueryView {
         self.rows.as_ref()
     }
 
-    #[expect(dead_code, reason = "task 013 renders the log as the history")]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "task 013 renders the log as the history")
+    )]
     pub(crate) fn log(&self) -> &[LogEntry] {
         &self.log
     }
@@ -258,6 +261,23 @@ pub(crate) struct Finished {
     pattern: String,
     matches: usize,
     status: TerminalStatus,
+}
+
+#[cfg(test)]
+impl Finished {
+    pub(crate) fn status(&self) -> &TerminalStatus {
+        &self.status
+    }
+
+    /// A resolved finish with a status, of an id no issued query has.
+    pub(crate) fn sample(status: TerminalStatus) -> Self {
+        Finished {
+            id: QueryId(u64::MAX),
+            pattern: String::new(),
+            matches: 0,
+            status,
+        }
+    }
 }
 
 /// One thing the loop woke for.
@@ -327,6 +347,11 @@ impl<S: PageSource> Driver<S> {
 
     pub(crate) fn app(&self) -> &App {
         &self.app
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finishing(&self) -> usize {
+        self.finishing.len()
     }
 
     /// Wait for the next input. Input comes first, so typing stays

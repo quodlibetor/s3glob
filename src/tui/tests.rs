@@ -1,24 +1,54 @@
-//! The layout and the keys.
+//! The layout, the keys, and the query state machine: one test per row
+//! of ARCHITECTURE.md § TUI § Queries' transition table, with an
+//! exhaustiveness guard over (phase, input, guard case). Each drives a
+//! `Driver` through its real `next_input` and `apply` over a `Session` on a
+//! `Cache` over the fake keyspace, on a paused tokio clock.
 
+use std::collections::BTreeSet;
+use std::io;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
+use futures::FutureExt as _;
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseEvent, MouseEventKind,
+};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
+use super::driver::{Config, DEBOUNCE, Driver, EndKind, Finished, Flow, Input, LogEntry, Phase};
 use super::input::{KeyOutcome, handle_key};
 use super::render::draw;
 use super::state::{App, Focus};
-use crate::session::ListedAt;
+use crate::cache::Cache;
+use crate::glob_matcher::{GlobOptions, PrefixLimit, PrefixResult};
+use crate::listing::fake::FakeKeyspace;
+use crate::listing::parked::Parked;
+use crate::listing::{PageRequest, PageSource};
+use crate::run_control::{ErrorPolicy, Lost};
+use crate::session::{Clock, CoverageReport, Failure, ListedAt, QueryEvent, TerminalStatus};
 
 const WIDTH: u16 = 120;
 const HEIGHT: u16 = 36;
 
-fn render(app: &App) -> Buffer {
+// ---------------------------------------------------------------------
+// Rendering helpers
+// ---------------------------------------------------------------------
+
+fn render_at(app: &App, now: ListedAt) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
-    terminal.draw(|frame| draw(frame, app, at(0))).unwrap();
+    terminal.draw(|frame| draw(frame, app, now)).unwrap();
     terminal.backend().buffer().clone()
+}
+
+fn render(app: &App) -> Buffer {
+    render_at(app, at(0))
 }
 
 fn cell(buf: &Buffer, x: u16, y: u16) -> &str {
@@ -49,6 +79,10 @@ fn press_key(code: KeyCode) -> KeyEvent {
 fn press(app: &mut App, code: KeyCode) -> KeyOutcome {
     handle_key(&mut app.focus, &mut app.pattern, press_key(code))
 }
+
+// ---------------------------------------------------------------------
+// The layout and the keys
+// ---------------------------------------------------------------------
 
 #[test]
 fn the_empty_layout_puts_download_beside_the_pattern_and_history_beside_results() {
@@ -135,4 +169,1246 @@ fn q_is_text_in_the_pattern_and_quits_elsewhere_and_ctrl_c_always_quits() {
 
     press(&mut app, KeyCode::Tab);
     assert_eq!(press(&mut app, KeyCode::Char('q')), KeyOutcome::Quit);
+}
+
+#[test]
+fn a_long_wide_pattern_keeps_the_cursor_inside_the_box() {
+    let mut terminal = Terminal::new(TestBackend::new(30, HEIGHT)).unwrap();
+    let mut app = App::new("b".to_owned());
+    for c in "日本語のパターンはとても長いです".chars() {
+        handle_key(
+            &mut app.focus,
+            &mut app.pattern,
+            press_key(KeyCode::Char(c)),
+        );
+    }
+    terminal.draw(|frame| draw(frame, &app, at(0))).unwrap();
+    let pattern_right = 30 - 12 - 1;
+    let cursor = terminal.get_cursor_position().unwrap();
+    assert!(cursor.x < pattern_right, "{cursor:?}");
+    let buf = terminal.backend().buffer().clone();
+    // The last character typed is visible, just before the cursor.
+    let text: String = (0..pattern_right)
+        .map(|x| buf[(x, 1)].symbol().to_owned())
+        .collect();
+    assert!(text.contains("す"), "{text:?}");
+    assert_eq!(cursor.x, column_of_in(&text, "す") + 2);
+}
+
+/// The column of `needle` in `text`, counting each cell once.
+fn column_of_in(text: &str, needle: &str) -> u16 {
+    let byte = text.find(needle).unwrap();
+    // Each wide character takes two cells: itself and an empty cell.
+    u16::try_from(text[..byte].chars().count()).unwrap()
+}
+
+// ---------------------------------------------------------------------
+// The harness
+// ---------------------------------------------------------------------
+
+/// Listing times the cache and the status line read.
+struct TestClock(AtomicU64);
+
+impl Clock for TestClock {
+    fn now(&self) -> ListedAt {
+        at(self.0.load(Ordering::SeqCst))
+    }
+}
+
+fn glob_options(max_prefixes: usize) -> GlobOptions {
+    GlobOptions {
+        delimiter: '/',
+        cross_delim: false,
+        max_prefixes: NonZeroUsize::new(max_prefixes).unwrap(),
+        min_prefixes: 0,
+        max_parallelism: 4,
+    }
+}
+
+const KEYS: [&str; 4] = ["foo/a", "foo/b", "foo/c", "bar/x"];
+
+struct Harness<S: PageSource> {
+    driver: Driver<S>,
+    keys: UnboundedSender<io::Result<Event>>,
+    events: UnboundedReceiver<io::Result<Event>>,
+    clock: Arc<TestClock>,
+    cache: Arc<Cache<S>>,
+}
+
+/// What one step woke for, and what the loop does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Step {
+    input: &'static str,
+    flow: Flow,
+}
+
+fn input_name(input: &Input) -> &'static str {
+    match input {
+        Input::Terminal(Event::Key(_)) => "key",
+        Input::Terminal(_) => "terminal",
+        Input::TerminalEnded => "terminal_ended",
+        Input::TerminalError(_) => "terminal_error",
+        Input::Deadline => "deadline",
+        Input::Query(QueryEvent::Matches(_)) => "matches",
+        Input::Query(QueryEvent::ListingFailed { .. }) => "listing_failed",
+        Input::Query(QueryEvent::LimitReached(_)) => "limit_reached",
+        Input::StreamEnded => "stream_ended",
+        Input::Finished(_) => "finished",
+        Input::Tick => "tick",
+    }
+}
+
+impl Harness<FakeKeyspace> {
+    fn fake(keys: &[&str], page_size: usize) -> (Self, FakeKeyspace) {
+        Self::fake_with(
+            keys,
+            page_size,
+            glob_options(10_000),
+            ErrorPolicy::KeepGoing,
+        )
+    }
+
+    fn fake_with(
+        keys: &[&str],
+        page_size: usize,
+        glob_options: GlobOptions,
+        error_policy: ErrorPolicy,
+    ) -> (Self, FakeKeyspace) {
+        let fake = FakeKeyspace::new(keys.iter().map(|k| (*k).to_owned()), page_size);
+        (Self::over(fake.clone(), glob_options, error_policy), fake)
+    }
+}
+
+/// `foo/` keys, one per page: every page of a `foo/` listing after its
+/// first parks.
+fn park_late_foo(request: &PageRequest, _n: usize) -> bool {
+    request.prefix == "foo/" && request.max_keys.is_none() && request.position.is_some()
+}
+
+impl Harness<Parked> {
+    fn parked() -> (Self, FakeKeyspace, Arc<AtomicUsize>, CancellationToken) {
+        let keys: Vec<String> = (0..10).map(|i| format!("foo/{i}")).collect();
+        let fake = FakeKeyspace::new(keys, 1);
+        let (parked, reached, release) = Parked::new(&fake, park_late_foo);
+        (
+            Self::over(parked, glob_options(10_000), ErrorPolicy::KeepGoing),
+            fake,
+            reached,
+            release,
+        )
+    }
+}
+
+/// `p/` pages of a recursive listing from this one on park.
+const PARK_AT: usize = 5;
+
+fn park_late_p(request: &PageRequest, n: usize) -> bool {
+    request.prefix == "p/"
+        && request.delimiter.is_none()
+        && request.max_keys.is_none()
+        && n >= PARK_AT
+}
+
+/// 100 `p/` keys, one per page, as the daemon's tests have them: `p/**`
+/// lists them recursively, sends its first pages' matches, then parks.
+fn parked_p() -> (Harness<Parked>, Arc<AtomicUsize>, CancellationToken) {
+    let keys: Vec<String> = (0..100).map(|i| format!("p/{i:03}")).collect();
+    let fake = FakeKeyspace::new(keys, 1);
+    let (parked, reached, release) = Parked::new(&fake, park_late_p);
+    (
+        Harness::over(parked, glob_options(10_000), ErrorPolicy::KeepGoing),
+        reached,
+        release,
+    )
+}
+
+fn p_keys(range: std::ops::Range<usize>) -> Vec<String> {
+    range.map(|i| format!("p/{i:03}")).collect()
+}
+
+/// A harness over `parked_p` brought to `kind` through real inputs. In
+/// `Running`, `p/**` is parked; in `Ending` and `Ended`, the query was
+/// `p/00?`. `Ending` lasts until the next step reads its finish, and a key
+/// sent first is read first.
+async fn in_phase(kind: PhaseKind) -> (Harness<Parked>, CancellationToken) {
+    let (mut h, reached, release) = parked_p();
+    match kind {
+        PhaseKind::Idle => {}
+        PhaseKind::Running => {
+            h.type_text("p/**").await;
+            h.press(KeyCode::Enter).await;
+            h.until_parked(&reached, 1).await;
+        }
+        PhaseKind::Ending => {
+            h.type_text("p/00?").await;
+            h.press(KeyCode::Enter).await;
+            h.step_until(|h| phase(h) == "Ending").await;
+        }
+        PhaseKind::Ended => {
+            h.type_text("p/00?").await;
+            h.press(KeyCode::Enter).await;
+            h.run_to_end().await;
+        }
+    }
+    assert_eq!(phase(&h), format!("{kind:?}"));
+    (h, release)
+}
+
+impl<S: PageSource> Harness<S> {
+    fn over(source: S, glob_options: GlobOptions, error_policy: ErrorPolicy) -> Self {
+        let clock = Arc::new(TestClock(AtomicU64::new(1000)));
+        let cache = Arc::new(Cache::new(source, Arc::clone(&clock) as Arc<dyn Clock>));
+        let driver = Driver::new(
+            Arc::clone(&cache),
+            Config {
+                bucket: "bkt".to_owned(),
+                glob_options,
+                error_policy,
+            },
+        );
+        let (keys, events) = unbounded();
+        Harness {
+            driver,
+            keys,
+            events,
+            clock,
+            cache,
+        }
+    }
+
+    fn app(&self) -> &App {
+        self.driver.app()
+    }
+
+    fn send(&self, event: Event) {
+        self.keys.unbounded_send(Ok(event)).unwrap();
+    }
+
+    fn key(&self, code: KeyCode) {
+        self.send(Event::Key(press_key(code)));
+    }
+
+    async fn step(&mut self) -> Step {
+        let input = self.driver.next_input(&mut self.events).await;
+        let name = input_name(&input);
+        let flow = self.driver.apply(input).unwrap();
+        Step { input: name, flow }
+    }
+
+    /// Steps until `done`, returning the inputs seen; ticks are skipped.
+    async fn step_until(&mut self, done: impl Fn(&Self) -> bool) -> Vec<&'static str> {
+        let mut seen = Vec::new();
+        for _ in 0..500 {
+            if done(self) {
+                return seen;
+            }
+            let step = self.step().await;
+            if step.input != "tick" {
+                seen.push(step.input);
+            }
+        }
+        panic!("not done after 500 steps: {seen:?}");
+    }
+
+    /// Whether a step is ready now, without letting time pass.
+    fn nothing_ready(&mut self) -> bool {
+        self.driver
+            .next_input(&mut self.events)
+            .now_or_never()
+            .is_none()
+    }
+
+    /// Type each character, one step each.
+    async fn type_text(&mut self, text: &str) {
+        for c in text.chars() {
+            self.key(KeyCode::Char(c));
+            assert_eq!(self.step().await.input, "key");
+        }
+    }
+
+    async fn press(&mut self, code: KeyCode) -> Step {
+        self.key(code);
+        self.step().await
+    }
+
+    async fn backspaces(&mut self, n: usize) {
+        for _ in 0..n {
+            assert_eq!(self.press(KeyCode::Backspace).await.input, "key");
+        }
+    }
+
+    /// Type `pattern`, let the debounce pass, and run the query to its end.
+    async fn list(&mut self, pattern: &str) {
+        self.type_text(pattern).await;
+        self.run_to_end().await;
+    }
+
+    async fn run_to_end(&mut self) {
+        self.step_until(|h| phase(h) == "Ended" && !h.app().view.typing())
+            .await;
+    }
+
+    fn screen(&self) -> Buffer {
+        render_at(self.app(), self.clock.now())
+    }
+
+    fn status(&self) -> String {
+        row(&self.screen(), HEIGHT - 3)
+    }
+
+    fn results_title(&self) -> String {
+        row(&self.screen(), 3)
+    }
+
+    fn row_keys(&self) -> Vec<String> {
+        self.app()
+            .view
+            .rows()
+            .map(|r| r.items().iter().map(PrefixResult::key).collect())
+            .unwrap_or_default()
+    }
+
+    fn log(&self) -> Vec<LogEntry> {
+        self.app().view.log().to_vec()
+    }
+
+    /// Yield until `parked` requests have parked.
+    async fn until_parked(&mut self, reached: &AtomicUsize, parked: usize) {
+        for _ in 0..1000 {
+            if reached.load(Ordering::SeqCst) >= parked {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("no request parked");
+    }
+}
+
+fn phase<S: PageSource>(h: &Harness<S>) -> &'static str {
+    phase_name(h.app().view.phase())
+}
+
+fn phase_name(phase: &Phase) -> &'static str {
+    match phase {
+        Phase::Idle => "Idle",
+        Phase::Running(_) => "Running",
+        Phase::Ending(_) => "Ending",
+        Phase::Ended(_) => "Ended",
+    }
+}
+
+fn ended(entries: &[LogEntry]) -> Vec<(&str, EndKind)> {
+    entries
+        .iter()
+        .map(|e| (e.pattern.as_str(), e.ended))
+        .collect()
+}
+
+// ---------------------------------------------------------------------
+// The acceptance criterion
+// ---------------------------------------------------------------------
+
+/// Rows 6, 16 and 17.
+#[tokio::test(start_paused = true)]
+async fn typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys() {
+    let (mut h, fake) = Harness::fake(&KEYS, 1);
+    h.type_text("foo/?").await;
+    let typed = Instant::now();
+    assert_eq!(phase(&h), "Idle");
+    assert!(h.status().starts_with("│…"), "{}", h.status());
+    assert!(fake.requests().is_empty());
+
+    assert_eq!(h.step().await.input, "deadline");
+    assert_eq!(typed.elapsed(), DEBOUNCE);
+    assert_eq!(phase(&h), "Running");
+    let seen = h.step_until(|h| phase(h) == "Ended").await;
+    assert_eq!(seen.last(), Some(&"finished"), "{seen:?}");
+    assert!(seen.contains(&"stream_ended"), "{seen:?}");
+    assert!(
+        seen.ends_with(&["stream_ended", "finished"]),
+        "the stream ends, then its finish: {seen:?}"
+    );
+
+    assert_eq!(h.row_keys(), ["foo/a", "foo/b", "foo/c"]);
+    let screen = h.screen();
+    assert!(
+        row(&screen, 3).contains("Results: foo/? · 3 "),
+        "{}",
+        row(&screen, 3)
+    );
+    assert!(row(&screen, 4).contains("0B  foo/a"), "{}", row(&screen, 4));
+    assert!(h.status().starts_with("│3 matches"), "{}", h.status());
+    assert!(h.status().contains("listed just now"), "{}", h.status());
+    assert_eq!(ended(&h.log()), [("foo/?", EndKind::Complete)]);
+}
+
+/// Rows 8 and 21: the old query has sent its first pages' matches, which
+/// the TUI has not read, and is parked on a later page; the refinement
+/// supersedes it, none of those matches reach the rows, and it ends
+/// cancelled.
+#[tokio::test(start_paused = true)]
+async fn a_refining_key_cancels_the_running_query_and_issues_the_next() {
+    let (mut h, reached, release) = parked_p();
+    h.type_text("p/**").await;
+    assert_eq!(h.step().await.input, "deadline");
+    h.until_parked(&reached, 1).await;
+    h.backspaces(2).await;
+    h.type_text("00?").await;
+    tokio::time::advance(DEBOUNCE).await;
+    assert_eq!(h.step().await.input, "deadline");
+    assert_eq!(h.driver.finishing(), 1, "the old handle went to finishing");
+    assert!(h.app().view.rows().is_none(), "{:?}", h.row_keys());
+    release.cancel();
+    h.run_to_end().await;
+    assert_eq!(h.row_keys(), p_keys(0..10));
+    let new_owner = h.app().view.rows().unwrap().owner();
+    assert_eq!(h.app().view.phase().id(), Some(new_owner));
+    h.step_until(|h| h.log().len() == 2).await;
+    let log = h.log();
+    assert!(
+        ended(&log).contains(&("p/**", EndKind::Cancelled)),
+        "{log:?}"
+    );
+    assert!(
+        ended(&log).contains(&("p/00?", EndKind::Complete)),
+        "{log:?}"
+    );
+
+    // In `Ending`, the refinement is issued and the old finish, already in
+    // flight, becomes another's.
+    let (mut e, _release) = in_phase(PhaseKind::Ending).await;
+    e.backspaces(1).await;
+    e.type_text("1").await;
+    tokio::time::advance(DEBOUNCE).await;
+    assert_eq!(e.step().await.input, "deadline");
+    assert_eq!(phase(&e), "Running");
+    assert_eq!(e.app().view.phase().pattern(), Some("p/001"));
+    e.run_to_end().await;
+    e.step_until(|e| e.log().len() == 2).await;
+    assert_eq!(e.row_keys(), ["p/001"]);
+}
+
+/// Row 19.
+#[tokio::test(start_paused = true)]
+async fn a_parse_error_shows_in_the_status_line_and_keeps_the_results() {
+    let (mut h, _fake) = Harness::fake(&KEYS, 10);
+    h.list("foo/?").await;
+    assert_eq!(h.row_keys(), ["foo/a", "foo/b", "foo/c"]);
+    h.type_text("{").await;
+    h.run_to_end().await;
+    assert!(h.status().starts_with("│parse error: "), "{}", h.status());
+    assert_eq!(h.row_keys(), ["foo/a", "foo/b", "foo/c"]);
+    assert!(
+        h.results_title().contains("previous results: foo/? "),
+        "{}",
+        h.results_title()
+    );
+    // The error stays while the person keeps typing.
+    h.type_text("x").await;
+    assert!(h.status().starts_with("│parse error: "), "{}", h.status());
+}
+
+/// Row 9: a refinement served from the cache shows the age of what it was
+/// served from.
+#[tokio::test(start_paused = true)]
+async fn a_cache_hit_shows_its_listing_age() {
+    let (mut h, fake) = Harness::fake(&KEYS, 10);
+    h.list("foo/?").await;
+    assert!(h.status().contains("listed just now"), "{}", h.status());
+    let requests = fake.requests().len();
+    h.clock.0.store(1180, Ordering::SeqCst);
+    h.backspaces(1).await;
+    h.list("a*").await;
+    assert_eq!(h.app().pattern.value(), "foo/a*");
+    assert_eq!(h.row_keys(), ["foo/a"]);
+    assert_eq!(fake.requests().len(), requests, "a cache hit asks nothing");
+    assert!(h.status().contains("listed 3m ago"), "{}", h.status());
+}
+
+// ---------------------------------------------------------------------
+// The other rows
+// ---------------------------------------------------------------------
+
+/// Row 1, in every phase.
+#[tokio::test(start_paused = true)]
+async fn an_edit_arms_the_debounce_and_the_next_edit_resets_it() {
+    let (mut h, _fake) = Harness::fake(&KEYS, 10);
+    h.type_text("f").await;
+    assert!(h.app().view.typing());
+    tokio::time::advance(DEBOUNCE - Duration::from_millis(50)).await;
+    h.type_text("oo/*").await;
+    let last_edit = Instant::now();
+    // The first deadline would have passed 50 ms after the second edit.
+    assert!(h.nothing_ready());
+    assert_eq!(h.step().await.input, "deadline");
+    assert_eq!(last_edit.elapsed(), DEBOUNCE);
+    assert_eq!(phase(&h), "Running");
+    h.run_to_end().await;
+
+    h.type_text("x").await;
+    assert!(h.app().view.typing(), "an edit in Ended arms it");
+
+    let (mut p, _fake, reached, _release) = Harness::parked();
+    p.type_text("foo/?").await;
+    assert_eq!(p.step().await.input, "deadline");
+    p.until_parked(&reached, 1).await;
+    p.type_text("x").await;
+    assert_eq!(phase(&p), "Running");
+    assert!(p.app().view.typing(), "an edit in Running arms it");
+
+    let (mut e, _release) = in_phase(PhaseKind::Ending).await;
+    e.type_text("x").await;
+    assert_eq!(phase(&e), "Ending");
+    assert!(e.app().view.typing(), "an edit in Ending arms it");
+}
+
+/// Rows 2, 3 and 4.
+#[tokio::test(start_paused = true)]
+async fn an_edit_that_empties_the_pattern_clears_the_results() {
+    // Ended (and Idle: the edits on the way down do nothing more).
+    let (mut h, _fake) = Harness::fake(&KEYS, 10);
+    h.list("foo/?").await;
+    h.backspaces(5).await;
+    assert_eq!(phase(&h), "Idle");
+    assert!(h.app().view.rows().is_none());
+    assert!(!h.app().view.typing());
+    h.type_text("x").await;
+    h.backspaces(1).await;
+    assert!(!h.app().view.typing(), "an edit to empty in Idle disarms");
+
+    // Running: the query is cancelled and finished.
+    let (mut p, _fake, reached, _release) = Harness::parked();
+    p.type_text("foo/?").await;
+    assert_eq!(p.step().await.input, "deadline");
+    p.until_parked(&reached, 1).await;
+    p.backspaces(5).await;
+    assert_eq!(phase(&p), "Idle");
+    assert_eq!(p.driver.finishing(), 1);
+    p.step_until(|p| p.log().len() == 1).await;
+    assert_eq!(ended(&p.log()), [("foo/?", EndKind::Cancelled)]);
+    assert!(p.app().view.rows().is_none());
+
+    // Ending: its finish becomes another's.
+    let (mut e, _fake) = Harness::fake(&KEYS, 10);
+    e.type_text("foo/?").await;
+    e.step_until(|e| phase(e) == "Ending").await;
+    e.backspaces(5).await;
+    assert_eq!(phase(&e), "Idle");
+    e.step_until(|e| e.log().len() == 1).await;
+    assert_eq!(phase(&e), "Idle");
+    assert!(e.app().view.rows().is_none());
+}
+
+/// Row 5, in every phase: a release, a cursor move and a key on the
+/// button change no query.
+#[tokio::test(start_paused = true)]
+async fn keys_that_leave_the_text_alone_change_no_query() {
+    let (mut h, _fake) = Harness::fake(&KEYS, 10);
+    for code in [KeyCode::Char('a'), KeyCode::Tab] {
+        h.send(Event::Key(KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Release,
+            state: KeyEventState::NONE,
+        }));
+        h.step().await;
+    }
+    assert_eq!(h.app().pattern.value(), "");
+    assert_eq!(h.app().focus, Focus::Pattern, "a release acts never");
+    assert!(!h.app().view.typing());
+
+    h.list("foo/?").await;
+    for code in [
+        KeyCode::Left,
+        KeyCode::Home,
+        KeyCode::Tab,
+        KeyCode::Char('x'),
+    ] {
+        assert_eq!(h.press(code).await.flow, Flow::Continue);
+    }
+    assert_eq!(h.app().focus, Focus::Download);
+    assert_eq!(h.app().pattern.value(), "foo/?");
+    assert!(!h.app().view.typing());
+    assert_eq!(phase(&h), "Ended");
+    assert_eq!(h.log().len(), 1);
+
+    for kind in [PhaseKind::Running, PhaseKind::Ending] {
+        let (mut p, _release) = in_phase(kind).await;
+        let finishing = p.driver.finishing();
+        assert_eq!(p.press(KeyCode::Left).await.input, "key");
+        assert_eq!(phase(&p), format!("{kind:?}"));
+        assert!(!p.app().view.typing(), "{kind:?}");
+        assert_eq!(p.driver.finishing(), finishing, "{kind:?}");
+    }
+}
+
+/// Row 7, in every phase that has an issued pattern.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_on_the_issued_pattern_issues_nothing() {
+    let (mut h, fake) = Harness::fake(&KEYS, 10);
+    h.list("foo/?").await;
+    let requests = fake.requests().len();
+    h.type_text("x").await;
+    h.backspaces(1).await;
+    assert_eq!(h.step().await.input, "deadline");
+    assert!(!h.app().view.typing());
+    assert_eq!(phase(&h), "Ended");
+    assert!(h.nothing_ready());
+    assert_eq!(h.log().len(), 1);
+    assert_eq!(fake.requests().len(), requests);
+
+    let (mut p, _fake, reached, _release) = Harness::parked();
+    p.type_text("foo/?").await;
+    assert_eq!(p.step().await.input, "deadline");
+    p.until_parked(&reached, 1).await;
+    p.type_text("x").await;
+    p.backspaces(1).await;
+    tokio::time::advance(DEBOUNCE).await;
+    assert_eq!(p.step().await.input, "deadline");
+    assert_eq!(phase(&p), "Running");
+    assert_eq!(p.driver.finishing(), 0, "the running query was kept");
+
+    // The deadline comes before the finish in the select, so it is read
+    // while the query is still `Ending`.
+    let (mut e, _release) = in_phase(PhaseKind::Ending).await;
+    e.type_text("x").await;
+    e.backspaces(1).await;
+    tokio::time::advance(DEBOUNCE).await;
+    assert_eq!(e.step().await.input, "deadline");
+    assert_eq!(phase(&e), "Ending");
+}
+
+/// Rows 10 and 11: Enter issues at once, in every phase; on an empty
+/// pattern (only ever `Idle`) it does nothing.
+#[tokio::test(start_paused = true)]
+async fn enter_issues_at_once_even_for_the_same_pattern() {
+    let (mut h, _fake) = Harness::fake(&KEYS, 10);
+    assert_eq!(h.press(KeyCode::Enter).await.input, "key");
+    assert_eq!(phase(&h), "Idle", "Enter on an empty pattern does nothing");
+    h.type_text("foo/?").await;
+    h.press(KeyCode::Enter).await;
+    assert_eq!(phase(&h), "Running");
+    assert!(!h.app().view.typing());
+    h.run_to_end().await;
+    h.press(KeyCode::Enter).await;
+    assert_eq!(phase(&h), "Running", "the same pattern again");
+    h.run_to_end().await;
+    assert_eq!(h.log().len(), 2);
+
+    let (mut p, _fake, reached, release) = Harness::parked();
+    p.type_text("foo/?").await;
+    p.press(KeyCode::Enter).await;
+    p.until_parked(&reached, 1).await;
+    p.press(KeyCode::Enter).await;
+    assert_eq!(p.driver.finishing(), 1, "the old handle went to finishing");
+    release.cancel();
+    p.run_to_end().await;
+    p.step_until(|p| p.log().len() == 2).await;
+    assert!(ended(&p.log()).contains(&("foo/?", EndKind::Cancelled)));
+
+    let (mut e, _release) = in_phase(PhaseKind::Ending).await;
+    e.press(KeyCode::Enter).await;
+    assert_eq!(phase(&e), "Running", "Enter in Ending");
+}
+
+/// Rows 12 and 13: the first pages' matches arrive while a later page is
+/// parked; once released, the rest append. The next query's first match
+/// replaces them.
+#[tokio::test(start_paused = true)]
+async fn the_first_matches_replace_the_rows_and_later_ones_append() {
+    let (mut h, reached, release) = parked_p();
+    h.type_text("p/**").await;
+    h.step_until(|h| h.app().view.rows().is_some()).await;
+    h.until_parked(&reached, 1).await;
+    let first = h.row_keys();
+    assert!(!first.is_empty() && first.len() < 100, "{first:?}");
+    assert_eq!(first, p_keys(0..first.len()));
+    release.cancel();
+    h.run_to_end().await;
+    assert_eq!(h.row_keys(), p_keys(0..100));
+    let owner = h.app().view.rows().unwrap().owner();
+
+    h.backspaces(2).await;
+    h.type_text("09?").await;
+    h.step_until(|h| h.app().view.rows().is_some_and(|r| r.owner() != owner))
+        .await;
+    h.run_to_end().await;
+    assert_eq!(h.row_keys(), p_keys(90..100));
+}
+
+/// Rows 14 and 15.
+#[tokio::test(start_paused = true)]
+async fn listing_failures_and_the_limit_show_while_listing() {
+    let (mut h, fake) = Harness::fake(&KEYS, 1);
+    fake.fail_page("foo/", Some("/"), None, 1);
+    h.type_text("foo/?").await;
+    h.step_until(|h| {
+        matches!(h.app().view.phase().view(), super::driver::PhaseView::Listing(p) if !p.failures.is_empty())
+    })
+    .await;
+    assert!(h.status().contains("1 listing error"), "{}", h.status());
+
+    let keys: Vec<String> = (0..5).map(|i| format!("d{i}/x")).collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let (mut l, _fake) = Harness::fake_with(&keys, 10, glob_options(2), ErrorPolicy::KeepGoing);
+    l.type_text("*/x").await;
+    l.step_until(|l| {
+        matches!(l.app().view.phase().view(), super::driver::PhaseView::Listing(p) if p.limit.is_some())
+    })
+    .await;
+    assert!(l.status().contains("--max-prefixes"), "{}", l.status());
+}
+
+/// Row 17's other case.
+#[tokio::test(start_paused = true)]
+async fn a_query_with_no_matches_empties_the_results() {
+    let (mut h, _fake) = Harness::fake(&KEYS, 10);
+    h.list("foo/?").await;
+    h.backspaces(5).await;
+    h.list("zzz/*").await;
+    assert_eq!(h.row_keys(), Vec::<String>::new());
+    assert!(
+        h.results_title().contains("Results: zzz/* · 0 "),
+        "{}",
+        h.results_title()
+    );
+    assert!(h.status().starts_with("│0 matches"), "{}", h.status());
+}
+
+/// Row 18.
+#[tokio::test(start_paused = true)]
+async fn an_incomplete_query_says_why() {
+    let (mut h, fake) = Harness::fake(&KEYS, 1);
+    fake.fail_page("foo/", Some("/"), None, 1);
+    h.list("foo/?").await;
+    let status = h.status();
+    assert!(
+        status.contains("· incomplete · 1 listing error: "),
+        "{status}"
+    );
+    assert!(
+        h.results_title().contains("· incomplete"),
+        "{}",
+        h.results_title()
+    );
+    assert_eq!(ended(&h.log()), [("foo/?", EndKind::Incomplete)]);
+}
+
+/// Rows 24 and 25, in every phase: a tick reads a stale cache size; a
+/// resize only redraws.
+#[tokio::test(start_paused = true)]
+async fn ticks_and_resizes_only_redraw() {
+    let (mut h, _fake) = Harness::fake(&KEYS, 10);
+    assert_eq!(h.app().cache_bytes, 0);
+    h.list("foo/?").await;
+    assert_eq!(h.app().cache_bytes, 0, "a finish only marks the size stale");
+    h.send(Event::Resize(80, 24));
+    assert_eq!(h.step().await.input, "terminal");
+    assert_eq!(h.app().cache_bytes, 0);
+    assert_eq!(h.step().await.input, "tick");
+    let stored = h.cache.stats().stored_bytes;
+    assert!(stored > 0);
+    assert_eq!(h.app().cache_bytes, stored);
+    assert_eq!(phase(&h), "Ended");
+
+    // A tick is applied directly: in `Ending` the finish is always ready
+    // before it.
+    for kind in PHASES {
+        let (mut p, _release) = in_phase(kind).await;
+        p.send(Event::Resize(80, 24));
+        assert_eq!(p.step().await.input, "terminal");
+        assert_eq!(p.driver.apply(Input::Tick).unwrap(), Flow::Continue);
+        assert_eq!(phase(&p), format!("{kind:?}"));
+        assert!(!p.app().view.typing(), "{kind:?}");
+    }
+}
+
+fn other_events() -> [Event; 4] {
+    let mouse = MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: 1,
+        row: 1,
+        modifiers: KeyModifiers::NONE,
+    };
+    [
+        Event::FocusGained,
+        Event::FocusLost,
+        Event::Mouse(mouse),
+        Event::Paste("bar/*".to_owned()),
+    ]
+}
+
+/// Row 26, in every phase.
+#[tokio::test(start_paused = true)]
+async fn other_terminal_events_change_nothing() {
+    for kind in PHASES {
+        let (mut h, _release) = in_phase(kind).await;
+        let pattern = h.app().pattern.value().to_owned();
+        let log = h.log().len();
+        for event in other_events() {
+            h.send(event);
+            assert_eq!(
+                h.step().await,
+                Step {
+                    input: "terminal",
+                    flow: Flow::Continue
+                }
+            );
+        }
+        assert_eq!(phase(&h), format!("{kind:?}"));
+        assert_eq!(h.app().pattern.value(), pattern);
+        assert!(!h.app().view.typing());
+        assert_eq!(h.log().len(), log);
+    }
+}
+
+/// Row 27, in every phase.
+#[tokio::test(start_paused = true)]
+async fn ctrl_c_quits_from_the_download_button() {
+    for kind in PHASES {
+        let (mut h, _release) = in_phase(kind).await;
+        h.press(KeyCode::Tab).await;
+        assert_eq!(h.app().focus, Focus::Download);
+        h.send(Event::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )));
+        assert_eq!(h.step().await.flow, Flow::Quit, "{kind:?}");
+    }
+}
+
+/// Row 27: dropping the driver at quit cancels the running query.
+#[tokio::test(start_paused = true)]
+async fn quitting_cancels_the_running_query() {
+    let (mut h, fake, reached, release) = Harness::parked();
+    h.type_text("foo/?").await;
+    h.press(KeyCode::Enter).await;
+    h.until_parked(&reached, 1).await;
+    h.send(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(h.step().await.flow, Flow::Quit);
+    drop(h);
+    let requests = fake.requests().len();
+    release.cancel();
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(fake.requests().len(), requests, "no page after the quit");
+}
+
+/// Row 28, in every phase.
+#[tokio::test(start_paused = true)]
+async fn the_input_ending_quits() {
+    for kind in PHASES {
+        let (mut h, _release) = in_phase(kind).await;
+        h.keys.close_channel();
+        assert_eq!(
+            h.step().await,
+            Step {
+                input: "terminal_ended",
+                flow: Flow::Quit
+            },
+            "{kind:?}"
+        );
+    }
+}
+
+/// Row 29, in every phase.
+#[tokio::test(start_paused = true)]
+async fn an_input_error_ends_the_loop_with_it() {
+    for kind in PHASES {
+        let (mut h, _release) = in_phase(kind).await;
+        h.keys
+            .unbounded_send(Err(io::Error::other("tty gone")))
+            .unwrap();
+        let input = h.driver.next_input(&mut h.events).await;
+        let err = h.driver.apply(input).unwrap_err();
+        assert_eq!(err.to_string(), "tty gone", "{kind:?}");
+    }
+}
+
+/// Row 21, in every phase: another query's finish adds to the log and
+/// changes neither the phase nor the rows. It is applied directly, since
+/// the phase a real superseded finish lands in depends on scheduling.
+#[tokio::test(start_paused = true)]
+async fn another_querys_finish_changes_only_the_log() {
+    for kind in PHASES {
+        let (mut h, _release) = in_phase(kind).await;
+        let rows = h.row_keys();
+        let log = h.log().len();
+        let other = Finished::sample(TerminalStatus::Cancelled {
+            report: CoverageReport::default(),
+        });
+        assert_eq!(
+            h.driver.apply(Input::Finished(other)).unwrap(),
+            Flow::Continue
+        );
+        assert_eq!(phase(&h), format!("{kind:?}"));
+        assert_eq!(h.row_keys(), rows, "{kind:?}");
+        assert_eq!(h.log().len(), log + 1, "{kind:?}");
+    }
+}
+
+// ---------------------------------------------------------------------
+// The exhaustiveness guard
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PhaseKind {
+    Idle,
+    Running,
+    Ending,
+    Ended,
+}
+
+const PHASES: [PhaseKind; 4] = [
+    PhaseKind::Idle,
+    PhaseKind::Running,
+    PhaseKind::Ending,
+    PhaseKind::Ended,
+];
+
+/// Fails to compile when `Phase` gains a variant; add it to `PHASES` too.
+#[expect(dead_code, reason = "exists for its exhaustive match")]
+fn phase_kind(phase: &Phase) -> PhaseKind {
+    match phase {
+        Phase::Idle => PhaseKind::Idle,
+        Phase::Running(_) => PhaseKind::Running,
+        Phase::Ending(_) => PhaseKind::Ending,
+        Phase::Ended(_) => PhaseKind::Ended,
+    }
+}
+
+/// An input, split by every guard that splits a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Case {
+    KeyNothing,
+    EditNonEmpty,
+    EditEmpty,
+    EnterNonEmpty,
+    EnterEmpty,
+    Quit,
+    Resize,
+    OtherTerminalEvent,
+    TerminalEnded,
+    TerminalError,
+    DeadlineSamePattern,
+    DeadlineOtherPattern,
+    MatchesRowsOwnedByAnother,
+    MatchesRowsOwnedByThis,
+    ListingFailed,
+    LimitReached,
+    StreamEnded,
+    FinishedCurrentCompleted,
+    FinishedCurrentCancelled,
+    FinishedCurrentIncomplete,
+    FinishedCurrentInvalidGlob,
+    FinishedOther,
+    Tick,
+}
+
+const KEY_OUTCOMES: [KeyOutcome; 4] = [
+    KeyOutcome::Nothing,
+    KeyOutcome::Edited,
+    KeyOutcome::RunNow,
+    KeyOutcome::Quit,
+];
+
+fn key_cases(outcome: KeyOutcome) -> Vec<Case> {
+    match outcome {
+        KeyOutcome::Nothing => vec![Case::KeyNothing],
+        KeyOutcome::Edited => vec![Case::EditNonEmpty, Case::EditEmpty],
+        KeyOutcome::RunNow => vec![Case::EnterNonEmpty, Case::EnterEmpty],
+        KeyOutcome::Quit => vec![Case::Quit],
+    }
+}
+
+fn finished_cases(status: &TerminalStatus) -> Vec<Case> {
+    let current = match status {
+        TerminalStatus::Completed { report: _ } => Case::FinishedCurrentCompleted,
+        TerminalStatus::Cancelled { report: _ } => Case::FinishedCurrentCancelled,
+        TerminalStatus::Failed(Failure::Incomplete {
+            messages: _,
+            lost: _,
+            limit: _,
+            report: _,
+        }) => Case::FinishedCurrentIncomplete,
+        TerminalStatus::Failed(Failure::InvalidGlob { message: _ }) => {
+            Case::FinishedCurrentInvalidGlob
+        }
+    };
+    vec![current, Case::FinishedOther]
+}
+
+fn input_cases(input: &Input) -> Vec<Case> {
+    match input {
+        Input::Terminal(event) => match event {
+            Event::Key(_) => KEY_OUTCOMES.into_iter().flat_map(key_cases).collect(),
+            Event::Resize(..) => vec![Case::Resize],
+            Event::FocusGained | Event::FocusLost | Event::Mouse(_) | Event::Paste(_) => {
+                vec![Case::OtherTerminalEvent]
+            }
+        },
+        Input::TerminalEnded => vec![Case::TerminalEnded],
+        Input::TerminalError(_) => vec![Case::TerminalError],
+        Input::Deadline => vec![Case::DeadlineSamePattern, Case::DeadlineOtherPattern],
+        Input::Query(event) => match event {
+            QueryEvent::Matches(_) => vec![
+                Case::MatchesRowsOwnedByAnother,
+                Case::MatchesRowsOwnedByThis,
+            ],
+            QueryEvent::ListingFailed { message: _ } => vec![Case::ListingFailed],
+            QueryEvent::LimitReached(_) => vec![Case::LimitReached],
+        },
+        Input::StreamEnded => vec![Case::StreamEnded],
+        Input::Finished(done) => finished_cases(done.status()),
+        Input::Tick => vec![Case::Tick],
+    }
+}
+
+/// One value of every input variant (and of every `TerminalStatus`).
+fn sample_inputs() -> Vec<Input> {
+    let report = CoverageReport::default;
+    let mouse = MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    };
+    vec![
+        Input::Terminal(Event::Key(press_key(KeyCode::Enter))),
+        Input::Terminal(Event::Resize(1, 1)),
+        Input::Terminal(Event::FocusGained),
+        Input::Terminal(Event::FocusLost),
+        Input::Terminal(Event::Mouse(mouse)),
+        Input::Terminal(Event::Paste(String::new())),
+        Input::TerminalEnded,
+        Input::TerminalError(io::Error::other("x")),
+        Input::Deadline,
+        Input::Query(QueryEvent::Matches(Vec::new())),
+        Input::Query(QueryEvent::ListingFailed {
+            message: String::new(),
+        }),
+        Input::Query(QueryEvent::LimitReached(PrefixLimit::at(
+            NonZeroUsize::MIN,
+            "x",
+        ))),
+        Input::StreamEnded,
+        Input::Finished(Finished::sample(TerminalStatus::Completed {
+            report: report(),
+        })),
+        Input::Finished(Finished::sample(TerminalStatus::Cancelled {
+            report: report(),
+        })),
+        Input::Finished(Finished::sample(TerminalStatus::Failed(
+            Failure::Incomplete {
+                messages: Vec::new(),
+                lost: vec![Lost::Query],
+                limit: None,
+                report: report(),
+            },
+        ))),
+        Input::Finished(Finished::sample(TerminalStatus::Failed(
+            Failure::InvalidGlob {
+                message: String::new(),
+            },
+        ))),
+        Input::Tick,
+    ]
+}
+
+/// Every (phase, case) with the test that pins its row, or why it can't
+/// happen.
+fn classified() -> Vec<(PhaseKind, Case, &'static str)> {
+    use Case as C;
+    use PhaseKind as P;
+    let all = [P::Idle, P::Running, P::Ending, P::Ended];
+    let mut table = Vec::new();
+    let mut each = |phases: &[PhaseKind], case: Case, test: &'static str| {
+        for p in phases {
+            table.push((*p, case, test));
+        }
+    };
+    each(
+        &all,
+        C::EditNonEmpty,
+        "an_edit_arms_the_debounce_and_the_next_edit_resets_it",
+    );
+    each(
+        &all,
+        C::EditEmpty,
+        "an_edit_that_empties_the_pattern_clears_the_results",
+    );
+    each(
+        &all,
+        C::KeyNothing,
+        "keys_that_leave_the_text_alone_change_no_query",
+    );
+    each(
+        &[P::Idle],
+        C::DeadlineSamePattern,
+        "unreachable: Idle has no issued pattern to equal",
+    );
+    each(
+        &[P::Idle],
+        C::DeadlineOtherPattern,
+        "typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys",
+    );
+    each(
+        &[P::Running, P::Ending, P::Ended],
+        C::DeadlineSamePattern,
+        "a_deadline_on_the_issued_pattern_issues_nothing",
+    );
+    each(
+        &[P::Running, P::Ending],
+        C::DeadlineOtherPattern,
+        "a_refining_key_cancels_the_running_query_and_issues_the_next",
+    );
+    each(
+        &[P::Ended],
+        C::DeadlineOtherPattern,
+        "a_cache_hit_shows_its_listing_age",
+    );
+    each(
+        &all,
+        C::EnterNonEmpty,
+        "enter_issues_at_once_even_for_the_same_pattern",
+    );
+    each(
+        &[P::Idle],
+        C::EnterEmpty,
+        "enter_issues_at_once_even_for_the_same_pattern",
+    );
+    each(
+        &[P::Running, P::Ending, P::Ended],
+        C::EnterEmpty,
+        "unreachable: the edit that empties the pattern goes to Idle (rows 2-4)",
+    );
+    each(
+        &[P::Running],
+        C::MatchesRowsOwnedByAnother,
+        "the_first_matches_replace_the_rows_and_later_ones_append",
+    );
+    each(
+        &[P::Running],
+        C::MatchesRowsOwnedByThis,
+        "the_first_matches_replace_the_rows_and_later_ones_append",
+    );
+    each(
+        &[P::Running],
+        C::ListingFailed,
+        "listing_failures_and_the_limit_show_while_listing",
+    );
+    each(
+        &[P::Running],
+        C::LimitReached,
+        "listing_failures_and_the_limit_show_while_listing",
+    );
+    each(
+        &[P::Running],
+        C::StreamEnded,
+        "typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys",
+    );
+    each(
+        &[P::Ending],
+        C::FinishedCurrentCompleted,
+        "typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys",
+    );
+    each(
+        &[P::Ending],
+        C::FinishedCurrentIncomplete,
+        "an_incomplete_query_says_why",
+    );
+    each(
+        &[P::Ending],
+        C::FinishedCurrentInvalidGlob,
+        "a_parse_error_shows_in_the_status_line_and_keeps_the_results",
+    );
+    each(
+        &[P::Ending],
+        C::FinishedCurrentCancelled,
+        "unreachable: nothing cancels the current query without replacing it (row 20)",
+    );
+    each(
+        &all,
+        C::FinishedOther,
+        "another_querys_finish_changes_only_the_log",
+    );
+    each(
+        &[P::Idle, P::Ending, P::Ended],
+        C::MatchesRowsOwnedByAnother,
+        "unreachable: only Running holds a handle (row 22)",
+    );
+    each(
+        &[P::Idle, P::Ending, P::Ended],
+        C::MatchesRowsOwnedByThis,
+        "unreachable: only Running holds a handle (row 22)",
+    );
+    each(
+        &[P::Idle, P::Ending, P::Ended],
+        C::ListingFailed,
+        "unreachable: only Running holds a handle (row 22)",
+    );
+    each(
+        &[P::Idle, P::Ending, P::Ended],
+        C::LimitReached,
+        "unreachable: only Running holds a handle (row 22)",
+    );
+    each(
+        &[P::Idle, P::Ending, P::Ended],
+        C::StreamEnded,
+        "unreachable: only Running holds a handle (row 22)",
+    );
+    for case in [
+        C::FinishedCurrentCompleted,
+        C::FinishedCurrentCancelled,
+        C::FinishedCurrentIncomplete,
+        C::FinishedCurrentInvalidGlob,
+    ] {
+        each(
+            &[P::Idle, P::Running, P::Ended],
+            case,
+            "unreachable: only Ending has a current finish (row 23)",
+        );
+    }
+    each(&all, C::Tick, "ticks_and_resizes_only_redraw");
+    each(&all, C::Resize, "ticks_and_resizes_only_redraw");
+    each(
+        &all,
+        C::OtherTerminalEvent,
+        "other_terminal_events_change_nothing",
+    );
+    each(&all, C::Quit, "ctrl_c_quits_from_the_download_button");
+    each(&all, C::TerminalEnded, "the_input_ending_quits");
+    each(
+        &all,
+        C::TerminalError,
+        "an_input_error_ends_the_loop_with_it",
+    );
+    table
+}
+
+#[test]
+fn query_table_is_exhaustive() {
+    let cases: BTreeSet<Case> = sample_inputs().iter().flat_map(input_cases).collect();
+    let mut want = BTreeSet::new();
+    for phase in PHASES {
+        for case in &cases {
+            want.insert((phase, *case));
+        }
+    }
+    let table = classified();
+    let mut got = BTreeSet::new();
+    for (phase, case, _) in &table {
+        assert!(
+            got.insert((*phase, *case)),
+            "{phase:?} {case:?} classified twice"
+        );
+    }
+    let missing: Vec<_> = want.difference(&got).collect();
+    let extra: Vec<_> = got.difference(&want).collect();
+    assert!(missing.is_empty(), "unclassified: {missing:?}");
+    assert!(extra.is_empty(), "classified but not an input: {extra:?}");
 }

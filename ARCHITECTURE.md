@@ -3347,8 +3347,10 @@ needs a query held mid-listing uses the daemon tests' `Parked` source,
 which moves to a shared test module beside the fake. Listing ages come
 from a settable test `Clock` shared by the cache and the driver.
 
-- One named test per transition row, as listed in the table; a row
-  marked "any" runs its input in every phase it can be reached in.
+- One named test per transition row, as listed in the table; it runs
+  its input in the phases its test names. A test that covers a row in
+  several phases loops over them, bringing a harness to each phase
+  through real inputs.
 - `query_table_is_exhaustive`: the exhaustiveness guard. It enumerates
   every (`Phase` kind, input kind, guard case) triple through exhaustive
   `match`es with no `_` arm: over `Phase`, over `Input`, and over each
