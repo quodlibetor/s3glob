@@ -11,8 +11,12 @@
 //! A run also counts its live tasks: the spawn helper tracks every task
 //! it starts on one of the run's tokens. Once the run is sealed
 //! ([`RunControl::seal`]), an empty count means the run is over.
+//!
+//! A task that panics records what it lost ([`Lost`]) through its token;
+//! the run's readers get it, with the stop cause, from
+//! [`RunControl::end`].
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -51,6 +55,52 @@ pub(crate) enum StopCause {
     Cancelled,
 }
 
+/// What a panicked task took with it. Each spawn site names its own, and
+/// the run fails naming every one. It carries no panic payload: a payload
+/// can hold user data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Lost {
+    /// Everything under a prefix: a discovery scan, an existence check, or
+    /// a listing fan-out task. The prefix as an `s3://` URI.
+    Subtree(String),
+    /// One candidate, checked as a key and as a directory.
+    Candidate(String),
+    /// One object's download.
+    Download(String),
+    /// `dl`'s dispatcher: every download it had not yet started.
+    PendingDownloads,
+    /// A session query's root task: everything it had not yet spawned.
+    Query,
+}
+
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Subtree(uri) => write!(f, "everything under {uri}"),
+            Self::Candidate(uri) => write!(f, "{uri} as a key or a directory"),
+            Self::Download(uri) => write!(f, "the download of {uri}"),
+            Self::PendingDownloads => f.write_str("every download not yet started"),
+            Self::Query => f.write_str("the rest of the query"),
+        }
+    }
+}
+
+/// How a run ended, as its readers see it: why it stopped and what its
+/// panicked tasks lost. The fields are read together or not at all, so a
+/// reader that words the cause also gets every loss.
+#[derive(Debug)]
+pub(crate) struct RunEnd {
+    cause: StopCause,
+    lost: Vec<Lost>,
+}
+
+impl RunEnd {
+    pub(crate) fn into_parts(self) -> (StopCause, Vec<Lost>) {
+        let Self { cause, lost } = self;
+        (cause, lost)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StopState {
     Running,
@@ -67,6 +117,8 @@ enum StopState {
 enum Event {
     Report(FailureKind),
     Cancel(Liveness),
+    /// A task panicked; its `Lost` travels beside the event.
+    Panicked,
 }
 
 /// Whether a run can still do anything, as a cancel finds it.
@@ -95,6 +147,9 @@ struct Transition {
     /// The stop this transition records. Only a transition out of
     /// `Running` has one.
     cause: Option<StopCause>,
+    /// Whether the event's `Lost` is recorded: set by every `Panicked`
+    /// cell, and by no other.
+    records_loss: bool,
 }
 
 /// The transition table. Every (state, event, policy) is decided here.
@@ -108,18 +163,30 @@ fn transition(state: StopState, event: Event, policy: ErrorPolicy) -> Transition
         next,
         outcome: ReportOutcome::Continue,
         cause: None,
+        records_loss: false,
     };
     let already = |next| Transition {
         fire: Fire::Nothing,
         next,
         outcome: ReportOutcome::AlreadyStopped,
         cause: None,
+        records_loss: false,
     };
     let stop = |fire, next, cause| Transition {
         fire,
         next,
         outcome: ReportOutcome::Stopped,
         cause,
+        records_loss: false,
+    };
+    // A panic stops nothing: no token, the state as it was, no cause. The
+    // loss is recorded whatever the state.
+    let lose = |next| Transition {
+        fire: Fire::Nothing,
+        next,
+        outcome: ReportOutcome::Continue,
+        cause: None,
+        records_loss: true,
     };
     match (state, event, policy) {
         (Running, Event::Report(Listing | Download), KeepGoing) => stay(Running),
@@ -137,6 +204,7 @@ fn transition(state: StopState, event: Event, policy: ErrorPolicy) -> Transition
         // The run is over: its outcome stands, so the cancel records no
         // cause.
         (Running, Event::Cancel(Over), KeepGoing | FailFast) => already(Ended),
+        (Running, Event::Panicked, KeepGoing | FailFast) => lose(Running),
         (ListingStopped, Event::Report(Listing), FailFast) => already(ListingStopped),
         // Downloads still stop at the first failed download.
         (ListingStopped, Event::Report(Download), FailFast) => stop(Fire::Root, AllStopped, None),
@@ -144,14 +212,21 @@ fn transition(state: StopState, event: Event, policy: ErrorPolicy) -> Transition
             stop(Fire::Root, AllStopped, None)
         }
         (ListingStopped, Event::Cancel(Over), KeepGoing | FailFast) => already(Ended),
+        (ListingStopped, Event::Panicked, FailFast) => lose(ListingStopped),
         // Unreachable: KeepGoing leaves Running only by a cancel, which goes
         // to AllStopped. The listing has stopped, so AlreadyStopped is true.
         (ListingStopped, Event::Report(Listing | Download), KeepGoing) => already(ListingStopped),
+        (ListingStopped, Event::Panicked, KeepGoing) => Transition {
+            records_loss: true,
+            ..already(ListingStopped)
+        },
         (
             AllStopped,
             Event::Report(Listing | Download) | Event::Cancel(Live | Over),
             KeepGoing | FailFast,
         ) => already(AllStopped),
+        // A task whose poll began before the cancel.
+        (AllStopped, Event::Panicked, KeepGoing | FailFast) => lose(AllStopped),
         // A report from an ended run is unreachable: `Ended` needs a sealed
         // run, whose every report comes from a tracked task, and none is
         // live.
@@ -160,12 +235,20 @@ fn transition(state: StopState, event: Event, policy: ErrorPolicy) -> Transition
             Event::Report(Listing | Download) | Event::Cancel(Live | Over),
             KeepGoing | FailFast,
         ) => already(Ended),
+        // Unreachable: a panic is recorded by a live tracked task, and an
+        // ended run has none. A loss is still never dropped.
+        (Ended, Event::Panicked, KeepGoing | FailFast) => Transition {
+            records_loss: true,
+            ..already(Ended)
+        },
     }
 }
 
 struct Inner {
     state: StopState,
     cause: StopCause,
+    /// What panicked tasks lost, in the order recorded.
+    lost: Vec<Lost>,
 }
 
 struct Shared {
@@ -184,6 +267,9 @@ pub(crate) struct RunToken {
     token: CancellationToken,
     /// The run's task count, shared by its listing and root tokens.
     tasks: TaskTracker,
+    /// The run this token belongs to. Weak: the run's shared state holds
+    /// its tokens.
+    run: Weak<Shared>,
 }
 
 impl RunToken {
@@ -204,6 +290,15 @@ impl RunToken {
     ) -> tokio_util::task::task_tracker::TrackedFuture<F> {
         self.tasks.track_future(fut)
     }
+
+    /// Record on the run that a task panicked and lost `lost`. Disallowed
+    /// outside the spawn helper, the one place that catches a task's
+    /// panic. Does nothing once no `RunControl` is left to read it.
+    pub(crate) fn record_panic(&self, lost: Lost) {
+        if let Some(shared) = self.run.upgrade() {
+            let _ = RunControl { shared }.apply(Event::Panicked, Some(lost), || {});
+        }
+    }
 }
 
 /// One per run, built by the caller and shared by everything in the run.
@@ -220,20 +315,23 @@ impl RunControl {
         let listing = root.child_token();
         let tasks = TaskTracker::new();
         Self {
-            shared: Arc::new(Shared {
+            shared: Arc::new_cyclic(|run| Shared {
                 policy,
                 root: RunToken {
                     token: root,
                     tasks: tasks.clone(),
+                    run: run.clone(),
                 },
                 listing: RunToken {
                     token: listing,
                     tasks: tasks.clone(),
+                    run: run.clone(),
                 },
                 tasks,
                 inner: Mutex::new(Inner {
                     state: StopState::Running,
                     cause: StopCause::None,
+                    lost: Vec::new(),
                 }),
             }),
         }
@@ -241,7 +339,7 @@ impl RunControl {
 
     /// Report a failure, and learn whether the run goes on.
     pub(crate) fn report(&self, kind: FailureKind) -> ReportOutcome {
-        self.apply(Event::Report(kind), || {})
+        self.apply(Event::Report(kind), None, || {})
     }
 
     /// Report a failure and, unless the run had already stopped, call
@@ -252,7 +350,7 @@ impl RunControl {
         kind: FailureKind,
         forward: impl FnOnce(),
     ) -> ReportOutcome {
-        self.apply(Event::Report(kind), forward)
+        self.apply(Event::Report(kind), None, forward)
     }
 
     /// Call `forward` only while the listing has not stopped, so nothing
@@ -270,15 +368,15 @@ impl RunControl {
     /// Stop the whole run from outside: supersession, an explicit cancel,
     /// or the reader of the run's output going away.
     pub(crate) fn cancel(&self) {
-        let _ = self.apply(Event::Cancel(Liveness::Live), || {});
+        let _ = self.apply(Event::Cancel(Liveness::Live), None, || {});
     }
 
     /// Declare that everything outside the run's own tasks has spawned
     /// what it will: from now on, only a live task of the run spawns
     /// another. Only a sealed run can end (`StopState::Ended`) or drain.
     /// A caller that still spawns on the run from outside a task must not
-    /// seal: between its spawns the count is empty while the run is not
-    /// over.
+    /// seal yet: between its spawns the count is empty while the run is
+    /// not over.
     pub(crate) fn seal(&self) {
         self.shared.tasks.close();
     }
@@ -316,8 +414,15 @@ impl RunControl {
         }
     }
 
-    pub(crate) fn stop_cause(&self) -> StopCause {
-        self.shared.inner.lock().cause
+    /// Why the run stopped and what its panicked tasks lost. Complete
+    /// once [`RunControl::drained`] has resolved: a panicked task records
+    /// its loss before it leaves the run's count.
+    pub(crate) fn end(&self) -> RunEnd {
+        let inner = self.shared.inner.lock();
+        RunEnd {
+            cause: inner.cause,
+            lost: inner.lost.clone(),
+        }
     }
 
     /// The token the matcher (discovery and listing) runs on.
@@ -330,22 +435,26 @@ impl RunControl {
         &self.shared.root
     }
 
-    fn apply(&self, event: Event, forward: impl FnOnce()) -> ReportOutcome {
+    fn apply(&self, event: Event, lost: Option<Lost>, forward: impl FnOnce()) -> ReportOutcome {
         let (fire, outcome) = {
             let mut inner = self.shared.inner.lock();
             // Read under the lock, so the cancel and the decision it makes
             // are one step.
             let event = match event {
                 Event::Cancel(_) => Event::Cancel(self.liveness()),
-                Event::Report(_) => event,
+                Event::Report(_) | Event::Panicked => event,
             };
             let Transition {
                 fire,
                 next,
                 outcome,
                 cause,
+                records_loss,
             } = transition(inner.state, event, self.shared.policy);
             inner.state = next;
+            if records_loss {
+                inner.lost.extend(lost);
+            }
             // Only transitions out of `Running` carry a cause, so the first
             // stop wins.
             if let Some(cause) = cause {
@@ -449,7 +558,23 @@ mod tests {
                 control.cancel();
                 None
             }
+            Event::Panicked => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "drives the panicked cells as the spawn helper does"
+                )]
+                control.listing_token().record_panic(Lost::Query);
+                None
+            }
         }
+    }
+
+    fn cause(control: &RunControl) -> StopCause {
+        control.end().into_parts().0
+    }
+
+    fn lost(control: &RunControl) -> Vec<Lost> {
+        control.end().into_parts().1
     }
 
     use Tasks::{SealedLive, SealedOver, Unsealed};
@@ -506,6 +631,11 @@ mod tests {
     #[case::ended_listing_fail_fast((Ended, Event::Report(Listing), FailFast, SealedOver), want(false, false, Ended, Some(ReportOutcome::AlreadyStopped), StopCause::None))]
     #[case::ended_download_fail_fast((Ended, Event::Report(Download), FailFast, SealedOver), want(false, false, Ended, Some(ReportOutcome::AlreadyStopped), StopCause::None))]
     #[case::ended_cancel((Ended, CANCEL, FailFast, SealedOver), want(false, false, Ended, None, StopCause::None))]
+    #[case::running_panicked_keep_going((Running, Event::Panicked, KeepGoing, SealedLive), want(false, false, Running, None, StopCause::None))]
+    #[case::running_panicked_fail_fast((Running, Event::Panicked, FailFast, SealedLive), want(false, false, Running, None, StopCause::None))]
+    #[case::listing_stopped_panicked((ListingStopped, Event::Panicked, FailFast, SealedLive), want(false, false, ListingStopped, None, StopCause::FailFast(Listing)))]
+    #[case::all_stopped_panicked_keep_going((AllStopped, Event::Panicked, KeepGoing, SealedLive), want(false, false, AllStopped, None, StopCause::Cancelled))]
+    #[case::all_stopped_panicked_fail_fast((AllStopped, Event::Panicked, FailFast, SealedLive), want(false, false, AllStopped, None, StopCause::Cancelled))]
     fn table_cell(#[case] given: (StopState, Event, ErrorPolicy, Tasks), #[case] want: Want) {
         let (state, event, policy, tasks) = given;
         let (control, _task) = drive(state, policy, tasks);
@@ -522,7 +652,13 @@ mod tests {
         check!(fired == want.fired);
         check!(control.state() == want.next);
         check!(got == want.outcome);
-        check!(control.stop_cause() == want.cause);
+        check!(cause(&control) == want.cause);
+        // Only a panic records a loss, and it records exactly its own.
+        let want_lost = match event {
+            Event::Panicked => vec![Lost::Query],
+            Event::Report(_) | Event::Cancel(_) => Vec::new(),
+        };
+        check!(lost(&control) == want_lost);
     }
 
     /// The cells no run reaches still return a decided value: the run's
@@ -537,11 +673,20 @@ mod tests {
             // cancel finds an `Ended` run live.
             (Ended, Event::Cancel(Liveness::Live), KeepGoing),
             (Ended, Event::Cancel(Liveness::Live), FailFast),
+            // KeepGoing never reaches ListingStopped, and an ended run has
+            // no live task to panic. A loss is still recorded.
+            (ListingStopped, Event::Panicked, KeepGoing),
+            (Ended, Event::Panicked, KeepGoing),
+            (Ended, Event::Panicked, FailFast),
         ] {
             let got = transition(state, event, policy);
             check!(got.fire == Fire::Nothing, "{state:?} {event:?}");
             check!(got.next == state, "{state:?} {event:?}");
             check!(got.cause == None, "{state:?} {event:?}");
+            check!(
+                got.records_loss == (event == Event::Panicked),
+                "{state:?} {event:?}"
+            );
         }
     }
 
@@ -556,7 +701,7 @@ mod tests {
         }
         check!(control.state() == Running);
         check!(!control.listing_token().is_cancelled());
-        check!(control.stop_cause() == StopCause::None);
+        check!(cause(&control) == StopCause::None);
     }
 
     /// Many reports at once give at most one `Stopped` per token, and the
@@ -589,7 +734,7 @@ mod tests {
             };
             check!(stopped(Download) == 1);
             let listing_stops = stopped(Listing);
-            match control.stop_cause() {
+            match cause(&control) {
                 StopCause::FailFast(Listing) => {
                     check!(listing_stops == 1);
                 }
@@ -608,7 +753,7 @@ mod tests {
         let control = RunControl::new(FailFast);
         check!(control.report(Download) == ReportOutcome::Stopped);
         control.cancel();
-        check!(control.stop_cause() == StopCause::FailFast(Download));
+        check!(cause(&control) == StopCause::FailFast(Download));
     }
 
     /// A cancel, then a fail-fast report: the report records nothing.
@@ -617,7 +762,7 @@ mod tests {
         let control = RunControl::new(FailFast);
         control.cancel();
         check!(control.report(Download) == ReportOutcome::AlreadyStopped);
-        check!(control.stop_cause() == StopCause::Cancelled);
+        check!(cause(&control) == StopCause::Cancelled);
     }
 
     /// A cancel racing a fail-fast report leaves exactly one stop cause,
@@ -640,10 +785,10 @@ mod tests {
             });
             match outcome {
                 ReportOutcome::Stopped => {
-                    check!(control.stop_cause() == StopCause::FailFast(Download));
+                    check!(cause(&control) == StopCause::FailFast(Download));
                 }
                 ReportOutcome::AlreadyStopped => {
-                    check!(control.stop_cause() == StopCause::Cancelled);
+                    check!(cause(&control) == StopCause::Cancelled);
                 }
                 ReportOutcome::Continue => panic!("FailFast report answered Continue"),
             }

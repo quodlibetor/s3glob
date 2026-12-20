@@ -26,7 +26,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
 
   # Compile the instrumented tests once. The archive holds every binary that
   # running the tests and reporting their coverage need, so no job has to know

@@ -4,7 +4,7 @@ use super::PathMode;
 use super::S3Object;
 use super::add_atomic;
 use crate::bucket::Bucket;
-use crate::run_control::RunToken;
+use crate::run_control::{Lost, RunToken};
 use anyhow::{Context as _, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -76,7 +76,9 @@ impl DlPools {
         } else {
             &self.more
         };
-        // The pool's receiver is dropped only when its token fired.
+        // The pool's receiver is dropped when its token fired, or when its
+        // dispatcher panicked (the helper drops the panicked future, and
+        // the loss is recorded as `Lost::PendingDownloads`).
         match tx.send((dl, object)) {
             Ok(()) => Queued::Yes,
             Err(_) => Queued::RunStopped,
@@ -99,10 +101,11 @@ pub(crate) fn start_threadpool(
     token: &RunToken,
 ) {
     let inner = token.clone();
-    spawn_until_cancelled(token, async move {
+    spawn_until_cancelled(token, Lost::PendingDownloads, async move {
         while let Some((dl, obj)) = rx.recv().await {
             let permit = semaphore.clone().acquire_owned().await;
-            spawn_until_cancelled(&inner, async move {
+            let lost = Lost::Download(dl.bucket.uri(&obj.key));
+            spawn_until_cancelled(&inner, lost, async move {
                 dl.download_object(obj).await;
                 drop(permit);
             });

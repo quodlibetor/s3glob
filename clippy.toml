@@ -38,4 +38,11 @@ disallowed-methods = [
   { path = "tokio::runtime::Runtime::spawn", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token and counts it in its run" },
   { path = "tokio::runtime::Runtime::spawn_blocking", reason = "a blocking task can't be cancelled by its run's token" },
   { path = "s3glob::run_control::RunToken::track", reason = "only the spawn helper counts a task in its run, around the whole cancel-select" },
+  { path = "s3glob::run_control::RunToken::record_panic", reason = "only the spawn helper, the one catch of a task's panic, records what the task lost" },
+  { path = "std::panic::catch_unwind", reason = "only crate::spawn catches a task's panic: a panic caught elsewhere is swallowed before the helper records what the task lost" },
+  { path = "futures::FutureExt::catch_unwind", reason = "only crate::spawn catches a task's panic. futures is a dev-dependency only, and clippy ignores a path into a crate the build lacks, so this applies to test builds", allow-invalid = true },
+  { path = "tokio::task::JoinError::is_panic", reason = "the spawn helper catches every task's panic and records it on the run; read a run's losses from RunControl::end" },
+  { path = "tokio::task::JoinError::is_cancelled", reason = "a task's end is observed only by the spawn helper; read a run's outcome from RunControl::end" },
+  { path = "tokio::task::JoinError::into_panic", reason = "the spawn helper catches every task's panic and records it on the run; a payload can hold user data" },
+  { path = "tokio::task::JoinError::try_into_panic", reason = "the spawn helper catches every task's panic and records it on the run; a payload can hold user data" },
 ]

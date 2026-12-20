@@ -685,7 +685,7 @@ reports and a concurrent cancel are ordered.
 | `ListingStopped` | `cancel()`, unsealed or a task live | `FailFast` | root | `AllStopped` | (none) | unchanged (`FailFast(Listing)`) |
 | `ListingStopped` | `cancel()`, sealed and no task live | `FailFast` | none | `Ended` | (none) | unchanged (`FailFast(Listing)`) |
 | `ListingStopped` | `panicked(lost)` | `FailFast` | none | `ListingStopped` | (none); `lost` is recorded | unchanged (`FailFast(Listing)`) |
-| `ListingStopped` | any | `KeepGoing` | none (unreachable: `KeepGoing` never leaves `Running` except by `cancel()`; `transition` returns `already(ListingStopped)`) | `ListingStopped` | `AlreadyStopped` for a report, (none) for a cancel | unchanged |
+| `ListingStopped` | any | `KeepGoing` | none (unreachable: `KeepGoing` never leaves `Running` except by `cancel()`; `transition` returns `already(ListingStopped)`, and a `panicked` there still records its loss) | `ListingStopped` | `AlreadyStopped` for a report, (none) for a cancel or a panic | unchanged |
 | `AllStopped` | `report(_)` | either | none | `AllStopped` | `AlreadyStopped` | unchanged |
 | `AllStopped` | `cancel()` | either | none | `AllStopped` | (none) | unchanged |
 | `AllStopped` | `panicked(lost)` | either | none | `AllStopped` | (none); `lost` is recorded (a task whose poll began before the cancel) | unchanged |
@@ -723,9 +723,11 @@ Who seals, and when:
   Between those fan-outs the tracker can be empty while `main` will
   spawn more, so the seal waits until `get_objects` has returned, which
   is `main`'s last spawn outside a task.
-- **`dl`** seals after its last `DlPools::new`, which starts the
-  download pools from `main` after listing ends. In shortest-path mode
-  that is the second `DlPools::new`. Until then the run is unsealed.
+- **`dl`** seals after its last `DlPools::new`. Both modes start one
+  right after `get_objects` returns, while the listing's tasks are still
+  sending; in default mode that is the last spawn from `main`. In
+  shortest-path mode a second `DlPools::new` follows once listing ends,
+  and the seal comes after it. Until then the run is unsealed.
 
 The CLI seals so that it can await `drained()` before it reads the
 run's losses (*A panicked task*). What sealing changes for it: a cancel
@@ -920,9 +922,8 @@ it; nothing else about the run changes.**
   saw it, and a `JoinError` of a helper task carries a panic only for
   the helper's own defects (above). With the spawn lint, every task's
   panic passes the helper's catch. CI's clippy step
-  (`.github/workflows/rust.yml`) runs `cargo clippy -- -D warnings`,
-  which never lints test code, so these entries and the spawn lint
-  would not see a test. Stage 1 adds `--all-targets` there.
+  (`.github/workflows/rust.yml`) runs `cargo clippy --all-targets -- -D
+  warnings`, so these entries and the spawn lint cover test code too.
 
 **The panic hook stays, as the backstop.** `main` installs a global
 hook that sets `PANICKED` on every panic, caught ones included: the hook
@@ -1864,12 +1865,12 @@ review:
 | A glob that fails to parse ends `Failed(InvalidGlob)`, never a panic, and supersedes like any query | `query_glob`'s parse result goes through the same start as a parsed matcher; a test per supersession policy with an invalid glob |
 | When `finish` returns, no task of the query remains, so it holds no lease and makes no request | `finish` awaits `RunControl::drained()`, and disarms the handle's drop-cancel only after it returns; every task of a run is tracked by the spawn helper, the only spawn site by lint |
 | A query plans nothing until the stopped queries before it have drained, or `DRAIN_BOUND` has elapsed | the root task awaits the drain set before `get_objects`; a multi-thread-runtime test whose fake blocks the old query's page poll on a latch until a hook shows the new root task in its drain wait or the new query finishes, whichever is first, asserting the refinement Resumes (not `LeaseHeld`); shown red with the wait removed |
-| A panic in any task spawned through the helper fails its run and names what it lost, and loses no other prefix's matches | the helper catches the unwind and calls `RunToken::record_panic` inside the tracked poll. A session test over a source that panics listing one prefix: the query ends `Failed(Incomplete)` with that `Lost::Subtree`, and every other prefix's matches arrive (red before the fix: `Completed` with the prefix missing). The session test that panics in the root task asserts `Lost::Query`. A `Failures::finish` unit test pins the CLI's wording of a loss |
-| A loss is recorded before its task leaves the tracker, so once `drained()` resolves `lost` is complete (its senders may drop earlier, during the unwind, so a stream's end does not mean this) | the record is made in the catching poll, inside `track_future`; the tracker slot is released only when the `TrackedFuture` is dropped. A helper unit test: a sealed run whose only task panics; once `drained()` resolves, `end().into_parts()` holds that task's label. Shown red by a mutation that drops the `TrackedFuture` before recording (`let r = tracked.await; tokio::task::yield_now().await;` then record): `tracked.await` consumes it, so it is dropped and its slot released before the yield. On a current-thread runtime the release wakes the test first, and the `yield_now` puts the record behind it, so the test reads an empty `lost` every time |
+| A panic in any task spawned through the helper fails its run and names what it lost, and loses no other prefix's matches | the helper catches the unwind and calls `RunToken::record_panic` inside the tracked poll. `a_panicked_listing_task_fails_the_query_and_names_its_subtree`, over a source whose listing of one prefix panics, under both policies: the query ends `Failed(Incomplete)` with that `Lost::Subtree`, and every other prefix's matches arrive (red before the fix: `Completed` with the prefix missing). `a_root_task_panic_fails_the_query` asserts `Lost::Query`. `a_loss_is_worded_and_fails_even_with_the_reader_gone` pins the CLI's wording of each loss row |
+| A loss is recorded before its task leaves the tracker, so once `drained()` resolves `lost` is complete (its senders may drop earlier, during the unwind, so a stream's end does not mean this) | the record is made in the catching poll, inside `track_future`; the tracker slot is released only when the `TrackedFuture` is dropped. `a_panicked_tasks_loss_is_recorded_before_the_run_drains`: a sealed run whose only task panics; once `drained()` resolves, `end().into_parts()` holds that task's label. Shown red by a mutation that drops the `TrackedFuture` before recording (`let r = tracked.await; tokio::task::yield_now().await;` then record): `tracked.await` consumes it, so it is dropped and its slot released before the yield. On a current-thread runtime the release wakes the test first, and the `yield_now` puts the record behind it, so the test reads an empty `lost` every time |
 | A panic fires no token, records no `StopCause` and is not a failed request | `transition`'s `panicked` cells, each a `table_cell` case asserting no token fired and the state and cause unchanged; `Failures::record` is never called for a loss |
-| A recorded loss fails the run whatever stopped it | `terminal_status` checks `lost` before the `StopCause`, and a unit case with `Cancelled` plus a loss; `Failures::finish` words a loss before its reader-gone arm, pinned by a unit case per loss row of the wording map |
+| A recorded loss fails the run whatever stopped it | `terminal_status` checks `lost` before the `StopCause`, and `a_loss_beats_a_cancel` (`Cancelled` plus a loss); `Failures::finish` words a loss before its reader-gone arm, pinned by a unit case per loss row of the wording map |
 | A reader of a run's stop cause also receives its losses | type: `RunControl` has no `stop_cause()`; `end()` returns `RunEnd`, whose fields are private and whose one accessor, `into_parts`, returns the `StopCause` and the `Vec<Lost>` together |
-| The CLI reads a run's losses only after the run has drained, early breaks included | `ls` seals once `get_objects` returns and `dl` after its last `DlPools::new`; `main` reads its stream to the end (after an early break, by draining the receiver), then awaits `run.drained()`, then calls `end()`. A CLI-level test panics a task after the reader has gone (`ls` into a closed pipe) and asserts the loss is named and the exit code is 1 |
+| The CLI reads a run's losses only after the run has drained, early breaks included | `ls` seals once `get_objects` returns and `dl` after its last `DlPools::new`; `main` reads its stream to the end (after an early break, by draining the receiver), then awaits `run.drained()`, then calls `end()`. `main`'s `run_end_after` is the one place it reads them. `the_cli_reads_a_loss_recorded_after_its_stream_ended`: a task's unwind closes its stream and then blocks until the reader has seen the end, and the reader still gets the loss; shown red with the `drained()` wait removed. No integration test drives a panic through the binary: nothing reaches a task's code from outside without a test-only hook |
 | Only the spawn helper observes a task's end | clippy `disallowed-methods` on `std::panic::catch_unwind`, `futures::FutureExt::catch_unwind` (`allow-invalid`: dev-dependency only), `JoinError::{is_panic, is_cancelled, into_panic, try_into_panic}` and `s3glob::run_control::RunToken::record_panic`, shown failing against a `catch_unwind` call; CI's clippy runs with `--all-targets` so test code is linted too |
 | A panicked future is never polled again, and a panic in its final drop is contained | the wrapper holds `Option<Pin<Box<F>>>` and `take()`s it on a caught panic, dropping what is left under a second `catch_unwind` after the record; its `Drop` does the same on the cancel path. (The state the unwind itself drops is dropped before the first catch returns; a panic there is a double panic and aborts.) |
 | A query that has ended keeps its outcome when superseded or cancelled | `RunControl`'s (`Running`, `cancel()`, sealed and no task live) and (`ListingStopped`, `cancel()`, sealed and no task live) cells, each with a `table_cell` case; a session test that lets a keep-going query with a failed prefix end, supersedes it under `CancelPrevious`, then finishes it and gets `Failed(Incomplete)` with its message |

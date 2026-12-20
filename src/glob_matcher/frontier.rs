@@ -31,6 +31,16 @@ pub(crate) struct PrefixLimit {
 }
 
 impl PrefixLimit {
+    /// A limit error as discovery would make it, for tests of how a
+    /// surface words one.
+    #[cfg(test)]
+    pub(crate) fn at(limit: NonZeroUsize, glob: &str) -> Self {
+        Self {
+            limit,
+            glob: glob.to_owned(),
+        }
+    }
+
     /// The limit that was exceeded.
     pub(crate) fn limit(&self) -> NonZeroUsize {
         self.limit

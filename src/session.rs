@@ -15,7 +15,6 @@ use std::time::{Duration, SystemTime};
 use anyhow::Result;
 use parking_lot::Mutex;
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::task::JoinHandle;
 use tracing::debug;
 
 use crate::S3Object;
@@ -26,8 +25,8 @@ use crate::glob_matcher::{
 use crate::listing::{
     BucketIdentity, Direct, DirectPages, FirstPage, ListingSource, Page, PageSource, PageStream,
 };
-use crate::run_control::{ErrorPolicy, RunControl, StopCause};
-use crate::spawn::{TaskFailed, spawn_until_cancelled};
+use crate::run_control::{ErrorPolicy, Lost, RunControl, RunEnd, StopCause};
+use crate::spawn::spawn_until_cancelled;
 
 /// Where `listed_at` times come from. Wall time, so a time still means
 /// something after a restart.
@@ -434,7 +433,9 @@ impl<C: SessionCache> Session<C> {
         let bound = *self.drain_bound.lock();
         #[cfg(not(test))]
         let bound = DRAIN_BOUND;
-        let task = spawn_until_cancelled(control.listing_token(), async move {
+        // Its handle is never read: a panic here is recorded on the run as
+        // `Lost::Query`, as any task's is.
+        let _root = spawn_until_cancelled(control.listing_token(), Lost::Query, async move {
             wait_for_drain(
                 drain,
                 bound,
@@ -456,7 +457,6 @@ impl<C: SessionCache> Session<C> {
             cancel_on_drop: CancelOnDrop(Some(control.clone())),
             control,
             report,
-            task,
             errors: Vec::new(),
             limit: None,
         }))
@@ -543,7 +543,6 @@ struct RunningQuery {
     cancel_on_drop: CancelOnDrop,
     control: RunControl,
     report: CoverageReport,
-    task: JoinHandle<Option<()>>,
     /// The messages of the errors forwarded so far.
     errors: Vec<String>,
     /// The discovery limit the query stopped at, if it did.
@@ -653,13 +652,9 @@ impl RunningQuery {
 
     async fn finish(mut self) -> TerminalStatus {
         while self.next().await.is_some() {}
-        let root = match (&mut self.task).await {
-            // Completed, or dropped by its token.
-            Ok(Some(()) | None) => None,
-            Err(e) => Some(TaskFailed::from(e)),
-        };
         // No bound: a terminal status means no task is left, holding a
-        // lease or making a request.
+        // lease or making a request. It also means every panicked task has
+        // recorded its loss.
         self.control.drained().await;
         // Disarmed only now, so a `finish` dropped while it waits still
         // cancels the query.
@@ -669,18 +664,20 @@ impl RunningQuery {
             cancel_on_drop: _,
             control,
             report,
-            task: _,
             errors,
             limit,
         } = self;
-        match terminal_status(control.stop_cause(), errors, root) {
+        match terminal_status(control.end(), errors) {
             RunOutcome::Completed => TerminalStatus::Completed { report },
             RunOutcome::Cancelled => TerminalStatus::Cancelled { report },
-            RunOutcome::Incomplete { messages } => TerminalStatus::Failed(Failure::Incomplete {
-                messages,
-                limit,
-                report,
-            }),
+            RunOutcome::Incomplete { messages, lost } => {
+                TerminalStatus::Failed(Failure::Incomplete {
+                    messages,
+                    lost,
+                    limit,
+                    report,
+                })
+            }
         }
     }
 }
@@ -708,6 +705,9 @@ pub(crate) enum Failure {
     /// incomplete.
     Incomplete {
         messages: Vec<String>,
+        /// What panicked tasks lost. A loss is not also worded into
+        /// `messages`.
+        lost: Vec<Lost>,
         /// The discovery limit the query stopped at, if it did.
         limit: Option<PrefixLimit>,
         report: CoverageReport,
@@ -720,26 +720,27 @@ pub(crate) enum Failure {
 enum RunOutcome {
     Completed,
     Cancelled,
-    Incomplete { messages: Vec<String> },
+    Incomplete {
+        messages: Vec<String>,
+        lost: Vec<Lost>,
+    },
 }
 
-/// The one decider for a run's outcome, from its `StopCause`, the errors
-/// forwarded and how the root task ended. The first stop wins, so a
-/// cancel after a fail-fast stop leaves the query incomplete, and a
+/// The one decider for a run's outcome, from its `RunEnd` and the errors
+/// forwarded. A task's loss fails the run whatever stopped it: a panic is
+/// a defect, and `Cancelled` would hide it. Otherwise the first stop wins,
+/// so a cancel after a fail-fast stop leaves the query incomplete, and a
 /// fail-fast report after a cancel leaves it cancelled.
-fn terminal_status(
-    cause: StopCause,
-    mut messages: Vec<String>,
-    root: Option<TaskFailed>,
-) -> RunOutcome {
-    if let Some(failed) = root {
-        messages.push(format!("the query's {failed}"));
+fn terminal_status(end: RunEnd, messages: Vec<String>) -> RunOutcome {
+    let (cause, lost) = end.into_parts();
+    if !lost.is_empty() {
+        return RunOutcome::Incomplete { messages, lost };
     }
     match cause {
         StopCause::Cancelled => RunOutcome::Cancelled,
-        StopCause::FailFast(_) => RunOutcome::Incomplete { messages },
+        StopCause::FailFast(_) => RunOutcome::Incomplete { messages, lost },
         StopCause::None if messages.is_empty() => RunOutcome::Completed,
-        StopCause::None => RunOutcome::Incomplete { messages },
+        StopCause::None => RunOutcome::Incomplete { messages, lost },
     }
 }
 
@@ -995,6 +996,40 @@ mod tests {
         }
     }
 
+    /// A fake whose listing of `prefix` panics, as a defect in the code
+    /// that serves it would.
+    struct PanicListing {
+        fake: FakeKeyspace,
+        prefix: &'static str,
+    }
+
+    impl PageSource for PanicListing {
+        async fn list_page(
+            &self,
+            request: &crate::listing::PageRequest,
+        ) -> Result<crate::listing::RawPage, crate::listing::PageError> {
+            if request.prefix == self.prefix && request.delimiter.is_none() {
+                panic!("listing {} panicked", self.prefix);
+            }
+            self.fake.list_page(request).await
+        }
+
+        async fn head_object(
+            &self,
+            key: &str,
+        ) -> Result<Option<S3Object>, crate::listing::PageError> {
+            self.fake.head_object(key).await
+        }
+
+        fn page_size(&self) -> usize {
+            self.fake.page_size()
+        }
+
+        fn identity(&self) -> &BucketIdentity {
+            self.fake.identity()
+        }
+    }
+
     fn src_keys() -> Vec<String> {
         (0..10).map(|i| format!("src/{i:02}")).collect()
     }
@@ -1218,15 +1253,19 @@ mod tests {
             check!(keys(&events) == vec!["a/"], "{policy:?}");
             match policy {
                 ErrorPolicy::KeepGoing => {
-                    check!(control.stop_cause() == StopCause::None);
+                    check!(control.end().into_parts().0 == StopCause::None);
                 }
                 ErrorPolicy::FailFast => {
-                    check!(control.stop_cause() == StopCause::FailFast(FailureKind::Listing));
+                    check!(
+                        control.end().into_parts().0 == StopCause::FailFast(FailureKind::Listing)
+                    );
                     // A task held live, so the cancel meets a running run,
                     // not an ended one.
                     let live = control.hold_task();
                     control.cancel();
-                    check!(control.stop_cause() == StopCause::FailFast(FailureKind::Listing));
+                    check!(
+                        control.end().into_parts().0 == StopCause::FailFast(FailureKind::Listing)
+                    );
                     drop(live);
                 }
             }
@@ -1242,8 +1281,8 @@ mod tests {
         }
     }
 
-    /// A panic in the root task ends the query `Failed`, with a message
-    /// that carries no payload.
+    /// A panic in the root task ends the query `Failed`, naming the rest
+    /// of the query as lost, and carries no payload.
     #[tokio::test]
     async fn a_root_task_panic_fails_the_query() {
         let session = session_over(
@@ -1258,10 +1297,73 @@ mod tests {
             Ok(())
         });
         let (_, status) = run(handle).await;
-        let TerminalStatus::Failed(Failure::Incomplete { messages, .. }) = status else {
+        let TerminalStatus::Failed(Failure::Incomplete { messages, lost, .. }) = status else {
             panic!("{status:?}");
         };
-        check!(messages == vec!["the query's task panicked".to_owned()]);
+        check!(messages == Vec::<String>::new());
+        check!(lost == vec![Lost::Query]);
+    }
+
+    /// A listing task that panics fails the query, naming the subtree it
+    /// lost, under either policy; the other prefixes' matches still
+    /// arrive, because a panic fires no token.
+    #[tokio::test]
+    async fn a_panicked_listing_task_fails_the_query_and_names_its_subtree() {
+        for policy in [ErrorPolicy::KeepGoing, ErrorPolicy::FailFast] {
+            let fake = FakeKeyspace::new(["a/1", "b/1", "c/1"], 1);
+            let source = PanicListing {
+                fake: fake.clone(),
+                prefix: "b/",
+            };
+            let (events, status) = run(session_over(
+                PassThrough::new(source, Arc::new(Epoch)),
+                Supersession::RunConcurrently,
+                policy,
+            )
+            .query_glob("*/**", &glob_options()))
+            .await;
+            check!(keys(&events) == vec!["a/1", "c/1"], "{policy:?}");
+            let TerminalStatus::Failed(Failure::Incomplete {
+                messages,
+                lost,
+                limit,
+                ..
+            }) = status
+            else {
+                panic!("{policy:?}: {status:?}");
+            };
+            check!(messages == Vec::<String>::new(), "{policy:?}");
+            check!(
+                lost == vec![Lost::Subtree(fake.identity().uri("b/"))],
+                "{policy:?}"
+            );
+            check!(limit.is_none(), "{policy:?}");
+        }
+    }
+
+    /// A loss fails the run even when it was also cancelled: `Cancelled`
+    /// would tell the client it stopped the query itself, and hide the
+    /// defect.
+    #[test]
+    fn a_loss_beats_a_cancel() {
+        let control = RunControl::new(ErrorPolicy::KeepGoing);
+        // A task live, so the cancel stops the run rather than ending it.
+        let live = control.hold_task();
+        control.cancel();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "records a panic as the spawn helper would, after the cancel"
+        )]
+        control.listing_token().record_panic(Lost::Query);
+        drop(live);
+        check!(control.end().into_parts().0 == StopCause::Cancelled);
+        check!(
+            terminal_status(control.end(), Vec::new())
+                == RunOutcome::Incomplete {
+                    messages: Vec::new(),
+                    lost: vec![Lost::Query],
+                }
+        );
     }
 
     /// A query whose tasks are all gone keeps its outcome when a new query
@@ -1314,7 +1416,7 @@ mod tests {
             panic!("a parsed glob has a run");
         };
         control.drained().await;
-        check!(control.stop_cause() == StopCause::Cancelled);
+        check!(control.end().into_parts().0 == StopCause::Cancelled);
         check!(fake.requests().len() == 3, "{:?}", fake.requests());
     }
 }

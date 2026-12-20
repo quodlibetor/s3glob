@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use tracing::info;
 
 use crate::listing::{FirstPage, ListingSource, Page, PageStream as _};
-use crate::run_control::RunToken;
+use crate::run_control::{Lost, RunToken};
 use crate::spawn::spawn_until_cancelled;
 use crate::{S3Object, add_atomic, progressln};
 
@@ -46,6 +46,10 @@ pub trait Engine: Send + Sync + 'static {
     /// if S3 indicates more results exist. When `truncated` is false the
     /// returned objects are the complete content under `prefix`.
     async fn probe_prefix(&mut self, prefix: &str, max_keys: i32) -> Result<ScanResult>;
+
+    /// `key` as an `s3://` URI in this engine's bucket, for messages and
+    /// for naming what a panicked task lost.
+    fn uri(&self, key: &str) -> String;
 
     /// Keep the `prefixes` that have at least one key under them.
     ///
@@ -229,6 +233,10 @@ impl<L: ListingSource> Engine for S3Engine<L> {
         Ok(result)
     }
 
+    fn uri(&self, key: &str) -> String {
+        self.source.identity().uri(key)
+    }
+
     async fn probe_prefix(&mut self, prefix: &str, max_keys: i32) -> Result<ScanResult> {
         trace!(prefix, max_keys, "probing prefix for direct content");
         let FirstPage { objects, truncated } = self
@@ -266,8 +274,9 @@ impl<L: ListingSource> Engine for S3Engine<L> {
             let tx = tx.clone();
             let prefix = prefix.clone();
             let permit = permit.clone().acquire_owned().await;
+            let lost = Lost::Subtree(engine.uri(&prefix));
 
-            spawn_until_cancelled(token, async move {
+            spawn_until_cancelled(token, lost, async move {
                 let result = engine.source.any_key_under(&prefix).await;
                 drop(permit);
 
@@ -327,7 +336,8 @@ impl<L: ListingSource> Engine for S3Engine<L> {
             let tx = tx.clone();
 
             status.total_objects.fetch_add(1, Ordering::Relaxed);
-            spawn_until_cancelled(token, async move {
+            let lost = Lost::Candidate(engine.uri(&prefix));
+            spawn_until_cancelled(token, lost, async move {
                 // Prefixes that already end with the delimiter came from
                 // Engine::scan_prefixes and are verified directories.
                 if prefix.ends_with(delimiter) {
@@ -409,8 +419,9 @@ impl<L: ListingSource> Engine for S3Engine<L> {
             let token = tx.token();
             let tx = tx.clone();
             let permit = permit.clone().acquire_owned().await;
+            let lost = Lost::Subtree(engine.uri(&prefix));
 
-            spawn_until_cancelled(token, async move {
+            spawn_until_cancelled(token, lost, async move {
                 let result =
                     list_matching_objects(engine, prefix, matcher, total_objects, tx.clone()).await;
                 drop(permit);
@@ -486,6 +497,10 @@ impl Engine for MockS3Engine {
         info!(prefix, ?found, "MockS3 found prefixes");
 
         Ok(found)
+    }
+
+    fn uri(&self, key: &str) -> String {
+        format!("s3://mock/{key}")
     }
 
     async fn probe_prefix(&mut self, prefix: &str, max_keys: i32) -> Result<ScanResult> {

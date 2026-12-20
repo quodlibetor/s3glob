@@ -16,7 +16,7 @@ use humansize::{DECIMAL, FormatSizeOptions, SizeFormatter};
 use messaging::{MESSAGE_LEVEL, MessageLevel};
 use num_format::{Locale, ToFormattedString};
 use regex::Regex;
-use run_control::{ErrorPolicy, FailureKind, ReportOutcome, RunControl, StopCause};
+use run_control::{ErrorPolicy, FailureKind, Lost, ReportOutcome, RunControl, RunEnd, StopCause};
 use serde::Serialize;
 use tokio::runtime::Runtime;
 use tracing::debug;
@@ -542,16 +542,18 @@ impl Failures {
     }
 
     /// `Err` if anything failed, naming what (`subject`: "listing" or
-    /// "download") is or may be incomplete, and saying so
-    /// when fail-fast is what stopped the run (`cause`).
+    /// "download") is or may be incomplete, saying so when fail-fast is
+    /// what stopped the run, and naming what each panicked task lost.
     ///
     /// `reader_gone` is true when stdout was closed early (e.g. `| head`):
     /// the reader chose to stop, so a missing tail of output is not an
-    /// error. The errors themselves were already printed.
+    /// error. The errors themselves were already printed. A loss is named
+    /// even then: a panic is a defect, not the reader's choice.
     ///
     /// The one wording map for an incomplete run: ARCHITECTURE.md
     /// § *Discovery limits* has its table.
-    fn finish(self, cause: StopCause, subject: &str, reader_gone: bool) -> Result<()> {
+    fn finish(self, end: RunEnd, subject: &str, reader_gone: bool) -> Result<()> {
+        let (cause, lost) = end.into_parts();
         let fail_fast = match cause {
             StopCause::FailFast(FailureKind::Listing | FailureKind::Download) => true,
             StopCause::None | StopCause::Cancelled => false,
@@ -565,23 +567,58 @@ impl Failures {
             )
         };
         const FAIL_FAST: &str = ", stopped early because of --fail-fast";
-        let what = match (reader_gone, self.count, &self.limit, fail_fast) {
-            // The reader chose to stop: a missing tail is not an error.
-            (true, _, _, _) | (false, 0, None, _) => return Ok(()),
-            (false, n, None, false) => requests(n),
-            (false, n, None, true) => format!("{}{FAIL_FAST}", requests(n)),
-            (false, 0, Some(l), _) => limit(l),
-            (false, n, Some(l), false) => format!("{} and {}", requests(n), limit(l)),
+        let failed = match (self.count, &self.limit, fail_fast) {
+            (0, None, _) => None,
+            (n, None, false) => Some(requests(n)),
+            (n, None, true) => Some(format!("{}{FAIL_FAST}", requests(n))),
+            (0, Some(l), _) => Some(limit(l)),
+            (n, Some(l), false) => Some(format!("{} and {}", requests(n), limit(l))),
             // `dl` only: the limit stops the listing, the downloads go on,
             // and one of them failed. For `ls` a limit and a failed listing
             // request can't both arrive under fail-fast.
-            (false, n, Some(l), true) => format!("{} and {}{FAIL_FAST}", requests(n), limit(l)),
+            (n, Some(l), true) => Some(format!("{} and {}{FAIL_FAST}", requests(n), limit(l))),
         };
-        // A failed request lost what it was fetching; a stop at the limit
-        // alone may have lost nothing, but can't vouch for completeness.
-        let verb = if self.count == 0 { "may be" } else { "is" };
+        let (what, verb) = match (reader_gone, failed, panicked(&lost)) {
+            // A loss always lost something.
+            (_, None, Some(panicked)) => (panicked, "is"),
+            (_, Some(failed), Some(panicked)) => (format!("{failed}; {panicked}"), "is"),
+            // The reader chose to stop: a missing tail is not an error.
+            (true, _, None) | (false, None, None) => return Ok(()),
+            // A failed request lost what it was fetching; a stop at the
+            // limit alone may have lost nothing, but can't vouch for
+            // completeness.
+            (false, Some(failed), None) => (failed, if self.count == 0 { "may be" } else { "is" }),
+        };
         bail!("{what}: {subject} {verb} incomplete")
     }
+}
+
+/// `P panicked, losing L`: `P` is "a task" or "K tasks", and `L` names
+/// each loss in the order recorded. `None` when nothing was lost.
+fn panicked(lost: &[Lost]) -> Option<String> {
+    let names: Vec<String> = lost.iter().map(Lost::to_string).collect();
+    let (last, rest) = names.split_last()?;
+    let tasks = match rest.len() {
+        0 => "a task".to_owned(),
+        n => format!("{} tasks", n + 1),
+    };
+    let listed = if rest.is_empty() {
+        last.clone()
+    } else {
+        format!("{} and {last}", rest.join(", "))
+    };
+    Some(format!("{tasks} panicked, losing {listed}"))
+}
+
+/// Read `stream` to its end, wait until no task of `run` is left, and
+/// then read how it ended. A panicked task's sender closes its stream
+/// before the task records its loss (the unwind drops it first), so the
+/// stream's end alone does not mean every loss is recorded; the run's
+/// drain does. `run` must be sealed, or this never returns.
+async fn run_end_after(stream: impl std::future::Future<Output = ()>, run: &RunControl) -> RunEnd {
+    stream.await;
+    run.drained().await;
+    run.end()
 }
 
 /// Set when any thread panics. A panicked listing or download task takes
@@ -710,6 +747,8 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
             output,
             ..
         } => {
+            // `get_objects` was `main`'s last spawn outside a task.
+            run.seal();
             let user_format = if let Some(user_fmt) = format {
                 Some(compile_format(&user_fmt)?)
             } else {
@@ -796,7 +835,9 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                 }
             }
             // Done receiving. If we broke out early on a closed pipe, the
-            // run is already cancelled.
+            // run is already cancelled: read on to the stream's end, then
+            // wait for the run's tasks, so every loss is recorded.
+            let run_end = run_end_after(async { while rx.recv().await.is_some() {} }, &run).await;
             drop(rx);
             if let Some(matches_progress) = &matches_progress {
                 matches_progress.finish_and_clear();
@@ -851,7 +892,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                     elapsed,
                 );
             }
-            failures.finish(run.stop_cause(), "listing", reader_gone)?;
+            failures.finish(run_end, "listing", reader_gone)?;
         }
         Command::Download {
             dest,
@@ -861,7 +902,12 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
             ..
         } => {
             let mut total_matches = 0;
+            let shortest = matches!(path_mode, PathMode::Shortest | PathMode::S);
             let pools = download::DlPools::new(opts.max_parallelism, run.root_token());
+            if !shortest {
+                // The last spawn outside a task: seal so the run can drain.
+                run.seal();
+            }
             let prefix_to_strip = download::extract_prefix_to_strip(&raw_pattern, path_mode, &[]);
             let (ntfctn_tx, mut ntfctn_rx) =
                 tokio::sync::mpsc::unbounded_channel::<download::Notification>();
@@ -897,14 +943,15 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                 for obj in result {
                     match obj {
                         PrefixResult::Object(obj) => {
-                            if matches!(path_mode, PathMode::Shortest | PathMode::S) {
+                            if shortest {
                                 objects_to_download.push(obj);
                             } else {
                                 match pools.download_object(dl.fresh(), obj) {
                                     download::Queued::Yes => {}
-                                    // Unreachable from the CLI today: dl's
-                                    // root fires only from the notification
-                                    // loop, which runs after queuing ends.
+                                    // Reached when a dispatcher panicked and
+                                    // dropped its receiver (its loss is
+                                    // recorded); dl's root fires only from
+                                    // the notification loop, after queuing.
                                     download::Queued::RunStopped => break,
                                 }
                             }
@@ -935,7 +982,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
             // close the tx so the downloaders know to finish
             drop(dl);
             drop(pools);
-            if matches!(path_mode, PathMode::Shortest | PathMode::S) {
+            if shortest {
                 let prefix_to_strip = download::extract_prefix_to_strip(
                     &raw_pattern,
                     path_mode,
@@ -953,6 +1000,8 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                     ntfctn_tx,
                 );
                 let pools = download::DlPools::new(opts.max_parallelism, run.root_token());
+                // The last spawn outside a task: seal so the run can drain.
+                run.seal();
                 for obj in objects_to_download {
                     match pools.download_object(dl.fresh(), obj) {
                         download::Queued::Yes => {}
@@ -1010,10 +1059,14 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                 let elapsed = start_time.elapsed().as_secs_f64();
                 speed = total_bytes as f64 / elapsed;
             }
+            // After a download stop, read on to the end, then wait for the
+            // run's tasks, so every loss is recorded.
+            let run_end =
+                run_end_after(async { while ntfctn_rx.recv().await.is_some() {} }, &run).await;
             downloads_progress.finish_and_clear();
             bytes_progress.finish_and_clear();
             if records.is_empty() {
-                failures.finish(run.stop_cause(), "download", reader_gone)?;
+                failures.finish(run_end, "download", reader_gone)?;
                 bail!("No objects found matching the pattern.");
             }
             let dl_ms = start_time.elapsed().as_millis() as u64;
@@ -1066,7 +1119,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                     reader_gone = !keep_writing(write_json_line(&mut stdout, &wrapper))?;
                 }
             }
-            failures.finish(run.stop_cause(), "download", reader_gone)?;
+            failures.finish(run_end, "download", reader_gone)?;
         }
         Command::Parallelism { .. } => {
             progressln!("This is just for documentation, run instead: s3glob help parallelism");
@@ -1639,6 +1692,171 @@ mod tests {
         assert_eq!(v["storage_class"], "INTELLIGENT_TIERING");
         let algos = v["checksum_algorithms"].as_array().unwrap();
         assert_eq!(algos.len(), 2);
+    }
+
+    /// A run that ended with no stop cause, or with a fail-fast listing
+    /// stop when `fail_fast`,
+    /// and whose tasks lost `lost`.
+    fn run_end(fail_fast: bool, lost: &[Lost]) -> RunEnd {
+        let policy = if fail_fast {
+            ErrorPolicy::FailFast
+        } else {
+            ErrorPolicy::KeepGoing
+        };
+        let run = RunControl::new(policy);
+        if fail_fast {
+            assert_eq!(run.report(FailureKind::Listing), ReportOutcome::Stopped);
+        }
+        for l in lost {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "records a panic as the spawn helper would"
+            )]
+            run.listing_token().record_panic(l.clone());
+        }
+        run.end()
+    }
+
+    /// The loss rows of the wording map (ARCHITECTURE.md § Discovery
+    /// limits), each with the reader gone and not: a loss is named either
+    /// way.
+    #[rstest]
+    #[case::alone(
+        0,
+        false,
+        false,
+        "a task panicked, losing everything under s3://b/x/: listing is incomplete"
+    )]
+    #[case::requests(
+        2,
+        false,
+        false,
+        "2 requests failed; a task panicked, losing everything under s3://b/x/: listing is incomplete"
+    )]
+    #[case::requests_fail_fast(
+        2,
+        false,
+        true,
+        "2 requests failed, stopped early because of --fail-fast; a task panicked, losing everything under s3://b/x/: listing is incomplete"
+    )]
+    #[case::limit(
+        0,
+        true,
+        false,
+        "discovery stopped at the --max-prefixes limit (100000); a task panicked, losing everything under s3://b/x/: listing is incomplete"
+    )]
+    #[case::requests_limit(
+        2,
+        true,
+        false,
+        "2 requests failed and discovery stopped at the --max-prefixes limit (100000); a task panicked, losing everything under s3://b/x/: listing is incomplete"
+    )]
+    #[case::requests_limit_fail_fast(
+        2,
+        true,
+        true,
+        "2 requests failed and discovery stopped at the --max-prefixes limit (100000), stopped early because of --fail-fast; a task panicked, losing everything under s3://b/x/: listing is incomplete"
+    )]
+    fn a_loss_is_worded_and_fails_even_with_the_reader_gone(
+        #[case] count: usize,
+        #[case] limit: bool,
+        #[case] fail_fast: bool,
+        #[case] want: &str,
+    ) {
+        for reader_gone in [false, true] {
+            let failures = Failures {
+                count,
+                limit: limit.then(|| {
+                    glob_matcher::PrefixLimit::at(NonZeroUsize::new(100_000).unwrap(), "x/*")
+                }),
+            };
+            let end = run_end(fail_fast, &[Lost::Subtree("s3://b/x/".to_owned())]);
+            let got = failures.finish(end, "listing", reader_gone);
+            assert_eq!(
+                got.map_err(|e| e.to_string()),
+                Err(want.to_owned()),
+                "reader_gone={reader_gone}"
+            );
+        }
+    }
+
+    /// Several losses are counted and listed in the order recorded.
+    #[test]
+    fn several_losses_are_listed_in_order() {
+        let end = run_end(
+            false,
+            &[
+                Lost::Subtree("s3://b/x/".to_owned()),
+                Lost::Download("s3://b/k".to_owned()),
+                Lost::PendingDownloads,
+            ],
+        );
+        let got = Failures::new().finish(end, "download", false);
+        assert_eq!(
+            got.map_err(|e| e.to_string()),
+            Err("3 tasks panicked, losing everything under s3://b/x/, the download of s3://b/k and every download not yet started: download is incomplete".to_owned())
+        );
+    }
+
+    /// The CLI reads a run's losses only once the run has drained. The
+    /// panicking task's unwind drops its sender, closing the stream,
+    /// before the task records its loss; here the unwind then blocks until
+    /// the reader has seen the stream end, so a reader that stopped at the
+    /// stream's end would find no loss.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_cli_reads_a_loss_recorded_after_its_stream_ended() {
+        /// Dropped during the unwind, after the sender: tells the test the
+        /// stream has closed, then blocks until let through.
+        struct Unwinding {
+            closed: std::sync::Arc<tokio::sync::Notify>,
+            through: std::sync::Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>,
+        }
+        impl Drop for Unwinding {
+            fn drop(&mut self) {
+                self.closed.notify_one();
+                let (open, opened) = &*self.through;
+                let mut open = open.lock();
+                while !*open {
+                    opened.wait(&mut open);
+                }
+            }
+        }
+
+        let run = RunControl::new(ErrorPolicy::KeepGoing);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let closed = std::sync::Arc::new(tokio::sync::Notify::new());
+        let through =
+            std::sync::Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+        let unwinding = Unwinding {
+            closed: closed.clone(),
+            through: through.clone(),
+        };
+        let _task = spawn::spawn_until_cancelled(
+            run.listing_token(),
+            Lost::Subtree("s3://b/x/".to_owned()),
+            async move {
+                // Declared first, so dropped last: the sender goes first.
+                let _unwinding = unwinding;
+                let _tx = tx;
+                if std::hint::black_box(true) {
+                    panic!("a defect");
+                }
+            },
+        );
+        run.seal();
+        // In order: the reader is polled before the opener on every wake,
+        // so it has seen the stream end before the unwind is let through.
+        let (end, ()) = futures::join!(
+            run_end_after(async { while rx.recv().await.is_some() {} }, &run,),
+            async {
+                closed.notified().await;
+                let (open, opened) = &*through;
+                *open.lock() = true;
+                opened.notify_all();
+            },
+        );
+        let (_, lost) = end.into_parts();
+        assert_eq!(lost, vec![Lost::Subtree("s3://b/x/".to_owned())]);
     }
 
     #[test]

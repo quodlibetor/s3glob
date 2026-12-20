@@ -23,7 +23,7 @@ pub(crate) use frontier::PrefixLimit;
 use frontier::{Frontier, Stage};
 
 use crate::progress;
-use crate::run_control::{FailureKind, RunControl, RunToken};
+use crate::run_control::{FailureKind, Lost, RunControl, RunToken};
 use crate::spawn::spawn_until_cancelled;
 use crate::{S3Object, progressln};
 
@@ -388,8 +388,9 @@ impl S3GlobMatcher {
                             let scan_tx = scan_tx.clone();
                             let permit = semaphore.clone().acquire_owned().await;
                             let mut engine = engine.clone();
+                            let lost = Lost::Subtree(engine.uri(&client_prefix));
 
-                            let task = spawn_until_cancelled(tx.token(), async move {
+                            let task = spawn_until_cancelled(tx.token(), lost, async move {
                                 match engine.scan_prefixes(&client_prefix, &delimiter, None).await {
                                     Ok(results) => {
                                         let _ = scan_tx.send(Ok((prefix, results)));
@@ -945,7 +946,10 @@ impl S3GlobMatcher {
                 let engine = engine.clone();
                 fan_out_per_prefix(&frontier, self.max_parallelism, token, move |prefix| {
                     let mut engine = engine.clone();
-                    async move { engine.probe_prefix(&prefix, probe_max_keys).await }
+                    let lost = Lost::Subtree(engine.uri(&prefix));
+                    (lost, async move {
+                        engine.probe_prefix(&prefix, probe_max_keys).await
+                    })
                 })
                 .await
             };
@@ -985,11 +989,13 @@ impl S3GlobMatcher {
                 fan_out_per_prefix(&to_scan, self.max_parallelism, token, move |prefix| {
                     let mut engine = engine.clone();
                     let delimiter = delimiter.clone();
-                    async move {
+                    let lost = Lost::Subtree(engine.uri(&prefix));
+                    let scan = async move {
                         engine
                             .scan_prefixes(&prefix, &delimiter, Some(scan_cap))
                             .await
-                    }
+                    };
+                    (lost, scan)
                 })
                 .await
             };
@@ -1095,7 +1101,8 @@ impl S3GlobMatcher {
 /// finished before `token` fired.
 ///
 /// `make` is called once per prefix with the owned `String` and must
-/// produce a `Send + 'static` future — the helper does the spawning and
+/// produce what that prefix's task would lose if it panicked, and a
+/// `Send + 'static` future — the helper does the spawning and
 /// `Semaphore`-bounded channel collection.
 async fn fan_out_per_prefix<T, F, Fut>(
     prefixes: &BTreeSet<String>,
@@ -1104,7 +1111,7 @@ async fn fan_out_per_prefix<T, F, Fut>(
     mut make: F,
 ) -> Vec<(String, Result<T>)>
 where
-    F: FnMut(String) -> Fut,
+    F: FnMut(String) -> (Lost, Fut),
     Fut: std::future::Future<Output = Result<T>> + Send + 'static,
     T: Send + 'static,
 {
@@ -1117,8 +1124,8 @@ where
         let prefix = prefix.clone();
         let tx = tx.clone();
         let permit = semaphore.clone().acquire_owned().await;
-        let fut = make(prefix.clone());
-        spawn_until_cancelled(token, async move {
+        let (lost, fut) = make(prefix.clone());
+        spawn_until_cancelled(token, lost, async move {
             let result = fut.await;
             drop(permit);
             let _ = tx.send((prefix, result)).await;
@@ -3197,7 +3204,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
 
-        check!(control.stop_cause() == StopCause::Cancelled);
+        check!(control.end().into_parts().0 == StopCause::Cancelled);
         // The first page (which also proved `src/` exists) and the page in
         // flight when the receiver was dropped. Nothing after.
         check!(
