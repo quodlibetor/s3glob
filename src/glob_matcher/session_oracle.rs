@@ -20,7 +20,10 @@
 //!   The uncached run itself must emit each entry at most once.
 //! - a query whose uncached run stops at the case's discovery limit must
 //!   end `Failed` with the same `PrefixLimit`, and its results must be a
-//!   repeat-free sub-multiset of the run under the default limit.
+//!   repeat-free sub-multiset of the run under the default limit. Like
+//!   the equality check, this binds only a fresh query: a stale one
+//!   replays an older keyspace, where discovery may find a different
+//!   number of prefixes.
 //!
 //! The clock is a counter advanced once per step, so the whole run is
 //! deterministic. ARCHITECTURE.md § *Derived state and oracles* has the
@@ -432,7 +435,11 @@ async fn run_case_with<C: SessionCache>(
         };
         match (injected, &status) {
             (Injected::Nothing, TerminalStatus::Completed { report }) => {
-                if let Some(limit) = &limit {
+                // A stale query lists an older keyspace, which may stay
+                // under the limit the fresh run reaches.
+                if let Some(limit) = &limit
+                    && fresh(report)
+                {
                     return fail(format!(
                         "completed, but the uncached run stopped at {limit}"
                     ));
@@ -447,8 +454,9 @@ async fn run_case_with<C: SessionCache>(
                     return fail("differs from the uncached run".to_owned());
                 }
             }
-            // The uncached run stopped at the limit: the query must too, at
-            // the same glob and limit, with part of the unlimited results.
+            // The uncached run stopped at the limit: a fresh query must too,
+            // at the same glob and limit, with part of the unlimited
+            // results. A stale one may stop where the fresh run doesn't.
             (
                 Injected::Nothing,
                 TerminalStatus::Failed {
@@ -457,7 +465,7 @@ async fn run_case_with<C: SessionCache>(
                     ..
                 },
             ) => {
-                if limit.as_ref() != Some(got_limit) {
+                if fresh(report) && limit.as_ref() != Some(got_limit) {
                     return fail(format!(
                         "stopped at {got_limit}, but the uncached run stopped at {limit:?}"
                     ));
