@@ -1,7 +1,9 @@
-//! What the TUI shows and where focus is. Rendering reads it; input
-//! changes it.
+//! What the TUI shows and where focus is. Rendering reads it; input and
+//! the driver change it.
 
 use tui_input::Input;
+
+use super::driver::QueryView;
 
 /// The control that keys go to. Tab and the arrow keys move it; the
 /// rendered control draws a thick border while it has it.
@@ -30,8 +32,10 @@ pub(crate) struct App {
     pub(crate) focus: Focus,
     /// The glob, relative to the bucket.
     pub(crate) pattern: Input,
-    /// Bytes the session's cache holds.
-    pub(crate) cache_bytes: u64,
+    /// `CacheStats::stored_bytes`, as of the last read.
+    pub(crate) cache_bytes: usize,
+    /// The queries' state: written only by `Driver::apply`.
+    pub(crate) view: QueryView,
 }
 
 impl App {
@@ -41,6 +45,7 @@ impl App {
             focus: Focus::Pattern,
             pattern: Input::default(),
             cache_bytes: 0,
+            view: QueryView::default(),
         }
     }
 }

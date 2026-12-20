@@ -3141,7 +3141,7 @@ wording map, an exhaustive `match` with no `_` arm. Render calls both
 and nothing else words a query's state.
 
 ```text
-StatusLine = { state: QueryState, cache_bytes: u64, age: Age }
+StatusLine = { state: QueryState, cache_bytes: usize, age: Age }
 QueryState = Prompt                                   empty pattern
            | Typing                                   the deadline is set
            | Listing    { matches, failures, limit }  Running or Ending
@@ -3177,7 +3177,7 @@ now" under 10 s, then "listed 42s ago", "7m ago", "5h ago", "3d ago".
 uncomparable elsewhere.
 
 The results pane's title comes from the same module:
-`status::results_title(&QueryView)` gives, when the rows belong to the
+`status::results_title(&App)` gives, when the rows belong to the
 query of the current phase, "Results: <pattern> · <count>" and, for a
 state other than `Complete`, "· listing", "· incomplete" or
 "· cancelled"; when they belong to an earlier query (a new query has
@@ -3199,7 +3199,7 @@ and never on a typing pause.
 
 **Matches.** A row shows the date, size and key as `ls`'s text output
 does; a common prefix shows `PRE` and the key. Both surfaces read the
-columns from one function in `main.rs`, `match_columns(&PrefixResult)`,
+columns from one function in `main.rs`, `match_columns`,
 and `ls` keeps its line layout exactly. Rows are in arrival order, as `ls`
 prints them. The pane shows as many rows as fit; when there are more,
 its last line says how many more. Scrolling the results waits for a
@@ -3207,7 +3207,8 @@ results focus (tasks 013 and 026).
 
 ### The event loop
 
-`tui::run(cache, config)` is async. It enters the terminal, builds the
+`tui::run(cache, config, clock)` is async; the clock is the cache's, and
+dates the status line's ages. It enters the terminal, builds the
 `Driver`, and loops: draw, then `Driver::next_input`, then `apply`, until
 `apply` says to stop. `next_input` is one biased `tokio::select!` over:
 
@@ -3223,8 +3224,7 @@ refinement. Every arm is cancel-safe, which a losing arm in a `select!`
 must be: `EventStream::next`, `FuturesUnordered::next` and
 `Interval::tick` are documented so, the sleep is rebuilt each pass, and
 `QueryHandle::next` changes the handle's state only after its channel's
-`recv` returns (its doc comment will say it is cancel-safe, since the
-loop relies on it).
+`recv` returns (its doc comment says so, since the loop relies on it).
 
 **The TUI spawns nothing.** Every future it drives is polled by this one
 loop on `main`'s `block_on` thread; the queries' tasks are the session's,

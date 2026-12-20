@@ -1,0 +1,625 @@
+//! The query state machine (ARCHITECTURE.md § TUI § Queries).
+//!
+//! [`Driver::next_input`] waits for the next input, and [`Driver::apply`]
+//! is the one decider for what it does to the phase, the rows, the query
+//! log and the debounce deadline. Those live in [`QueryView`], whose fields
+//! are private to this module, so nothing else writes them.
+
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use futures_util::stream::{FuturesUnordered, Stream, StreamExt as _};
+use ratatui::crossterm::event::Event;
+use tokio::time::{Instant, Interval, MissedTickBehavior};
+
+use super::input::{KeyOutcome, handle_key};
+use super::state::App;
+use crate::cache::Cache;
+use crate::glob_matcher::{GlobOptions, PrefixLimit, PrefixResult};
+use crate::listing::PageSource;
+use crate::run_control::{ErrorPolicy, Lost};
+use crate::session::{
+    Failure, ListedAt, QueryEvent, QueryHandle, Session, SessionOptions, Supersession,
+    TerminalStatus,
+};
+
+/// How long typing must pause before the pattern is issued. About the pause
+/// between words for a quick typist; the choice would be the same at 150 or
+/// 300 ms, since a needless query costs a cancel and a cache-served replan,
+/// never a wrong answer.
+pub(crate) const DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// How often the age's words and a stale cache size are refreshed.
+const TICK: Duration = Duration::from_secs(1);
+
+/// One issued query, numbered by the driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct QueryId(u64);
+
+/// What a query has sent so far.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Progress {
+    pub(crate) matches: usize,
+    /// The messages of its `ListingFailed` events.
+    pub(crate) failures: Vec<String>,
+    pub(crate) limit: Option<PrefixLimit>,
+}
+
+/// The current query while its events are read.
+pub(crate) struct Running {
+    id: QueryId,
+    pattern: String,
+    /// The only handle whose events the loop reads.
+    handle: QueryHandle,
+    progress: Progress,
+}
+
+/// The current query once its stream has ended, until its finish resolves.
+pub(crate) struct Ending {
+    id: QueryId,
+    pattern: String,
+    progress: Progress,
+}
+
+/// The current query with its terminal status.
+pub(crate) struct Ended {
+    id: QueryId,
+    pattern: String,
+    matches: usize,
+    outcome: Outcome,
+}
+
+pub(crate) enum Phase {
+    /// The pattern is empty, or nothing has been issued.
+    Idle,
+    Running(Running),
+    Ending(Ending),
+    Ended(Ended),
+}
+
+impl Phase {
+    /// The current query's id; `None` in `Idle`.
+    pub(crate) fn id(&self) -> Option<QueryId> {
+        match self {
+            Phase::Idle => None,
+            Phase::Running(r) => Some(r.id),
+            Phase::Ending(e) => Some(e.id),
+            Phase::Ended(e) => Some(e.id),
+        }
+    }
+
+    /// The current query's pattern, the last issued; `None` in `Idle`.
+    pub(crate) fn pattern(&self) -> Option<&str> {
+        match self {
+            Phase::Idle => None,
+            Phase::Running(r) => Some(&r.pattern),
+            Phase::Ending(e) => Some(&e.pattern),
+            Phase::Ended(e) => Some(&e.pattern),
+        }
+    }
+}
+
+/// The view of a phase that the status line reads.
+pub(crate) enum PhaseView<'a> {
+    Idle,
+    /// `Running` or `Ending`.
+    Listing(&'a Progress),
+    Ended {
+        matches: usize,
+        outcome: &'a Outcome,
+    },
+}
+
+impl Phase {
+    pub(crate) fn view(&self) -> PhaseView<'_> {
+        match self {
+            Phase::Idle => PhaseView::Idle,
+            Phase::Running(r) => PhaseView::Listing(&r.progress),
+            Phase::Ending(e) => PhaseView::Listing(&e.progress),
+            Phase::Ended(e) => PhaseView::Ended {
+                matches: e.matches,
+                outcome: &e.outcome,
+            },
+        }
+    }
+}
+
+/// How a query ended, from its `TerminalStatus`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Outcome {
+    Complete,
+    Incomplete {
+        messages: Vec<String>,
+        lost: Vec<Lost>,
+        limit: Option<PrefixLimit>,
+    },
+    Cancelled,
+    ParseError {
+        message: String,
+    },
+}
+
+/// The state of the query whose matches the results show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowsState {
+    Live,
+    Complete,
+    Incomplete,
+    Cancelled,
+}
+
+/// The matches of one query, its owner.
+pub(crate) struct Rows {
+    owner: QueryId,
+    pattern: String,
+    items: Vec<PrefixResult>,
+    state: RowsState,
+    /// `CoverageReport::oldest_listed_at` of the owner's terminal status:
+    /// no match is older. `None` while it runs, or if it read nothing.
+    listed_at: Option<ListedAt>,
+}
+
+impl Rows {
+    pub(crate) fn owner(&self) -> QueryId {
+        self.owner
+    }
+
+    pub(crate) fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    pub(crate) fn items(&self) -> &[PrefixResult] {
+        &self.items
+    }
+
+    pub(crate) fn state(&self) -> RowsState {
+        self.state
+    }
+
+    pub(crate) fn listed_at(&self) -> Option<ListedAt> {
+        self.listed_at
+    }
+}
+
+/// How a query in the log ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndKind {
+    Complete,
+    Incomplete,
+    Cancelled,
+    ParseError,
+}
+
+/// One finished query, current or superseded. Task 013 renders the log as
+/// the history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LogEntry {
+    pub(crate) id: QueryId,
+    pub(crate) pattern: String,
+    pub(crate) matches: usize,
+    pub(crate) ended: EndKind,
+}
+
+/// The queries' state as shown. Only `Driver::apply` writes it.
+pub(crate) struct QueryView {
+    phase: Phase,
+    rows: Option<Rows>,
+    log: Vec<LogEntry>,
+    /// The debounce deadline: the last edit plus [`DEBOUNCE`], while set.
+    deadline: Option<Instant>,
+    /// A query finished since the cache size was read.
+    size_stale: bool,
+}
+
+impl Default for QueryView {
+    fn default() -> Self {
+        QueryView {
+            phase: Phase::Idle,
+            rows: None,
+            log: Vec::new(),
+            deadline: None,
+            size_stale: false,
+        }
+    }
+}
+
+impl QueryView {
+    pub(crate) fn phase(&self) -> &Phase {
+        &self.phase
+    }
+
+    pub(crate) fn rows(&self) -> Option<&Rows> {
+        self.rows.as_ref()
+    }
+
+    #[expect(dead_code, reason = "task 013 renders the log as the history")]
+    pub(crate) fn log(&self) -> &[LogEntry] {
+        &self.log
+    }
+
+    /// Whether the debounce deadline is set.
+    pub(crate) fn typing(&self) -> bool {
+        self.deadline.is_some()
+    }
+}
+
+/// What the TUI's queries are run with.
+pub(crate) struct Config {
+    pub(crate) bucket: String,
+    pub(crate) glob_options: GlobOptions,
+    pub(crate) error_policy: ErrorPolicy,
+}
+
+/// A query's finish, resolved.
+pub(crate) struct Finished {
+    id: QueryId,
+    pattern: String,
+    matches: usize,
+    status: TerminalStatus,
+}
+
+/// One thing the loop woke for.
+pub(crate) enum Input {
+    Terminal(Event),
+    /// The terminal's event stream ended.
+    TerminalEnded,
+    TerminalError(io::Error),
+    /// The debounce deadline passed.
+    Deadline,
+    /// An event of the current query.
+    Query(QueryEvent),
+    /// The current query's stream ended.
+    StreamEnded,
+    Finished(Finished),
+    Tick,
+}
+
+/// What the loop does after an input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flow {
+    Continue,
+    Quit,
+}
+
+/// The session, the queries still finishing, and what is shown.
+pub(crate) struct Driver<S: PageSource> {
+    app: App,
+    session: Session<Cache<S>>,
+    cache: Arc<Cache<S>>,
+    glob_options: GlobOptions,
+    next_id: u64,
+    /// The `finish()` of every handle that left `Phase::Running`.
+    finishing: FuturesUnordered<BoxFuture<'static, Finished>>,
+    tick: Interval,
+}
+
+impl<S: PageSource> Driver<S> {
+    /// Must be called inside a tokio runtime.
+    pub(crate) fn new(cache: Arc<Cache<S>>, config: Config) -> Self {
+        let Config {
+            bucket,
+            glob_options,
+            error_policy,
+        } = config;
+        let session = Session::new(
+            Arc::clone(&cache),
+            SessionOptions {
+                supersession: Supersession::CancelPrevious,
+                error_policy,
+            },
+        );
+        let mut app = App::new(bucket);
+        app.cache_bytes = cache.stats().stored_bytes;
+        let mut tick = tokio::time::interval_at(Instant::now() + TICK, TICK);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        Driver {
+            app,
+            session,
+            cache,
+            glob_options,
+            next_id: 0,
+            finishing: FuturesUnordered::new(),
+            tick,
+        }
+    }
+
+    pub(crate) fn app(&self) -> &App {
+        &self.app
+    }
+
+    /// Wait for the next input. Input comes first, so typing stays
+    /// responsive under a stream of matches; the deadline comes before
+    /// query events, so a long stream can't delay a refinement. Every arm is
+    /// cancel-safe.
+    pub(crate) async fn next_input<E>(&mut self, events: &mut E) -> Input
+    where
+        E: Stream<Item = io::Result<Event>> + Unpin,
+    {
+        let Driver {
+            app,
+            session: _,
+            cache: _,
+            glob_options: _,
+            next_id: _,
+            finishing,
+            tick,
+        } = self;
+        let deadline = app.view.deadline;
+        let running = match &mut app.view.phase {
+            Phase::Running(r) => Some(&mut r.handle),
+            Phase::Idle | Phase::Ending(_) | Phase::Ended(_) => None,
+        };
+        let reading = running.is_some();
+        tokio::select! {
+            biased;
+            event = events.next() => match event {
+                Some(Ok(event)) => Input::Terminal(event),
+                Some(Err(e)) => Input::TerminalError(e),
+                None => Input::TerminalEnded,
+            },
+            // The expression is built even when disabled, so it needs some
+            // instant; it is never polled then.
+            () = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)),
+                if deadline.is_some() => Input::Deadline,
+            Some(done) = finishing.next(), if !finishing.is_empty() => Input::Finished(done),
+            event = next_event(running), if reading => match event {
+                Some(event) => Input::Query(event),
+                None => Input::StreamEnded,
+            },
+            _ = tick.tick() => Input::Tick,
+        }
+    }
+
+    /// Apply `input`: the one decider for the query state machine.
+    pub(crate) fn apply(&mut self, input: Input) -> io::Result<Flow> {
+        match input {
+            Input::Terminal(Event::Key(key)) => {
+                match handle_key(&mut self.app.focus, &mut self.app.pattern, key) {
+                    KeyOutcome::Quit => return Ok(Flow::Quit),
+                    KeyOutcome::Nothing => {}
+                    KeyOutcome::RunNow => {
+                        if !self.app.pattern.value().is_empty() {
+                            self.issue();
+                        }
+                    }
+                    KeyOutcome::Edited => {
+                        if self.app.pattern.value().is_empty() {
+                            self.clear();
+                        } else {
+                            self.app.view.deadline = Some(Instant::now() + DEBOUNCE);
+                        }
+                    }
+                }
+            }
+            Input::Terminal(
+                Event::Resize(..)
+                | Event::FocusGained
+                | Event::FocusLost
+                | Event::Mouse(_)
+                | Event::Paste(_),
+            ) => {}
+            Input::TerminalEnded => return Ok(Flow::Quit),
+            Input::TerminalError(e) => return Err(e),
+            Input::Deadline => {
+                self.app.view.deadline = None;
+                let pattern = self.app.pattern.value();
+                // In `Idle` the rows are empty, so even a pattern an earlier
+                // query had is issued.
+                let issued = self.app.view.phase.pattern() == Some(pattern);
+                if !issued && !pattern.is_empty() {
+                    self.issue();
+                }
+            }
+            Input::Query(event) => self.on_event(event),
+            Input::StreamEnded => self.on_stream_end(),
+            Input::Finished(done) => self.on_finished(done),
+            Input::Tick => {
+                if self.app.view.size_stale {
+                    self.app.cache_bytes = self.cache.stats().stored_bytes;
+                    self.app.view.size_stale = false;
+                }
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Start the pattern as the current query. The session cancels the one
+    /// in flight; a `Running` handle moves to `finishing`, and an `Ending`
+    /// query's finish, already there, becomes another's.
+    fn issue(&mut self) {
+        let pattern = self.app.pattern.value().to_owned();
+        self.app.view.deadline = None;
+        let id = QueryId(self.next_id);
+        self.next_id += 1;
+        let handle = self.session.query_glob(&pattern, &self.glob_options);
+        let old = std::mem::replace(
+            &mut self.app.view.phase,
+            Phase::Running(Running {
+                id,
+                pattern,
+                handle,
+                progress: Progress::default(),
+            }),
+        );
+        match old {
+            Phase::Running(old) => self.finish(old),
+            Phase::Idle | Phase::Ending(_) | Phase::Ended(_) => {}
+        }
+    }
+
+    /// The pattern was emptied: cancel the running query, clear the rows.
+    fn clear(&mut self) {
+        self.app.view.deadline = None;
+        self.app.view.rows = None;
+        match std::mem::replace(&mut self.app.view.phase, Phase::Idle) {
+            Phase::Running(running) => {
+                running.handle.canceller().cancel();
+                self.finish(running);
+            }
+            Phase::Idle | Phase::Ending(_) | Phase::Ended(_) => {}
+        }
+    }
+
+    fn finish(&mut self, running: Running) {
+        let Running {
+            id,
+            pattern,
+            handle,
+            progress,
+        } = running;
+        self.finishing.push(Box::pin(async move {
+            Finished {
+                id,
+                pattern,
+                matches: progress.matches,
+                status: handle.finish().await,
+            }
+        }));
+    }
+
+    fn on_event(&mut self, event: QueryEvent) {
+        let QueryView {
+            phase,
+            rows,
+            log: _,
+            deadline: _,
+            size_stale: _,
+        } = &mut self.app.view;
+        // Events come only from the handle inside `Running`.
+        let Phase::Running(running) = phase else {
+            return;
+        };
+        match event {
+            QueryEvent::Matches(batch) => {
+                running.progress.matches += batch.len();
+                match rows {
+                    Some(rows) if rows.owner == running.id => rows.items.extend(batch),
+                    Some(_) | None => {
+                        *rows = Some(Rows {
+                            owner: running.id,
+                            pattern: running.pattern.clone(),
+                            items: batch,
+                            state: RowsState::Live,
+                            listed_at: None,
+                        });
+                    }
+                }
+            }
+            QueryEvent::ListingFailed { message } => running.progress.failures.push(message),
+            QueryEvent::LimitReached(limit) => running.progress.limit = Some(limit),
+        }
+    }
+
+    fn on_stream_end(&mut self) {
+        match std::mem::replace(&mut self.app.view.phase, Phase::Idle) {
+            Phase::Running(running) => {
+                self.app.view.phase = Phase::Ending(Ending {
+                    id: running.id,
+                    pattern: running.pattern.clone(),
+                    progress: running.progress.clone(),
+                });
+                self.finish(running);
+            }
+            other @ (Phase::Idle | Phase::Ending(_) | Phase::Ended(_)) => {
+                self.app.view.phase = other;
+            }
+        }
+    }
+
+    fn on_finished(&mut self, done: Finished) {
+        let Finished {
+            id,
+            pattern,
+            matches,
+            status,
+        } = done;
+        let (outcome, listed_at) = outcome_of(status);
+        let view = &mut self.app.view;
+        view.size_stale = true;
+        let current = matches!(&view.phase, Phase::Ending(e) if e.id == id);
+        let parse_error = matches!(outcome, Outcome::ParseError { .. });
+        if current {
+            // A query that ended having sent no match owns the rows, empty;
+            // a parse error never touches them.
+            if !parse_error && view.rows.as_ref().is_none_or(|r| r.owner != id) {
+                view.rows = Some(Rows {
+                    owner: id,
+                    pattern: pattern.clone(),
+                    items: Vec::new(),
+                    state: RowsState::Live,
+                    listed_at: None,
+                });
+            }
+        }
+        if let Some(rows) = view.rows.as_mut().filter(|r| r.owner == id) {
+            if let Some(state) = rows_state(&outcome) {
+                rows.state = state;
+            }
+            rows.listed_at = listed_at;
+        }
+        let ended = match &outcome {
+            Outcome::Complete => EndKind::Complete,
+            Outcome::Incomplete { .. } => EndKind::Incomplete,
+            Outcome::Cancelled => EndKind::Cancelled,
+            Outcome::ParseError { .. } => EndKind::ParseError,
+        };
+        view.log.push(LogEntry {
+            id,
+            pattern: pattern.clone(),
+            matches,
+            ended,
+        });
+        if current {
+            view.phase = Phase::Ended(Ended {
+                id,
+                pattern,
+                matches,
+                outcome,
+            });
+        }
+    }
+}
+
+async fn next_event(handle: Option<&mut QueryHandle>) -> Option<QueryEvent> {
+    match handle {
+        Some(handle) => handle.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// `TerminalStatus` field by field, with the listing age of what it read.
+fn outcome_of(status: TerminalStatus) -> (Outcome, Option<ListedAt>) {
+    match status {
+        TerminalStatus::Completed { report } => (Outcome::Complete, report.oldest_listed_at()),
+        TerminalStatus::Cancelled { report } => (Outcome::Cancelled, report.oldest_listed_at()),
+        TerminalStatus::Failed(Failure::InvalidGlob { message }) => {
+            (Outcome::ParseError { message }, None)
+        }
+        TerminalStatus::Failed(Failure::Incomplete {
+            messages,
+            lost,
+            limit,
+            report,
+        }) => (
+            Outcome::Incomplete {
+                messages,
+                lost,
+                limit,
+            },
+            report.oldest_listed_at(),
+        ),
+    }
+}
+
+/// The rows' state when their owner ends this way; a parse error never owns
+/// rows.
+fn rows_state(outcome: &Outcome) -> Option<RowsState> {
+    match outcome {
+        Outcome::Complete => Some(RowsState::Complete),
+        Outcome::Incomplete { .. } => Some(RowsState::Incomplete),
+        Outcome::Cancelled => Some(RowsState::Cancelled),
+        Outcome::ParseError { .. } => None,
+    }
+}

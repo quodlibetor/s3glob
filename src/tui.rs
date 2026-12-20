@@ -1,12 +1,15 @@
 //! `s3glob tui`: the interactive terminal app.
 //!
 //! ARCHITECTURE.md § *TUI* is the design. [`state`] holds what is shown
-//! and where focus is, [`render`] draws it and [`input`] maps keys onto
-//! it; this module owns the terminal and the event loop.
+//! and where focus is, [`render`] draws it, [`input`] maps keys onto it,
+//! [`driver`] runs the queries and [`status`] words their state; this
+//! module owns the terminal and the event loop.
 
+mod driver;
 mod input;
 mod render;
 mod state;
+mod status;
 #[cfg(test)]
 mod tests;
 
@@ -18,27 +21,37 @@ use std::thread::{self, ThreadId};
 use anyhow::Result;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::event::{self, Event};
+use ratatui::crossterm::event::EventStream;
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 
-use input::Outcome;
-use state::App;
+pub(crate) use driver::Config;
+use driver::{Driver, Flow};
 
-/// Run the TUI on this thread until the user quits. The terminal is
-/// restored on return, on error and on a panic of this thread.
-pub(crate) fn run(bucket: String) -> Result<()> {
+use crate::cache::Cache;
+use crate::listing::PageSource;
+use crate::session::Clock;
+
+/// Run the TUI until the user quits. The terminal is restored on return,
+/// on error and on a panic of this thread. Nothing here spawns: every
+/// future is polled by this loop; the queries' tasks are the session's.
+pub(crate) async fn run<S: PageSource>(
+    cache: Arc<Cache<S>>,
+    config: Config,
+    clock: Arc<dyn Clock>,
+) -> Result<()> {
     let guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-    let mut app = App::new(bucket);
+    let mut driver = Driver::new(cache, config);
+    let mut events = EventStream::new();
     loop {
-        terminal.draw(|frame| render::draw(frame, &app))?;
-        if let Event::Key(key) = event::read()?
-            && input::handle_key(&mut app, key) == Outcome::Quit
-        {
-            break;
+        terminal.draw(|frame| render::draw(frame, driver.app(), clock.now()))?;
+        let input = driver.next_input(&mut events).await;
+        match driver.apply(input)? {
+            Flow::Continue => {}
+            Flow::Quit => break,
         }
     }
     drop(terminal);

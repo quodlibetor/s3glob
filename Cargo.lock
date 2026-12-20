@@ -1200,6 +1200,7 @@ dependencies = [
  "crossterm_winapi",
  "derive_more",
  "document-features",
+ "futures-core",
  "mio",
  "parking_lot",
  "rustix",
@@ -3172,6 +3173,7 @@ dependencies = [
  "aws-types",
  "bytes",
  "clap",
+ "crossterm",
  "fastrand",
  "futures",
  "futures-util",
@@ -3202,6 +3204,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tui-input",
+ "unicode-width",
  "url",
 ]
 

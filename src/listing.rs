@@ -47,13 +47,6 @@ pub(crate) enum Position {
     /// Resume right after the last entry of the page that returned it.
     Token(String),
     /// List the keys that sort after this one.
-    #[cfg_attr(
-        not(any(test, unix)),
-        expect(
-            dead_code,
-            reason = "only the daemon, unix-only, reaches the cache that resumes from a key"
-        )
-    )]
     StartAfter(String),
 }
 
@@ -146,13 +139,6 @@ pub(crate) enum PageEnd {
 #[derive(Debug)]
 pub(crate) struct ListedPage {
     pub page: RawPage,
-    #[cfg_attr(
-        not(any(test, unix)),
-        expect(
-            dead_code,
-            reason = "only the daemon, unix-only, reaches the cache that records how a page ended"
-        )
-    )]
     pub end: PageEnd,
 }
 

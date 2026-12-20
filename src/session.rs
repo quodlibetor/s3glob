@@ -78,6 +78,12 @@ impl ListedAt {
         times.into_iter().map(|t| t.0).max().map(Self)
     }
 
+    /// How old a listing made at `self` is at `now`; zero if `now` is
+    /// earlier.
+    pub(crate) fn age_at(self, now: Self) -> Duration {
+        now.0.duration_since(self.0).unwrap_or(Duration::ZERO)
+    }
+
     /// Whether `self` is strictly later than `other`.
     pub(crate) fn is_after(self, other: Self) -> bool {
         self.0 > other.0
@@ -649,6 +655,9 @@ impl QueryCanceller {
 
 impl QueryHandle {
     /// The next event, or `None` once the query sends nothing more.
+    ///
+    /// Cancel-safe: the handle changes only after its channel's `recv`
+    /// returns, so a `select!` that drops this future loses no event.
     pub(crate) async fn next(&mut self) -> Option<QueryEvent> {
         match &mut self.0 {
             Handle::Ran(query) => query.next().await,
@@ -834,6 +843,12 @@ mod tests {
     fn newest_is_the_latest_whatever_the_order() {
         check!(ListedAt::newest([at(2), at(3), at(1)]) == Some(at(3)));
         check!(ListedAt::newest([]) == None);
+    }
+
+    #[test]
+    fn age_at_saturates_at_zero() {
+        check!(at(10).age_at(at(70)) == Duration::from_secs(60));
+        check!(at(70).age_at(at(10)) == Duration::ZERO);
     }
 
     #[test]

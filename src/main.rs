@@ -22,13 +22,6 @@ use tokio::runtime::Runtime;
 use tracing::debug;
 
 mod bucket;
-#[cfg_attr(
-    not(any(test, unix)),
-    expect(
-        dead_code,
-        reason = "only the daemon reaches the cache, and it is unix-only"
-    )
-)]
 mod cache;
 #[cfg(unix)]
 mod daemon;
@@ -42,13 +35,6 @@ mod progress;
 mod proptest_support;
 mod retry;
 mod run_control;
-#[cfg_attr(
-    not(any(test, unix)),
-    expect(
-        dead_code,
-        reason = "only the daemon runs a session, and it is unix-only"
-    )
-)]
 mod session;
 mod spawn;
 mod stderr_capture;
@@ -810,6 +796,25 @@ async fn run_daemon(
     .await
 }
 
+/// `s3glob tui`. The bucket is connected before the TUI opens, so a missing
+/// bucket or bad credentials are reported on the normal screen.
+async fn run_tui(opts: &Opts, bucket: &String, retrier: &mut Option<retry::Retrier>) -> Result<()> {
+    let retrier = retrier.insert(new_retrier(opts)?);
+    let s3_bucket = connect_bucket(opts, bucket, retrier).await?;
+    let clock: std::sync::Arc<dyn session::Clock> = std::sync::Arc::new(session::WallClock);
+    let cache = std::sync::Arc::new(cache::Cache::new(s3_bucket, std::sync::Arc::clone(&clock)));
+    tui::run(
+        cache,
+        tui::Config {
+            bucket: bucket.clone(),
+            glob_options: opts.glob_options(),
+            error_policy: opts.error_policy(),
+        },
+        clock,
+    )
+    .await
+}
+
 /// `retrier` is filled in once options are validated, so `main` can report
 /// throttling even when the run fails.
 async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
@@ -833,8 +838,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
         Command::Daemon { socket, bucket } => {
             return run_daemon(&opts, socket, bucket, retrier).await;
         }
-        // Blocks this thread, which spawns nothing yet, until the user quits.
-        Command::Tui { bucket } => return tui::run(bucket.clone()),
+        Command::Tui { bucket } => return run_tui(&opts, bucket, retrier).await,
     };
     let s3re = Regex::new(r"^(?:s3://)?([^/]+)/(.*)").expect("Static regex is valid");
     let matches = s3re.captures(pat);
@@ -1262,16 +1266,42 @@ fn write_prefix_result(
     if let Some(user_fmt) = user_format {
         writeln!(stdout, "{}", format_user(bucket, result, user_fmt))
     } else {
-        match result {
-            PrefixResult::Object(obj) => writeln!(
-                stdout,
-                "{:>10}   {:>7}   {}",
-                obj.last_modified,
-                SizeFormatter::new(obj.size as u64, decimal).to_string(),
-                obj.key,
-            ),
-            PrefixResult::Prefix(prefix) => writeln!(stdout, "PRE     {prefix}"),
+        match match_columns(result, decimal) {
+            MatchColumns {
+                date: Some(date),
+                size,
+                key,
+            } => writeln!(stdout, "{date:>10}   {size:>7}   {key}"),
+            MatchColumns {
+                date: None,
+                size,
+                key,
+            } => writeln!(stdout, "{size}     {key}"),
         }
+    }
+}
+
+/// How a match is shown as text: its date, size and key. A common prefix
+/// has no date, and `PRE` for its size. `ls`'s text output and the TUI's
+/// results both read their columns here.
+pub(crate) struct MatchColumns<'a> {
+    pub date: Option<String>,
+    pub size: String,
+    pub key: &'a str,
+}
+
+pub(crate) fn match_columns(result: &PrefixResult, sizes: FormatSizeOptions) -> MatchColumns<'_> {
+    match result {
+        PrefixResult::Object(obj) => MatchColumns {
+            date: Some(obj.last_modified.to_string()),
+            size: SizeFormatter::new(obj.size as u64, sizes).to_string(),
+            key: &obj.key,
+        },
+        PrefixResult::Prefix(prefix) => MatchColumns {
+            date: None,
+            size: "PRE".to_owned(),
+            key: prefix,
+        },
     }
 }
 
@@ -1569,7 +1599,8 @@ fn s3_endpoint_url(config: &aws_config::SdkConfig) -> Option<String> {
         .or(general)
 }
 
-fn decimal_format() -> FormatSizeOptions {
+/// The size format of `ls`'s text output and the TUI's results.
+pub(crate) fn decimal_format() -> FormatSizeOptions {
     FormatSizeOptions::from(DECIMAL)
         .decimal_places(1)
         .space_after_value(false)

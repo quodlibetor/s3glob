@@ -1,4 +1,4 @@
-//! Draws [`App`]. Reads state only.
+//! Draws [`App`]. Reads state only; the words come from `status`.
 //!
 //! ```text
 //! ┏ Pattern ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌──────────┐
@@ -8,19 +8,21 @@
 //! │                                  ││ No queries yet       │
 //! └──────────────────────────────────┘└──────────────────────┘
 //! ┌ s3://bucket ───────────────────────────────────────────────┐
-//! │ idle                               cache 0 B · not listed  │
+//! │ type a glob                    cache 0 B · not listed yet  │
 //! │ key hints                                                  │
 //! └────────────────────────────────────────────────────────────┘
 //! ```
 
-use humansize::{DECIMAL, SizeFormatter};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize as _};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
+use unicode_width::UnicodeWidthChar as _;
 
 use super::state::{App, Focus};
+use super::status;
+use crate::session::ListedAt;
 
 /// The pattern row's height: a border, one line of text, a border. The
 /// Download button is the same height so it adds no row.
@@ -30,7 +32,7 @@ const HISTORY_WIDTH: u16 = 40;
 /// The status block: a border, the status line, the key hints, a border.
 const STATUS_HEIGHT: u16 = 4;
 
-pub(crate) fn draw(frame: &mut Frame, app: &App) {
+pub(crate) fn draw(frame: &mut Frame, app: &App, now: ListedAt) {
     let [top, middle, bottom] = Layout::vertical([
         Constraint::Length(PATTERN_HEIGHT),
         Constraint::Fill(1),
@@ -44,16 +46,54 @@ pub(crate) fn draw(frame: &mut Frame, app: &App) {
 
     draw_pattern(frame, app, pattern);
     draw_download(frame, app, download);
-    frame.render_widget(
-        Paragraph::new(format!("Type a glob to list s3://{}/", app.bucket).dark_gray())
-            .block(Block::bordered().title(" Results ")),
-        results,
-    );
+    draw_results(frame, app, results);
     frame.render_widget(
         Paragraph::new("No queries yet".dark_gray()).block(Block::bordered().title(" History ")),
         history,
     );
-    draw_status(frame, app, bottom);
+    draw_status(frame, app, now, bottom);
+}
+
+/// The rows, as `ls` shows them; dim while they are an earlier query's.
+/// What doesn't fit is counted on the last line.
+fn draw_results(frame: &mut Frame, app: &App, area: Rect) {
+    let (title, dim) = status::results_title(app);
+    let block = Block::bordered().title(title);
+    let inner = block.inner(area);
+    let Some(rows) = app.view.rows() else {
+        frame.render_widget(
+            Paragraph::new(format!("Type a glob to list s3://{}/", app.bucket).dark_gray())
+                .block(block),
+            area,
+        );
+        return;
+    };
+    let height = usize::from(inner.height);
+    let items = rows.items();
+    let shown = if items.len() > height {
+        height.saturating_sub(1)
+    } else {
+        items.len()
+    };
+    let sizes = crate::decimal_format();
+    let mut lines: Vec<Line> = items[..shown]
+        .iter()
+        .map(|item| {
+            let crate::MatchColumns { date, size, key } = crate::match_columns(item, sizes);
+            Line::from(format!(
+                "{:>20}  {size:>7}  {key}",
+                date.unwrap_or_default()
+            ))
+        })
+        .collect();
+    if shown < items.len() {
+        lines.push(Line::from(format!("… and {} more", items.len() - shown)).dark_gray());
+    }
+    let mut paragraph = Paragraph::new(lines).block(block);
+    if dim {
+        paragraph = paragraph.dark_gray();
+    }
+    frame.render_widget(paragraph, area);
 }
 
 /// A control's frame: thick and coloured while it has focus, so focus is
@@ -74,9 +114,14 @@ fn draw_pattern(frame: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(area);
     let prefix = format!("s3://{}/", app.bucket);
     let prefix_width = u16::try_from(prefix.chars().count()).unwrap_or(u16::MAX);
-    let text_width = inner.width.saturating_sub(prefix_width);
+    // The last column stays free for the cursor at the end of the text.
+    let text_width = inner
+        .width
+        .saturating_sub(prefix_width)
+        .saturating_sub(1)
+        .max(1);
     let scroll = app.pattern.visual_scroll(usize::from(text_width));
-    let visible: String = app.pattern.value().chars().skip(scroll).collect();
+    let visible = from_column(app.pattern.value(), scroll);
     let line = Line::from(vec![Span::from(prefix).dark_gray(), Span::from(visible)]);
     frame.render_widget(Paragraph::new(line).block(block), area);
     if focused {
@@ -104,23 +149,41 @@ fn draw_download(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
+/// The text from display column `scroll` on. A wide character cut by the
+/// scroll edge shows as a space.
+fn from_column(text: &str, scroll: usize) -> String {
+    let mut column = 0;
+    let mut out = String::new();
+    for c in text.chars() {
+        let width = c.width().unwrap_or(0);
+        if column >= scroll {
+            out.push(c);
+        } else if column + width > scroll {
+            out.push(' ');
+        }
+        column += width;
+    }
+    out
+}
+
+fn draw_status(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
     let block = Block::bordered().title(format!(" s3://{} ", app.bucket));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let [status, hints] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
-    frame.render_widget(Paragraph::new("idle"), status);
-    frame.render_widget(
-        Paragraph::new(format!(
-            "cache {} · not listed yet",
-            SizeFormatter::new(app.cache_bytes, DECIMAL)
-        ))
-        .right_aligned(),
-        status,
-    );
+    let (left, right) = status::words(&status::line(app, now));
+    let [left_area, right_area] = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length(u16::try_from(right.chars().count()).unwrap_or(u16::MAX)),
+    ])
+    .areas(status);
+    frame.render_widget(Paragraph::new(left), left_area);
+    frame.render_widget(Paragraph::new(right).right_aligned(), right_area);
     let hint = match app.focus {
-        Focus::Pattern => "type a glob · Tab or → at the end: Download · Ctrl-C quit",
+        Focus::Pattern => {
+            "type a glob · Enter: list now · Tab or → at the end: Download · Ctrl-C quit"
+        }
         Focus::Download => "Tab or ←: pattern · q quit · Ctrl-C quit",
     };
     frame.render_widget(Paragraph::new(hint.dark_gray()), hints);
