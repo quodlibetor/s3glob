@@ -30,6 +30,8 @@ them to `ls` or `dl`.
 - The daemon (`src/daemon.rs`): a Unix-socket NDJSON
   server over one `Cache` shared by every connection, one `Session` per
   connection. See *Daemon*.
+- The TUI (`src/tui.rs`): an interactive terminal app for one bucket.
+  See *TUI*.
 
 ## Session cache
 
@@ -2953,3 +2955,77 @@ review:
 
 Source: [`docs/diagrams/daemon.d2`](docs/diagrams/daemon.d2).
 Render it with `d2 docs/diagrams/daemon.d2 docs/diagrams/daemon.svg`.
+
+## TUI
+
+`s3glob tui` is the interactive surface for humans: type a glob, watch
+what matches, download the matched set.
+
+```text
+s3glob tui --bucket <name> [global flags]
+```
+
+It does not yet run queries: the pattern box edits text, and every other
+pane shows placeholder content.
+
+### Layout
+
+```text
+┏ Pattern ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌──────────┐
+┃ s3://bucket/<glob>                                  ┃│ Download │
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────┘
+┌ Results ─────────────────────────────┐┌ History ────────────────┐
+│ matched keys, with size and date     ││ past queries            │
+└──────────────────────────────────────┘└─────────────────────────┘
+┌ s3://bucket ──────────────────────────────────────────────────────┐
+│ query state                         cache size · listing age      │
+│ key hints for the focused control                                 │
+└───────────────────────────────────────────────────────────────────┘
+```
+
+- The Download button sits to the right of the pattern box at the same
+  height, so it adds no row. It is always a Download button; it is
+  disabled until downloads are wired.
+- Results fill the middle; history is a fixed-width pane to their right.
+- The status block is one status line (state left, cache size and
+  listing age right) and one line of key hints.
+
+### Focus and keys
+
+Keys go to the focused control, which draws a thick border; without
+colour, focus is still visible. `input::handle_key` is the one decider
+for what a key does:
+
+- Tab and Shift-Tab move focus between the pattern box and the button.
+  Right at the end of the pattern moves to the button and Left on the
+  button moves back; inside the pattern the arrows move the cursor.
+- Ctrl-C quits from anywhere. `q` quits while focus is outside the
+  pattern box; in it, `q` is part of a glob.
+
+### Modules
+
+- `tui::state`: `App`, what is shown, and `Focus`.
+- `tui::render`: draws an `App` into a frame. It reads state only, so
+  tests render it into a `TestBackend`.
+- `tui::input`: maps a key onto `App` and says whether to quit.
+- `tui`: owns the terminal and the event loop.
+
+### The terminal
+
+`tui::run` enters raw mode and the alternate screen and restores both on
+every way out: on return, on error (the guard's drop) and on a panic.
+The panic hook it installs chains onto `main`'s, so `PANICKED` is still
+set, and it restores the terminal before the panic message prints. It
+restores only for a panic on the TUI's own thread: a task's panic on a
+runtime worker is caught and recorded by `crate::spawn`, and the TUI
+keeps running.
+
+The event loop runs on the thread that called `run` (inside `main`'s
+`block_on`) and blocks on terminal input.
+
+### Diagrams
+
+![TUI: modules, and one key through the event loop](docs/diagrams/tui.svg)
+
+Source: [`docs/diagrams/tui.d2`](docs/diagrams/tui.d2).
+Render it with `d2 docs/diagrams/tui.d2 docs/diagrams/tui.svg`.

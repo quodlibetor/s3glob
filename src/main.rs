@@ -51,6 +51,7 @@ mod run_control;
 )]
 mod session;
 mod spawn;
+mod tui;
 
 #[derive(Debug, Subcommand)]
 enum Command {
@@ -232,6 +233,13 @@ enum Command {
         socket: PathBuf,
 
         /// The bucket every query lists
+        #[clap(long)]
+        bucket: String,
+    },
+
+    /// Explore a bucket interactively: type a glob, see what matches
+    Tui {
+        /// The bucket every pattern is matched in
         #[clap(long)]
         bucket: String,
     },
@@ -813,6 +821,8 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
         Command::Daemon { socket, bucket } => {
             return run_daemon(&opts, socket, bucket, retrier).await;
         }
+        // Blocks this thread, which spawns nothing yet, until the user quits.
+        Command::Tui { bucket } => return tui::run(bucket.clone()),
     };
     let s3re = Regex::new(r"^(?:s3://)?([^/]+)/(.*)").expect("Static regex is valid");
     let matches = s3re.captures(pat);
@@ -1221,6 +1231,9 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
         #[cfg(unix)]
         Command::Daemon { .. } => {
             // `run` returned from its first match: a daemon lists no pattern.
+        }
+        Command::Tui { .. } => {
+            // `run` returned from its first match: the TUI takes no pattern.
         }
     }
 

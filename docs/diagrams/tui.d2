@@ -1,0 +1,21 @@
+# The TUI: its modules, and one key through the event loop.
+# ARCHITECTURE.md § TUI is the design.
+
+vars: {d2-config: {layout-engine: elk}}
+
+direction: right
+
+terminal: "terminal\n(raw mode, alternate screen)" {shape: rectangle}
+
+tui: "tui::run\nevent loop; TerminalGuard;\npanic hook (TUI thread only)"
+input: "tui::input::handle_key\nthe one decider for keys"
+state: "tui::state::App\nfocus, pattern, status"
+render: "tui::render::draw\nreads App only"
+
+terminal -> tui: "key event"
+tui -> input: "key"
+input -> state: "focus / pattern edit"
+input -> tui: "Continue | Quit"
+tui -> render: "draw"
+render -> state: "reads"
+render -> terminal: "frame"
