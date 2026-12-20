@@ -667,10 +667,7 @@ fn case_strategy() -> impl Strategy<Value = Case> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: 160,
-        ..ProptestConfig::default()
-    })]
+    #![proptest_config(crate::proptest_support::config(160))]
 
     #[test]
     fn prop_session_matches_uncached(case in case_strategy()) {

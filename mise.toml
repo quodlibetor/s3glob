@@ -41,13 +41,13 @@ cargo nextest run $profile --no-fail-fast -E 'binary(integration)'
 
 [tasks.proptest-deep]
 description = """
-Run the prop_* oracle tests with 5000 cases each
+Run every proptest (the prop_* and proptests tests) with 5000 cases each
 
 The normal suite runs a bounded number of cases per property; this is
 the deep run on demand.
 """
 env = { CLICOLOR = "1", PROPTEST_CASES = "5000" }
-run = "cargo nextest run --no-fail-fast -E 'binary(s3glob) and test(/prop_/)'"
+run = "cargo nextest run --profile deep --no-fail-fast -E 'binary(s3glob) and (test(/prop_/) or test(proptests::) or test(session_oracle::))'"
 
 [tasks.cov-proptest]
 description = """

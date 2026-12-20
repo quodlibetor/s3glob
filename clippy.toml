@@ -45,4 +45,5 @@ disallowed-methods = [
   { path = "tokio::task::JoinError::is_cancelled", reason = "a task's end is observed only by the spawn helper; read a run's outcome from RunControl::end" },
   { path = "tokio::task::JoinError::into_panic", reason = "the spawn helper catches every task's panic and records it on the run; a payload can hold user data" },
   { path = "tokio::task::JoinError::try_into_panic", reason = "the spawn helper catches every task's panic and records it on the run; a payload can hold user data" },
+  { path = "proptest::test_runner::Config::with_cases", reason = "build a config with crate::proptest_support::config, which honours PROPTEST_CASES" },
 ]

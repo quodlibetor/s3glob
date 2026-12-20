@@ -520,9 +520,8 @@ fn check_case(case: &Case) -> Result<Outcome, TestCaseError> {
 
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: 256,
         max_global_rejects: 8192,
-        ..ProptestConfig::default()
+        ..crate::proptest_support::config(256)
     })]
 
     /// Every entity in `keys ∪ logical_prefixes` that the regex says matches

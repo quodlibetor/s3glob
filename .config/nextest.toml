@@ -1,6 +1,10 @@
 [profile.default]
 slow-timeout = { period = "20s", terminate-after = 3 }
 
+# PROPTEST_CASES runs (mise `proptest-deep`) take minutes per property.
+[profile.deep]
+slow-timeout = { period = "60s", terminate-after = 60 }
+
 # Integration tests each start a versitygw container via testcontainers.
 # Docker Desktop on macOS sets up the 127.0.0.1:<port> forward
 # asynchronously after the container reports ready, and under heavy

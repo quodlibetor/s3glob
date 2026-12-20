@@ -38,6 +38,8 @@ mod listing;
 mod messaging;
 mod platform_tls;
 mod progress;
+#[cfg(test)]
+mod proptest_support;
 mod retry;
 mod run_control;
 #[cfg_attr(

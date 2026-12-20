@@ -463,10 +463,7 @@ fn run_async<F: std::future::Future>(fut: F) -> F::Output {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: 256,
-        ..ProptestConfig::default()
-    })]
+    #![proptest_config(crate::proptest_support::config(256))]
 
     #[test]
     fn prop_cached_source_matches_direct(case in case_strategy()) {
@@ -480,9 +477,9 @@ proptest! {
 #[test]
 fn cached_source_oracle_populations() {
     use proptest::strategy::ValueTree;
-    use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+    use proptest::test_runner::{RngAlgorithm, TestRng, TestRunner};
     let mut runner = TestRunner::new_with_rng(
-        Config::default(),
+        crate::proptest_support::config(1),
         TestRng::from_seed(RngAlgorithm::ChaCha, &[7; 32]),
     );
     let mut total = Population::default();
