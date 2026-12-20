@@ -3270,7 +3270,7 @@ runtime worker is caught and recorded by `crate::spawn`, and the TUI
 keeps running.
 
 **Other threads' output is held while the TUI is up.** `crate::stderr_capture`
-holds a bounded buffer of the last `CAPTURE_LINES` (1000) lines:
+holds a bounded buffer of the last `CAPTURE_LINES` lines:
 
 - `setup_logging` writes through `stderr_capture::Writer`, which sends a
   line to stderr normally and into the buffer while a capture is active,

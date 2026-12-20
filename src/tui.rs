@@ -62,6 +62,9 @@ impl TerminalGuard {
         let active = Arc::new(AtomicBool::new(true));
         install_restore_hook(Arc::clone(&active), thread::current().id());
         let guard = TerminalGuard { active };
+        // Held until the restore, so another thread's log line or panic
+        // message can't draw over the TUI.
+        crate::stderr_capture::begin();
         enable_raw_mode()?;
         execute!(stdout(), EnterAlternateScreen)?;
         Ok(guard)
@@ -100,6 +103,8 @@ fn restore_once(active: &AtomicBool) -> io::Result<()> {
         // the other; the first error is the one reported.
         let raw = disable_raw_mode();
         let screen = execute!(stdout(), LeaveAlternateScreen);
+        // On the normal screen now: what was held is written there.
+        crate::stderr_capture::end();
         raw?;
         screen?;
     }

@@ -554,6 +554,36 @@ mod tests {
         check!(start.elapsed() >= Duration::from_secs(5));
     }
 
+    /// Under the TUI a throttle notice must not draw over the screen: it
+    /// goes through `Progress::print` into the capture.
+    #[tokio::test(start_paused = true)]
+    async fn a_throttle_during_a_capture_writes_nothing_to_the_sink() {
+        crate::stderr_capture::sink_to_buffer();
+        crate::progress::init_hidden();
+        crate::stderr_capture::begin();
+        let r = Retrier::new(4, 3, Duration::from_millis(1));
+        let mut attempts = 0;
+        let result = r
+            .send(|| {
+                attempts += 1;
+                let attempt = attempts;
+                async move {
+                    if attempt == 1 {
+                        Err(service_error(503, Some("SlowDown"), None))
+                    } else {
+                        Ok(attempt)
+                    }
+                }
+            })
+            .await;
+        check!(result.ok() == Some(2));
+        check!(crate::stderr_capture::sink_contents() == "");
+        crate::stderr_capture::end();
+        check!(
+            crate::stderr_capture::sink_contents().contains("S3 is throttling requests (SlowDown)")
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn send_gives_up_after_max_retries() {
         let r = Retrier::new(4, 2, Duration::from_millis(10));

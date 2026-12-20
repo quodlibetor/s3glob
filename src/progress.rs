@@ -23,6 +23,12 @@ pub(crate) fn init(level: MessageLevel) {
     let _ = PROGRESS.set(Progress { multi });
 }
 
+/// No bar draws and every message still goes through `stderr_capture`: for
+/// a surface that owns the terminal.
+pub(crate) fn init_hidden() {
+    let _ = PROGRESS.set(Progress { multi: None });
+}
+
 pub(crate) fn get() -> &'static Progress {
     PROGRESS.get_or_init(|| Progress { multi: None })
 }
@@ -63,8 +69,9 @@ impl Progress {
     ///
     /// `MultiProgress::println` is silent when the draw target is hidden
     /// (non-TTY stderr) and unreliable after all bars have been cleared,
-    /// so we route around it and print directly. `multi.suspend` keeps the
-    /// active bars from corrupting the line in the common TTY case.
+    /// so we route around it and write through `stderr_capture`.
+    /// `multi.suspend` keeps the active bars from corrupting the line in
+    /// the common TTY case.
     pub(crate) fn log(&self, msg: impl fmt::Display) {
         if !messaging::louder_than(MessageLevel::Quiet) {
             return;
@@ -83,8 +90,8 @@ impl Progress {
 
     fn print(&self, msg: impl fmt::Display) {
         match &self.multi {
-            Some(m) => m.suspend(|| eprintln!("{msg}")),
-            None => eprintln!("{msg}"),
+            Some(m) => m.suspend(|| crate::stderr_capture::write_line(&msg)),
+            None => crate::stderr_capture::write_line(msg),
         }
     }
 }

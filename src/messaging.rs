@@ -9,12 +9,13 @@ pub(crate) enum MessageLevel {
 
 pub(crate) static MESSAGE_LEVEL: OnceLock<MessageLevel> = OnceLock::new();
 
-/// A macro that forwards to eprintln! if the message level is louder than VeryQuiet
+/// Writes a line to stderr, through `stderr_capture`, if the message level
+/// is louder than VeryQuiet.
 #[macro_export]
 macro_rules! message_err {
     ($($args:tt)*) => {
         if $crate::messaging::louder_than($crate::messaging::MessageLevel::VeryQuiet) {
-            eprintln!($($args)*);
+            $crate::stderr_capture::write_line(format_args!($($args)*));
         }
     };
 }

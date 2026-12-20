@@ -51,6 +51,7 @@ mod run_control;
 )]
 mod session;
 mod spawn;
+mod stderr_capture;
 mod tui;
 
 #[derive(Debug, Subcommand)]
@@ -687,7 +688,13 @@ fn main() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         PANICKED.store(true, Ordering::Relaxed);
-        default_hook(info);
+        // Formatted before the capture's lock is taken, so a panic in a
+        // `Display` can't happen while it is held.
+        let thread = std::thread::current();
+        let message = format!("thread '{}' {info}", thread.name().unwrap_or("<unnamed>"));
+        if !stderr_capture::hold_panic(&message) {
+            default_hook(info);
+        }
     }));
     let opts = Opts::parse();
     setup_logging(log_directive(opts.verbose, opts.quiet));
@@ -699,7 +706,12 @@ fn main() {
         MessageLevel::Normal
     };
     let _ = MESSAGE_LEVEL.set(level);
-    progress::init(level);
+    if matches!(opts.command, Command::Tui { .. }) {
+        // The TUI owns the terminal: no bar may draw on stderr.
+        progress::init_hidden();
+    } else {
+        progress::init(level);
+    }
     debug!(?opts, "parsed options");
 
     let rt = Runtime::new().expect("tokio runtime should create successfully");
@@ -1663,7 +1675,9 @@ pub(crate) fn setup_logging(directive: Option<&str>) {
         for d in directive.split(',') {
             match d.parse() {
                 Ok(d) => env_filter = env_filter.add_directive(d),
-                Err(e) => eprintln!("ERROR: failed to parse logging directive '{d}': {e:#}"),
+                Err(e) => stderr_capture::write_line(format_args!(
+                    "ERROR: failed to parse logging directive '{d}': {e:#}"
+                )),
             }
         }
     }
@@ -1681,7 +1695,7 @@ pub(crate) fn setup_logging(directive: Option<&str>) {
         .with_line_number(true)
         .with_ansi(use_ansi)
         .with_env_filter(env_filter)
-        .with_writer(std::io::stderr)
+        .with_writer(stderr_capture::Writer)
         .try_init();
 }
 
