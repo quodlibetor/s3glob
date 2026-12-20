@@ -26,6 +26,10 @@ const SECRET_KEY: &str = "test-secret-key";
 mod common;
 use common::{Fault, FaultProxy};
 
+#[cfg(unix)]
+#[path = "integration/daemon.rs"]
+mod daemon;
+
 #[rstest]
 #[case("prefix/2024-*/file*.txt", &[
     "prefix/2024-01/file1.txt",

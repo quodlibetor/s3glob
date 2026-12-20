@@ -2671,12 +2671,16 @@ Each check sits at the lowest layer that can see it.
 2. `stats`: the counts equal what `q1` listed. The expected numbers
    come from the glob's plan, which the implementer pins first in a unit
    test over the fake (which questions `ac/*.txt` asks, and so which
-   records it leaves); for a plan of one delimited listing of `ac/`, that
-   is `listings.exhausted` 1, `pages` 1, `objects` 3 (`c.log` was
-   listed, not matched).
+   records it leaves). The plan is an `any_key_under` of `ac/` (a
+   one-key first page of the recursive listing, which then stops) and
+   one delimited listing of `ac/`: `listings.stopped` 1,
+   `listings.exhausted` 1, `pages` 2, `objects` 4 (`c.log` was listed,
+   not matched).
 3. `query` `q2` `ac/*.txt` again: `completed`, the same matches, every
-   `served.questions[].mode` is `hit`, and `served.oldest_listed_at`
-   equals `q1`'s: served from cache, with its listed-at time. A second
+   `served.questions[].mode` is `hit`, and every `listed_at` is one of
+   `q1`'s: served from cache, with its listed-at times. `q2` answers
+   both questions from the delimited record, so its
+   `served.oldest_listed_at` is that listing's `listed_at`. A second
    `stats` is unchanged (a hit writes nothing).
 4. `kill -TERM <pid>`: the connection reads `shutdown` then EOF, the
    daemon exits 0, and the socket path is gone.
@@ -2718,7 +2722,7 @@ S3 answers.
   `recording` `recorded`. The proxy log shows exactly one request with
   `start-after=resume/k1` and no token, after the two failed token
   requests, and no request for `resume/` from the beginning after
-  `q1`'s first.
+  `q1` (whose `any_key_under` probe and first page both start there).
 - `q4` `resume/**`: `completed`, every question a `hit`, and the proxy
   log has grown by nothing.
 
