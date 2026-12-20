@@ -2093,11 +2093,9 @@ What this design adds:
 - `Cache::stats()`, the one source of the cache's counts, for the
   daemon's `stats` op and later the MCP `cache_stats` tool and the TUI's
   stats pane;
-- `Opts::glob_options()` and `GlobOptions::matcher` (both new): the one
-  place flags become matcher settings, and the one place those settings
-  reach a matcher, for the daemon and `ls`/`dl` alike. Today the settings
-  are copied in `Session::query_glob` and in `main`'s `run`, and only
-  `main` applies `--no-recursive-auto-parallel`;
+- `Opts::glob_options()` and `GlobOptions::matcher`: the one place flags
+  become matcher settings, and the one place those settings reach a
+  matcher, for the daemon and `ls`/`dl` alike;
 - a **peer check** at accept: only the daemon's own user is served.
 
 Out of scope: history. Task 007 owns what history annotations mean, and
@@ -2139,14 +2137,14 @@ so the daemon exercises the session the way its main surface does.
 **What a query is configured with.** The daemon turns its flags into a
 `GlobOptions` once, through `Opts::glob_options()`, the one place flags
 become matcher settings (including `--no-recursive-auto-parallel`
-forcing `min_prefixes` to 0). `GlobOptions` moves into
+forcing `min_prefixes` to 0). `GlobOptions` lives in
 `crate::glob_matcher`, and `GlobOptions::matcher(&self, glob)` is the
 one place those settings reach a matcher: it parses the glob with the
 options' delimiter and `cross_delim`, then sets parallelism and the
 prefix limits. `Session::query_glob` and `ls`/`dl` in `main` both call
 it, so the daemon and the CLI can't configure the same glob
 differently. The matcher's setters (`set_max_parallelism`,
-`set_max_prefixes`, `set_min_prefixes`) become
+`set_max_prefixes`, `set_min_prefixes`) are
 `pub(in crate::glob_matcher)`, so a caller outside the module that
 configures a matcher by hand is a compile error. The session oracle,
 which tunes `min_prefixes`, lives inside the module.

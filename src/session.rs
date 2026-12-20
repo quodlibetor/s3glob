@@ -8,7 +8,6 @@
 //! is. [`PassThrough`] is the cache that stores nothing; `crate::cache`'s
 //! `Cache` is the one that caches.
 
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -20,7 +19,8 @@ use tracing::debug;
 use crate::S3Object;
 use crate::cache::{Question, Recording, ServeMode};
 use crate::glob_matcher::{
-    ListingError, MatchBatch, MatchSender, PrefixLimit, PrefixResult, S3Engine, S3GlobMatcher,
+    GlobOptions, ListingError, MatchBatch, MatchSender, PrefixLimit, PrefixResult, S3Engine,
+    S3GlobMatcher,
 };
 use crate::listing::{
     BucketIdentity, Direct, DirectPages, FirstPage, ListingSource, Page, PageSource, PageStream,
@@ -323,16 +323,6 @@ pub(crate) struct SessionOptions {
     pub error_policy: ErrorPolicy,
 }
 
-/// What the CLI's flags set on a matcher, for one query.
-#[derive(Clone, Debug)]
-pub(crate) struct GlobOptions {
-    pub delimiter: char,
-    pub cross_delim: bool,
-    pub max_prefixes: NonZeroUsize,
-    pub min_prefixes: usize,
-    pub max_parallelism: usize,
-}
-
 /// How long a new query waits for stopped queries' tasks to drop before
 /// it plans anyway. The wait normally ends within a scheduler pass; on
 /// expiry the query may meet a held lease, which costs a re-listing, never
@@ -373,22 +363,7 @@ impl<C: SessionCache> Session<C> {
     /// like any other, runs nothing, and finishes `Failed(InvalidGlob)`.
     /// Must be called inside a tokio runtime.
     pub(crate) fn query_glob(&self, glob: &str, options: &GlobOptions) -> QueryHandle {
-        let GlobOptions {
-            delimiter,
-            cross_delim,
-            max_prefixes,
-            min_prefixes,
-            max_parallelism,
-        } = *options;
-        let parsed = S3GlobMatcher::parse(glob.to_owned(), &delimiter.to_string(), cross_delim)
-            .map(|mut matcher| {
-                matcher.set_max_parallelism(max_parallelism);
-                matcher.set_max_prefixes(max_prefixes);
-                matcher.set_min_prefixes(min_prefixes);
-                matcher
-            })
-            .map_err(|e| format!("{e:#}"));
-        self.start(parsed)
+        self.start(options.matcher(glob).map_err(|e| format!("{e:#}")))
     }
 
     /// Start a parsed `matcher` over the cache. Must be called inside a
@@ -746,6 +721,8 @@ fn terminal_status(end: RunEnd, messages: Vec<String>) -> RunOutcome {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use assert2::check;
 
     use super::*;

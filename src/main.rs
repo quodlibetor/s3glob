@@ -10,7 +10,7 @@ use aws_sdk_s3::primitives::DateTime;
 use aws_sdk_s3::{Client, config::BehaviorVersion, config::Region};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use glob_matcher::{
-    ListResult, ListingError, MatchSender, PrefixLimit, PrefixResult, S3Engine, S3GlobMatcher,
+    GlobOptions, ListResult, ListingError, MatchSender, PrefixLimit, PrefixResult, S3Engine,
 };
 use humansize::{DECIMAL, FormatSizeOptions, SizeFormatter};
 use messaging::{MESSAGE_LEVEL, MessageLevel};
@@ -489,6 +489,24 @@ impl Opts {
         }
     }
 
+    /// The matcher settings the flags give, for every glob this run
+    /// parses: the one place flags become matcher settings.
+    fn glob_options(&self) -> GlobOptions {
+        GlobOptions {
+            delimiter: self.delimiter,
+            cross_delim: self.cross_delim(),
+            max_prefixes: self.max_prefixes,
+            // `--no-recursive-auto-parallel` is the supported way to skip
+            // the `**` expansion loop.
+            min_prefixes: if self.no_recursive_auto_parallel {
+                0
+            } else {
+                self.min_prefixes
+            },
+            max_parallelism: self.max_parallelism,
+        }
+    }
+
     /// Resolve the effective error policy from `--fail-fast` and
     /// `--no-fail-fast`; see [`Self::cross_delim`].
     fn error_policy(&self) -> ErrorPolicy {
@@ -722,19 +740,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
 
     let s3_bucket = bucket::Bucket::new(client, retrier.clone(), bucket.clone(), endpoint);
     let engine = S3Engine::new(listing::Direct::new(s3_bucket.clone()));
-    let mut matcher = S3GlobMatcher::parse(
-        raw_pattern.clone(),
-        &opts.delimiter.to_string(),
-        opts.cross_delim(),
-    )?;
-    matcher.set_max_parallelism(opts.max_parallelism);
-    matcher.set_max_prefixes(opts.max_prefixes);
-    let effective_min_prefixes = if opts.no_recursive_auto_parallel {
-        0
-    } else {
-        opts.min_prefixes
-    };
-    matcher.set_min_prefixes(effective_min_prefixes);
+    let matcher = opts.glob_options().matcher(&raw_pattern)?;
     let run = RunControl::new(opts.error_policy());
     let (sender, mut rx) = MatchSender::channel(&run);
     let ListResult { status, totals } = matcher.get_objects(engine, sender).await?;

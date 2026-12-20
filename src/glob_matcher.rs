@@ -96,6 +96,38 @@ pub(crate) struct PrefixSearchResult {
     pub max_candidate_prefixes: usize,
 }
 
+/// What the CLI's flags set on a matcher. [`GlobOptions::matcher`] is the
+/// one place these settings reach a matcher: the setters it calls are
+/// private to this module.
+#[derive(Clone, Debug)]
+pub(crate) struct GlobOptions {
+    pub delimiter: char,
+    pub cross_delim: bool,
+    pub max_prefixes: NonZeroUsize,
+    pub min_prefixes: usize,
+    pub max_parallelism: usize,
+}
+
+impl GlobOptions {
+    /// Parse `glob` with these options' delimiter and `cross_delim`, and
+    /// set its parallelism and prefix limits.
+    pub(crate) fn matcher(&self, glob: &str) -> Result<S3GlobMatcher> {
+        let Self {
+            delimiter,
+            cross_delim,
+            max_prefixes,
+            min_prefixes,
+            max_parallelism,
+        } = *self;
+        let mut matcher =
+            S3GlobMatcher::parse(glob.to_owned(), &delimiter.to_string(), cross_delim)?;
+        matcher.set_max_parallelism(max_parallelism);
+        matcher.set_max_prefixes(max_prefixes);
+        matcher.set_min_prefixes(min_prefixes);
+        Ok(matcher)
+    }
+}
+
 /// A scanner takes a glob pattern and can efficiently generate a list of S3
 /// prefixes based on it.
 impl S3GlobMatcher {
@@ -172,7 +204,7 @@ impl S3GlobMatcher {
 
     // TODO: this should be a constructor argument, but I don't want to change
     // all the tests right now
-    pub fn set_max_parallelism(&mut self, max_parallelism: usize) {
+    pub(in crate::glob_matcher) fn set_max_parallelism(&mut self, max_parallelism: usize) {
         self.max_parallelism = max_parallelism;
     }
 
@@ -1080,7 +1112,7 @@ impl S3GlobMatcher {
     /// exceeds) skips the loop entirely, so the `**` falls straight
     /// through to a single-prefix recursive listing in
     /// `get_all_children`.
-    pub fn set_min_prefixes(&mut self, min_prefixes: usize) {
+    pub(in crate::glob_matcher) fn set_min_prefixes(&mut self, min_prefixes: usize) {
         self.min_prefixes = min_prefixes;
     }
 
@@ -1091,7 +1123,7 @@ impl S3GlobMatcher {
 
     /// Set the discovery limit: a step that would expand the frontier to
     /// more than this many prefixes stops discovery with a [`PrefixLimit`].
-    pub fn set_max_prefixes(&mut self, max_prefixes: NonZeroUsize) {
+    pub(in crate::glob_matcher) fn set_max_prefixes(&mut self, max_prefixes: NonZeroUsize) {
         self.max_prefixes = max_prefixes;
     }
 }
