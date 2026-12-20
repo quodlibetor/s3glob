@@ -9,8 +9,12 @@ direction: down
 components: Components {
   direction: down
 
+  main: "main (ls, dl)"
   session: "Session\n(holds Arc<Cache<S>>, no S)"
-  matcher: "S3GlobMatcher\n(ErrorPolicy only in MatchSender)"
+  runcontrol: "RunControl (one per run)\nonly holder of ErrorPolicy\nfires listing token or root\nrecords StopCause"
+  matchsender: "MatchSender\n(reports Listing failures)"
+  dlloop: "dl download notification loop\n(reports Download failures)"
+  matcher: "S3GlobMatcher\n(on the listing token)"
   engine: "S3Engine<L: ListingSource>"
   cached: "CachedSource<S>\n(per-query handle)"
   direct: "Direct<S>\n(ls, dl, oracles)"
@@ -27,6 +31,13 @@ components: Components {
   s3: S3 {shape: cloud}
 
   session -> matcher: "query(glob)"
+  main -> matcher: "get_objects(MatchSender)"
+  main -> runcontrol: "builds (ErrorPolicy, root token)"
+  session -> runcontrol: "builds per query;\ncancel() on supersession"
+  main -> dlloop
+  matcher -> matchsender: "every producer sends"
+  matchsender -> runcontrol: "report(Listing)"
+  dlloop -> runcontrol: "report(Download)"
   session -> cache: "Arc"
   matcher -> engine
   engine -> cached: "ListingSource\n(no tokens)"

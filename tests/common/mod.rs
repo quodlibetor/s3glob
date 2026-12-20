@@ -24,11 +24,10 @@ use tokio::net::TcpListener;
 
 pub mod listing_cases;
 
-/// Fail ListObjectsV2 requests whose `prefix` parameter starts with
-/// `prefix`.
+/// Fail the requests a [`FaultTarget`] matches.
 #[derive(Clone, Debug)]
 pub struct Fault {
-    pub prefix: String,
+    pub target: FaultTarget,
     /// How many matching requests to fail before letting them through.
     /// `None` fails every matching request.
     pub times: Option<usize>,
@@ -36,19 +35,39 @@ pub struct Fault {
     pub retry_after_ms: Option<u64>,
 }
 
+/// Which requests a [`Fault`] fails.
+#[derive(Clone, Debug)]
+pub enum FaultTarget {
+    /// ListObjectsV2 requests whose `prefix` parameter starts with this.
+    ListPrefix(String),
+    /// GetObject requests for exactly this key (path-style addressing).
+    GetKey(String),
+}
+
 impl Fault {
+    /// Fail every listing under `prefix`.
     pub fn always(prefix: &str) -> Self {
         Self {
-            prefix: prefix.to_owned(),
+            target: FaultTarget::ListPrefix(prefix.to_owned()),
             times: None,
             retry_after_ms: None,
         }
     }
 
+    /// Fail the first `times` listings under `prefix`.
     pub fn times(prefix: &str, times: usize) -> Self {
         Self {
-            prefix: prefix.to_owned(),
+            target: FaultTarget::ListPrefix(prefix.to_owned()),
             times: Some(times),
+            retry_after_ms: None,
+        }
+    }
+
+    /// Fail every download of `key`.
+    pub fn get_always(key: &str) -> Self {
+        Self {
+            target: FaultTarget::GetKey(key.to_owned()),
+            times: None,
             retry_after_ms: None,
         }
     }
@@ -148,14 +167,33 @@ async fn handle(
 }
 
 fn take_fault(req: &Request<Incoming>, state: &Mutex<State>) -> Option<Fault> {
-    let query = req.uri().query()?;
-    let prefix = url::form_urlencoded::parse(query.as_bytes())
-        .find(|(k, _)| k == "prefix")
-        .map(|(_, v)| v.into_owned())?;
+    let query: Vec<(String, String)> = req
+        .uri()
+        .query()
+        .map(|q| {
+            url::form_urlencoded::parse(q.as_bytes())
+                .into_owned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let list_prefix = query
+        .iter()
+        .find(|(k, _)| k == "list-type")
+        .and_then(|_| query.iter().find(|(k, _)| k == "prefix"))
+        .map(|(_, v)| v.as_str());
+    // Path style: `/{bucket}/{key}`. A GetObject has no `list-type`.
+    let get_key = (req.method() == hyper::Method::GET && list_prefix.is_none())
+        .then(|| req.uri().path().trim_start_matches('/').split_once('/'))
+        .flatten()
+        .map(|(_bucket, key)| key);
     let mut state = state.lock().unwrap();
     let State { faults, injected } = &mut *state;
     for (fault, count) in faults.iter().zip(injected.iter_mut()) {
-        if prefix.starts_with(&fault.prefix) && fault.times.is_none_or(|t| *count < t) {
+        let hit = match &fault.target {
+            FaultTarget::ListPrefix(p) => list_prefix.is_some_and(|lp| lp.starts_with(p.as_str())),
+            FaultTarget::GetKey(k) => get_key == Some(k.as_str()),
+        };
+        if hit && fault.times.is_none_or(|t| *count < t) {
             *count += 1;
             return Some(fault.clone());
         }

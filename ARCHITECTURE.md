@@ -27,8 +27,9 @@ them to `ls` or `dl`.
 
 ## Session cache
 
-**Status: the seam and the fake keyspace are built; the cache and the
-session are designed, not built.** This section is the design for the
+**Status: the seam and the fake keyspace are built; the run's
+cancellation and error control (`RunControl`), the cache and the session
+are designed, not built.** This section is the design for the
 persistent-mode work: a long-lived session that caches what it has
 listed. Implementation tasks build against it. A rule decided during
 implementation is changed here first.
@@ -486,30 +487,97 @@ life of the process.
 
 ### Errors and cancellation
 
-**One owner for keep-going and fail-fast: the matcher run's
-`ErrorPolicy`.** Every producer in a run (discovery, fan-out, engine
-tasks) sends through the run's `MatchSender`, and `MatchSender::new` is
-the only function that accepts an `ErrorPolicy`.
+**A run** is one matcher run and, for `dl`, the downloads of what it
+found. Each run has a root `CancellationToken`, which is required, not
+an `Option`: a plain `ls` run gets a token nobody fires. The matcher
+(discovery and listing) runs on `root.child_token()`, the listing token;
+the downloads hold the root. Firing the root also cancels the listing
+token; firing the listing token leaves the root and the downloads
+running. Every task the matcher, the engine and the download pipeline
+start goes through one spawn helper that ties the task to its token:
+when the token fires, the task's future is dropped at its next `.await`.
+Clippy `disallowed-methods` rejects `tokio::spawn` everywhere else.
 
-- Under `KeepGoing`, it forwards every error and listing continues.
-- Under `FailFast`, the first error is forwarded, the run's cancellation
-  token is fired (task 004), and the sender drops everything after that.
-  It ends the stream with a marker saying it stopped under fail-fast.
-- Discovery sends each error through `MatchSender` when it happens. Under
-  `FailFast` it stops because the token fired, not because it checked
-  the policy.
+**One owner for keep-going, fail-fast and cancel: the run's
+`RunControl`.** The caller (`main`, or the `Session` for a query) builds
+one `RunControl` per run from the `ErrorPolicy` and the run's root
+token, and passes it to the run: `get_objects` takes the run's
+`MatchSender`, which holds the `RunControl`, never a policy.
+`RunControl::new` is the only function that accepts an `ErrorPolicy`,
+and `RunControl` never hands the policy out. Nothing else fires a run's
+tokens: a failure is reported with `RunControl::report(FailureKind)`,
+and an outside cancel (session supersession or an explicit cancel) calls
+`RunControl::cancel()`, never `root.cancel()`.
 
-So the matcher's `fail_fast` field and `set_fail_fast` are deleted.
-Today fail-fast is checked at three sites in `src/glob_matcher.rs`
-(`find_prefixes`, twice, and `get_objects`), and `Failures::record` in
-`src/main.rs` returns whether to stop, and `Failures::finish` reads its
-`fail_fast` field for the message ", stopped early because of
---fail-fast". After task 004, `Failures` takes no policy:
-`Failures::record` returns `()`, and `Failures::finish` words its
-message from the stream's fail-fast marker. Consumers (`main`'s `Failures`, the
-`Session`) read until the stream ends and report what they got. The
-`ls` and `dl` output for `--fail-fast` stays the same: nothing after the
-first error is shown.
+Its vocabulary is closed enums:
+
+- `FailureKind { Listing, Download }`. Discovery and listing failures
+  are `Listing`.
+- `ReportOutcome { Continue, Stopped, AlreadyStopped }`, the answer to
+  `report`. `Stopped` means this report fired a token.
+- `StopCause { None, FailFast(FailureKind), Cancelled }`, why the run
+  stopped. The first stop wins and is never overwritten.
+- The stop state: `Running`, `ListingStopped` (the listing token has
+  fired), `AllStopped` (the root has fired).
+
+The policy is fixed for the run, so `ListingStopped` is reached only
+under `FailFast`. Every transition happens under one lock, so concurrent
+reports and a concurrent cancel are ordered.
+
+| State | Event | Policy | Token fired | Next state | Outcome | `StopCause` after |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Running` | `report(Listing)` | `KeepGoing` | none | `Running` | `Continue` | `None` |
+| `Running` | `report(Download)` | `KeepGoing` | none | `Running` | `Continue` | `None` |
+| `Running` | `report(Listing)` | `FailFast` | listing | `ListingStopped` | `Stopped` | `FailFast(Listing)` |
+| `Running` | `report(Download)` | `FailFast` | root | `AllStopped` | `Stopped` | `FailFast(Download)` |
+| `Running` | `cancel()` | either | root | `AllStopped` | (none) | `Cancelled` |
+| `ListingStopped` | `report(Listing)` | `FailFast` | none | `ListingStopped` | `AlreadyStopped` | unchanged (`FailFast(Listing)`) |
+| `ListingStopped` | `report(Download)` | `FailFast` | root | `AllStopped` | `Stopped` | unchanged (`FailFast(Listing)`) |
+| `ListingStopped` | `cancel()` | `FailFast` | root | `AllStopped` | (none) | unchanged (`FailFast(Listing)`) |
+| `ListingStopped` | any | `KeepGoing` | unreachable: `KeepGoing` never leaves `Running` except by `cancel()` | | | |
+| `AllStopped` | `report(_)` | either | none | `AllStopped` | `AlreadyStopped` | unchanged |
+| `AllStopped` | `cancel()` | either | none | `AllStopped` | (none) | unchanged |
+
+So each token is fired at most once and **at most one report answers
+`Stopped` per token**: the listing token only from `Running`, the root
+only from `Running` or `ListingStopped`. A `ListingStopped` run still
+stops its downloads at the first failed download, as `dl --fail-fast`
+does. A fail-fast report that lands after a cancel answers
+`AlreadyStopped` and records nothing, so the CLI mentions `--fail-fast`
+only when fail-fast really stopped the run.
+
+Two places report:
+
+- The matcher's producers (discovery, fan-out, engine tasks) send
+  through the run's `MatchSender`, which reports each error as
+  `Listing`. It forwards the error when the outcome is `Continue` or
+  `Stopped` and drops it on `AlreadyStopped`, so the error that stopped
+  the run is the last one forwarded. **`MatchSender` drops every item
+  once `RunControl` says the run's listing has stopped** (state not
+  `Running`): one check, whatever stopped it. A cancelled query
+  therefore ends `Cancelled` with no matches after the cancel.
+- `dl`'s download notification loop reports each failed download as
+  `Download` when it reads the failure, and stops reading on `Stopped`
+  or `AlreadyStopped`. The loop runs after listing has ended, as it does
+  today, so **a download failure never stops listing early**. A listing
+  stop fires only the listing token: the matches already found still
+  download, and the run waits for them.
+
+Discovery sends each error through `MatchSender` when it happens, and
+stops because its token fired, not because it checked the policy.
+**Discovery flushes before an error**: before it sends an error, it
+sends the matches it is holding, and the end-of-discovery send covers
+only the matches found after that. So under `FailFast` the matches found
+before the first error still reach the consumer.
+
+The matcher has no fail-fast flag, and `Failures` in `src/main.rs` takes
+no policy: `Failures::record` prints and counts an error and returns
+`()`, and `Failures::finish` words ", stopped early because of
+--fail-fast" only when `RunControl`'s `StopCause` is `FailFast(_)`.
+Consumers (`main`'s receive loops, the `Session`) read until the stream
+ends and report what they got. For `ls` and `dl` under `--fail-fast`,
+nothing after the first error is shown, matches found before it are
+(and `dl` downloads them), and `dl` stops at the first failed download.
 
 **The cache layer has no error policy, does not retry, and forwards
 every item it receives**: every page and every error from the inner
@@ -547,28 +615,30 @@ The runtime is multi-threaded (`Runtime::new()` in `main`).
 
 - `supersession: Supersession`. It is required and has no default, so
   every surface chooses:
-  - `CancelPrevious`: a new query fires the previous query's cancellation
-    token, and the previous query ends `Cancelled`. The TUI uses this.
-  - `RunConcurrently`: each query has its own token, and a new query
+  - `CancelPrevious`: a new query calls the previous query's
+    `RunControl::cancel()`, and the previous query ends `Cancelled`. The TUI uses this.
+  - `RunConcurrently`: each query has its own `RunControl`, and a new query
     leaves the others running. This is for clients that run queries in
     parallel (MCP, the daemon), so they don't cancel themselves.
-- `error_policy: ErrorPolicy`, passed to each query's `MatchSender`.
+- `error_policy: ErrorPolicy`, used to build each query's `RunControl`.
 
 `Session::query(glob)` builds a `CachedSource` and an
 `S3Engine<CachedSource<S>>` and runs the matcher. It returns a
 `QueryHandle`: a stream of matches and errors, and
 `finish(self) -> TerminalStatus`. Because `finish` consumes the handle,
 each query has exactly one terminal status. `session::terminal_status`
-decides which:
+decides which, reading the query's `RunControl` `StopCause` and the
+errors forwarded:
 
-- `Cancelled` if the session's own cancel fired it (by supersession or
-  by an explicit cancel);
+- `Cancelled` if the `StopCause` is `Cancelled` (supersession or an
+  explicit cancel, both through `RunControl::cancel()`);
 - otherwise `Failed` (carrying the errors' messages) if any error was
-  forwarded;
+  forwarded, which includes every `FailFast(_)` stop;
 - otherwise `Completed`.
 
-A `FailFast` stop fires the run's token, not the session's cancel, so it
-ends `Failed`. `Completed` and `Failed` carry the `CoverageReport`.
+Because the first stop wins, a cancel that lands after a fail-fast stop
+leaves the query `Failed`, and a fail-fast report after a cancel leaves
+it `Cancelled`. `Completed` and `Failed` carry the `CoverageReport`.
 
 The session has no coverage logic. It never inspects records. Whether a
 query was served from cache is in its `CoverageReport`, which the cache
@@ -597,7 +667,15 @@ wrote.
 | No lock is held across an `.await` | clippy `await_holding_lock = "deny"`. `Cargo.toml` has no `[lints]` table today, and task 005 adds it. |
 | The cache layer spawns nothing | task 004's spawn lint, with no exception for `cache` |
 | Tokens never cross `ListingSource` or `RegionView` | types: `Page`, `FirstPage`, `RegionView` and the trait's methods have no token |
-| Only `MatchSender` applies the error policy | `ErrorPolicy` is accepted only by `MatchSender::new`. The matcher's `fail_fast` field and `set_fail_fast` are deleted, and `Failures` takes no policy: `Failures::record` returns `()`, and `Failures::finish` words its fail-fast message from the marker `MatchSender` puts at the end of the stream. So no other site can read the policy. |
+| Only `RunControl` reads the error policy and fires a run's tokens, for the matcher run and the downloads alike | `ErrorPolicy` is accepted only by `RunControl::new`, and `RunControl` has no accessor for it. Outside cancels go through `RunControl::cancel()`. The matcher has no fail-fast flag, and `Failures` takes no policy: `Failures::record` returns `()`, and `Failures::finish` reads `RunControl`'s `StopCause`. |
+| Every cell of `RunControl`'s transition table does what it says | `RunControl` unit tests, one per cell, each asserting which token was cancelled (listing, root, or none), the next state and the outcome, plus an exhaustive `match` over (state, event) with no `_` arm |
+| At most one report answers `Stopped` per token | a `RunControl` unit test: many concurrent reports of both kinds under `FailFast` give exactly one `Stopped` per token fired |
+| A run has one `StopCause`, and the first stop wins | a `RunControl` unit test racing `cancel()` against a fail-fast report: exactly one `StopCause` is recorded, matching whichever transition won, and the loser records nothing |
+| A listing stop never drops an already-found download | the cell (`Running`, `report(Listing)`, `FailFast`) fires only the listing token, checked by its `RunControl` unit test asserting the root is not cancelled. The CLI characterization test `test_dl_listing_failure_exits_nonzero::fail_fast` also covers it, but can't reliably catch firing the root, because downloads usually finish first under `--max-parallelism=1`. |
+| `MatchSender` forwards nothing after its run's listing stops | one check: `RunControl` says the state is not `Running`. An error is forwarded only on `Continue` or `Stopped`. |
+| A cancel stops a run without requesting more pages | AC 6's test over `FakeKeyspace`: a listing parked on a page is cancelled, and the fake records no page requested afterwards |
+| Every task in a run is tied to its token (the listing token for the matcher, the root for downloads) | one spawn helper, and clippy `disallowed-methods` on `tokio::spawn` everywhere else |
+| The CLI's error behaviour is unchanged: keep-going delivers every sibling, `--fail-fast` shows the matches found before the first error, `dl` downloads the matches found before a listing error, and `dl --fail-fast` stops at the first failed download, also after a listing stop | characterization integration tests of the CLI, each with default and `--fail-fast` cases: `test_ls_discovery_fail_fast_keeps_earlier_matches`, `test_dl_listing_failure_exits_nonzero`, `test_dl_download_failure` (including `fail_fast_after_listing_fault`). The table cells are checked by the unit tests above. |
 | A session cannot make an uncached request | `Session` holds an `Arc<Cache<S>>` and no `S`, and `Cache<S>` owns its source |
 | Each query ends with exactly one terminal status | type: `QueryHandle::finish(self) -> TerminalStatus` consumes the handle |
 | A session's results equal an uncached run's | `prop_session_matches_uncached` |
@@ -615,8 +693,9 @@ wrote.
 | Which record answers when several can | `Cache::plan` (newest oldest-`listed_at`, then `RecordKey` order) | `Cache::plan` |
 | Whether the bucket is cached at all | `Cache::new` (directory buckets pass through), and row 26 of `apply` (pass-through after an order violation) | `Cache::plan` |
 | How many entries a page holds | `PageSource::page_size`, forwarded by `ListingSource::page_size` | replay cutting, `FirstPage` clamping, `scan_prefixes`'s flat-dense cutoff |
-| Keep going or stop after an error | `ErrorPolicy`, applied only in `MatchSender` | every producer in a matcher run, through `MatchSender` |
-| A query's terminal status | `session::terminal_status` | `QueryHandle::finish` |
+| Keep going or stop after a failure, and which token a stop fires (listing or root) | `RunControl::report`, the only reader of the `ErrorPolicy`, from the failure's kind and the stop state | `MatchSender` (every producer in a matcher run) and `dl`'s download notification loop |
+| Why a run stopped (`StopCause`) | `RunControl` (first stop wins), through `report` and `cancel` | `session::terminal_status` and `Failures::finish` |
+| A query's terminal status | `session::terminal_status`, from `RunControl`'s `StopCause` and the forwarded errors | `QueryHandle::finish` |
 | Whether a new query cancels the previous one | `Supersession`, applied in `Session::query` | the daemon, MCP and TUI surfaces, each choosing at construction |
 
 ### Derived state and oracles

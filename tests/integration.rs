@@ -1514,8 +1514,16 @@ async fn test_ls_discovery_failure_exits_nonzero(#[case] flags: &[&str]) -> anyh
     Ok(())
 }
 
+/// With `--max-parallelism=1` the per-prefix listings run one at a time
+/// in key order, so `prefix/0000/` to `prefix/0002/` are found, and handed
+/// to the downloader, before the listing of `prefix/0003/` fails.
+#[rstest]
+#[case::default(&[])]
+#[case::fail_fast(&["--fail-fast"])]
+// The fault proxy runs in this process, so the test's blocking wait on
+// s3glob must not starve it.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_dl_listing_failure_exits_nonzero() -> anyhow::Result<()> {
+async fn test_dl_listing_failure_exits_nonzero(#[case] flags: &[&str]) -> anyhow::Result<()> {
     let (_node, port, client) = s3_server_and_client().await;
     let bucket = "dl-failure";
     bucket_with_prefixes(&client, bucket, 5).await?;
@@ -1523,18 +1531,17 @@ async fn test_dl_listing_failure_exits_nonzero() -> anyhow::Result<()> {
 
     let tempdir = TempDir::new()?;
     let pattern = format!("s3://{bucket}/prefix/*/**");
-    let output = run_s3glob(
-        proxy.port,
-        &[
-            "dl",
-            "--no-recursive-auto-parallel",
-            "--max-retries=0",
-            "-pabs",
-            &pattern,
-            tempdir.path().to_str().unwrap(),
-        ],
-    )?
-    .output()?;
+    let mut args = vec![
+        "dl",
+        "--no-recursive-auto-parallel",
+        "--max-retries=0",
+        "--max-parallelism=1",
+        "-pabs",
+    ];
+    args.extend_from_slice(flags);
+    args.push(&pattern);
+    args.push(tempdir.path().to_str().unwrap());
+    let output = run_s3glob(proxy.port, &args)?.output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert!(
@@ -1548,10 +1555,178 @@ async fn test_dl_listing_failure_exits_nonzero() -> anyhow::Result<()> {
     tempdir
         .child("prefix/0003/file.txt")
         .assert(predicate::path::missing());
-    for i in [0, 1, 2, 4] {
+    // Found before the failure: downloaded in both modes.
+    for i in [0, 1, 2] {
         tempdir
             .child(format!("prefix/{i:04}/file.txt"))
             .assert(predicate::path::exists());
+    }
+    if flags.is_empty() {
+        tempdir
+            .child("prefix/0004/file.txt")
+            .assert(predicate::path::exists());
+    } else {
+        assert!(
+            stderr.contains("stopped early because of --fail-fast"),
+            "stderr:\n{stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// The `*` after `prefix/NNNN/` is resolved by scanning each prefix
+/// during discovery, and those scans find the matches themselves. With
+/// `--max-parallelism=1` the scans run one at a time in key order, so
+/// the fault on `prefix/0003/` lands after three prefixes have produced
+/// matches.
+#[rstest]
+#[case::default(&[])]
+#[case::fail_fast(&["--fail-fast"])]
+// The fault proxy runs in this process, so the test's blocking wait on
+// s3glob must not starve it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ls_discovery_fail_fast_keeps_earlier_matches(
+    #[case] flags: &[&str],
+) -> anyhow::Result<()> {
+    let (_node, port, client) = s3_server_and_client().await;
+    let bucket = "discovery-earlier-matches";
+    bucket_with_prefixes(&client, bucket, 6).await?;
+    let proxy = FaultProxy::start(port, vec![Fault::always("prefix/0003/")]).await;
+
+    let pattern = format!("s3://{bucket}/prefix/*/*");
+    let mut args = vec!["ls", "--max-retries=0", "--max-parallelism=1"];
+    args.extend_from_slice(flags);
+    args.push(&pattern);
+    let output = run_s3glob(proxy.port, &args)?.output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        !output.status.success(),
+        "expected failure, stderr:\n{stderr}"
+    );
+    assert!(proxy.injected()[0] > 0, "fault never fired");
+    assert!(
+        stderr.contains("listing is incomplete"),
+        "stderr:\n{stderr}"
+    );
+    assert!(!stdout.contains("prefix/0003/file.txt"));
+    // Found before the fault: shown in both modes.
+    for i in 0..3 {
+        let key = format!("prefix/{i:04}/file.txt");
+        assert!(stdout.contains(&key), "missing {key} in:\n{stdout}");
+    }
+    let after_fault = ["prefix/0004/file.txt", "prefix/0005/file.txt"];
+    if flags.is_empty() {
+        assert!(!stderr.contains("--fail-fast"), "stderr:\n{stderr}");
+        for key in after_fault {
+            assert!(stdout.contains(key), "missing {key} in:\n{stdout}");
+        }
+    } else {
+        assert!(
+            stderr.contains("stopped early because of --fail-fast"),
+            "stderr:\n{stderr}"
+        );
+        for key in after_fault {
+            assert!(
+                !stdout.contains(key),
+                "{key} listed after the fault:\n{stdout}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Characterization of the CLI: one download fails.
+///
+/// `-p shortest` queues every download only after listing has ended, and
+/// the download notification loop runs straight away. With
+/// `--max-parallelism=1` the downloads run one at a time in listing
+/// order, and the failing key is the first one listed, so when the loop
+/// reads the failure at most one other download (the next one, which took
+/// the freed slot) can be in flight. With `--fail-fast` the loop stops
+/// there and the process exits, so at most that one other file exists.
+/// It is not exactly zero only because that download can finish before
+/// the process exits.
+///
+/// `listing_fault` adds a listing failure on `prefix/0006/`: under
+/// `--fail-fast` listing stops there, the matches found before it are
+/// queued, and the first failed download still stops the downloads.
+#[rstest]
+#[case::default(&[], false)]
+#[case::fail_fast(&["--fail-fast"], false)]
+#[case::fail_fast_after_listing_fault(&["--fail-fast"], true)]
+// The fault proxy runs in this process, so the test's blocking wait on
+// s3glob must not starve it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_dl_download_failure(
+    #[case] flags: &[&str],
+    #[case] listing_fault: bool,
+) -> anyhow::Result<()> {
+    let (_node, port, client) = s3_server_and_client().await;
+    let bucket = "dl-download-failure";
+    let count = 10;
+    bucket_with_prefixes(&client, bucket, count).await?;
+    let mut faults = vec![Fault::get_always("prefix/0000/file.txt")];
+    if listing_fault {
+        faults.push(Fault::always("prefix/0006/"));
+    }
+    let proxy = FaultProxy::start(port, faults).await;
+
+    let tempdir = TempDir::new()?;
+    let pattern = format!("s3://{bucket}/prefix/*/**");
+    let mut args = vec![
+        "dl",
+        "--no-recursive-auto-parallel",
+        "--max-retries=0",
+        "--max-parallelism=1",
+        "-pshortest",
+    ];
+    args.extend_from_slice(flags);
+    args.push(&pattern);
+    args.push(tempdir.path().to_str().unwrap());
+    let output = run_s3glob(proxy.port, &args)?.output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        !output.status.success(),
+        "expected failure, stderr:\n{stderr}"
+    );
+    assert!(proxy.injected()[0] > 0, "download fault never fired");
+    assert!(
+        stderr.contains(&format!("downloading s3://{bucket}/prefix/0000/file.txt")),
+        "stderr should name the failed download:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("download is incomplete"),
+        "stderr:\n{stderr}"
+    );
+    // `-p shortest` strips the common `prefix/`.
+    let exists = |i: usize| tempdir.child(format!("{i:04}/file.txt")).path().exists();
+    assert!(!exists(0), "the failed download left a file");
+    // Listed before the listing fault (if any); the rest were never found.
+    let listed = if listing_fault { 6 } else { count };
+    let downloaded = (1..listed).filter(|i| exists(*i)).count();
+    if listing_fault {
+        assert!(proxy.injected()[1] > 0, "listing fault never fired");
+        assert!(
+            stderr.contains(&format!("listing s3://{bucket}/prefix/0006/")),
+            "stderr:\n{stderr}"
+        );
+        assert!((listed..count).all(|i| !exists(i)), "stderr:\n{stderr}");
+    }
+    if flags.is_empty() {
+        assert!(!stderr.contains("--fail-fast"), "stderr:\n{stderr}");
+        assert_eq!(downloaded, listed - 1, "stderr:\n{stderr}");
+    } else {
+        assert!(
+            stderr.contains("stopped early because of --fail-fast"),
+            "stderr:\n{stderr}"
+        );
+        assert!(
+            downloaded <= 1,
+            "{downloaded} downloads finished after the failed one; stderr:\n{stderr}"
+        );
     }
     Ok(())
 }
