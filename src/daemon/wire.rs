@@ -522,6 +522,8 @@ struct Stats {
     pages: usize,
     objects: usize,
     prefixes: usize,
+    /// `CacheStats::stored_bytes`: a lower bound on the heap the cache holds.
+    bytes: usize,
     oldest_listed_at: Option<String>,
     newest_listed_at: Option<String>,
 }
@@ -558,6 +560,7 @@ impl From<&CacheStats> for Stats {
             pages,
             objects,
             prefixes,
+            stored_bytes,
             oldest,
             newest,
         } = *stats;
@@ -580,6 +583,7 @@ impl From<&CacheStats> for Stats {
             pages,
             objects,
             prefixes,
+            bytes: stored_bytes,
             oldest_listed_at: oldest.map(ListedAt::rfc3339),
             newest_listed_at: newest.map(ListedAt::rfc3339),
         }

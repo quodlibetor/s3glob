@@ -197,6 +197,10 @@ pub(crate) struct CacheStats {
     /// share counts twice. What is stored, not distinct keys.
     pub objects: usize,
     pub prefixes: usize,
+    /// What the stored entries and heads hold: each one's inline size plus
+    /// the bytes of the strings it owns. Allocator, `Arc` and map overhead
+    /// are left out, so it is a lower bound on the heap the cache holds.
+    pub stored_bytes: usize,
     /// Over every stored page and head; `None` when there are none.
     pub oldest: Option<ListedAt>,
     pub newest: Option<ListedAt>,
@@ -358,6 +362,7 @@ impl Records {
             pages: 0,
             objects: 0,
             prefixes: 0,
+            stored_bytes: 0,
             oldest: None,
             newest: None,
         };
@@ -372,12 +377,17 @@ impl Records {
                 stats.pages += 1;
                 times.push(page.listed_at);
                 for entry in page.entries.iter() {
+                    stats.stored_bytes += entry.stored_bytes();
                     match entry {
                         Entry::Object(_) => stats.objects += 1,
                         Entry::Prefix(_) => stats.prefixes += 1,
                     }
                 }
             }
+        }
+        for head in self.heads.values() {
+            stats.stored_bytes += std::mem::size_of::<Option<S3Object>>()
+                + head.found.as_ref().map_or(0, S3Object::heap_bytes);
         }
         times.extend(self.heads.values().map(|h| h.listed_at));
         stats.oldest = ListedAt::oldest(times.iter().copied());

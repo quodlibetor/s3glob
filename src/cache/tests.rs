@@ -946,6 +946,7 @@ async fn stats_count_what_is_stored() {
                 pages: 0,
                 objects: 0,
                 prefixes: 0,
+                stored_bytes: 0,
                 oldest: None,
                 newest: None,
             }
@@ -977,6 +978,13 @@ async fn stats_count_what_is_stored() {
                 pages: 4,
                 objects: 6,
                 prefixes: 1,
+                // Seven entries; their keys hold 22 bytes (`a/1`..`a/3` and
+                // `a/d/` delimited, `a/1` and `a/2` recursive, `c/1`), and the
+                // fake's objects own no other string. The head of `b` found
+                // nothing.
+                stored_bytes: 7 * std::mem::size_of::<crate::cache::Entry>()
+                    + 22
+                    + std::mem::size_of::<Option<crate::S3Object>>(),
                 oldest: Some(at(1)),
                 newest: Some(at(4)),
             }

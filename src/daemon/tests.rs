@@ -700,6 +700,8 @@ async fn idle_stats_counts_the_shared_cache() {
             == json!({"mode": "caching", "pass_through_reason": null,
                 "listings": {"open": 0, "stopped": 1, "exhausted": 1},
                 "heads": 0, "pages": 2, "objects": 4, "prefixes": 0,
+                // Its value is pinned by the cache's own stats test.
+                "bytes": cache.stats().stored_bytes,
                 "oldest_listed_at": "1970-01-01T00:00:00Z",
                 "newest_listed_at": "1970-01-01T00:00:00Z"})
     );

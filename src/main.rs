@@ -1426,6 +1426,35 @@ struct S3Object {
     restore_status: Option<RestoreStatus>,
 }
 
+impl S3Object {
+    /// The bytes of the strings this object owns on the heap.
+    fn heap_bytes(&self) -> usize {
+        let Self {
+            key,
+            size: _,
+            last_modified: _,
+            etag,
+            storage_class,
+            checksum_algorithms,
+            restore_status,
+        } = self;
+        let restore = restore_status.as_ref().map_or(0, |status| {
+            let RestoreStatus {
+                in_progress: _,
+                expiry,
+            } = status;
+            std::mem::size_of::<RestoreStatus>() + expiry.as_ref().map_or(0, String::len)
+        });
+        key.len()
+            + etag.as_ref().map_or(0, String::len)
+            + storage_class.as_ref().map_or(0, String::len)
+            + checksum_algorithms
+                .as_ref()
+                .map_or(0, |algos| algos.iter().map(String::len).sum())
+            + restore
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct RestoreStatus {
     in_progress: bool,

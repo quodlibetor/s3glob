@@ -268,6 +268,7 @@ fn cancel_stats_error_and_shutdown_replies() {
         pages: 5,
         objects: 6,
         prefixes: 7,
+        stored_bytes: 8,
         oldest: Some(at(1_700_000_000, 0)),
         newest: Some(at(1_700_000_002, 0)),
     };
@@ -276,7 +277,7 @@ fn cancel_stats_error_and_shutdown_replies() {
             == json!({"id": "q1", "kind": "stats", "stats": {
                 "mode": "caching", "pass_through_reason": null,
                 "listings": {"open": 1, "stopped": 2, "exhausted": 3},
-                "heads": 4, "pages": 5, "objects": 6, "prefixes": 7,
+                "heads": 4, "pages": 5, "objects": 6, "prefixes": 7, "bytes": 8,
                 "oldest_listed_at": "2023-11-14T22:13:20Z",
                 "newest_listed_at": "2023-11-14T22:13:22Z"}})
     );
@@ -293,6 +294,7 @@ fn cancel_stats_error_and_shutdown_replies() {
             pages: 0,
             objects: 0,
             prefixes: 0,
+            stored_bytes: 0,
             oldest: None,
             newest: None,
         };

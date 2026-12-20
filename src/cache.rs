@@ -83,6 +83,16 @@ pub(crate) enum Entry {
 }
 
 impl Entry {
+    /// What this entry holds: its inline size plus the bytes of the strings
+    /// it owns. Allocator overhead is left out.
+    pub(crate) fn stored_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + match self {
+                Self::Object(o) => o.heap_bytes(),
+                Self::Prefix(p) => p.len(),
+            }
+    }
+
     pub(crate) fn name(&self) -> &str {
         match self {
             Self::Object(o) => &o.key,
