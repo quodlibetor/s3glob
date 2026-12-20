@@ -13,10 +13,15 @@
 //! - `StartAfter` lists the keys after it. Combined with a delimiter it is
 //!   refused: AWS doesn't document how the two combine.
 //!
-//! Faults are per page: [`FakeKeyspace::fail_page`] fails one request for
-//! page `N` of a listing. The request with no continuation token is page
-//! 0, and each token carries the number of the page it fetches, so page `N`
-//! means the same page however the listing was resumed.
+//! Faults are per page. A fault's address is (prefix, delimiter,
+//! `max_keys`, lineage, page), and it fails one request with that address.
+//! In the token lineage the request with no position is page 0, and each
+//! token carries the number of the page it fetches, so page `N` means the
+//! same page however a token listing was resumed. A `StartAfter` request
+//! is page 0 of the `StartAfter` lineage, and its tokens carry that
+//! lineage, so a fault aimed at a request with no `StartAfter` never fires
+//! inside one. [`FakeKeyspace::fail_page`] and
+//! [`FakeKeyspace::fail_start_after`] inject them.
 //!
 //! The grouping here is written independently of any cache code, so an
 //! oracle over the fake never compares the cache against itself.
@@ -55,12 +60,40 @@ pub(crate) enum FakeRequest {
     Head(String),
 }
 
+/// Which run of page numbers a listing request belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lineage {
+    /// Started with no position; resumed only by tokens.
+    Token,
+    /// Started with `StartAfter`; its tokens continue it.
+    StartAfter,
+}
+
+impl Lineage {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Token => "t",
+            Self::StartAfter => "sa",
+        }
+    }
+
+    fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "t" => Some(Self::Token),
+            "sa" => Some(Self::StartAfter),
+            _ => None,
+        }
+    }
+}
+
 /// One request to fail, once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Fault {
     Page {
         prefix: String,
         delimiter: Option<String>,
+        max_keys: Option<i32>,
+        lineage: Lineage,
         page: usize,
     },
     Head {
@@ -103,13 +136,46 @@ impl FakeKeyspace {
         }
     }
 
-    /// Fail the next request for page `page` (0-based) of the listing of
-    /// `prefix` with `delimiter`. Single-page requests are page 0 of their
-    /// prefix's delimiter-less listing.
-    pub(crate) fn fail_page(&self, prefix: &str, delimiter: Option<&str>, page: usize) {
+    /// Fail the next request for page `page` (0-based) of the token
+    /// lineage of the listing of `prefix` with `delimiter`, made with
+    /// `max_keys` (`None` for a full page). A single-page request is page 0
+    /// of its own `max_keys`.
+    pub(crate) fn fail_page(
+        &self,
+        prefix: &str,
+        delimiter: Option<&str>,
+        max_keys: Option<i32>,
+        page: usize,
+    ) {
+        self.push_page_fault(prefix, delimiter, max_keys, Lineage::Token, page);
+    }
+
+    /// Fail the next request for page `page` of a `StartAfter` lineage of
+    /// the listing of `prefix`: page 0 is the `StartAfter` request itself,
+    /// and later pages are the tokens that continue it.
+    pub(crate) fn fail_start_after(
+        &self,
+        prefix: &str,
+        delimiter: Option<&str>,
+        max_keys: Option<i32>,
+        page: usize,
+    ) {
+        self.push_page_fault(prefix, delimiter, max_keys, Lineage::StartAfter, page);
+    }
+
+    fn push_page_fault(
+        &self,
+        prefix: &str,
+        delimiter: Option<&str>,
+        max_keys: Option<i32>,
+        lineage: Lineage,
+        page: usize,
+    ) {
         self.lock().faults.push(Fault::Page {
             prefix: prefix.to_owned(),
             delimiter: delimiter.map(str::to_owned),
+            max_keys,
+            lineage,
             page,
         });
     }
@@ -155,14 +221,18 @@ impl FakeKeyspace {
             FakeRequest::List(PageRequest {
                 prefix,
                 delimiter,
-                max_keys: _,
+                max_keys,
                 position,
             }) => {
-                let page = match position {
-                    None | Some(Position::StartAfter(_)) => 0,
-                    Some(Position::Token(token)) => parse_token(token)?.0,
+                let (lineage, page) = match position {
+                    None => (Lineage::Token, 0),
+                    Some(Position::StartAfter(_)) => (Lineage::StartAfter, 0),
+                    Some(Position::Token(token)) => {
+                        let (lineage, page, _) = parse_token(token)?;
+                        (lineage, page)
+                    }
                 };
-                self.fail_page(prefix, delimiter.as_deref(), page);
+                self.push_page_fault(prefix, delimiter.as_deref(), *max_keys, lineage, page);
             }
             FakeRequest::Head(key) => self.fail_head(key),
         }
@@ -194,29 +264,31 @@ impl FakeKeyspace {
                 .min(usize::try_from(*n).unwrap_or(usize::MAX)),
             Some(n) => return Err(fake_error(&format!("the fake refuses max_keys {n}"))),
         };
-        let (page_number, after) = match position {
-            None => (0, None),
+        let (lineage, page_number, after) = match position {
+            None => (Lineage::Token, 0, None),
             Some(Position::Token(token)) => {
-                let (page, after) = parse_token(token)?;
-                (page, Some(after))
+                let (lineage, page, after) = parse_token(token)?;
+                (lineage, page, Some(after))
             }
             Some(Position::StartAfter(_)) if delimiter.is_some() => {
                 return Err(fake_error(
                     "the fake refuses StartAfter with a delimiter: AWS doesn't document how they combine",
                 ));
             }
-            Some(Position::StartAfter(_)) => (0, None),
+            Some(Position::StartAfter(_)) => (Lineage::StartAfter, 0, None),
         };
 
         let fault = Fault::Page {
             prefix: prefix.clone(),
             delimiter: delimiter.map(str::to_owned),
+            max_keys: *max_keys,
+            lineage,
             page: page_number,
         };
         if let Some(i) = state.faults.iter().position(|f| *f == fault) {
             state.faults.remove(i);
             return Err(fake_error(&format!(
-                "injected fault: page {page_number} of {prefix:?} with delimiter {delimiter:?}"
+                "injected fault: page {page_number} ({lineage:?} lineage) of {prefix:?} with delimiter {delimiter:?}"
             )));
         }
 
@@ -235,7 +307,7 @@ impl FakeKeyspace {
         let entries: Vec<Entry> = remaining.by_ref().take(limit).collect();
         let is_truncated = remaining.next().is_some();
         let next_token = match entries.last() {
-            Some(last) if is_truncated => Some(token(page_number + 1, last.name())),
+            Some(last) if is_truncated => Some(token(lineage, page_number + 1, last.name())),
             Some(_) | None => None,
         };
 
@@ -311,19 +383,21 @@ fn group<'a>(
     entries
 }
 
-fn token(page: usize, after: &str) -> String {
-    format!("{TOKEN_PREFIX}:{page}:{after}")
+fn token(lineage: Lineage, page: usize, after: &str) -> String {
+    format!("{TOKEN_PREFIX}:{}:{page}:{after}", lineage.tag())
 }
 
-fn parse_token(token: &str) -> Result<(usize, String), PageError> {
+fn parse_token(token: &str) -> Result<(Lineage, usize, String), PageError> {
     let invalid = || fake_error(&format!("invalid continuation token {token:?}"));
     let rest = token
         .strip_prefix(TOKEN_PREFIX)
         .and_then(|r| r.strip_prefix(':'))
         .ok_or_else(invalid)?;
+    let (lineage, rest) = rest.split_once(':').ok_or_else(invalid)?;
+    let lineage = Lineage::from_tag(lineage).ok_or_else(invalid)?;
     let (page, after) = rest.split_once(':').ok_or_else(invalid)?;
     let page = page.parse().map_err(|_| invalid())?;
-    Ok((page, after.to_owned()))
+    Ok((lineage, page, after.to_owned()))
 }
 
 fn fake_error(message: &str) -> PageError {
@@ -437,7 +511,7 @@ mod tests {
     #[tokio::test]
     async fn fault_fails_one_request_for_its_page() {
         let fake = Arc::new(FakeKeyspace::new(["a/1", "a/2", "a/3", "b/1"], 1));
-        fake.fail_page("a/", None, 1);
+        fake.fail_page("a/", None, None, 1);
 
         let mut pages = Pages::new(Arc::clone(&fake), "a/", None, None);
         let first = pages.next().await.unwrap().unwrap();
@@ -474,5 +548,85 @@ mod tests {
             panic!("expected the fake to refuse the request");
         };
         check!(message.contains("StartAfter with a delimiter"));
+    }
+
+    fn request(max_keys: Option<i32>, position: Option<Position>) -> PageRequest {
+        PageRequest {
+            prefix: "a/".to_owned(),
+            delimiter: None,
+            max_keys,
+            position,
+        }
+    }
+
+    /// An existence check (`max_keys` 1), a probe (`max_keys` n) and a
+    /// listing's first page (unset) are three fault addresses: a fault on
+    /// one leaves the others alone.
+    #[test]
+    fn max_keys_is_part_of_the_fault_address() {
+        let fake = FakeKeyspace::new(["a/1", "a/2", "a/3"], 2);
+        let kinds = [Some(1), Some(1000), None];
+        for target in kinds {
+            fake.fail_page("a/", None, target, 0);
+            for other in kinds.into_iter().filter(|k| *k != target) {
+                check!(
+                    fake.page(&request(other, None)).is_ok(),
+                    "{target:?} vs {other:?}"
+                );
+            }
+            check!(fake.page(&request(target, None)).is_err(), "{target:?}");
+            check!(fake.clear_faults() == 0);
+        }
+    }
+
+    /// A fault on page `N` of the token lineage never fires inside a
+    /// `StartAfter` lineage, at its first page or at a later one, and a
+    /// `StartAfter` fault fires only in its own lineage.
+    #[test]
+    fn a_start_after_lineage_has_its_own_fault_addresses() {
+        let fake = FakeKeyspace::new(["a/1", "a/2", "a/3", "a/4"], 1);
+        let start_after = || request(None, Some(Position::StartAfter("a/1".to_owned())));
+
+        fake.fail_page("a/", None, None, 0);
+        fake.fail_page("a/", None, None, 1);
+        let first = fake.page(&start_after()).unwrap();
+        check!(keys(&first) == ["a/2"]);
+        let token = first.next_token.clone().unwrap();
+        let second = fake
+            .page(&request(None, Some(Position::Token(token))))
+            .unwrap();
+        check!(keys(&second) == ["a/3"]);
+        check!(
+            fake.clear_faults() == 2,
+            "the token-lineage faults never fired"
+        );
+
+        fake.fail_start_after("a/", None, None, 0);
+        fake.fail_start_after("a/", None, None, 1);
+        let token_first = fake.page(&request(None, None)).unwrap();
+        let token = token_first.next_token.clone().unwrap();
+        check!(
+            fake.page(&request(None, Some(Position::Token(token))))
+                .is_ok()
+        );
+        check!(
+            fake.clear_faults() == 2,
+            "the StartAfter faults fired outside their lineage"
+        );
+
+        fake.fail_start_after("a/", None, None, 1);
+        let first = fake.page(&start_after()).unwrap();
+        let token = first.next_token.clone().unwrap();
+        check!(
+            fake.page(&request(None, Some(Position::Token(token))))
+                .is_err()
+        );
+
+        // `fail_request` maps a request back to its own address.
+        let again = start_after();
+        fake.fail_request(&FakeRequest::List(again.clone()))
+            .unwrap();
+        check!(fake.page(&request(None, None)).is_ok());
+        check!(fake.page(&again).is_err());
     }
 }

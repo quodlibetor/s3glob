@@ -1594,7 +1594,7 @@ mod tests {
         let mut scanner = S3GlobMatcher::parse("src/**".to_string(), "/", false)?;
         scanner.set_min_prefixes(0);
         let fake = FakeKeyspace::new(["src/a/x.rs", "src/b/x.rs", "src/c/x.rs"], 1);
-        fake.fail_page("src/", None, 1);
+        fake.fail_page("src/", None, None, 1);
 
         let (keys, errors) = collect_list(
             scanner
