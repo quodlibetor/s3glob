@@ -60,6 +60,10 @@ impl ListedAt {
 
     /// The time as RFC 3339 in UTC, for a surface to show. It exposes no
     /// value that can be compared.
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "only the daemon, unix-only, reads it")
+    )]
     pub(crate) fn rfc3339(self) -> String {
         crate::fmt_rfc3339(&aws_smithy_types::DateTime::from(self.0))
     }
@@ -186,6 +190,10 @@ impl CoverageReport {
         ListedAt::oldest(self.entries.lock().iter().filter_map(|e| e.listed_at))
     }
 
+    #[cfg_attr(
+        not(any(test, unix)),
+        expect(dead_code, reason = "only the daemon, unix-only, reads it")
+    )]
     pub(crate) fn entries(&self) -> Vec<CoverageEntry> {
         self.entries.lock().clone()
     }
