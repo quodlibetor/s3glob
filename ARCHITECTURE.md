@@ -741,18 +741,18 @@ request. So `ls --max-prefixes=2 'prefix/*'` lists every match under
 
 What consuming a frontier costs, by part kind. One function classifies
 the parts: `step_cost(prev, part, delimiter) -> StepCost { Scans,
-ChecksOwn, Local }`. It reads a `Choice` after part 0 through
-`split_choice(allowed, delimiter) -> (filters, appends)`, the same split
-the `Choice` step builds its regex and candidates from, so the class and
-the step can't disagree:
+ChecksOwn, Local }`. A `Choice` after part 0 is `ChecksOwn` exactly
+when the `Choice` step builds candidates (`ChoiceStep::continuations`):
+the step reads `step_cost` to decide whether to, so the class and the
+step can't disagree:
 
 | Consumer | Cost per prefix of the set it consumes |
 | --- | --- |
 | A scanning `Any` (one whose previous part is not an `Any`) | one delimited listing: requests |
 | An `Any` right after an `Any` | none: it doesn't scan; a negated class is a regex filter |
 | A simple append (`Choice` at part 0) | none for the set it extends. It builds candidates locally, then spends one existence check per candidate, so the candidates are checked (below). |
-| Appends (`Choice` after part 0 with an alternative holding the delimiter) | the same as a simple append: local construction, one check per candidate |
-| A filter-only `Choice` | none: a regex filter |
+| Appends (`Choice` after part 0 that builds candidates; see *What a `Choice` makes of a prefix*) | the same as a simple append: local construction, one check per candidate |
+| A filter-only `Choice` (one that builds none) | none: a regex filter |
 | `**` | requests: each prefix is probed or scanned while expanding, and each resulting root is listed in full |
 | `get_exact` at the end (complete patterns) | none for a candidate ending in the delimiter, which it sends as a directory; a head and an existence check for any other candidate |
 
@@ -822,12 +822,50 @@ output like any scan result, checked against the limit when the output
 is spent, before the step spends any request. Viability is closed under
 prefixes: a prefix of a viable string is viable. So no listed prefix
 extends a carried one, and no key or common prefix is reached twice.
+A common prefix the step's scans return that the step also listed
+beneath leaves the output: that listing's keys and common prefixes are
+already in it. In `{b/,}*{a,c/d}` the root's scan returns `b/`, which is
+also a candidate the `*` listed; kept, the `Choice` would continue it
+into `b/a`, a key the listing of `b/` already found.
 Checked by `an_any_after_a_filter_stays_within_the_scanned_level` in both
 `cross_delim` modes (the bug, alternatives that extend a prefix, and
 repeats), by `a_run_of_question_marks_is_decided_quickly`, by the
 `viability_*` unit tests (the fallback), by `full_pipeline_equals_oracle`, by the session oracle's
 `delimited_listing_returns_one_level_of_common_prefixes`, and end to end
 by `test_any_after_filter_finds_deep_literal`.
+
+**What a `Choice` makes of a prefix.** After a listing, a prefix `p`
+may hold the end of the pattern so far anywhere inside it, or exactly at
+its end; listing beneath a viable prefix moves the frontier a level down
+without moving where the pattern can end. So a `Choice` after part 0
+never assumes the pattern before it ends at `p`'s end. `ChoiceStep` is
+the one decider, from the regex before the part (`R`) and its
+alternatives:
+
+- **Kept:** `p` stays as it is when `R` followed by some alternative
+  matches a prefix of `p`. Later parts match the rest of `p`.
+- **Continued:** for each alternative split into a head and a non-empty
+  tail, where `p` ends with the head and `R` matches the rest of `p` in
+  full, the candidate `p` + tail is built and checked. That is `R`
+  ending exactly at `p`'s end, partway into the alternative, at whatever
+  depth an earlier scan left `p`.
+- Otherwise `p` is dropped: no key under it can match.
+
+In `*{d,d/e}*/q/r` the second `*` lists beneath `xd/` (an extension
+through `d/e` is viable) and returns `xd/q/`; `/q/r` continues it with
+head `/q/` into `xd/q/r`. Appending the text after the alternative's
+first delimiter at `p`'s end, as discovery did before, built `xd/q/q/r`.
+
+The prefixes a `Choice` after part 0 consumes end in the delimiter, as
+every scan's common prefixes do, and the part before it is an `Any`. So
+a head that ends exactly at `p`'s end ends in the delimiter, and the step
+builds candidates only when an alternative holds a delimiter with text
+after it (`continues_past_a_delimiter`); `step_cost` classifies it
+`ChecksOwn` then, and `Local` otherwise. Checked by
+`a_choice_continues_where_the_pattern_before_it_ends` in both
+`cross_delim` modes (the bug, and the repeat), by
+`full_pipeline_equals_oracle`, and end to end by
+`test_choice_anchored_where_pattern_before_ends`.
 
 **The limit is "more than N prefixes".** `S3GlobMatcher::max_prefixes`
 is a `NonZeroUsize` N. A frontier of N prefixes is allowed; one of N + 1
@@ -1267,7 +1305,8 @@ wrote.
 | What a page that fails the order check becomes (forwarded then an error, or replaced by the error) | `apply`, through its `#[must_use]` `Applied` | the listing and single-page paths of `CachedSource` |
 | How many entries a page holds | `PageSource::page_size`, forwarded by `ListingSource::page_size` | replay cutting, `FirstPage` clamping, `scan_prefixes`'s flat-dense cutoff |
 | Keep going or stop after a failure, and which token a stop fires (listing or root) | `RunControl::report`, the only reader of the `ErrorPolicy`, from the failure's kind and the stop state | `MatchSender` (every producer in a matcher run) and `dl`'s download notification loop |
-| What a discovery step spends requests on (`Scans`, `ChecksOwn`, `Local`) | `step_cost`, reading a `Choice` through `split_choice` | `any_output_is_spent`; `find_prefixes` (whether an `Any` scans, and the `Choice` step's filters and appends) |
+| What a discovery step spends requests on (`Scans`, `ChecksOwn`, `Local`) | `step_cost` | `any_output_is_spent`; `find_prefixes` (whether an `Any` scans, and whether a `Choice` step builds candidates) |
+| What a `Choice` after part 0 makes of a prefix: kept, continued into candidates, or dropped | `ChoiceStep` (`keeps`, `continuations`) | the `Choice` step in `find_prefixes` |
 | Whether an `Any`'s output will have requests spent on it, so it is checked as it arrives | `S3GlobMatcher::any_output_is_spent`, from the parsed pattern by `step_cost` | the `Any` step in `find_prefixes`, which builds a `Frontier` or an unchecked set from it |
 | Whether a frontier may grow (more than `max_prefixes` prefixes is a stop) | `Frontier::checked` and `Frontier::checked_extend`, the only growing operations (module privacy in `src/glob_matcher/frontier.rs`) | every growing step in `find_prefixes`, which passes an `Err` to `stop_discovery` |
 | What held state becomes output (unsent objects, directory matches, a stopped step's matching common prefixes, no directories for a recursive pattern) | `held_output`, which returns `HeldOutput` and sends nothing | two ways out: the normal end of `find_prefixes` (objects into `PrefixSearchResult::objects`, directories unioned into the candidate set, both sent by the engine) and `stop_discovery` (sent through `MatchSender`) |

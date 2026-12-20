@@ -605,6 +605,25 @@ fn an_any_after_a_filter_stays_within_the_scanned_level() {
     check_one(true, '/', "*{a,b}[!q]*/z", &["xa/r/z", "xa//z"]);
 }
 
+/// A literal after a listed level continues where the pattern before it
+/// ends inside that level: in `*{d,d/e}*/q/r` the second `*` lists beneath
+/// `xd/` (an extension through `d/e` is viable), and `/q/r` must still be
+/// anchored after `xd`, not appended after `xd/q/`.
+#[test]
+fn a_choice_continues_where_the_pattern_before_it_ends() {
+    messaging::silence_for_tests();
+    check_each_in_both_modes(
+        '/',
+        &[
+            ("*{d,d/e}*/q/r", &["xd/q/r"]),
+            ("*{a,a/b}*/c/d", &["xa/c/d"]),
+            // `b/` is a candidate and also what the `*`'s scan of the root
+            // returns; continued, it would find `b/a` a second time.
+            ("{b/,}*{a,c/d}", &["b/a", "b/c/d"]),
+        ],
+    );
+}
+
 /// A run of `?` (a hash-width folder) is decided by the bounded lazy DFA
 /// (`AnyViability`); a full DFA for it grows exponentially.
 #[test]
@@ -624,6 +643,31 @@ fn a_run_of_question_marks_is_decided_quickly() {
 }
 
 fn check_one(cross_delim: bool, delim: char, pattern: &str, keys: &[&str]) {
+    if let Err(e) = check_one_result(cross_delim, delim, pattern, keys) {
+        panic!("{e}");
+    }
+}
+
+/// Every case in both `cross_delim` modes, failing with all the cases that
+/// fail rather than the first.
+fn check_each_in_both_modes(delim: char, cases: &[(&str, &[&str])]) {
+    let failures: Vec<String> = [false, true]
+        .into_iter()
+        .flat_map(|cross_delim| {
+            cases.iter().filter_map(move |(pattern, keys)| {
+                check_one_result(cross_delim, delim, pattern, keys).err()
+            })
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+fn check_one_result(
+    cross_delim: bool,
+    delim: char,
+    pattern: &str,
+    keys: &[&str],
+) -> Result<(), String> {
     let case = Case {
         delim,
         cross_delim,
@@ -632,7 +676,7 @@ fn check_one(cross_delim: bool, delim: char, pattern: &str, keys: &[&str]) {
         page_size: 1,
         limit: LimitCase::Default,
     };
-    if let Err(e) = check_case(&case) {
-        panic!("{pattern} over {keys:?} (cross_delim {cross_delim}): {e}");
-    }
+    check_case(&case)
+        .map(|_| ())
+        .map_err(|e| format!("{pattern} over {keys:?} (cross_delim {cross_delim}): {e}"))
 }

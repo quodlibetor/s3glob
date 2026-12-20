@@ -454,6 +454,13 @@ impl S3GlobMatcher {
                         } else {
                             Stage::Unchecked(unchecked)
                         };
+                        // A common prefix this step also listed beneath is
+                        // already covered by that listing's output: its
+                        // keys are in `objects` and its common prefixes in
+                        // `prefixes`. Kept, a later `Choice` would continue
+                        // it into keys that listing already found.
+                        let listed = scanned.as_set();
+                        prefixes.retain(|p| !listed.contains(p));
                     }
                     max_candidate_prefixes = max_candidate_prefixes.max(prefixes.len());
                     if part.is_negated() {
@@ -527,78 +534,30 @@ impl S3GlobMatcher {
                         candidates.retain_found(&found);
                         prefixes = Stage::Checked(candidates);
                     } else {
-                        let (filters, appends) = split_choice(allowed, self.delimiter);
-
-                        let filter = if filters.is_empty() {
-                            Regex::new(&regex_so_far).unwrap()
-                        } else if filters.len() == 1 {
-                            Regex::new(&format!(
-                                "{}{}",
-                                regex_so_far,
-                                filters.iter().next().unwrap()
-                            ))
-                            .unwrap()
-                        } else {
-                            let filters = filters.iter().join("|");
-                            Regex::new(&format!("{}({})", regex_so_far.as_str(), filters)).unwrap()
-                        };
-                        let append_matcher = Regex::new(&format!(
-                            "{}{}",
-                            regex_so_far,
-                            part.re_string(&delimiter, self.cross_delim)
-                        ))
-                        .unwrap();
-                        trace!(
-                            ?filters, ?appends, filter_regex = %filter.as_str(), append_regex = %append_matcher.as_str(), ?prefixes,
-                            "filtering and appending to prefixes",
+                        let step = ChoiceStep::new(
+                            &regex_so_far,
+                            &part.re_string(&delimiter, self.cross_delim),
+                            allowed,
                         );
+                        let continues =
+                            step_cost(prev_part, part, self.delimiter) == StepCost::ChecksOwn;
+                        // A prefix is kept when the pattern through this
+                        // part can end inside it, and continued when the
+                        // pattern before this part can end exactly at it.
+                        // Both can hold: `*{,:b}` keeps `a:` and builds
+                        // `a:b`.
+                        let mut new_prefixes = BTreeSet::new();
+                        for prefix in prefixes.as_set() {
+                            if step.keeps(prefix) {
+                                new_prefixes.insert(prefix.clone());
+                            }
+                            if continues {
+                                new_prefixes.extend(step.continuations(prefix));
+                            }
+                        }
+                        trace!(continues, ?new_prefixes, "kept and continued prefixes");
 
-                        let new_prefixes = if filters.is_empty() {
-                            debug!("no filters, appending");
-                            let mut new_prefixes = BTreeSet::new();
-                            for prefix in prefixes.as_set() {
-                                for alt in &appends {
-                                    new_prefixes.insert(prefix_join(prefix, alt));
-                                }
-                            }
-                            new_prefixes
-                        } else if appends.is_empty() {
-                            debug!("no appends, filtering");
-                            let mut new_prefixes = BTreeSet::new();
-                            for prefix in prefixes.as_set() {
-                                if filter.is_match(prefix) {
-                                    new_prefixes.insert(prefix.clone());
-                                }
-                            }
-                            new_prefixes
-                        } else {
-                            debug!("filtering and appending");
-                            let mut new_prefixes = BTreeSet::new();
-                            for prefix in prefixes.as_set() {
-                                if filter.is_match(prefix) {
-                                    // Keep the prefix as-is if it already
-                                    // matches the appended-form regex. We
-                                    // *also* try appending each alt: when the
-                                    // alt set includes both a delim-only alt
-                                    // (which the prefix satisfies via the
-                                    // empty-after-delim path) and other alts
-                                    // that add real content, the additional
-                                    // appends surface keys the empty-alt path
-                                    // would otherwise miss (e.g. `*{,:b}`
-                                    // against `["a:b"]`).
-                                    if append_matcher.is_match(prefix) {
-                                        new_prefixes.insert(prefix.clone());
-                                    }
-                                    for alt in &appends {
-                                        new_prefixes.insert(prefix_join(prefix, alt));
-                                    }
-                                }
-                            }
-                            trace!(?new_prefixes, "filtered and appended prefixes");
-                            new_prefixes
-                        };
-
-                        if !appends.is_empty() {
+                        if continues {
                             debug!("validating appends and filters");
                             trace!(new_prefixes = ?new_prefixes, new_prefix_count = new_prefixes.len(), "checking appended prefixes");
                             let mut candidates = match Frontier::checked(
@@ -1246,46 +1205,75 @@ fn step_cost(prev: Option<&Glob>, part: &Glob, delimiter: char) -> StepCost {
         (_, Glob::Any { .. } | Glob::SyntheticAny) => StepCost::Scans,
         (None, Glob::Choice { .. }) => StepCost::ChecksOwn,
         (Some(_), Glob::Choice { allowed, .. }) => {
-            if split_choice(allowed, delimiter).1.is_empty() {
-                StepCost::Local
-            } else {
+            if allowed
+                .iter()
+                .any(|alt| continues_past_a_delimiter(alt, delimiter))
+            {
                 StepCost::ChecksOwn
+            } else {
+                StepCost::Local
             }
         }
     }
 }
 
-/// Splits a `Choice` after part 0 into `(filters, appends)`: regexes the
-/// current prefixes must match, and the text to append after them. An
-/// alternative contributes the part through its first delimiter as a
-/// filter, and any text after that as an append.
-fn split_choice(allowed: &[String], delimiter: char) -> (BTreeSet<String>, BTreeSet<String>) {
-    let mut filters = BTreeSet::new();
-    let mut appends = BTreeSet::new();
-    for choice in allowed {
-        // the last part is guaranteed to be an Any,
-        if choice.starts_with(delimiter) {
-            let c = choice.chars().skip(1).collect::<String>();
-            if !c.is_empty() {
-                appends.insert(c);
-            }
-            filters.insert(delimiter.to_string());
-        } else if choice.contains(delimiter) {
-            let up_to_delim = choice
-                .chars()
-                .take_while_inclusive(|c| *c != delimiter)
-                .collect::<String>();
-            filters.insert(regex::escape(&up_to_delim));
+/// True if `alt` holds a delimiter with text after it.
+///
+/// A `Choice` after part 0 continues a prefix `p` only where the pattern
+/// before it ends exactly at `p`'s end, partway into an alternative
+/// ([`ChoiceStep::continuations`]). The prefixes it consumes end in the
+/// delimiter, as every scan's common prefixes do, so that point is just
+/// after a delimiter of the alternative.
+fn continues_past_a_delimiter(alt: &str, delimiter: char) -> bool {
+    alt.find(delimiter)
+        .is_some_and(|i| i + delimiter.len_utf8() < alt.len())
+}
 
-            let after_delim = choice[up_to_delim.len()..].to_string();
-            if !after_delim.is_empty() {
-                appends.insert(after_delim);
-            }
-        } else {
-            filters.insert(regex::escape(choice));
+/// The one decider of what a `Choice` after part 0 makes of each prefix
+/// it consumes. ARCHITECTURE.md § *Discovery limits* has the rule.
+struct ChoiceStep<'a> {
+    /// The pattern through this part, matched against a prefix of `p`.
+    through: Regex,
+    /// The pattern before this part, matched against all of a head of `p`.
+    before: Regex,
+    allowed: &'a [String],
+}
+
+impl<'a> ChoiceStep<'a> {
+    /// `regex_before` is the anchored regex for the parts before this one,
+    /// `part_re` this part's regex, both in the same `cross_delim`
+    /// encoding.
+    fn new(regex_before: &str, part_re: &str, allowed: &'a [String]) -> Self {
+        Self {
+            through: Regex::new(&format!("{regex_before}{part_re}"))
+                .expect("whole parts of the full pattern regex, which `parse` compiled"),
+            before: Regex::new(&format!("{regex_before}$"))
+                .expect("whole parts of the full pattern regex, which `parse` compiled, then `$`"),
+            allowed,
         }
     }
-    (filters, appends)
+
+    /// True if the pattern through this part can end within `p`, so `p`
+    /// stays as it is and later parts match the rest of it.
+    fn keeps(&self, p: &str) -> bool {
+        self.through.is_match(p)
+    }
+
+    /// The candidates that continue `p`: for each alternative `alt` split
+    /// into a head and a non-empty tail where `p` ends with the head and
+    /// the pattern before this part matches the rest of `p` in full,
+    /// `p` + tail. That is the pattern before this part ending exactly at
+    /// `p`'s end, partway into `alt`, wherever an earlier scan left the
+    /// end of `p`.
+    fn continuations<'p>(&'p self, p: &'p str) -> impl Iterator<Item = String> + 'p {
+        self.allowed.iter().flat_map(move |alt| {
+            alt.char_indices().filter_map(move |(split, _)| {
+                let (head, tail) = alt.split_at(split);
+                let rest = p.strip_suffix(head)?;
+                self.before.is_match(rest).then(|| prefix_join(p, tail))
+            })
+        })
+    }
 }
 
 /// Splits the frontier a scanning `Any` is about to list into the

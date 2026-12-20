@@ -2161,3 +2161,31 @@ async fn test_any_after_filter_finds_deep_literal() -> anyhow::Result<()> {
     assert_eq!(stdout.matches("xdy/a/c").count(), 1, "stdout:\n{stdout}");
     Ok(())
 }
+
+/// A literal after a level the second `*` listed is anchored where the
+/// pattern before it ends: `*{d,d/e}*/q/r` lists beneath `xd/` (viable
+/// through `d/e`) and still finds `xd/q/r`, in both `cross_delim` modes.
+#[tokio::test]
+async fn test_choice_anchored_where_pattern_before_ends() -> anyhow::Result<()> {
+    let (_node, port, client) = s3_server_and_client().await;
+    let bucket = "choice-anchored";
+    client.create_bucket().bucket(bucket).send().await?;
+    for key in ["xd/q/r", "xd/z/r"] {
+        create_object(&client, bucket, key).await?;
+    }
+
+    let pattern = format!("s3://{bucket}/*{{d,d/e}}*/q/r");
+    for mode in ["--cross-delim=true", "--no-cross-delim"] {
+        let output = run_s3glob(port, &["ls", mode, &pattern])?.output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{mode} stderr:\n{stderr}");
+        assert_eq!(
+            stdout.matches("xd/q/r").count(),
+            1,
+            "{mode} stdout:\n{stdout}"
+        );
+        assert!(!stdout.contains("xd/z/r"), "{mode} stdout:\n{stdout}");
+    }
+    Ok(())
+}
