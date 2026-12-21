@@ -1,0 +1,39 @@
+# The TUI's focus cycle (decided by input::handle_key with Focus::next and
+# Focus::prev), and the latest run of a history entry (the session's
+# history recorder, rows H1-H8 of ARCHITECTURE.md § TUI § History).
+
+vars: {d2-config: {layout-engine: elk}}
+
+direction: right
+
+focus: "Focus: Tab is next, Shift-Tab is prev" {
+  direction: right
+  Pattern
+  Download
+  Results
+  History
+
+  Pattern -> Download: "Tab; → at the end of the text"
+  Download -> Results: "Tab"
+  Results -> History: "Tab; →"
+  Results -> Pattern: "any other printable key, typed there"
+  History -> Pattern: "Tab; Enter (recall);\nany other printable key, typed there"
+  Download -> Pattern: "Shift-Tab; ←" {style.stroke-dash: 3}
+  Results -> Download: "Shift-Tab" {style.stroke-dash: 3}
+  History -> Results: "Shift-Tab; ←" {style.stroke-dash: 3}
+  Pattern -> History: "Shift-Tab" {style.stroke-dash: 3}
+}
+
+run: "A history entry's latest run (entry = glob; writes from an older run are dropped, H7)" {
+  direction: right
+  start: "query_glob(g) parses\n(H1 new entry, H2 same entry\nmoves to the top)" {shape: oval}
+  Listing: "Listing\nmatches += batch (H4)\nlisted_at set at the end (H5, H6)"
+  Complete
+  Incomplete: "Incomplete\nCancelled | Failed\n\"incomplete\" in the pane"
+
+  start -> Listing
+  Listing -> Complete: "finish: RunState::of(Completed) (H5)"
+  Listing -> Incomplete: "finish: RunState::of(Cancelled | Incomplete) (H5);\nhandle dropped unfinished: RunState::of(Cancelled) (H6)"
+  Complete -> Listing: "re-issued: typing, Enter, Recall or r (H2);\nthe cache Hits"
+  Incomplete -> Listing: "re-issued: typing, Enter, Recall or r (H2);\nthe cache Resumes"
+}

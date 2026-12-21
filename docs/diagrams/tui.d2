@@ -19,24 +19,27 @@ loop: "tui::run\nthe event loop on main's block_on thread;\nTerminalGuard; panic
   select -> apply: "Input"
 }
 
-input: "tui::input::handle_key\nKeyOutcome"
-state: "tui::state::App\nfocus, pattern, cache size;\nQueryView (fields private to tui::driver):\nPhase, Rows, log, deadline"
-status: "tui::status\nline + words, results_title"
+input: "tui::input::handle_key\nKeyOutcome; the only writer of focus"
+state: "tui::state::App\nfocus, pattern, cache size;\nQueryView (fields private to tui::driver):\nPhase, Rows + scroll, history snapshot + scroll,\npane heights, deadline"
+status: "tui::status\nline + words, results_title,\nhistory_lines, age"
+scroll: "tui::scroll\nScroll::follow: the visible window"
 render: "tui::render::draw\nreads App only"
 
-session: "Session (CancelPrevious)\nquery_glob" {shape: rectangle}
+session: "Session (CancelPrevious)\nquery_glob; history()" {shape: rectangle}
 cache: "Cache\nstats(): stored_bytes" {shape: cylinder}
 capture: "stderr_capture\nholds log lines, progress lines and\nother threads' panic messages\nwhile the TUI is up"
 
 terminal -> loop.select.i1: "events"
 loop.apply -> input: "key"
 loop.apply -> state: "writes"
-loop.apply -> session: "issue: query_glob"
+loop.apply -> session: "issue: query_glob;\nafter every input: history()"
 session -> loop.select.i4: "QueryEvent"
 session -> loop.select.i3: "TerminalStatus"
 loop.apply -> cache: "stats() on the tick\nafter a Finished"
 session -> cache
 render -> state: "reads"
 render -> status: "words"
+render -> scroll: "window"
+loop.apply -> scroll: "moved, follow"
 render -> terminal: "frame"
 loop -> capture: "begin / end and replay"

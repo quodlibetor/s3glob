@@ -1681,6 +1681,12 @@ The session has no coverage logic. It never inspects records. Whether a
 query was served from cache is in its `CoverageReport`, which the cache
 wrote.
 
+The session also keeps a history of the globs it has run, each with its
+latest run's state, match count and listing age, read through
+`Session::history()`. Its rules, and the one decider for whether a run
+is incomplete, are under *TUI § History*, the surface it was designed
+for.
+
 #### Starting a query
 
 There are two entry points, and both go through one private start:
@@ -2155,9 +2161,40 @@ demand through a mise task.
     emits each entry at most once, as the uncached run must too. A
     cancelled query's results are partial, so after a mutation it is
     checked only for that.
+  - **The history** (*TUI § History*). The step loop starts every query
+    with `query_glob`, from a `GlobOptions` built from the case (its limit
+    included). The uncached side builds its matcher through the same
+    `GlobOptions::matcher`, so both parse the glob the same way. Steps
+    draw their glob from the case's small pool, so globs recur and H2
+    is exercised. An `Overlap { glob }` step starts run A of a glob,
+    starts run B of the same glob (the session is `RunConcurrently`, so
+    A keeps running), cancels A, finishes B, and only then finishes A.
+    B is checked as a query step and A as a cancelled one, and A's late
+    end is the write the `RunId` check must drop. After every step the
+    oracle compares `Session::history()` with a model it keeps from
+    scratch. Per glob the model holds the sequence number of the latest
+    run it started, that run's state, its match count and its
+    `listed_at`. The state is `Listing` until the run is finished, and
+    then is mapped from the `TerminalStatus` that `finish` returned, before
+    any `SessionBreak` substitution: `Completed` → `Complete`, `Cancelled`
+    → `Incomplete(Cancelled)`, `Failed(Incomplete)` → `Incomplete(Failed)`.
+    The model writes this mapping itself rather than calling
+    `RunState::of`, because a model that calls the decider cannot catch a
+    wrong decider. The match count is the sum of the `Matches` batches the
+    oracle read; `listed_at` is the terminal report's `oldest_listed_at`.
+    It compares the entries in newest-first order and every field, ids
+    excepted, which are checked only to be distinct and stable for a
+    glob. This comparison runs after the step's existing checks, so a
+    case that breaks an earlier rule still fails with that rule's message.
   - The regression cases named in *Invariants* sit beside it, and
     `oracle_catches_*` cases run it against a broken `SessionCache` for
     each deliberate break below, so each break stays shown red.
+    `oracle_catches_a_stale_run_overwriting_the_newer_one` runs a case
+    with one `Overlap` step under a `SessionBreak::StaleRunWrites`. That
+    break turns off the recorder's `RunId` check through a `#[cfg(test)]`
+    switch on `History`, and the test asserts the error names the history
+    step. The single-query regression helper beside the property keeps
+    `Session::query(matcher)`: it reads no history.
 - **`prop_cached_source_matches_direct`** (task 005) is the seam oracle.
   - It runs random sequences of `ListingSource` calls against a
     `CachedSource` and a `Direct` over the same fake: listings dropped
@@ -2972,9 +3009,8 @@ they do for the daemon. `main` connects the bucket (so a missing bucket
 or bad credentials are reported on the normal screen, before the TUI
 opens), builds one `Cache` over it with the wall clock, and awaits
 `tui::run` inside its `block_on`. The TUI owns one `Session` over that
-cache with `Supersession::CancelPrevious`. Downloading (task 026) and the
-history pane (task 013) are placeholders: the Download button is
-disabled and history says "No queries yet".
+cache with `Supersession::CancelPrevious`. Downloading (task 026) is a
+placeholder: the Download button is disabled.
 
 ### Layout
 
@@ -2983,7 +3019,10 @@ disabled and history says "No queries yet".
 ┃ s3://bucket/<glob>                                  ┃│ Download │
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────┘
 ┌ Results: <glob> · 42 ────────────────┐┌ History ────────────────┐
-│ date   size   key                    ││ past queries            │
+│ date   size   key                    ││ logs/2026-*/*.gz        │
+│ date   size   key                    ││   42 matches · 3m ago   │
+│ … and 17 more                        ││ logs/**                 │
+│                                      ││   9 matches · incomplete│
 └──────────────────────────────────────┘└─────────────────────────┘
 ┌ s3://bucket ──────────────────────────────────────────────────────┐
 │ query state                    cache 1.2 MB · listed 3m ago       │
@@ -2994,32 +3033,78 @@ disabled and history says "No queries yet".
 - The Download button sits to the right of the pattern box at the same
   height, so it adds no row. It is always a Download button; it is
   disabled until downloads are wired.
-- Results fill the middle; history is a fixed-width pane to their right.
+- Results fill the middle; history is a fixed-width pane to their right,
+  two lines per entry (*History § The pane*).
 - The status block is one status line (query state left, cache size and
   listing age right) and one line of key hints.
 
 ### Focus and keys
 
 Keys go to the focused control, which draws a thick border; without
-colour, focus is still visible. `input::handle_key` is the one decider
-for what a key does, and returns a `KeyOutcome`:
+colour, focus is still visible. There are four controls, `Focus`'s
+variants: the pattern box, the Download button, the results and the
+history.
 
-| Key | Focus | `KeyOutcome` |
+**The focus cycle.** Tab moves `Focus::next()`, Shift-Tab (crossterm's
+`BackTab`) moves `Focus::prev()`, each an exhaustive `match` with no `_`
+arm:
+
+| Focus | `next()` (Tab) | `prev()` (Shift-Tab) |
 | --- | --- | --- |
-| any key whose kind is not `Press` | any | `Nothing` (some terminals also report releases; a key acts once) |
-| Ctrl-C | any | `Quit` |
-| Tab, Shift-Tab | any | `Nothing`; focus moves |
-| Right, cursor at the end of the text | pattern | `Nothing`; focus moves to Download |
-| Enter | pattern | `RunNow` |
-| any other key that changes the text | pattern | `Edited` |
-| any other key (cursor moves, a key the input ignores) | pattern | `Nothing` |
-| Left | Download | `Nothing`; focus moves to the pattern |
-| `q` | Download | `Quit` |
-| any other key | Download | `Nothing` (the button is disabled) |
+| `Pattern` | `Download` | `History` |
+| `Download` | `Results` | `Pattern` |
+| `Results` | `History` | `Download` |
+| `History` | `Pattern` | `Results` |
+
+So Tab reads the screen left to right, top to bottom, and `prev` undoes
+`next`. The arrow keys also cross controls, but only where they have no
+other use: Right at the end of the pattern's text and Left on the
+Download button (inside the text the arrows move the cursor), and
+Right in the results and Left in the history, which sit side by side
+(up and down move the selection there). Every control is focusable
+whatever it shows: an empty results or history pane takes focus, and its
+moves do nothing.
+
+**Keys.** `input::handle_key` is the one decider for what a key does.
+It is the only writer of `App::focus`, and returns a `KeyOutcome` for
+what the key asks of the driver:
+
+| Key | Focus | Focus becomes | `KeyOutcome` |
+| --- | --- | --- | --- |
+| any key whose kind is not `Press` | any | unchanged | `Nothing` (some terminals also report releases; a key acts once) |
+| Ctrl-C | any | unchanged | `Quit` |
+| Tab | any | `next()` | `Nothing` |
+| Shift-Tab (`BackTab`) | any | `prev()` | `Nothing` |
+| Right, cursor at the end of the text | `Pattern` | `Download` | `Nothing` |
+| Enter | `Pattern` | unchanged | `RunNow` |
+| any other key that changes the text | `Pattern` | unchanged | `Edited` |
+| any other key (cursor moves, a key the input ignores) | `Pattern` | unchanged | `Nothing` |
+| Left | `Download` | `Pattern` | `Nothing` |
+| `q` | `Download`, `Results`, `History` | unchanged | `Quit` |
+| any other key | `Download` | unchanged | `Nothing` (the button is disabled) |
+| Up or `k`, Down or `j`, PgUp, PgDn, Home, End | `Results` | unchanged | `Move(Pane::Results, m)` |
+| Right | `Results` | `History` | `Nothing` |
+| any other printable character, with no modifier but Shift | `Results` | `Pattern` | the key is applied to the pattern box as there, so `Edited` |
+| any other key, Enter included | `Results` | unchanged | `Nothing` |
+| Up or `k`, Down or `j`, PgUp, PgDn, Home, End | `History` | unchanged | `Move(Pane::History, m)` |
+| Left | `History` | `Results` | `Nothing` |
+| Enter | `History` | `Pattern` | `Recall` |
+| `r` | `History` | unchanged | `Rerun` |
+| any other printable character, with no modifier but Shift | `History` | `Pattern` | the key is applied to the pattern box as there, so `Edited` |
+| any other key | `History` | unchanged | `Nothing` |
+
+`m` is a `Move`: `Up`, `Down`, `PageUp`, `PageDown`, `Home` or `End`
+(*Results and history scrolling*). Enter in the history moves focus to
+the pattern even when the history is empty; the recall itself is the
+driver's (rows 31 and 32 of the query table).
 
 `Edited` comes from `tui-input`'s `StateChanged::value`, so a key that
-only moves the cursor never arms the debounce. In the pattern box `q` is
-part of a glob.
+only moves the cursor never arms the debounce. In the pattern box `q`,
+`j`, `k` and `r` are part of a glob. In the results and the history they
+are commands, and any other printable character moves focus to the
+pattern box and is typed there: typing starts a new ls. A glob that
+begins with a command letter needs Tab or Shift-Tab first. On the
+Download button a printable key other than `q` does nothing.
 
 ### Queries
 
@@ -3027,12 +3112,12 @@ The person types; the TUI waits for a pause, then asks the session. The
 state machine lives in `tui::driver`: `Driver` holds the `Session`, the
 debounce deadline, the current query and the queries still finishing,
 and `Driver::apply(input)` is **the one decider** for what every input
-does. The query view (`Phase`, `Rows`, the query log, the deadline and
-whether the cache size is stale) is `QueryView`, a struct defined in
-`tui::driver` whose fields are private to that module; `App` holds one,
-and render reads it through read-only accessors (`phase()`, `rows()`,
-`log()`, `typing()`). So module privacy enforces that only `apply`
-writes them.
+does. The query view (`Phase`, `Rows` with their scroll, the history
+snapshot with its scroll, the pane heights, the deadline and whether the
+cache size is stale) is `QueryView`, a struct defined in `tui::driver`
+whose fields are private to that module; `App` holds one, and render
+reads it through read-only accessors (`phase()`, `rows()`, `history()`,
+`typing()`). So module privacy enforces that only `apply` writes them.
 
 **The debounce.** An `Edited` key that leaves the pattern non-empty sets
 the deadline to now + `DEBOUNCE` (200 ms), replacing any deadline
@@ -3088,11 +3173,14 @@ them. So a parse error never touches them, and between issuing a query
 and its first match the previous rows stay, dimmed and titled
 "previous results: <their pattern>", while the status line says the new
 query is listing. When the rows' owner finishes, current or not, its outcome and
-report set their state and `listed_at`.
+report set their state and `listed_at`. Rows that change hands start
+with their selection at the top (*Results and history scrolling*); rows
+that keep their owner only grow at the end.
 
-**The query log.** Every `Finished` appends its id, pattern, match count
-and outcome to `App::log`, current and superseded alike. Task 013 renders
-it as the history; in this task only tests read it.
+**History.** The TUI keeps no record of past queries: the session does
+(*History*). After every input, whatever it was, `apply` replaces the
+history snapshot with `Session::history()` and re-follows the history's
+scroll; render draws that snapshot and nothing else.
 
 Transitions. "Issue" is the issuing step above; "deadline" is the
 debounce deadline passing; "edit" is a key whose outcome is `Edited`.
@@ -3111,24 +3199,29 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 9 | `Ended` | deadline | pattern differs | issue | `Running` | `a_cache_hit_shows_its_listing_age` |
 | 10 | any | Enter | pattern non-empty | clears the deadline; issue, even when it equals the last issued; as in row 8, a `Running` query's handle moves to `finishing`, and an `Ending` query's finish, already in `finishing`, becomes another's | `Running` | `enter_issues_at_once_even_for_the_same_pattern` |
 | 11 | any | Enter | pattern empty | nothing | unchanged | `enter_issues_at_once_even_for_the_same_pattern` |
-| 12 | `Running` | `Matches` | another query owns the rows | the rows become this query's, `Live`, holding the batch; count += batch | `Running` | `the_first_matches_replace_the_rows_and_later_ones_append` |
-| 13 | `Running` | `Matches` | this query owns the rows | appends the batch; count += batch | `Running` | `the_first_matches_replace_the_rows_and_later_ones_append` |
+| 12 | `Running` | `Matches` | another query owns the rows | the rows become this query's, `Live`, holding the batch, with the selection at the top; count += batch | `Running` | `the_first_matches_replace_the_rows_and_later_ones_append` |
+| 13 | `Running` | `Matches` | this query owns the rows | appends the batch, then follows the rows' scroll and stores it; count += batch | `Running` | `the_first_matches_replace_the_rows_and_later_ones_append` |
 | 14 | `Running` | `ListingFailed` | — | records the message | `Running` | `listing_failures_and_the_limit_show_while_listing` |
 | 15 | `Running` | `LimitReached` | — | records the limit | `Running` | `listing_failures_and_the_limit_show_while_listing` |
 | 16 | `Running` | stream end (`next()` is `None`) | — | moves the handle to `finishing` | `Ending` | `typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys` |
-| 17 | `Ending` | the current `Finished` | `Completed` | outcome `Complete`; if it sent no match, the rows become its, empty; logs it; marks the cache size stale | `Ended` | `typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys`, and `a_query_with_no_matches_empties_the_results` |
+| 17 | `Ending` | the current `Finished` | `Completed` | outcome `Complete`; if it sent no match, the rows become its, empty; marks the cache size stale | `Ended` | `typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys`, and `a_query_with_no_matches_empties_the_results` |
 | 18 | `Ending` | the current `Finished` | `Failed(Incomplete)` | as row 17, outcome `Incomplete` | `Ended` | `an_incomplete_query_says_why` |
-| 19 | `Ending` | the current `Finished` | `Failed(InvalidGlob)` | outcome `ParseError`; the rows are untouched; logs it | `Ended` | `a_parse_error_shows_in_the_status_line_and_keeps_the_results` |
+| 19 | `Ending` | the current `Finished` | `Failed(InvalidGlob)` | outcome `ParseError`; the rows are untouched | `Ended` | `a_parse_error_shows_in_the_status_line_and_keeps_the_results` |
 | 20 | `Ending` | the current `Finished` | `Cancelled` | as row 17, outcome `Cancelled` | `Ended` | none: unreachable, since nothing cancels the current query without replacing it (row 3 moves it out first) and the TUI never drops a current handle; mapped anyway, its words pinned by `every_status_has_words` |
-| 21 | any | another's `Finished` | — | logs it; if it owns the rows, sets their state and `listed_at`; marks the cache size stale | unchanged | `a_refining_key_cancels_the_running_query_and_issues_the_next` |
+| 21 | any | another's `Finished` | — | if it owns the rows, sets their state and `listed_at`; marks the cache size stale | unchanged | `another_querys_finish_changes_neither_the_phase_nor_the_rows`; through real inputs, `a_refining_key_cancels_the_running_query_and_issues_the_next` |
 | 22 | `Idle`, `Ending`, `Ended` | `Matches`, `ListingFailed`, `LimitReached`, stream end | — | unreachable by type: only `Phase::Running` holds a handle, and the loop reads events only from it | — | — |
 | 23 | `Idle`, `Running`, `Ended` | the current `Finished` | — | unreachable: only `Ending` has a current finish; a finish that resolves after its query was replaced is another's | — | — |
-| 24 | any | tick | — | if the cache size is stale, reads `Cache::stats()` and clears the mark; redraw | unchanged | `ticks_and_resizes_only_redraw` |
-| 25 | any | terminal resize | — | redraw only | unchanged | `ticks_and_resizes_only_redraw` |
+| 24 | any | tick | — | if the cache size is stale, reads `Cache::stats()` and clears the mark; redraw | unchanged | `a_tick_refreshes_a_stale_cache_size_and_nothing_else` |
+| 25 | any | terminal resize | — | records the pane heights (`render::layout` of the new size) and re-follows both scrolls with them; redraw | unchanged | `a_resize_keeps_the_selection_in_view` |
 | 26 | any | any other terminal event (`Mouse`, `Paste`, `FocusGained`, `FocusLost`) | — | nothing; redraw | unchanged | `other_terminal_events_change_nothing` |
-| 27 | any | Quit (Ctrl-C anywhere, `q` on Download) | — | returns; dropping the driver drops every unfinished handle, which cancels its query | — | `ctrl_c_quits_from_the_download_button`, `quitting_cancels_the_running_query`, and 011's `q_is_text_in_the_pattern_and_quits_elsewhere_and_ctrl_c_always_quits` |
+| 27 | any | Quit (Ctrl-C anywhere, `q` outside the pattern box) | — | returns; dropping the driver drops every unfinished handle, which cancels its query | — | `ctrl_c_quits_from_the_download_button`, `quitting_cancels_the_running_query`, and 011's `q_is_text_in_the_pattern_and_quits_elsewhere_and_ctrl_c_always_quits` |
 | 28 | any | the terminal's event stream ends | — | returns, as Quit | — | `the_input_ending_quits` |
 | 29 | any | the terminal's event stream errors | — | returns the error; the guard restores the terminal | — | `an_input_error_ends_the_loop_with_it` |
+| 30 | any | `Move(pane, m)` | — | moves that pane's scroll by `m` (*Results and history scrolling*); no query effect | unchanged | results: `the_results_scroll_and_the_more_line_counts_only_rows_below`; history: `the_history_lists_queries_newest_first_and_enter_recalls_one` |
+| 31 | any | `Recall` | the history is non-empty | stores the selected entry's id as the history's selection; the pattern's text becomes its glob, cursor at the end; deadline = now + `DEBOUNCE`, as for an edit, so row 7 issues nothing when it equals the last issued pattern | unchanged | `the_history_lists_queries_newest_first_and_enter_recalls_one` |
+| 32 | any | `Recall` | the history is empty | nothing (`handle_key` has already moved focus to the pattern) | unchanged | `recall_and_rerun_on_an_empty_history_do_nothing` |
+| 33 | any | `Rerun` | the history is non-empty | the pattern's text becomes the selected entry's glob, cursor at the end; issue, as for Enter (row 10). It stores the entry's id as the history's selection. The session moves that entry to the top as its new run starts, and the selection follows it by id | `Running` | `an_incomplete_entry_is_marked_and_r_resumes_it_from_the_cache` |
+| 34 | any | `Rerun` | the history is empty | nothing | unchanged | `recall_and_rerun_on_an_empty_history_do_nothing` |
 
 Quit does not wait for the queries' drains: a cancelled task holds
 nothing that outlives the process, and waiting would delay the exit.
@@ -3167,10 +3260,13 @@ losses give `Lost`'s `Display`. A message is cut to the line's width,
 first line only.
 
 The right side describes **the rows**, so the age always belongs to the
-results on screen. `cache_bytes` is `App::cache_bytes`. `Age` is
-`NotListed` with no owner, or an owner whose report read nothing;
-`Listing` while the owner is `Live`; otherwise `Listed(age)`, with age
-`listed_at.age_at(now)`. Words: "not listed yet", "listing", "listed just
+results on screen. `cache_bytes` is `App::cache_bytes`. `Age` comes from
+`status::age(live, listed_at, now)`, the one function from a listing's
+state and time to an `Age`, which the history calls too: `Listing` while
+`live`; otherwise `NotListed` when `listed_at` is `None`, else
+`Listed(listed_at.age_at(now))`. For the status line, `live` is the rows'
+owner being `Live` and `listed_at` is the rows'; with no rows the age is
+`NotListed`. Words: "not listed yet", "listing", "listed just
 now" under 10 s, then "listed 42s ago", "7m ago", "5h ago", "3d ago".
 `ListedAt::age_at` is a new named function beside `oldest` and `newest`
 (it saturates at zero when `now` is earlier), keeping listing times
@@ -3201,9 +3297,270 @@ and never on a typing pause.
 does; a common prefix shows `PRE` and the key. Both surfaces read the
 columns from one function in `main.rs`, `match_columns`,
 and `ls` keeps its line layout exactly. Rows are in arrival order, as `ls`
-prints them. The pane shows as many rows as fit; when there are more,
-its last line says how many more. Scrolling the results waits for a
-results focus (tasks 013 and 026).
+prints them. The pane shows the rows of its window, and when rows lie
+below it, its last line says how many (*Results and history
+scrolling*).
+
+### History
+
+The history lists past queries, newest first. **Everything it shows comes
+from the session**: the session records each query as it runs and ends,
+and the TUI draws a snapshot of that record. The TUI computes no field of
+an entry; the one thing it derives is the age's words, from the entry's
+`listed_at` and the clock, as the status line does for the rows.
+
+**The session's record.** The history is a submodule, `session::history`,
+and `Session` holds one `History` behind its own `parking_lot::Mutex`. The
+module's types have fields private to it. Its only mutators are
+`History::begin(glob, report) -> Recorder`, called by the session when a
+run starts, and the `Recorder`'s `add`, `end` and `Drop`, each of which
+does the `RunId` check below. Nothing else in `session` can write an
+entry. There is one read:
+
+```text
+Session::history(&self) -> Vec<HistoryEntry>      newest first; a copy, built field by field
+
+HistoryEntry   (fields private to `session::history`; read through accessors)
+  id:         EntryId                stable for the entry's life; never reused
+  glob:       String                 the glob as given to `query_glob`
+  state:      RunState               of its latest run
+  matches:    usize                  of its latest run
+  listed_at:  Option<ListedAt>       of its latest run, once it has ended
+  annotation: Option<Annotation>     task 007's slot; always None here
+
+RunState  = Listing | Complete | Incomplete(Partial)
+Partial   = Cancelled | Failed
+Annotation                           an enum with no variants (task 007)
+```
+
+`HistoryEntry` has no non-test constructor: outside `session::history`
+the only way to hold one is `Session::history()`. A `#[cfg(test)]`
+`HistoryEntry::for_test(glob, state, matches, listed_at)` lets the
+wording tests build each `RunState` without running a query. It is the
+only other constructor, and it is compiled only into tests.
+
+`HistoryEntry` is the history's boundary type: the TUI reads it now and
+task 009's `list_history` will. It holds plain values, and no
+`CoverageReport` or other shared handle crosses into either.
+
+- **An entry is a glob, not a query.** Issuing a glob that already has an
+  entry starts a new *run* of that entry and moves it to the top; the
+  entry shows its latest run. So "an entry whose last run was partial"
+  is an entry whose `state` is `Incomplete`, and re-issuing it updates the
+  same entry. The key is the glob text alone. Each session has one fixed
+  set of `GlobOptions`: the TUI's come from its config, and the daemon's
+  from its flags, one session per connection. So within a session the
+  same glob always means the same query.
+- **Newest first** means by the start of the latest run, ordered by a
+  sequence number `History::begin` takes, not by wall time.
+- **`matches`** counts the matches the run's `QueryHandle::next` returned,
+  to the client or inside `finish` (which reads and drops a superseded
+  query's remaining stream). For the current query that equals the count
+  the driver's `Progress` keeps, which the status line still uses (an
+  invariant below, asserted after each step). For a superseded run it
+  also counts what `finish` drained.
+- **`listed_at`** is computed once, when the run ends (H5, H6): the run's
+  `CoverageReport::oldest_listed_at` at that moment. The recorder holds a
+  clone of the report for this and nothing else. While the run is
+  `Listing` it is `None`, and the pane shows "listing" for it anyway. So
+  `history()` copies stored values and walks no report. For H6, a drop,
+  the age is that of what the run had read when it was dropped.
+- **Only parsed queries are recorded.** A glob that fails to parse
+  supersedes like any query but creates no entry and changes none: it ran
+  nothing, its error is the status line's (*The status line*), and an
+  entry for it would have no matches, no age and nothing to resume.
+  `Session::query(matcher)` has no glob text and records nothing. Only
+  tests call it, and the session oracle's step loop uses `query_glob`
+  (*Tests*).
+- **No bound, no eviction.** An entry is a glob and a few values; the
+  cache it describes is itself unbounded until task 015.
+- **Every debounced query is recorded**, including the prefixes a typist
+  paused on: the session cannot tell a pause from a choice. They end
+  `Incomplete(Cancelled)` when superseded mid-listing. Whether the pane
+  should hide or fold them is for the maintainer to judge once the pane
+  is in use (task 007's review of the pane).
+- **Lock order: `queries`, then `history`.** `History::begin` (H1, H2)
+  runs inside `Session::launch`, which holds the `queries` lock. No code
+  takes `queries` while holding `history`: the recorder's writes take
+  only `history`, and `history()` takes only `history`.
+
+**The entry lifecycle.** A run is tied to its entry by a `RunId`, taken
+from a history-wide counter in `begin`, and the entry remembers its
+latest run's id. The query's `RunningQuery` carries the `Recorder`, which
+holds the history, the entry id, its run id and the run's report. Every
+write goes through it and is dropped when the entry's latest run is
+another. That check is the one rule that keeps a superseded run, whose
+`finish` resolves after a newer run of the same glob started (Enter on
+the same pattern, or `r`), from overwriting the newer run.
+
+| # | Event | Guard | Does | Test |
+| --- | --- | --- | --- | --- |
+| H1 | `query_glob(g)` parses; `launch` calls `History::begin(g)` for run `r` | no entry has glob `g` | a new entry: a fresh `EntryId`, glob `g`, run `r` `Listing` with 0 matches and no `listed_at`; it is the newest | `the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top` |
+| H2 | as H1 | an entry has glob `g` | that entry keeps its id; its run becomes `r`: `Listing`, 0 matches, no `listed_at`; it becomes the newest | `the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top` |
+| H3 | `query_glob(g)` fails to parse | — | no entry is created or changed | `an_invalid_glob_leaves_the_history_alone` |
+| H4 | run `r`'s `next()` returns `Matches(batch)`: `Recorder::add` | the entry's run is `r` | `matches += batch.len()` | `the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top` |
+| H5 | run `r`'s `finish` computes its `RunOutcome`: `Recorder::end` | the entry's run is `r` | `state = RunState::of(&outcome)`; `listed_at = report.oldest_listed_at()` | `the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top`, and `run_state_of_every_outcome` |
+| H6 | run `r`'s handle is dropped before its `finish` returns: the `Recorder`'s `Drop` | the entry's run is `r` and it is `Listing` | `state = RunState::of(&RunOutcome::Cancelled)`, since the drop cancelled it; `listed_at` as H5 | `dropping_a_handle_marks_its_run_cancelled` |
+| H7 | H4, H5 or H6 | the entry's run is newer than `r` | nothing | `a_superseded_run_never_overwrites_the_newer_one`, and the session oracle's `Overlap` step |
+| H8 | H6 | the entry's run is `r` and it has ended | nothing (`end` consumes the recorder's drop as it records the end) | `dropping_a_handle_marks_its_run_cancelled` |
+
+**`RunState::of(&RunOutcome)` is the one decider for "incomplete", and
+the only producer of a `RunState`** other than `begin`'s `Listing`. It
+maps `RunOutcome`, the session's own outcome of a run that ran (from
+`terminal_status`), exhaustively: `Completed` → `Complete`, `Cancelled` →
+`Incomplete(Cancelled)`, `Incomplete { .. }` → `Incomplete(Failed)`.
+`RunOutcome` has no invalid-glob variant, so a parse error cannot reach
+an entry by type. H6 also goes through it, with `RunOutcome::Cancelled`.
+A handle dropped unfinished has no terminal status, and if its run had in
+fact completed, re-issuing it is a cache hit, so the cautious mark costs
+nothing. The TUI finishes every handle except at quit.
+
+**What re-issuing does.** Nothing history-specific: `r` issues the
+entry's glob as a new query, and the cache decides what it can reuse. A
+run that failed or was cancelled partway left each listing it had begun
+`Open` at the last page it received (*How a listing ends, and what it
+records*: a failure keeps or adjusts the position, rows 12, 16 and 17; a
+cancel is a drop, which applies nothing), so the new run **Resumes** from
+there and replays what was listed (*Draining a stopped query*: cancel,
+`finish`, re-issue, and the re-issued query Resumes); what it had
+finished listing is a Hit. A delimited record whose token failed is
+`Stopped` (row 16) and is listed again from the start. The new run's coverage
+report says so, and its entry shows the new run.
+
+**The pane.** Two lines per entry, in the pane's width, cut at the right
+edge:
+
+```text
+logs/2026-*/*.gz
+  42 matches · 3m ago
+```
+
+`status::history_lines(&HistoryEntry, now) -> (String, String)` is the
+one decider for an entry's words, and is an exhaustive `match` over
+`RunState`, `Partial` and `Annotation` with no `_` arm. Line 1 is the
+glob. Line 2 is the match count (the status line's count words) then,
+by state:
+
+| `RunState` | Line 2 after the count |
+| --- | --- |
+| `Listing` | "· listing" |
+| `Complete` | "· <age>" |
+| `Incomplete(Cancelled)`, `Incomplete(Failed)` | "· incomplete · <age>" |
+
+`<age>` is `status::age(state == Listing, listed_at, now)`, worded by
+`status::age_words`, the one wording of an `Age`, which the status line
+uses too. The pane passes no "listed" to go before a time: "listing",
+"not listed yet",
+"just now" under 10 s, then "42s ago", "7m ago", "5h ago", "3d ago",
+from the same `ago`. The pane is narrower than the status line, and
+"listed" is implied there. "incomplete" is a word, so the mark shows without colour;
+cancelled and failed runs read alike, since both resume the same way.
+
+**Task 007's slot.** `HistoryEntry::annotation()` returns
+`Option<Annotation>`, and `Annotation` has no variants, so it is always
+`None` and the `match` on it in `history_lines` is empty. When task 007
+decides what an annotation means, its variants fail to compile in that
+match until each is worded, and their words go at the end of line 2.
+Nothing here decides what an annotation is computed from; task 007's
+rule that it comes from data the cache holds stands.
+
+**Selection.** The history's selected entry is kept as an
+`Option<EntryId>`, not a position, so it stays on its entry as new
+entries arrive above it, and follows an entry that `r` moves to the top.
+The id is written only by a `Move` (row 30), a `Recall` (row 31) or a
+`Rerun` (row 33), each storing the entry it acted on. Until one of those
+happens it is `None`, and the selection is the newest entry, worked out
+again at every refresh: a new query's entry, arriving on top, becomes the
+selection. An id that is no longer listed also selects the newest entry;
+nothing removes entries, so this cannot happen yet. The selected entry is
+drawn reversed while the history has focus. Enter recalls the selected
+glob into the pattern box (row 31); `r` issues it at once (row 33). The
+selection is what task 026 moves focus to when a download starts.
+
+With no entries the pane says "No queries yet".
+
+### Results and history scrolling
+
+Both panes show a window onto a list: the results onto `Rows::items`,
+the history onto the snapshot's entries. Each keeps a `Scroll`:
+
+```text
+Scroll = { selected: usize, offset: usize }   index of the selection; first index shown
+Window = { offset: usize, shown: usize, more: usize }
+Move   = Up | Down | PageUp | PageDown | Home | End
+```
+
+The results' `Scroll` lives in `Rows`, so it belongs to the rows' owner:
+rows that change hands (rows 12 and 17 of the query table) start at
+`Scroll::TOP` (`selected` 0, `offset` 0), and an emptied pattern drops
+it with the rows. That is how **a new query resets the selection to the
+top**: when its rows replace the old ones, at its first match or its end,
+not at the moment it is issued, so the dim previous rows keep their
+place until then. The history's `Scroll` lives in `QueryView` beside the
+selected `Option<EntryId>`. Before each follow, its `selected` is set to
+that id's index in the snapshot (0 when the id is `None` or unlisted).
+After a move, the id becomes the entry at the new index (*History §
+Selection*).
+
+**`Scroll::follow(self, len, height) -> Scroll` is the one decider for
+the visible window**, and `Scroll::window(self, len, height) -> Window`
+reads it: `window` follows first, then counts. `height` is the pane's
+capacity in items: inner rows for the results, inner rows divided by two
+(an entry's two lines, rounded down) for the history. The rule:
+
+- The *capacity* at an offset `o` is `height − 1` when `height ≥ 2` and
+  more than `height` items lie at or after `o` (the last row is spent on
+  the "… and N more" line), and `height` otherwise.
+- `selected` is clamped to `len − 1` (0 when empty).
+- If `selected < offset`, the offset becomes `selected`. If `selected`
+  is at or past `offset + capacity(offset)`, the offset becomes the
+  smallest `o` with `selected < o + capacity(o)`. Otherwise the offset
+  stays. So the view moves only as far as it must to keep the selection
+  in it, and never moves on its own. With `height` 0 nothing is shown and
+  the offset becomes `selected`.
+- `shown` is `min(capacity(offset), len − offset)`, and `more` is
+  `len − offset − shown`: **only the items below the window**. Nothing
+  above the window is counted; the results title carries the total.
+
+`Scroll::moved(self, m, len, height) -> Scroll` applies a move, then
+follows: `Up` and `Down` step one; `PageUp` and `PageDown` step
+`max(1, height − 1)`; `Home` is 0 and `End` is `len − 1`; every step
+saturates at the ends, and with `len` 0 nothing moves. `End` selects the
+last row there is now; rows that arrive later land below it, and the
+selection stays where it is (there is no follow-the-tail mode).
+
+Who calls them:
+
+- `apply` calls `moved` for a `Move` key (row 30) and stores the result;
+  calls `follow` for both panes on a resize (row 25), for the results
+  after rows arrive (row 13), and for the history after each snapshot
+  refresh. It stores what `follow` returns, so the
+  offset persists from one draw to the next.
+- `render` calls `window` with the heights of the area it is drawing
+  in, and draws `shown` items from `offset`, the selected one reversed
+  while its pane has focus, then, when `more > 0`, "… and N more" (the
+  history: "… and N older").
+- **Arriving rows keep the selection on its row.** Rows that keep their
+  owner only grow at the end. `Rows::items` is private, and its only
+  writers are the constructor and the append in row 13. So the selected
+  index still names the same row. Row 13 follows the scroll after the
+  append and stores the result, so the offset moves only when `follow`
+  must move it. **Arriving rows keep the selected row visible, and on
+  its line, except once.** That is when the count line first appears
+  under a view that showed the last row: the window moves down one, so
+  the selection stays above the count line. That shift is stored, so the
+  next move starts from the window that is drawn. Otherwise only `more`
+  grows.
+
+**Pane heights.** `apply` needs the panes' heights for paging and
+following, which come from the terminal's size. `render::layout(Rect) ->
+Areas` is the one decider for the screen's geometry; `render::draw` lays
+out with it, and the driver keeps the pane heights from
+`render::layout` of the terminal's size: `Driver::new` takes the initial
+size (`tui::run` reads it from the terminal; tests pass the
+`TestBackend`'s), and a resize (row 25) updates it. Render still uses the
+area it is given, so a size the driver has not seen yet draws a valid
+window, and the next resize re-follows.
 
 ### The event loop
 
@@ -3316,6 +3673,19 @@ process-global; its tests rely on nextest's one process per test.
 | The deadline is the last edit plus `DEBOUNCE`, and issuing clears it | `apply` is its only writer; `an_edit_arms_the_debounce_and_the_next_edit_resets_it` on a paused clock: no request at the old deadline, one at the new |
 | Every issued query is finished, or dropped (and so cancelled) at quit | a handle leaves `Phase::Running` only into `finishing`, and the driver owns both |
 | The age shown is the age of the rows shown | `status::line` reads `Age` from `Rows` only |
+| Every field the history pane shows comes from the session | type: `HistoryEntry`'s fields are private to `session::history` and it has no non-test constructor (`for_test` is `#[cfg(test)]`), so production TUI code can only hold what `Session::history()` returned; the driver has no query log of its own. `the_history_lists_queries_newest_first_and_enter_recalls_one` asserts the pane's entries against `Session::history()` |
+| An entry shows its latest run: a superseded run's matches, end or drop never change it | the `RunId` check in each of `Recorder::add`, `end` and `Drop`, the only mutators after `begin` (`session::history`'s privacy); `a_superseded_run_never_overwrites_the_newer_one` re-issues a parked glob, grows the keyspace, then lets the old run add and complete, fail, be cancelled or be dropped after the new one completes |
+| The history equals a from-scratch model of the runs the session was asked for | `prop_session_matches_uncached` compares `Session::history()` with its model after every step (*Tests*); `oracle_catches_a_stale_run_overwriting_the_newer_one` shows it red with the `RunId` check off |
+| For the current query, its entry's `matches` equals the driver's `Progress.matches` | the two count the same `next()` returns; `the_history_lists_queries_newest_first_and_enter_recalls_one` asserts the equality after each step while a query runs |
+| Locks are taken `queries` before `history`, never the reverse | `History::begin`'s contract: it is called with the session's `queries` lock held, and takes `history` itself (its docblock says so). The recorder and `history()` take only `history`, and `session::history` cannot name `queries`, so nothing there can take the locks in the other order |
+| A `RunState` other than `Listing` comes only from `RunState::of` | H5 and H6 both call it; `RunState`'s variants are built nowhere else in non-test code (by review: an enum's variants can't be made private; the test-only `HistoryEntry::for_test` takes one; `run_state_of_every_outcome` pins the mapping) |
+| An invalid glob never reaches the history | type: `RunState::of` takes `RunOutcome`, which has no invalid-glob variant, and a query rejected at the start carries no recorder; `an_invalid_glob_leaves_the_history_alone` |
+| `EntryId`s are never reused, and an entry's id is stable across its runs | the history's counter, taken under its lock; H2 keeps the id. `the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top` |
+| Tab and Shift-Tab visit every control, and `prev` undoes `next` | exhaustive `match`es in `next` and `prev`; `focus_cycle_visits_every_control_and_shift_tab_reverses_it` over `Focus::ALL`, whose completeness its own exhaustive `match` checks |
+| The selection is always inside the window, and "… N more" counts only items below it | `Scroll::follow` is the only writer of an offset; `scroll_follow_matches_the_brute_force_window`, a property test against an oracle that tries every offset |
+| Arriving rows keep the selected row visible, and on its line, except once: when the count line first appears under a view that showed the last row, the window moves down one so the selection stays above it | `Rows::items` is private and only appended to while its owner is unchanged; row 13 follows the scroll after the append and stores it, so a move starts from the drawn window. `arriving_rows_keep_the_selected_row_in_place` checks both: a mid-list selection keeps its line exactly, and the bottom case shifts by exactly one with the selection still visible, then Up moves the highlight one line with the content unchanged |
+| A new query's rows start at the top | the results' `Scroll` lives in `Rows`, and new `Rows` start at `Scroll::TOP`; `a_new_query_resets_the_selection_to_the_top` |
+| Only `handle_key` moves focus | `App::focus` is written in `handle_key` alone; `Recall`'s move to the pattern is its row, not the driver's |
 | A key acts once | the `Press` filter in `handle_key`; `keys_that_leave_the_text_alone_change_no_query` sends a release |
 | The TUI spawns no task or thread | the spawn lint, with no exception in `tui` |
 | Nothing the crate writes to stderr reaches the terminal while the TUI is up: no log line, no panic message, no progress output | `stderr_capture`'s active flag, read by its writer and by `main`'s panic hook; `Progress::print` writes through it and `progress` is hidden for `tui`; clippy `disallowed-macros` on `std::eprintln`, `std::eprint`, `std::println` and `std::print`, with the untriaged `expect`s above. `held_output_is_written_after_the_capture_ends` writes a log line and reports a panic during a capture, and asserts nothing reached the sink until the capture ended, then both in order. `a_throttle_during_a_capture_writes_nothing_to_the_sink` drives `Retrier` through a throttled request (as `retry`'s own throttle tests do) with `progress` hidden and a capture active, and asserts the sink is empty until the capture ends, which then replays the notice |
@@ -3324,13 +3694,19 @@ process-global; its tests rely on nextest's one process per test.
 
 | Rule | Decider | Consumers |
 | --- | --- | --- |
-| What a key does | `input::handle_key`, returning `KeyOutcome` | `Driver::apply` |
-| What any input does to the query state, rows, log and deadline | `Driver::apply` | the event loop in `tui::run`, and the tests |
+| What a key does, and where focus goes | `input::handle_key`, returning `KeyOutcome`; `Focus::next` and `Focus::prev` for the cycle | `Driver::apply` |
+| What any input does to the query state, rows, scrolls, history snapshot and deadline | `Driver::apply` | the event loop in `tui::run`, and the tests |
+| What the history holds, and which run an entry shows | `session::history`: `History::begin` and the `Recorder`'s `add`, `end` and `Drop` (H1–H8), read through `Session::history` | the TUI's history pane; task 009's `list_history` |
+| Whether a run is incomplete | `RunState::of(&RunOutcome)` | `Recorder::end` (H5) and the `Recorder`'s `Drop` (H6); the TUI's wording through `status::history_lines` |
+| An entry's words, and task 007's slot | `status::history_lines` | `render` |
+| The visible window of a list, and what "… N more" counts | `Scroll::follow`, read through `Scroll::window`; `Scroll::moved` for a move | `Driver::apply` (moves, resizes, history refreshes) and `render` (both panes) |
+| The screen's geometry and the panes' heights | `render::layout` | `render::draw`, and `Driver` for paging and following |
+| A listing's `Age` at a given time | `status::age` | `status::line` (the rows) and `status::history_lines` (each entry) |
 | Whether a glob is valid | the session (`Session::query_glob`, through `GlobOptions::matcher`) | the TUI, which renders its `InvalidGlob` |
 | What the status line says | `status::line`, worded by `status::words` | `render` |
 | The results pane's title | `status::results_title` | `render` |
 | How a match is shown as text columns | `match_columns` | `ls`'s text output and `render` |
-| How old a listing is at a given time | `ListedAt::age_at` | `status::line` |
+| How old a listing is at a given time | `ListedAt::age_at` | `status::age` |
 | The cache's size | `Records::stats` (`stored_bytes`) | the TUI's status line, the daemon's `stats` |
 | Whether a log line, panic message or progress line goes to stderr or the buffer | `stderr_capture`'s active flag | its `Writer`, `Progress::print` and `main`'s panic hook |
 
@@ -3358,21 +3734,73 @@ from a settable test `Clock` shared by the cache and the driver.
   (edit, Enter), whether it equals the last issued (deadline), who owns
   the rows (`Matches`), and the terminal status of the current `Finished`
   (`TerminalStatus` × `Failure`: `Completed`, `Cancelled`, `Incomplete`,
-  `InvalidGlob`). A new phase, input or status fails to compile there. It
-  asserts that each triple is classified in the test's table, as a named
-  test or as unreachable (rows 20, 22 and 23), so a split row such as
-  17–20 or 7/8 can't lose its test while the guard stays green.
+  `InvalidGlob`), whether the history is empty (`Recall`, `Rerun`), and
+  the `KeyOutcome` a key maps to, through its own exhaustive `match` (so
+  `Move`, `Recall` and `Rerun` each land on their rows). A new phase,
+  input, outcome or status fails to compile there. It asserts that each
+  triple is classified in the test's table, as a named test or as
+  unreachable (rows 20, 22 and 23), so a split row such as 17–20 or 7/8
+  can't lose its test while the guard stays green.
+- `key_table_is_exhaustive`: the same guard for *Focus and keys*. It
+  enumerates every `Focus` (through `Focus::ALL`) against a key class per
+  table row (`KeyClass` and its list come from one macro, so the list
+  holds every class; the classes include a Ctrl- and an Alt-modified
+  character and Right before the end of the text), and asserts the focus each key leaves and the `KeyOutcome`
+  it returns, so a new control or key row fails until it is classified.
+- `history_table_is_exhaustive`, beside the session's tests: every
+  H-row × (the entry's run is this run, or newer) × `RunOutcome` variant
+  is classified as a named test or as unreachable.
 - The acceptance criterion: `typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys`,
   `a_refining_key_cancels_the_running_query_and_issues_the_next` (the
-  log records the old query `Cancelled`),
+  session's history records the old query `Incomplete(Cancelled)`),
   `a_parse_error_shows_in_the_status_line_and_keeps_the_results`, and
   `a_cache_hit_shows_its_listing_age` (list `foo/*`, move the test clock
-  three minutes, issue it again: a Hit, and "listed 3m ago").
+  three minutes, issue it again: a Hit, and "listed 3m ago"). Task
+  013's: `the_history_lists_queries_newest_first_and_enter_recalls_one`
+  (two queries listed newest first, each with its glob, match count and
+  age; `j`/`k` and the arrows select, Enter recalls into the pattern
+  box), `an_incomplete_entry_is_marked_and_r_resumes_it_from_the_cache`
+  (a fault fails a listing partway; the entry says "incomplete"; `r`
+  issues it again, the fake's request log shows the resumed request and
+  none from the start, and the entry becomes complete),
+  `the_results_scroll_and_the_more_line_counts_only_rows_below` (each
+  `Move` key, the view following, and the "… and N more" count at the top,
+  the middle and the end), `arriving_rows_keep_the_selected_row_in_place`
+  (scroll into a parked query's rows, release more: under a mid-list
+  selection the selected row is on the same screen line and only the
+  count grew; under a view that showed the last row, the window moves
+  down exactly one, the selection stays visible, and Up then moves the
+  highlight one line over unchanged content), and
+  `a_new_query_resets_the_selection_to_the_top`.
+- 011's deferral to 013: `focus_cycle_visits_every_control_and_shift_tab_reverses_it`
+  sends Shift-Tab through `handle_key`.
+- **Syncing on a finish replaces 012's `log().len() == N`.** That wait
+  meant "the driver has applied that `Finished`". The session writes H5
+  inside `finish`, before the driver applies the result, and a parse
+  error never reaches the history, so waiting for the history to change
+  would not mean the same thing. A migrated test waits for
+  `driver.finishing() == 0` (and, for the current query, the `Ended`
+  phase), and only then asserts on `Session::history()`, through the
+  driver's snapshot. So no assertion runs before rows 17–21 have been
+  applied. A parse error's test asserts that the history did not change,
+  after the same wait.
+- The history's own session tests (H1–H8, `run_state_of_every_outcome`,
+  `history_table_is_exhaustive`) sit beside the session's tests. Wording
+  tests build entries with `HistoryEntry::for_test`.
 - 011's deferrals: `keys_that_leave_the_text_alone_change_no_query`
   (the `Press` filter), `ctrl_c_quits_from_the_download_button`, and
   `a_long_wide_pattern_keeps_the_cursor_inside_the_box`.
 - Unit tests: `every_status_has_words` (one case per `QueryState` and
-  `Age` variant), `age_at_saturates_at_zero`,
+  `Age` variant, and per `RunState` in `history_lines`, each entry built
+  with `HistoryEntry::for_test`),
+  `scroll_follow_matches_the_brute_force_window` (a proptest over
+  `len`, `height`, a starting `Scroll` and a sequence of `Move`s: after
+  each move, the offset equals an oracle's, which tries every offset and
+  keeps the one nearest the previous offset that shows the selection;
+  `selected < len`, `shown ≤ height`, and `more` counts what lies below.
+  A pure function, so the default case count runs in milliseconds; random
+  seeds, failures persisted as the crate's other properties are),
+  `run_state_of_every_outcome`, `age_at_saturates_at_zero`,
   `stored_bytes_counts_every_stored_entry` beside the cache's stats test,
   `held_output_is_written_after_the_capture_ends`, and
   `a_throttle_during_a_capture_writes_nothing_to_the_sink`.
@@ -3380,17 +3808,26 @@ from a settable test `Clock` shared by the cache and the driver.
 ### Modules
 
 - `tui::state`: `App`, what is shown: focus, pattern, the cache size,
-  and the `QueryView`.
+  and the `QueryView`; `Focus` with `next`, `prev` and `ALL`.
+- `tui::scroll`: `Scroll`, `Window` and `Move`; `follow`, `window` and
+  `moved`. Pure, with no ratatui types, so its property test needs no
+  terminal.
 - `tui::driver`: `Driver`, the session, the current and finishing
-  queries; `next_input` and `apply`; and `QueryView` (`Phase`, `Rows`, the
-  query log, the deadline, the stale-size mark), with fields private to
+  queries; `next_input` and `apply`; and `QueryView` (`Phase`, `Rows` with
+  their scroll, the history snapshot with its scroll and selected id, the
+  pane heights, the deadline, the stale-size mark), with fields private to
   this module and read-only accessors.
-- `tui::status`: the status line's and results title's decider and
-  wording.
-- `tui::render`: draws an `App` into a frame. It reads state only, so
-  tests render it into a `TestBackend`.
+- `tui::status`: the deciders and wording of the status line, the
+  results title and the history's entries, and `status::age`.
+- `tui::render`: `layout`, the screen's geometry, and `draw`, which draws
+  an `App` into a frame. It reads state only, so tests render it into a
+  `TestBackend`.
 - `tui::input`: maps a key onto `App`'s focus and pattern and returns a
-  `KeyOutcome`.
+  `KeyOutcome`, `Move` and `Pane` included.
+- `session::history` (outside `tui`): `History`, `HistoryEntry`,
+  `EntryId`, `RunId`, `RunState`, `Partial`, `Annotation` and the
+  `Recorder` a `RunningQuery` carries. Its fields are private to it, and
+  its only mutators are `History::begin` and the `Recorder`.
 - `tui`: owns the terminal, the panic hook and the event loop.
 - `stderr_capture` (crate level, since `main`'s hook, `setup_logging` and
   `progress` use it): the held-output buffer.
@@ -3401,7 +3838,9 @@ from a settable test `Clock` shared by the cache and the driver.
 
 ![TUI: the query phases](docs/diagrams/tui-query.svg)
 
-Sources: [`docs/diagrams/tui.d2`](docs/diagrams/tui.d2) and
-[`docs/diagrams/tui-query.d2`](docs/diagrams/tui-query.d2). Render them
-with `d2 docs/diagrams/tui.d2 docs/diagrams/tui.svg` and
-`d2 docs/diagrams/tui-query.d2 docs/diagrams/tui-query.svg`.
+![TUI: the focus cycle, and a history entry's latest run](docs/diagrams/tui-history.svg)
+
+Sources: [`docs/diagrams/tui.d2`](docs/diagrams/tui.d2),
+[`docs/diagrams/tui-query.d2`](docs/diagrams/tui-query.d2) and
+[`docs/diagrams/tui-history.d2`](docs/diagrams/tui-history.d2). Render
+each with `d2 docs/diagrams/<name>.d2 docs/diagrams/<name>.svg`.
