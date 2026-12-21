@@ -2,6 +2,10 @@
 # feature, which this crate doesn't enable, so its entries are
 # `allow-invalid`: they take effect if the feature is ever turned on.
 disallowed-methods = [
+  { path = "tui_panel_select::clipboard::copy_to_clipboard", reason = "copy through tui::clipboard::copy, which runs between frames and reaches nothing under test (ARCHITECTURE.md § TUI § The mouse § Copying)" },
+  { path = "tui_panel_select::panel::SelectablePanel::copy_selection", reason = "copy through tui::clipboard::copy, which runs between frames and reaches nothing under test (ARCHITECTURE.md § TUI § The mouse § Copying)" },
+  { path = "tui_panel_select::panel::SelectablePanel::handle_mouse", reason = "copy through tui::clipboard::copy, which runs between frames and reaches nothing under test (ARCHITECTURE.md § TUI § The mouse § Copying)" },
+  { path = "tui_panel_select::multiselect::MultiSelectPanel::handle_mouse", reason = "copy through tui::clipboard::copy, which runs between frames and reaches nothing under test (ARCHITECTURE.md § TUI § The mouse § Copying)" },
   { path = "tui_input::backend::crossterm::EventHandler::handle_event", reason = "every text box is a tui::line_edit::LineBox; change it through LineBox::apply, replace or go_to_end (ARCHITECTURE.md § TUI § Line editing)" },
   { path = "tui_input::backend::crossterm::to_input_request", reason = "every text box is a tui::line_edit::LineBox; change it through LineBox::apply, replace or go_to_end (ARCHITECTURE.md § TUI § Line editing)" },
   { path = "tui_input::Input::handle", reason = "every text box is a tui::line_edit::LineBox; change it through LineBox::apply, replace or go_to_end (ARCHITECTURE.md § TUI § Line editing)" },

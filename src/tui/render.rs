@@ -17,16 +17,18 @@
 //! Download button, in columns the pattern box gives up.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect, Size};
 use ratatui::style::{Color, Modifier, Style, Stylize as _};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 
-use super::input;
+use super::driver::QueryView;
+use super::input::{self, Pane};
 use super::limit::LimitBox;
 use super::line_edit::LineBox;
-use super::line_view::LineView;
+use super::line_view::{LineView, columns, graphemes};
 use super::scroll::Window;
+use super::select::{Selection, runs};
 use super::state::{App, Focus, LimitShown};
 use super::status;
 use crate::session::ListedAt;
@@ -52,8 +54,39 @@ pub(crate) struct Areas {
     pub(crate) status: Rect,
 }
 
-/// The screen's geometry: the one decider, for drawing and for the
-/// driver's pane heights.
+impl Areas {
+    /// The control whose area, border included, `at` is in; `None` on the
+    /// status block. A hidden limit control has no cell.
+    pub(crate) fn control_at(&self, at: Position) -> Option<Focus> {
+        let Areas {
+            pattern,
+            limit,
+            download,
+            results,
+            history,
+            status: _,
+        } = *self;
+        [
+            (pattern, Focus::Pattern),
+            (limit, Focus::Limit),
+            (download, Focus::Download),
+            (results, Focus::Results),
+            (history, Focus::History),
+        ]
+        .into_iter()
+        .find_map(|(area, control)| area.contains(at).then_some(control))
+    }
+
+    pub(crate) fn pane(&self, pane: Pane) -> Rect {
+        match pane {
+            Pane::Results => self.results,
+            Pane::History => self.history,
+        }
+    }
+}
+
+/// The screen's geometry: the one decider, for drawing, and for the
+/// driver's pane heights and the mouse.
 pub(crate) fn layout(area: Rect, limit: LimitShown) -> Areas {
     let [top, middle, status] = Layout::vertical([
         Constraint::Length(PATTERN_HEIGHT),
@@ -83,15 +116,114 @@ pub(crate) fn layout(area: Rect, limit: LimitShown) -> Areas {
     }
 }
 
-/// The results pane's capacity in rows, inside its border.
-pub(crate) fn results_height(results: Rect) -> usize {
-    usize::from(Block::bordered().inner(results).height)
+/// The part of a pane's area inside its border.
+pub(crate) fn inside(pane: Rect) -> Rect {
+    Block::bordered().inner(pane)
 }
 
-/// The history pane's capacity in entries, inside its border: an entry
-/// takes two lines, rounded down.
-pub(crate) fn history_height(history: Rect) -> usize {
-    usize::from(Block::bordered().inner(history).height) / 2
+/// The rows one item of `pane` takes: a match one, an entry its glob and
+/// its state.
+pub(crate) fn rows_each(pane: Pane) -> u16 {
+    match pane {
+        Pane::Results => 1,
+        Pane::History => 2,
+    }
+}
+
+/// The capacity in items, rounded down, of `pane` drawn in `area`.
+pub(crate) fn pane_height(pane: Pane, area: Rect) -> usize {
+    usize::from(inside(area).height / rows_each(pane))
+}
+
+/// An item's line: what is before its text, which can't be selected, and
+/// the text, which can.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Shown {
+    /// A match's date and size columns; empty for an entry.
+    pub(crate) lead: String,
+    /// A match's key or an entry's glob, whole. A character that would not
+    /// be drawn is a mark in it, so all of it can be seen; a line break is
+    /// one of those.
+    pub(crate) text: String,
+}
+
+/// The items in `pane`'s window, `height` items high: the one source of
+/// their text, for drawing and for selecting.
+pub(crate) fn shown(view: &QueryView, pane: Pane, height: usize) -> Vec<Shown> {
+    let marked = |text: &str| graphemes(text).into_iter().map(|g| g.symbol).collect();
+    match pane {
+        Pane::Results => {
+            let Some(rows) = view.rows() else {
+                return Vec::new();
+            };
+            let window = rows.scroll().window(rows.items().len(), height);
+            let sizes = crate::decimal_format();
+            rows.items()[window.items()]
+                .iter()
+                .map(|item| {
+                    let crate::MatchColumns { date, size, key } = crate::match_columns(item, sizes);
+                    Shown {
+                        lead: format!("{:>20}  {size:>7}  ", date.unwrap_or_default()),
+                        text: marked(key),
+                    }
+                })
+                .collect()
+        }
+        Pane::History => {
+            let window = view.history_scroll().window(view.history().len(), height);
+            view.history()[window.items()]
+                .iter()
+                .map(|entry| Shown {
+                    lead: String::new(),
+                    text: marked(entry.glob()),
+                })
+                .collect()
+        }
+    }
+}
+
+/// `item` as a line `width` columns wide, a text that doesn't fit ending in
+/// `…`. It is reversed while the item is `selected`, and the characters
+/// numbered in `highlight`, the text selected with the mouse, the other way
+/// round.
+fn item_line(
+    item: &Shown,
+    width: u16,
+    selected: bool,
+    highlight: Option<(usize, usize)>,
+) -> Line<'static> {
+    let Shown { lead, text } = item;
+    let mut spans = vec![Span::from(lead.clone())];
+    let (from, to) = highlight.unwrap_or_default();
+    for run in runs(text, usize::from(width).saturating_sub(columns(lead))) {
+        let span = Span::from(run.symbol);
+        spans.push(if from <= run.first && run.last < to {
+            if selected {
+                span.not_reversed()
+            } else {
+                span.reversed()
+            }
+        } else {
+            span
+        });
+    }
+    let line = Line::from(spans);
+    if selected { line.reversed() } else { line }
+}
+
+/// The highlighted characters of each of the pane's lines. A frame of a size
+/// the driver hasn't been told of has none: other lines may be in it.
+fn highlights(view: &QueryView, pane: Pane, screen: Rect) -> Vec<(usize, usize, usize)> {
+    view.selection()
+        .filter(|selection| selection.pane() == pane && view.size() == Size::from(screen))
+        .map(Selection::highlight)
+        .unwrap_or_default()
+}
+
+fn highlight_of(highlights: &[(usize, usize, usize)], line: usize) -> Option<(usize, usize)> {
+    highlights
+        .iter()
+        .find_map(|&(at, from, to)| (at == line).then_some((from, to)))
 }
 
 pub(crate) fn draw(frame: &mut Frame, app: &App, now: ListedAt) {
@@ -130,28 +262,17 @@ fn draw_results(frame: &mut Frame, app: &App, area: Rect) {
         );
         return;
     };
-    let items = rows.items();
     let scroll = rows.scroll();
-    let Window {
-        offset,
-        shown,
-        more,
-    } = scroll.window(items.len(), results_height(area));
-    let sizes = crate::decimal_format();
-    let mut lines: Vec<Line> = items[offset..offset + shown]
+    let height = pane_height(Pane::Results, area);
+    let Window { offset, more, .. } = scroll.window(rows.items().len(), height);
+    let highlights = highlights(&app.view, Pane::Results, frame.area());
+    let width = inside(area).width;
+    let mut lines: Vec<Line> = shown(&app.view, Pane::Results, height)
         .iter()
         .enumerate()
         .map(|(i, item)| {
-            let crate::MatchColumns { date, size, key } = crate::match_columns(item, sizes);
-            let line = Line::from(format!(
-                "{:>20}  {size:>7}  {key}",
-                date.unwrap_or_default()
-            ));
-            if focused && offset + i == scroll.selected {
-                line.reversed()
-            } else {
-                line
-            }
+            let selected = focused && offset + i == scroll.selected;
+            item_line(item, width, selected, highlight_of(&highlights, i))
         })
         .collect();
     if more > 0 {
@@ -178,20 +299,23 @@ fn draw_history(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
         return;
     }
     let scroll = app.view.history_scroll();
-    let Window {
-        offset,
-        shown,
-        more,
-    } = scroll.window(entries.len(), history_height(area));
-    let mut lines: Vec<Line> = Vec::with_capacity(2 * shown + 1);
-    for (i, entry) in entries[offset..offset + shown].iter().enumerate() {
-        let (glob, state) = status::history_lines(entry, now);
-        let (glob, state) = (Line::from(glob), Line::from(state).dark_gray());
-        if focused && offset + i == scroll.selected {
-            lines.extend([glob.reversed(), state.reversed()]);
-        } else {
-            lines.extend([glob, state]);
-        }
+    let height = pane_height(Pane::History, area);
+    let window = scroll.window(entries.len(), height);
+    let Window { offset, more, .. } = window;
+    let highlights = highlights(&app.view, Pane::History, frame.area());
+    let width = inside(area).width;
+    let items = shown(&app.view, Pane::History, height);
+    let mut lines: Vec<Line> = Vec::with_capacity(2 * items.len() + 1);
+    for (i, (item, entry)) in items.iter().zip(&entries[window.items()]).enumerate() {
+        let selected = focused && offset + i == scroll.selected;
+        let state = Line::from(status::history_state(entry, now)).dark_gray();
+        lines.push(item_line(
+            item,
+            width,
+            selected,
+            highlight_of(&highlights, i),
+        ));
+        lines.push(if selected { state.reversed() } else { state });
     }
     if more > 0 {
         lines.push(Line::from(format!("… and {more} older")).dark_gray());
@@ -280,6 +404,10 @@ fn draw_status(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
     .areas(status);
     frame.render_widget(Paragraph::new(left), left_area);
     frame.render_widget(Paragraph::new(right).right_aligned(), right_area);
+    if let Some(notice) = app.view.selection().and_then(Selection::notice) {
+        frame.render_widget(Paragraph::new(status::copy_words(notice)), hints);
+        return;
+    }
     let hint = input::hints(app.focus(), LimitShown::of(app.limit_box()))
         .iter()
         .map(|hint| hint.words)

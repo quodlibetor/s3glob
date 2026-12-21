@@ -3541,14 +3541,15 @@ that names the wrong control for what is shown, fails. The words, with
 | `Limit` | "Enter: raise, rerun (more requests)" · "type: edit" (`Digit`) · "Tab: results" ⇒ `Results` · "q quit" |
 | `Download`, control hidden | "←: pattern" ⇒ `Pattern` · "Tab: results" ⇒ `Results` · "q quit" · "Ctrl-C quit" |
 | `Download`, control shown | "←: pattern" ⇒ `Pattern` · "Tab or →: raise the limit" ⇒ `Limit` · "q quit" · "Ctrl-C quit" |
-| `Results` | "↑↓ j k PgUp PgDn Home End: move" · "Tab: use and run" · "Enter: use and edit" · "→: history" ⇒ `History` · "type: new glob" · "q quit" |
-| `History` | "↑↓ j k PgUp PgDn Home End: move" · "Enter: recall" · "r: run again" · "←: results" ⇒ `Results` · "q quit" |
+| `Results` | "↑↓ j k: move" · "Tab: run" · "Enter: edit" · "→: history" ⇒ `History` · "type: new glob" · "q quit" |
+| `History` | "↑↓ j k: move" · "Enter: recall" · "r: run again" · "←: results" ⇒ `Results` · "q quit" |
 
 "↑" leaving the results at the first row is not hinted: Up also moves
 the selection, so the hint would read as a move. "→" from the pattern box
-to the Download button isn't either: it needs the cursor at the end, and
-the pattern box's hints must fit an 80-column terminal, "Ctrl-C quit"
-included.
+to the Download button isn't either: it needs the cursor at the end. PgUp,
+PgDn, Home and End move in both panes and aren't hinted. Every control's
+hints fit an 80-column terminal, which `every_controls_hints_fit_80_columns`
+checks.
 
 #### Picking a match
 
@@ -4467,10 +4468,10 @@ logs/2026-*/*.gz
   42 matches · 3m ago
 ```
 
-`status::history_lines(&HistoryEntry, now) -> (String, String)` is the
-one decider for an entry's words, and is an exhaustive `match` over
+`status::history_state(&HistoryEntry, now) -> String` is the one decider
+for the words of an entry's second line, and is an exhaustive `match` over
 `RunState`, `Partial` and `Annotation` with no `_` arm. Line 1 is the
-glob. Line 2 is the match count (the status line's count words) then,
+glob, from `render::shown` (*The mouse § What is selectable*). Line 2 is the match count (the status line's count words) then,
 by state:
 
 | `RunState` | Line 2 after the count |
@@ -4490,7 +4491,7 @@ cancelled and failed runs read alike, since both resume the same way.
 
 **Task 007's slot.** `HistoryEntry::annotation()` returns
 `Option<Annotation>`, and `Annotation` has no variants, so it is always
-`None` and the `match` on it in `history_lines` is empty. When task 007
+`None` and the `match` on it in `history_state` is empty. When task 007
 decides what an annotation means, its variants fail to compile in that
 match until each is worded, and their words go at the end of line 2.
 Nothing here decides what an annotation is computed from; task 007's
@@ -4621,25 +4622,29 @@ the first would come with its date and size, and what people paste is
 keys. The date and size are still reachable with Shift+drag.
 
 ```text
-render::shown(&QueryView, Pane) -> Vec<Shown>     one per item in the pane's window
-Shown = { lead: String, text: String }            lead: the date and size columns; empty in the history
+render::shown(&QueryView, Pane, height) -> Vec<Shown>   one per item in the pane's window
+Shown = { lead: String, text: String }                  lead: the date and size columns; empty in the history
 ```
 
 `shown` is the one source of these lines, for drawing and for selecting,
-so what is copied is what the row was drawn from. In `text` each control
+so what is copied is what the row was drawn from. `height` is the pane's,
+in items: `render` passes that of the area it draws in, the driver that of
+the terminal's size. In `text` each control
 character, and each grapheme that takes no column (a zero-width space, a
 bidirectional override), is replaced with `�`. An S3 key may hold them, and
 whoever writes to the bucket chooses it. ratatui leaves them out of the
 drawing without a trace, so they would be copied unseen, and a newline
 would run the first half of the key as a command when pasted into a shell.
-The `�` shows that the key can't be copied exactly. Width is ratatui's own
-`CellWidth`, which the drawing uses. A joiner, a variation selector or a
+The `�` shows that the key can't be copied exactly. The rule is
+`line_view::graphemes`, which the text boxes show their text by too; width
+is ratatui's own `CellWidth`, which the drawing uses. A joiner, a variation selector or a
 tag character inside a grapheme that is drawn stays, since emoji are made
 with them; a key can still hide one of those.
 
 **A cut key never copies as a broken key by accident.** On 80 columns the
 results have 7 columns left for the key, so most keys are cut. A cut
-`text` ends in `…` in the pane's last column, and **the `…` stands for all
+`text` ends in `…` in the pane's last column (or the one before it, when a
+wide character didn't fit), and **the `…` stands for all
 the characters it hides**: a selection that includes it includes them. So:
 
 - a drag that reaches the `…`, or goes past it, copies the key to its end;
@@ -4649,10 +4654,10 @@ the characters it hides**: a selection that includes it includes them. So:
 
 **Columns and characters.** The crate counts one column per character, so
 the TUI gives it character positions, never screen columns.
-`select::runs(text, width) -> Vec<Run { first, last, columns }>` splits a
-text into the units it is drawn as: one run per grapheme, by ratatui's
-own `styled_graphemes` and display widths, and, in a cut text, one last
-run for the `…` and everything it hides. A run is selected whole or not at
+`select::runs(text, width) -> Vec<Run { first, last, columns, symbol }>`
+splits a text into the units it is drawn as: one run per grapheme, by
+`line_view::graphemes`, and, in a cut text, one last
+run for the `…` and everything it hides. `symbol` is what is drawn for it. A run is selected whole or not at
 all, so a wide character, a letter with a combining accent and the `…`
 can't be split. Every run has at least one column. `runs` is used for the
 drawing (which characters are shown, and the `…`) and for finding the run
@@ -4674,7 +4679,9 @@ gives nothing to select, and its rows can still be clicked.
 
 **The highlight** toggles reverse video on the selected characters: they
 are reversed on an ordinary row, and plain on the selected row, which is
-already reversed. So it shows without colour, and in both cases.
+already reversed. So it shows without colour, and in both cases. A frame
+drawn at a size the driver hasn't been told of yet has no highlight: its
+window can hold other lines.
 
 #### The selection's states
 
@@ -4789,7 +4796,9 @@ button is down or something is selected.
 
 `Scroll::scrolled(self, w: Wheel, len, height) -> Scroll` moves the
 **window**: `w` is `Up(n)` or `Down(n)`, the offset moves by `n` items and
-stops at 0 and at the smallest offset that shows the last item. The row
+stops at 0 and at the smallest offset that shows the last item. A pane that
+grew can already be past that one; there `Down` moves nothing, since the
+last item shows, and `Up` moves by `n`. The row
 selection is then moved by as little as keeps it inside the window. Moving
 the selection alone, as terminals that turn the wheel into arrow keys do,
 would show nothing until it reached the pane's edge, and nothing at all in
@@ -4809,9 +4818,9 @@ and `tui::run` calls `tui::clipboard::copy(&text, mode)`, the one caller of
 the crate's `copy_to_clipboard`. So a test that drives a `Driver` sees the
 text and cannot reach a clipboard, and under `cfg(test)` `copy` also uses
 `ClipboardMode::None`. clippy's `disallowed-methods` lists the crate's
-functions that copy: `clipboard::copy_to_clipboard`, and `copy_selection`
-and `handle_mouse` of `SelectablePanel` and `MultiSelectPanel`, with one
-`expect`, in `copy`.
+functions that copy: `clipboard::copy_to_clipboard`,
+`SelectablePanel::copy_selection`, and `handle_mouse` of `SelectablePanel`
+and `MultiSelectPanel`, with one `expect`, in `copy`.
 
 **It runs on the loop's thread, between one frame and the next.** OSC 52
 is written to stdout, where ratatui writes too. A frame is flushed when
@@ -4827,8 +4836,8 @@ that waits for the program to end; it is the crate's own, as `EventStream`'s is 
 **Which way it goes.** The crate uses the first of `xclip`, `xsel`,
 `wl-copy`, `pbcopy` and `clip.exe` that fits the machine, starts and takes
 the text, and OSC 52 otherwise. `clipboard::mode(&Env, text) ->
-ClipboardMode` is the TUI's one decision on top. `apply` calls it at the
-release:
+ClipboardMode` is the TUI's one decision on top. `Selection::on_mouse`
+calls it at the release:
 
 1. `TUI_PANEL_SELECT_CLIPBOARD`, the crate's own variable, when it holds a
    mode the crate knows.
@@ -4844,8 +4853,8 @@ release:
    `clip.exe` and garbles it.
 4. `Auto` otherwise.
 
-`Env` holds the four variables and whether this is Windows. `tui::run`
-reads it once and `Config` carries it, so
+`Env` holds what these variables say and whether this is Windows. `main`
+reads it once into `tui::Config`, and `Env` is built from a lookup, so
 `the_clipboard_mode_by_environment` is a table test that sets no variable.
 
 **A program that starts and then fails is not noticed.** The crate counts
@@ -5112,7 +5121,7 @@ process-global; its tests rely on nextest's one process per test.
 | The limit control's box is the current query's | type: it is inside `Phase`, so it goes when the phase is replaced |
 | The TUI's limit never goes down, and the control's limit in force is the driver's | type: `KeyOutcome::Raise`'s number comes only from `LimitBox::raised`, which is above the hit limit; row 33a is the only writer of `max_prefixes`, and it issues, which replaces the phase and the box in it. `a_raised_limit_holds_for_later_queries` |
 | A raised re-run requests no page the stopped run received, and its results equal a fresh uncached run's | the cache's questions carry no limit, so the re-run asks the same ones; `a_raised_limit_requests_only_what_the_stopped_run_did_not_receive`, one case per stop site |
-| Only `tui::input` moves focus | type: `StoredFocus::set` is private to it, and its callers are `handle_key` (with its helper `type_into_pattern`) and `handle_click`, whose `Click` can't name a hidden limit control; `Recall`'s move to the pattern is `handle_key`'s row, not the driver's |
+| Only `tui::input` moves focus | type: `StoredFocus::set` is private to it (assigning a new `StoredFocus` would get round it, and nothing does), and its callers are `handle_key` (with its helper `type_into_pattern`) and `handle_click`, whose `Click` can't name a hidden limit control; `Recall`'s move to the pattern is `handle_key`'s row, not the driver's |
 | A drag moves neither the focus nor a selected row, and a click lands only on the row that was pressed | only M8 selects a row, from `Pressed`, which `Selection::check` drops when its line changes; `a_drag_selects_and_the_release_copies_it`, `a_click_is_lost_when_its_row_moves` |
 | A text box marks everything it hides, and its cursor is inside it and on its character, unless the box is too narrow for that (*The pattern box*) | `LineView::new` decides both; `prop_a_line_view_marks_what_it_hides_and_holds_the_cursor`, over bucket names, texts, cursors and widths, drawn into a ratatui buffer |
 | A key acts once | the `Press` filter in `handle_key`; `keys_that_leave_the_text_alone_change_no_query` sends a release |
@@ -5143,17 +5152,18 @@ process-global; its tests rely on nextest's one process per test.
 | What any input does to the query state, rows, scrolls, history snapshot and deadline | `Driver::apply` | the event loop in `tui::run`, and the tests |
 | What the history holds, and which run an entry shows | `session::history`: `History::begin` and the `Recorder`'s `add`, `end` and `Drop` (H1–H8), read through `Session::history` | the TUI's history pane; task 009's `list_history` |
 | Which entries the history removes | `History::fold`, through the private `Entry::settled` and `Entry::empty` (H9) | `Recorder::end` and the `Recorder`'s `Drop`, after each run's end |
-| Whether a run is incomplete | `RunState::of(&RunOutcome)` | `Recorder::end` (H5) and the `Recorder`'s `Drop` (H6); the TUI's wording through `status::history_lines` |
-| An entry's words, and task 007's slot | `status::history_lines` | `render` |
+| Whether a run is incomplete | `RunState::of(&RunOutcome)` | `Recorder::end` (H5) and the `Recorder`'s `Drop` (H6); the TUI's wording through `status::history_state` |
+| An entry's words, and task 007's slot | `status::history_state` | `render` |
 | The visible window of a list, and what "… N more" counts | `Scroll::follow`, read through `Scroll::window`; `Scroll::moved` for a move | `Driver::apply` (moves, resizes, history refreshes) and `render` (both panes) |
 | Where the wheel leaves a pane's window and row selection | `Scroll::scrolled` | `Driver::apply` |
 | The row a click selects | `Scroll::select`, for the line `Selection::on_mouse` returns | `Driver::apply` |
 | What a button event does to the text selection | `Selection::on_mouse` | `Driver::apply` |
 | Whether a selection still stands | `Selection::check` | `Driver::apply`, after every input |
+| How a character that would not be drawn is shown | `line_view::graphemes` | `render::shown`, `select::runs`, `LineView` |
 | Which text of a pane can be selected, and how it is drawn | `render::shown`, split by `select::runs` | `render::draw`, `Selection` |
-| How a copy reaches the clipboard, and whether it is sent at all | `clipboard::mode`; worded by `status::copy_words` | `Driver::apply`, which hands the mode to `clipboard::copy` |
+| How a copy reaches the clipboard, and whether it is sent at all | `clipboard::mode`; worded by `status::copy_words` | `Selection::on_mouse`; `tui::run` hands the mode to `clipboard::copy` |
 | The screen's geometry, the panes' heights and which pane a cell is in | `render::layout` | `render::draw`, and `Driver` for paging, following and the mouse |
-| A listing's `Age` at a given time | `status::age` | `status::line` (the rows) and `status::history_lines` (each entry) |
+| A listing's `Age` at a given time | `status::age` | `status::line` (the rows) and `status::history_state` (each entry) |
 | Whether a glob is valid | the session (`Session::query_glob`, through `GlobOptions::matcher`) | the TUI, which renders its `InvalidGlob` |
 | What the status line says | `status::line`, worded by `status::words` | `render` |
 | The results pane's title | `status::results_title` | `render` |
@@ -5164,7 +5174,7 @@ process-global; its tests rely on nextest's one process per test.
 
 ### Tests
 
-All in `src/tui/tests.rs`, on `#[tokio::test(start_paused = true)]`
+All in `src/tui/tests.rs`, the mouse's in `src/tui/tests/mouse.rs`, on `#[tokio::test(start_paused = true)]`
 (current-thread, paused tokio clock), each driving a `Driver` through
 its real `next_input` and `apply` over a `Session` on a `Cache` over the
 fake keyspace, with keys sent through the event channel and assertions
@@ -5329,10 +5339,11 @@ from a settable test `Clock` shared by the cache and the driver.
     that needs it completes, and so does `r` on an entry stopped earlier.
   - `the_limit_control_fits_80_columns`: on an 80-column `TestBackend`,
     both borders' words for a nine-digit limit and count, every
-    `NotALimit`'s words, the "· incomplete · prefix limit" state beside
-    the cache size and age, and the hints of the pattern box, the button
-    and the control are drawn whole, and
+    `NotALimit`'s words, and the "· incomplete · prefix limit" state beside
+    the cache size and age are drawn whole, and
     the Download button is where it was.
+  - `every_controls_hints_fit_80_columns`: each control's hints are drawn
+    whole, with the limit control shown and hidden.
   - `a_long_bucket_name_leaves_the_glob_its_room`: at 80 columns, buckets
     of 30, 38 and 63 characters, with the control and without, against the
     row as drawn and the cursor's position.
@@ -5365,7 +5376,8 @@ from a settable test `Clock` shared by the cache and the driver.
     there is no run), and `the_clipboard_mode_by_environment`.
   - `scroll_follow_matches_the_brute_force_window` also takes wheel steps
     and clicks. After a wheel step the offset equals the oracle's, which
-    tries every offset up to the first that shows the last item and keeps
+    tries every offset up to the first that shows the last item (or up to
+    the previous offset, when that is further) and keeps
     the one nearest the previous offset moved by `n`; the selection is the
     shown item nearest the previous one; and `follow` changes nothing. A
     click on any shown item selects it and leaves the offset.
@@ -5392,7 +5404,7 @@ from a settable test `Clock` shared by the cache and the driver.
   (the `Press` filter), `ctrl_c_quits_from_the_download_button`, and
   `a_long_wide_pattern_keeps_the_cursor_inside_the_box`.
 - Unit tests: `every_status_has_words` (one case per `QueryState` and
-  `Age` variant, and per `RunState` in `history_lines`, each entry built
+  `Age` variant, and per `RunState` in `history_state`, each entry built
   with `HistoryEntry::for_test`),
   `scroll_follow_matches_the_brute_force_window` (a proptest over
   `len`, `height`, a starting `Scroll` and a sequence of `Move`s: after
@@ -5411,8 +5423,9 @@ from a settable test `Clock` shared by the cache and the driver.
 - `tui::state`: `App`, what is shown: focus, the pattern (a `LineBox`),
   the cache size, and the `QueryView`; `Focus` with `next`, `prev` and
   `ALL`; and `LimitShown`.
-- `tui::select`: `Selection`, `Notice`, `Run` and `runs`: the text selected
-  with the mouse, over the crate's `SelectablePanel`.
+- `tui::select`: `Selection`, `Notice`, `Run` and `runs`, and what
+  `on_mouse` takes and returns, `PaneText`, `Button` and `Act`: the text
+  selected with the mouse, over the crate's `SelectablePanel`.
 - `tui::clipboard`: `Env`, `mode` and `copy`, the one way to the clipboard.
 - `tui::scroll`: `Scroll`, `Window`, `Move` and `Wheel`; `follow`,
   `window`, `moved`, `select` and `scrolled`. Pure, with no ratatui
@@ -5436,7 +5449,8 @@ from a settable test `Clock` shared by the cache and the driver.
 - `tui::line_edit`: `ADDED`, `request` and `LineBox` (`apply`, `replace`,
   `go_to_end` and read accessors), the line-editing keymap and the text
   box every box is, over a private `tui-input` `Input`.
-- `tui::line_view`: `LineView`, what a text box shows of its line.
+- `tui::line_view`: `LineView`, what a text box shows of its line, and
+  `graphemes`, how any text is drawn.
 - `glob_matcher` (outside `tui`) gains `escape_literal` and
   `pattern_for_match`, beside `GLOB_CHARS` and the parser.
 - `session::history` (outside `tui`): `History`, `HistoryEntry`,

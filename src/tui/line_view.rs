@@ -14,7 +14,7 @@ const MIN_TEXT: usize = 24;
 const LEAST_TEXT: usize = 5;
 
 /// Stands for what is hidden on its side.
-const HIDDEN: &str = "…";
+pub(super) const HIDDEN: &str = "…";
 /// A bucket prefix with its end hidden.
 const SHORT_END: &str = "…/";
 
@@ -75,8 +75,41 @@ impl LineView {
 
 /// The columns ratatui draws `text` in. `unicode-width` alone gives fewer
 /// for a halfwidth kana with a voiced mark.
-fn columns(text: &str) -> usize {
+pub(super) fn columns(text: &str) -> usize {
     usize::from(text.cell_width())
+}
+
+/// Stands for a character that ratatui would leave out of the drawing.
+const UNDRAWN: char = '\u{FFFD}';
+
+/// One grapheme of a text.
+pub(super) struct Drawn {
+    /// What is drawn for it, in at least one column.
+    pub(super) symbol: String,
+    /// Its length in the text, in characters.
+    pub(super) chars: usize,
+}
+
+/// The graphemes of `text`, split by the same rule the terminal's cells are
+/// filled by. A control character, and a grapheme that takes no column, are
+/// drawn as a mark: ratatui would leave them out without a trace. The
+/// symbols joined are a text that this leaves as it is.
+pub(super) fn graphemes(text: &str) -> Vec<Drawn> {
+    let text: String = text
+        .chars()
+        .map(|c| if c.is_control() { UNDRAWN } else { c })
+        .collect();
+    Span::from(text)
+        .styled_graphemes(Style::new())
+        .map(|g| Drawn {
+            symbol: if columns(g.symbol) == 0 {
+                UNDRAWN.to_string()
+            } else {
+                g.symbol.to_owned()
+            },
+            chars: g.symbol.chars().count(),
+        })
+        .collect()
 }
 
 /// The bucket's prefix in a box `width` columns wide: whole if that leaves
@@ -103,8 +136,7 @@ fn prefix(bucket: &str, width: usize) -> String {
     short + SHORT_END
 }
 
-/// A text as it is drawn: one symbol a grapheme, split by the same rule the
-/// terminal's cells are filled by.
+/// A text as it is drawn: one symbol a grapheme.
 struct Cells {
     symbols: Vec<String>,
     /// The cursor's symbol; `symbols.len()` at the end of the text.
@@ -113,30 +145,16 @@ struct Cells {
 
 impl Cells {
     fn new(text: &str, cursor: usize) -> Self {
-        // ratatui leaves control characters out, which would hide them
-        // unmarked and shift the cursor.
-        let text: String = text
-            .chars()
-            .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
-            .collect();
-        let mut symbols: Vec<String> = Span::from(text)
-            .styled_graphemes(Style::new())
-            .map(|g| g.symbol.to_owned())
-            .collect();
+        let drawn = graphemes(text);
         let mut chars = 0;
-        let cursor = symbols
+        let cursor = drawn
             .iter()
-            .position(|symbol| {
-                chars += symbol.chars().count();
+            .position(|grapheme| {
+                chars += grapheme.chars;
                 chars > cursor
             })
-            .unwrap_or(symbols.len());
-        // Nor does it draw a character that takes no column.
-        for symbol in &mut symbols {
-            if columns(symbol) == 0 {
-                *symbol = '\u{FFFD}'.to_string();
-            }
-        }
+            .unwrap_or(drawn.len());
+        let symbols = drawn.into_iter().map(|grapheme| grapheme.symbol).collect();
         Cells { symbols, cursor }
     }
 

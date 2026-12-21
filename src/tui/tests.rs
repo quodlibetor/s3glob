@@ -2,7 +2,10 @@
 //! of ARCHITECTURE.md § TUI § Queries' transition table, with an
 //! exhaustiveness guard over (phase, input, guard case). Each drives a
 //! `Driver` through its real `next_input` and `apply` over a `Session` on a
-//! `Cache` over the fake keyspace, on a paused tokio clock.
+//! `Cache` over the fake keyspace, on a paused tokio clock. The mouse's
+//! are in [`mouse`].
+
+mod mouse;
 
 use std::collections::BTreeSet;
 use std::io;
@@ -23,15 +26,16 @@ use ratatui::crossterm::event::{
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::clipboard;
 use super::driver::{Config, DEBOUNCE, Driver, Finished, Flow, Input, Matched, Phase, PhaseView};
 use super::input::{
-    Hint, KEY_CLASSES, KeyClass, KeyOutcome, Pane, ResultsAt, Then, handle_key, hints,
+    Hint, KEY_CLASSES, KeyClass, KeyOutcome, Pane, ResultsAt, StoredFocus, Then, handle_key, hints,
 };
 use super::limit::LimitBox;
 use super::line_edit::LineBox;
 use super::render::draw;
 use super::scroll::{Move, Scroll};
-use super::state::{App, Focus, LimitShown, StoredFocus};
+use super::state::{App, Focus, LimitShown};
 use crate::S3Object;
 use crate::cache::Cache;
 use crate::glob_matcher::{GlobOptions, PrefixLimit, PrefixResult};
@@ -253,7 +257,7 @@ struct Harness<S: PageSource> {
 }
 
 /// What one step woke for, and what the loop does next.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Step {
     input: &'static str,
     flow: Flow,
@@ -262,6 +266,7 @@ struct Step {
 fn input_name(input: &Input) -> &'static str {
     match input {
         Input::Terminal(Event::Key(_)) => "key",
+        Input::Terminal(Event::Mouse(_)) => "mouse",
         Input::Terminal(_) => "terminal",
         Input::TerminalEnded => "terminal_ended",
         Input::TerminalError(_) => "terminal_error",
@@ -402,6 +407,7 @@ impl<S: PageSource> Harness<S> {
                 glob: glob.to_owned(),
                 glob_options,
                 error_policy,
+                clipboard: clipboard::Env::plain(),
             },
             ratatui::layout::Size::new(WIDTH, HEIGHT),
         );
@@ -1049,17 +1055,10 @@ async fn a_tick_refreshes_a_stale_cache_size_and_nothing_else() {
     }
 }
 
-fn other_events() -> [Event; 4] {
-    let mouse = MouseEvent {
-        kind: MouseEventKind::Moved,
-        column: 1,
-        row: 1,
-        modifiers: KeyModifiers::NONE,
-    };
+fn other_events() -> [Event; 3] {
     [
         Event::FocusGained,
         Event::FocusLost,
-        Event::Mouse(mouse),
         Event::Paste("bar/*".to_owned()),
     ]
 }
@@ -1278,7 +1277,7 @@ fn focus_cycle_visits_every_control_and_shift_tab_reverses_it() {
             assert_eq!(outcome, KeyOutcome::Nothing);
         }
         assert_eq!(back, want_back, "{shown:?}");
-        focus.set(F::History);
+        focus = StoredFocus::new(F::History);
         assert_eq!(
             press(&mut focus, KeyCode::Tab),
             (F::Pattern, KeyOutcome::Nothing),
@@ -2188,6 +2187,7 @@ enum Case {
     Quit,
     Resize,
     OtherTerminalEvent,
+    Mouse,
     TerminalEnded,
     TerminalError,
     DeadlineSamePattern,
@@ -2257,7 +2257,8 @@ fn input_cases(input: &Input) -> Vec<Case> {
         Input::Terminal(event) => match event {
             Event::Key(_) => KEY_OUTCOMES.into_iter().flat_map(key_cases).collect(),
             Event::Resize(..) => vec![Case::Resize],
-            Event::FocusGained | Event::FocusLost | Event::Mouse(_) | Event::Paste(_) => {
+            Event::Mouse(_) => vec![Case::Mouse],
+            Event::FocusGained | Event::FocusLost | Event::Paste(_) => {
                 vec![Case::OtherTerminalEvent]
             }
         },
@@ -2525,6 +2526,7 @@ fn classified() -> Vec<(PhaseKind, Case, &'static str)> {
         C::OtherTerminalEvent,
         "other_terminal_events_change_nothing",
     );
+    each(&all, C::Mouse, "mouse_table_is_exhaustive");
     each(
         &all,
         C::PickRunRows,
@@ -3139,8 +3141,36 @@ async fn a_raised_limit_holds_for_later_queries() {
     );
 }
 
-/// On an 80-column terminal nothing of the control, its hints or the status
-/// it explains is cut, and the Download button doesn't move.
+/// On an 80-column terminal the hints of every control are whole, with the
+/// limit control shown and without.
+#[tokio::test(start_paused = true)]
+async fn every_controls_hints_fit_80_columns() {
+    let (mut h, _fake) = limited();
+    let mut seen = Vec::new();
+    for shown in LIMIT_SHOWN {
+        if shown == LimitShown::Yes {
+            h.type_text("*/x").await;
+            h.run_to_end().await;
+        }
+        assert_eq!(LimitShown::of(h.app().limit_box()), shown);
+        let first = h.app().focus();
+        loop {
+            let focus = h.app().focus();
+            let words: Vec<&str> = hints(focus, shown).iter().map(|hint| hint.words).collect();
+            let line = row(&render_wide(h.app(), h.clock.now(), 80), HEIGHT - 2);
+            assert!(line.contains(&words.join(" · ")), "{focus:?}: {line}");
+            seen.push((shown == LimitShown::Yes, focus));
+            h.press(KeyCode::BackTab).await;
+            if h.app().focus() == first {
+                break;
+            }
+        }
+    }
+    assert_eq!(seen.len(), 2 * Focus::ALL.len() - 1, "{seen:?}");
+}
+
+/// On an 80-column terminal nothing of the control or the status it
+/// explains is cut, and the Download button doesn't move.
 #[tokio::test(start_paused = true)]
 async fn the_limit_control_fits_80_columns() {
     let (mut h, _fake) = limited();
@@ -3191,20 +3221,9 @@ async fn the_limit_control_fits_80_columns() {
     );
     assert!(row(&shown, 1).contains("s3://bkt/*/x"));
 
-    let hint_line = |h: &Harness<FakeKeyspace>| {
-        let words: Vec<&str> = hints(h.app().focus(), LimitShown::Yes)
-            .iter()
-            .map(|hint| hint.words)
-            .collect();
-        let line = row(&screen(h), HEIGHT - 2);
-        assert!(line.contains(&words.join(" · ")), "{line}");
-    };
-    hint_line(&h);
     h.press(KeyCode::Tab).await;
-    hint_line(&h);
     h.press(KeyCode::Tab).await;
     assert_eq!(h.app().focus(), Focus::Limit);
-    hint_line(&h);
     for (text, why) in [
         (String::new(), "type a number"),
         (format!("{}0", usize::MAX), "too large"),

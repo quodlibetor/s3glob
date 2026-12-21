@@ -57,6 +57,10 @@ tokio-util = { version = "0.7", features = ["rt", "codec"] }
 parking_lot = "0.12"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
 tui-input = "0.15.6"
+# Exact: the crate is young, and an upgrade should be read before it is
+# taken. No default features: its `TerminalGuard` installs a panic hook of
+# its own.
+tui-panel-select = { version = "=0.2.0", default-features = false }
 # Only to turn on `event-stream` for the crossterm ratatui uses: the code
 # uses `ratatui::crossterm`. A version that drifts from ratatui's leaves
 # `ratatui::crossterm::event::EventStream` undefined, a compile error.

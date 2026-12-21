@@ -50,6 +50,21 @@ s3glob tui my-bucket
 
 ![s3glob tui in action](./static/s3glob-tui.gif)
 
+In the results and the history, click a row to select it, turn the wheel to
+scroll, and drag to select text, which is copied when you let go. Hold Shift
+(Option in iTerm2) to use the terminal's own mouse instead: Shift+drag selects
+anything on the screen, and a middle click pastes only with Shift.
+
+The text goes to `xclip`, `xsel`, `wl-copy`, `pbcopy` or `clip.exe` if there is
+one, and otherwise to your terminal as an OSC 52 escape sequence, as it does
+over SSH without X forwarding. If a copy doesn't arrive:
+
+- Set `TUI_PANEL_SELECT_CLIPBOARD` to choose the way: `osc52`, `x11`, `wayland`,
+  `auto`, or `none` to never copy. `osc52` helps when `DISPLAY` is stale, as in a
+  tmux session you reattached from another machine.
+- In tmux, OSC 52 needs `set -g allow-passthrough on` where s3glob runs. When you
+  SSH from inside a local tmux, that tmux needs `set -g set-clipboard on`.
+
 TLS certificates are verified using your OS's trust settings (via `rustls-platform-verifier`).
 To use the AWS SDK's built-in verifier instead, set `S3GLOB_PLATFORM_TLS=false`.
 

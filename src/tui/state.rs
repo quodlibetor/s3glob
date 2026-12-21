@@ -2,12 +2,12 @@
 //! the driver change it.
 
 use super::driver::QueryView;
+use super::input::StoredFocus;
 use super::limit::LimitBox;
 use super::line_edit::LineBox;
 
-/// The control that keys go to. Tab, Shift-Tab and some arrow keys move
-/// it (`input::handle_key`, its only writer); the focused control draws a
-/// thick border.
+/// The control that keys go to. Keys and clicks move it (`tui::input`, its
+/// only writer); the focused control draws a thick border.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Focus {
     /// The glob pattern box: printable keys edit the pattern.
@@ -80,31 +80,6 @@ impl LimitShown {
             Some(_) => LimitShown::Yes,
             None => LimitShown::No,
         }
-    }
-}
-
-/// The focus as last set. The limit control can go while it has focus, so
-/// the focus is read only through [`StoredFocus::get`], which knows whether
-/// the control is there.
-#[derive(Debug)]
-pub(crate) struct StoredFocus(Focus);
-
-impl StoredFocus {
-    pub(crate) fn new(focus: Focus) -> Self {
-        StoredFocus(focus)
-    }
-
-    /// The control that has focus: a hidden limit control reads as the
-    /// pattern box.
-    pub(crate) fn get(&self, limit: LimitShown) -> Focus {
-        match (self.0, limit) {
-            (Focus::Limit, LimitShown::No) => Focus::Pattern,
-            (focus, LimitShown::Yes | LimitShown::No) => focus,
-        }
-    }
-
-    pub(crate) fn set(&mut self, focus: Focus) {
-        self.0 = focus;
     }
 }
 

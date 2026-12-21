@@ -2,11 +2,13 @@
 //!
 //! ARCHITECTURE.md § *TUI* is the design. [`state`] holds what is shown
 //! and where focus is, [`render`] draws it ([`line_view`] decides what a
-//! text box shows), [`input`] maps keys onto it,
+//! text box shows), [`input`] maps keys and clicks onto it, [`select`]
+//! holds the text selected with the mouse and [`clipboard`] sends it,
 //! [`limit`] is the limit control's number, [`driver`] runs the queries and
 //! [`status`] words their state; this module owns the terminal and the
 //! event loop.
 
+mod clipboard;
 mod driver;
 mod input;
 mod limit;
@@ -14,12 +16,13 @@ mod line_edit;
 mod line_view;
 mod render;
 mod scroll;
+mod select;
 mod state;
 mod status;
 #[cfg(test)]
 mod tests;
 
-use std::io::{self, stdout};
+use std::io::{self, Write, stdout};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, ThreadId};
@@ -28,15 +31,18 @@ use anyhow::Result;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
-    EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    DisableMouseCapture, EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
+#[cfg(not(windows))]
+use ratatui::crossterm::style::Print;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
     supports_keyboard_enhancement,
 };
 
+pub(crate) use clipboard::Env as ClipboardEnv;
 pub(crate) use driver::Config;
 use driver::{Driver, Flow};
 
@@ -62,6 +68,9 @@ pub(crate) async fn run<S: PageSource>(
         let input = driver.next_input(&mut events).await;
         match driver.apply(input)? {
             Flow::Continue => {}
+            // Between frames: the sequence it may write to stdout can't land
+            // inside one.
+            Flow::Copy { text, mode } => clipboard::copy(&text, mode),
             Flow::Quit => break,
         }
     }
@@ -70,8 +79,19 @@ pub(crate) async fn run<S: PageSource>(
     Ok(())
 }
 
-/// Raw mode, the alternate screen and, where the terminal has it, the
-/// kitty keyboard protocol's disambiguation flag, held while the TUI runs.
+/// Asks for presses, releases, drags and the wheel, with SGR coordinates.
+/// crossterm's `EnableMouseCapture` also asks for every movement of the
+/// pointer, each of which would wake the loop and cross the network.
+#[cfg(not(windows))]
+const CAPTURE_BUTTONS: Print<&str> = Print("\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+/// The Windows console has one mouse setting, and no sequence for it.
+#[cfg(windows)]
+const CAPTURE_BUTTONS: ratatui::crossterm::event::EnableMouseCapture =
+    ratatui::crossterm::event::EnableMouseCapture;
+
+/// Raw mode, the alternate screen, the captured mouse and, where the
+/// terminal has it, the kitty keyboard protocol's disambiguation flag, held
+/// while the TUI runs.
 ///
 /// The panic hook restores the terminal before the panic message prints, so
 /// the message lands on the normal screen; dropping the guard restores it
@@ -88,6 +108,8 @@ struct Held {
     active: AtomicBool,
     /// The keyboard enhancement flags were pushed, so the restore pops them.
     pushed: AtomicBool,
+    /// The mouse was captured, so the restore lets it go.
+    captured: AtomicBool,
 }
 
 impl TerminalGuard {
@@ -97,6 +119,7 @@ impl TerminalGuard {
         let held = Arc::new(Held {
             active: AtomicBool::new(true),
             pushed: AtomicBool::new(false),
+            captured: AtomicBool::new(false),
         });
         install_restore_hook(Arc::clone(&held), thread::current().id());
         let guard = TerminalGuard { held };
@@ -119,11 +142,14 @@ impl TerminalGuard {
                 PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
             )?;
         }
+        // Marked first, as above.
+        guard.held.captured.store(true, Ordering::SeqCst);
+        execute!(stdout(), CAPTURE_BUTTONS)?;
         Ok(guard)
     }
 
     fn restore(&self) -> io::Result<()> {
-        restore_once(&self.held)
+        restore_once(&self.held, &mut stdout())
     }
 }
 
@@ -141,32 +167,73 @@ fn install_restore_hook(held: Arc<Held>, tui_thread: ThreadId) {
     std::panic::set_hook(Box::new(move |info| {
         if thread::current().id() == tui_thread {
             // The panic message that follows matters more than this error.
-            let _ = restore_once(&held);
+            let _ = restore_once(&held, &mut stdout());
         }
         previous(info);
     }));
 }
 
-/// Restores the terminal the first time it is called while active; the
-/// hook and the guard's drop both run on a panic.
-fn restore_once(held: &Held) -> io::Result<()> {
+/// Restores the terminal, `out`, the first time it is called while active;
+/// the hook and the guard's drop both run on a panic.
+fn restore_once(held: &Held, out: &mut impl Write) -> io::Result<()> {
     if held.active.swap(false, Ordering::SeqCst) {
-        // Each step is attempted, raw mode first, so one failing still
-        // undoes the others; the first error is the one reported. The flags
-        // are popped before leaving the alternate screen, whose stack they
-        // were pushed on.
-        let raw = disable_raw_mode();
-        let flags = if held.pushed.load(Ordering::SeqCst) {
-            execute!(stdout(), PopKeyboardEnhancementFlags)
+        // Each step is attempted, so one failing still undoes the others;
+        // the first error is the one reported. The mouse goes before raw
+        // mode: Windows restores the console mode saved when the capture
+        // began, which is the raw one. The flags are popped before leaving
+        // the alternate screen, whose stack they were pushed on.
+        let mouse = if held.captured.load(Ordering::SeqCst) {
+            execute!(out, DisableMouseCapture)
         } else {
             Ok(())
         };
-        let screen = execute!(stdout(), LeaveAlternateScreen);
+        let raw = disable_raw_mode();
+        let flags = if held.pushed.load(Ordering::SeqCst) {
+            execute!(out, PopKeyboardEnhancementFlags)
+        } else {
+            Ok(())
+        };
+        let screen = execute!(out, LeaveAlternateScreen);
         // On the normal screen now: what was held is written there.
         crate::stderr_capture::end();
+        mouse?;
         raw?;
         flags?;
         screen?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    /// The mouse goes first, then the keyboard protocol, then the alternate
+    /// screen; what was never turned on is not undone; and only once.
+    #[test]
+    fn the_terminal_is_restored_in_order_and_once() {
+        let held = |pushed, captured| Held {
+            active: AtomicBool::new(true),
+            pushed: AtomicBool::new(pushed),
+            captured: AtomicBool::new(captured),
+        };
+        let restored = |held: &Held| {
+            let mut out = Vec::new();
+            restore_once(held, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let all = held(true, true);
+        let out = restored(&all);
+        let place = |sequence: &str| {
+            assert_eq!(out.matches(sequence).count(), 1, "{sequence:?} in {out:?}");
+            out.find(sequence).unwrap()
+        };
+        let mouse = ["\x1b[?1000l", "\x1b[?1002l", "\x1b[?1006l"].map(place);
+        let keyboard = place("\x1b[<1u");
+        let screen = place("\x1b[?1049l");
+        assert!(mouse.iter().all(|&at| at < keyboard), "{out:?}");
+        assert!(keyboard < screen, "{out:?}");
+        assert_eq!(restored(&all), "", "a second call writes nothing");
+        assert_eq!(restored(&held(false, false)), "\x1b[?1049l");
+    }
 }

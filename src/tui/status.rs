@@ -2,9 +2,10 @@
 //! entries.
 //!
 //! [`line`] is the one decider for the status line and [`words`] its one
-//! wording map; [`results_title`] shares the state words. [`history_lines`]
-//! words an entry, [`limit_words`] words the limit control, and [`age`] is
-//! the one rule from a listing's time to an [`Age`].
+//! wording map; [`results_title`] shares the state words. [`history_state`]
+//! words an entry's state, [`limit_words`] the limit control and
+//! [`copy_words`] a copy, and [`age`] is the one rule from a listing's time
+//! to an [`Age`].
 
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use humansize::{DECIMAL, SizeFormatter};
 
 use super::driver::{Matched, Outcome, PhaseView, RowsState};
 use super::limit::{LimitBox, NotALimit};
+use super::select::Notice;
 use super::state::App;
 use crate::session::{HistoryEntry, ListedAt, Partial, RunState};
 
@@ -138,26 +140,26 @@ pub(crate) fn age(live: bool, listed_at: Option<ListedAt>, now: ListedAt) -> Age
     }
 }
 
-/// An entry's two lines: its glob, then its match count and state. Words
+/// An entry's second line, under its glob: its match count and state. Words
 /// for every `RunState` and `Annotation`; the age in the status line's
 /// words, without "listed" before a time (the pane is narrow, and it is
 /// implied there).
-pub(crate) fn history_lines(entry: &HistoryEntry, now: ListedAt) -> (String, String) {
+pub(crate) fn history_state(entry: &HistoryEntry, now: ListedAt) -> String {
     let state = entry.state();
     let age = age_words(age(state == RunState::Listing, entry.listed_at(), now), "");
     let matches = count(entry.matches());
-    let second = match state {
+    let words = match state {
         RunState::Listing | RunState::Complete => format!("  {matches} · {age}"),
         RunState::Incomplete(Partial::Cancelled | Partial::Failed) => format!(
             "  {matches} · {} · {age}",
             state_word(RowsState::Incomplete)
         ),
     };
-    // Task 007 words each variant here, at the end of the second line.
+    // Task 007 words each variant here, at the end of the line.
     if let Some(annotation) = entry.annotation() {
         match annotation {}
     }
-    (entry.glob().to_owned(), second)
+    words
 }
 
 /// The status line's words: (left, right). The one wording map.
@@ -231,6 +233,21 @@ pub(crate) fn limit_words(limit: &LimitBox) -> (String, String) {
         Err(NotALimit::NotAbove(limit)) => format!("not over {limit}"),
     };
     (format!("Raise {} to", hit.limit()), below)
+}
+
+/// What the person is told after a copy, in place of the key hints. Whether
+/// the text arrived can't be known: no reply says so.
+pub(crate) fn copy_words(notice: Notice) -> String {
+    match notice {
+        Notice::Sent { lines } => {
+            let s = if lines == 1 { "" } else { "s" };
+            format!(
+                "sent {lines} line{s} to the clipboard · not there? \
+                 Shift+drag (iTerm2: Option+drag)"
+            )
+        }
+        Notice::Off => "not copied: TUI_PANEL_SELECT_CLIPBOARD turns copying off".to_owned(),
+    }
 }
 
 /// The results pane's title, and whether it, and its rows, are dim: the
@@ -464,11 +481,7 @@ mod tests {
         ];
         for (state, matches, listed_at, want) in entries {
             let entry = HistoryEntry::for_test("a/*", state, matches, listed_at);
-            assert_eq!(
-                history_lines(&entry, at(42)),
-                ("a/*".to_owned(), want.to_owned()),
-                "{state:?}"
-            );
+            assert_eq!(history_state(&entry, at(42)), want, "{state:?}");
         }
     }
 }

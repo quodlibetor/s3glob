@@ -860,6 +860,7 @@ async fn run_tui(opts: &Opts, pattern: &str, retrier: &mut Option<retry::Retrier
             glob,
             glob_options: opts.glob_options(),
             error_policy: opts.error_policy(),
+            clipboard: tui::ClipboardEnv::read(),
         },
         clock,
     )

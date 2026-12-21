@@ -1,5 +1,6 @@
-//! Keys to state changes. The one decider for what a key does, and the
-//! only writer of focus.
+//! Keys and clicks to state changes. [`handle_key`] is the one decider for
+//! what a key does, [`handle_click`] for where a click moves the focus, and
+//! nothing else writes it: [`StoredFocus::set`] is private to this module.
 
 use std::num::NonZeroUsize;
 
@@ -8,7 +9,53 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use super::limit::LimitBox;
 use super::line_edit::{Applied, LineBox};
 use super::scroll::Move;
-use super::state::{Focus, LimitShown, StoredFocus};
+use super::state::{Focus, LimitShown};
+
+/// The focus as last set. The limit control can go while it has focus, so
+/// the focus is read only through [`StoredFocus::get`], which knows whether
+/// the control is there.
+#[derive(Debug)]
+pub(crate) struct StoredFocus(Focus);
+
+impl StoredFocus {
+    pub(crate) fn new(focus: Focus) -> Self {
+        StoredFocus(focus)
+    }
+
+    /// The control that has focus: a hidden limit control reads as the
+    /// pattern box.
+    pub(crate) fn get(&self, limit: LimitShown) -> Focus {
+        match (self.0, limit) {
+            (Focus::Limit, LimitShown::No) => Focus::Pattern,
+            (focus, LimitShown::Yes | LimitShown::No) => focus,
+        }
+    }
+
+    fn set(&mut self, focus: Focus) {
+        self.0 = focus;
+    }
+}
+
+/// A click that moves the focus.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Click<'a> {
+    Pattern,
+    /// It holds the control's box, which there is only while it is shown.
+    Limit(#[expect(dead_code, reason = "having it proves that the control is shown")] &'a LimitBox),
+    /// On an item of a pane.
+    Row(Pane),
+}
+
+/// Move the focus to the control that was clicked. Its text, cursor and
+/// selected item are left as they are.
+pub(crate) fn handle_click(focus: &mut StoredFocus, click: Click) {
+    focus.set(match click {
+        Click::Pattern => Focus::Pattern,
+        Click::Limit(_) => Focus::Limit,
+        Click::Row(Pane::Results) => Focus::Results,
+        Click::Row(Pane::History) => Focus::History,
+    });
+}
 
 /// A pane with a selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -342,19 +389,9 @@ pub(crate) fn hints(focus: Focus, limit: LimitShown) -> &'static [Hint] {
             to: Some(to),
         }
     }
-    const MOVES: Hint = acts(
-        &[
-            K::Up,
-            K::Down,
-            K::J,
-            K::K,
-            K::PageUp,
-            K::PageDown,
-            K::Home,
-            K::End,
-        ],
-        "↑↓ j k PgUp PgDn Home End: move",
-    );
+    // The paging keys move too; naming them would cut the line at 80
+    // columns.
+    const MOVES: Hint = acts(&[K::Up, K::Down, K::J, K::K], "↑↓ j k: move");
     const Q_QUITS: Hint = acts(&[K::Q], "q quit");
     const CTRL_C_QUITS: Hint = acts(&[K::CtrlC], "Ctrl-C quit");
     const TO_PATTERN: Hint = goes(&[K::Left], "←: pattern", Focus::Pattern);
@@ -402,8 +439,8 @@ pub(crate) fn hints(focus: Focus, limit: LimitShown) -> &'static [Hint] {
             const {
                 &[
                     MOVES,
-                    acts(&[K::Tab], "Tab: use and run"),
-                    acts(&[K::Enter], "Enter: use and edit"),
+                    acts(&[K::Tab], "Tab: run"),
+                    acts(&[K::Enter], "Enter: edit"),
                     goes(&[K::Right], "→: history", Focus::History),
                     acts(&[K::Char], "type: new glob"),
                     Q_QUITS,

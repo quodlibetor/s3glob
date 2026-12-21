@@ -2,8 +2,8 @@
 //!
 //! [`Driver::next_input`] waits for the next input, and [`Driver::apply`]
 //! is the one decider for what it does to the phase, the rows and their
-//! scroll, the history snapshot and its selection, and the debounce
-//! deadline. Those live in [`QueryView`], whose fields
+//! scroll, the history snapshot and its selection, the text selected with
+//! the mouse, and the debounce deadline. Those live in [`QueryView`], whose fields
 //! are private to this module, so nothing else writes them.
 
 use std::io;
@@ -12,15 +12,18 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, Stream, StreamExt as _};
-use ratatui::crossterm::event::Event;
-use ratatui::layout::{Rect, Size};
+use ratatui::crossterm::event::{Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect, Size};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
+use tui_panel_select::ClipboardMode;
 
-use super::input::{KeyOutcome, Pane, ResultsAt, Then, handle_key};
+use super::clipboard;
+use super::input::{Click, KeyOutcome, Pane, ResultsAt, Then, handle_click, handle_key};
 use super::limit::LimitBox;
 use super::render;
-use super::scroll::{Move, Scroll};
-use super::state::{App, LimitShown};
+use super::scroll::{Move, Scroll, Wheel};
+use super::select::{Act, Button, PaneText, Selection};
+use super::state::{App, Focus, LimitShown};
 use crate::cache::Cache;
 use crate::glob_matcher::{GlobOptions, PrefixResult, pattern_for_match};
 use crate::listing::PageSource;
@@ -39,6 +42,9 @@ pub(crate) const DEBOUNCE: Duration = Duration::from_millis(200);
 
 /// How often the age's words and a stale cache size are refreshed.
 const TICK: Duration = Duration::from_secs(1);
+
+/// How far one turn of the wheel scrolls a pane, in screen rows.
+const WHEEL_ROWS: u16 = 3;
 
 /// One issued query, numbered by the driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,18 +259,19 @@ pub(crate) struct QueryView {
     history: Vec<HistoryEntry>,
     /// The history's window; its `selected` is `history_selected`'s index.
     history_scroll: Scroll,
-    /// The selected entry, written only by a move, a recall or a re-run.
+    /// The selected entry, written only by a move, a recall, a re-run, a
+    /// click, or a wheel that moves it.
     /// `None` selects the newest entry, worked out again at each refresh.
     history_selected: Option<EntryId>,
     /// The debounce deadline: the last edit plus [`DEBOUNCE`], while set.
     deadline: Option<Instant>,
     /// A query finished since the cache size was read.
     size_stale: bool,
-    /// The results pane's height in rows, from `render::layout` of the
-    /// terminal's size.
-    results_height: usize,
-    /// The history pane's height in entries, likewise.
-    history_height: usize,
+    /// The terminal's. `render::layout` of it says where the panes are and
+    /// how many items they hold.
+    size: Size,
+    /// The text selected with the mouse, checked after every input.
+    selection: Option<Selection>,
 }
 
 impl Default for QueryView {
@@ -277,8 +284,8 @@ impl Default for QueryView {
             history_selected: None,
             deadline: None,
             size_stale: false,
-            results_height: 0,
-            history_height: 0,
+            size: Size::ZERO,
+            selection: None,
         }
     }
 }
@@ -304,6 +311,15 @@ impl QueryView {
     /// The selected history entry, if there is any entry.
     pub(crate) fn selected_entry(&self) -> Option<&HistoryEntry> {
         self.history.get(self.history_scroll.selected)
+    }
+
+    pub(crate) fn size(&self) -> Size {
+        self.size
+    }
+
+    /// The text selected with the mouse.
+    pub(crate) fn selection(&self) -> Option<&Selection> {
+        self.selection.as_ref()
     }
 
     /// Whether the debounce deadline is set.
@@ -339,18 +355,53 @@ impl QueryView {
         self.phase.pattern() == Some(pattern)
     }
 
-    /// Record the pane heights for a terminal of `size`, and re-follow the
-    /// selection with them.
+    /// Where the controls are.
+    fn areas(&self, limit: LimitShown) -> render::Areas {
+        render::layout(Rect::from((Position::ORIGIN, self.size)), limit)
+    }
+
+    /// Where a pane is. The limit control takes its room from the pattern
+    /// box alone, so the panes are the same with it and without.
+    fn pane_area(&self, pane: Pane) -> Rect {
+        self.areas(LimitShown::No).pane(pane)
+    }
+
+    /// A pane's capacity in items.
+    fn height(&self, pane: Pane) -> usize {
+        render::pane_height(pane, self.pane_area(pane))
+    }
+
+    /// The lines of a pane that can be selected, and where they are.
+    fn pane_text(&self, pane: Pane) -> PaneText {
+        PaneText {
+            inner: render::inside(self.pane_area(pane)),
+            rows_each: render::rows_each(pane),
+            lines: render::shown(self, pane, self.height(pane)),
+        }
+    }
+
+    /// Record the terminal's size, and re-follow the selections with its
+    /// pane heights. A new width moves the `…` of a cut line, so a text
+    /// selection could come to end inside what it hides: it goes.
     fn set_size(&mut self, size: Size) {
-        // The limit control takes its room from the pattern box alone, so
-        // the panes' heights are the same with it and without.
-        let areas = render::layout(Rect::new(0, 0, size.width, size.height), LimitShown::No);
-        self.results_height = render::results_height(areas.results);
-        self.history_height = render::history_height(areas.history);
+        if size != self.size {
+            self.selection = None;
+        }
+        self.size = size;
+        let height = self.height(Pane::Results);
         if let Some(rows) = &mut self.rows {
-            rows.scroll = rows.scroll.follow(rows.items.len(), self.results_height);
+            rows.scroll = rows.scroll.follow(rows.items.len(), height);
         }
         self.follow_history();
+    }
+
+    /// Drop a text selection whose lines are no longer as they were.
+    fn check_selection(&mut self) {
+        if let Some(selection) = self.selection.take() {
+            let pane = selection.pane();
+            let lines = render::shown(self, pane, self.height(pane));
+            self.selection = selection.check(&lines);
+        }
     }
 
     /// Replace the history snapshot and re-follow its selection.
@@ -370,15 +421,59 @@ impl QueryView {
             selected,
             offset: self.history_scroll.offset,
         }
-        .follow(self.history.len(), self.history_height);
+        .follow(self.history.len(), self.height(Pane::History));
     }
 
-    /// Move the history's selection, and keep the entry it lands on.
-    fn move_history(&mut self, step: Move) {
-        self.history_scroll =
-            self.history_scroll
-                .moved(step, self.history.len(), self.history_height);
+    /// Change a pane's scroll by `change`, given its scroll, its length and
+    /// its height.
+    fn scroll_pane(&mut self, pane: Pane, change: impl Fn(Scroll, usize, usize) -> Scroll) {
+        let height = self.height(pane);
+        match pane {
+            Pane::Results => {
+                if let Some(rows) = &mut self.rows {
+                    rows.scroll = change(rows.scroll, rows.items.len(), height);
+                }
+            }
+            Pane::History => {
+                self.history_scroll = change(self.history_scroll, self.history.len(), height);
+            }
+        }
+    }
+
+    /// Keep the entry the history's selection is on.
+    fn keep_entry(&mut self) {
         self.history_selected = self.selected_entry().map(HistoryEntry::id);
+    }
+
+    /// Apply a move key to a pane's selection.
+    fn move_in(&mut self, pane: Pane, step: Move) {
+        self.scroll_pane(pane, |scroll, len, height| scroll.moved(step, len, height));
+        if pane == Pane::History {
+            self.keep_entry();
+        }
+    }
+
+    /// Select the item on `line` of a pane's window.
+    fn select_line(&mut self, pane: Pane, line: usize) {
+        self.scroll_pane(pane, |scroll, len, height| {
+            scroll.select(scroll.offset + line, len, height)
+        });
+        if pane == Pane::History {
+            self.keep_entry();
+        }
+    }
+
+    /// Scroll a pane by the wheel.
+    fn wheel(&mut self, pane: Pane, wheel: Wheel) {
+        let entry = self.history_scroll.selected;
+        self.scroll_pane(pane, |scroll, len, height| {
+            scroll.scrolled(wheel, len, height)
+        });
+        // Else the next refresh would follow the newest entry back to the
+        // top.
+        if self.history_scroll.selected != entry {
+            self.keep_entry();
+        }
     }
 
     /// Where the results' selection is: Up's row in `handle_key`.
@@ -412,6 +507,8 @@ pub(crate) struct Config {
     pub(crate) glob: String,
     pub(crate) glob_options: GlobOptions,
     pub(crate) error_policy: ErrorPolicy,
+    /// What decides how a copy reaches the clipboard.
+    pub(crate) clipboard: clipboard::Env,
 }
 
 /// A query's finish, resolved.
@@ -456,9 +553,14 @@ pub(crate) enum Input {
 }
 
 /// What the loop does after an input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Flow {
     Continue,
+    /// Send this to the clipboard, then go on.
+    Copy {
+        text: String,
+        mode: ClipboardMode,
+    },
     Quit,
 }
 
@@ -470,6 +572,7 @@ pub(crate) struct Driver<S: PageSource> {
     /// What every query is issued with. Only a raise (row 33a) changes it,
     /// and only its prefix limit, upwards.
     glob_options: GlobOptions,
+    clipboard: clipboard::Env,
     next_id: u64,
     /// The `finish()` of every handle that left `Phase::Running`.
     finishing: FuturesUnordered<BoxFuture<'static, Finished>>,
@@ -484,6 +587,7 @@ impl<S: PageSource> Driver<S> {
             glob,
             glob_options,
             error_policy,
+            clipboard,
         } = config;
         let session = Session::new(
             Arc::clone(&cache),
@@ -502,6 +606,7 @@ impl<S: PageSource> Driver<S> {
             session,
             cache,
             glob_options,
+            clipboard,
             next_id: 0,
             finishing: FuturesUnordered::new(),
             tick,
@@ -531,6 +636,11 @@ impl<S: PageSource> Driver<S> {
         self.session.history()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_clipboard(&mut self, env: clipboard::Env) {
+        self.clipboard = env;
+    }
+
     /// Wait for the next input. Input comes first, so typing stays
     /// responsive under a stream of matches; the deadline comes before
     /// query events, so a long stream can't delay a refinement. Every arm is
@@ -544,6 +654,7 @@ impl<S: PageSource> Driver<S> {
             session: _,
             cache: _,
             glob_options: _,
+            clipboard: _,
             next_id: _,
             finishing,
             tick,
@@ -576,17 +687,22 @@ impl<S: PageSource> Driver<S> {
 
     /// Apply `input`: the one decider for the query state machine. After
     /// every input, whatever it was, the history snapshot is refreshed
-    /// from the session.
+    /// from the session, and then the text selection is checked against the
+    /// lines as they are now.
     pub(crate) fn apply(&mut self, input: Input) -> io::Result<Flow> {
         let flow = self.apply_input(input);
         let history = self.session.history();
         self.app.view.refresh_history(history);
+        self.app.view.check_selection();
         flow
     }
 
     fn apply_input(&mut self, input: Input) -> io::Result<Flow> {
         match input {
             Input::Terminal(Event::Key(key)) => {
+                if key.kind == KeyEventKind::Press {
+                    self.app.view.selection = None;
+                }
                 let App {
                     bucket: _,
                     focus,
@@ -599,13 +715,7 @@ impl<S: PageSource> Driver<S> {
                 match handle_key(focus, pattern, limit, results_at, key) {
                     KeyOutcome::Quit => return Ok(Flow::Quit),
                     KeyOutcome::Nothing => {}
-                    KeyOutcome::Move(Pane::Results, step) => {
-                        let height = self.app.view.results_height;
-                        if let Some(rows) = &mut self.app.view.rows {
-                            rows.scroll = rows.scroll.moved(step, rows.items.len(), height);
-                        }
-                    }
-                    KeyOutcome::Move(Pane::History, step) => self.app.view.move_history(step),
+                    KeyOutcome::Move(pane, step) => self.app.view.move_in(pane, step),
                     // Recall acts as an edit: the debounce issues it unless
                     // it is the last issued pattern (row 7).
                     KeyOutcome::Recall => {
@@ -654,9 +764,8 @@ impl<S: PageSource> Driver<S> {
             Input::Terminal(Event::Resize(width, height)) => {
                 self.app.view.set_size(Size { width, height });
             }
-            Input::Terminal(
-                Event::FocusGained | Event::FocusLost | Event::Mouse(_) | Event::Paste(_),
-            ) => {}
+            Input::Terminal(Event::Mouse(event)) => return Ok(self.on_mouse(event)),
+            Input::Terminal(Event::FocusGained | Event::FocusLost | Event::Paste(_)) => {}
             Input::TerminalEnded => return Ok(Flow::Quit),
             Input::TerminalError(e) => return Err(e),
             Input::Deadline => {
@@ -680,6 +789,78 @@ impl<S: PageSource> Driver<S> {
             }
         }
         Ok(Flow::Continue)
+    }
+
+    /// Apply a mouse event (ARCHITECTURE.md § TUI § The mouse has the table).
+    fn on_mouse(&mut self, event: MouseEvent) -> Flow {
+        let MouseEvent {
+            kind,
+            column,
+            row,
+            // A terminal that keeps Shift for itself sends no event.
+            modifiers: _,
+        } = event;
+        let at = Position::new(column, row);
+        let App {
+            bucket: _,
+            focus,
+            pattern,
+            cache_bytes: _,
+            view,
+        } = &mut self.app;
+        let limit = view.limit_box(pattern.value());
+        let control = view.areas(LimitShown::of(limit)).control_at(at);
+        let pane = match control {
+            Some(Focus::Results) => Some(Pane::Results),
+            Some(Focus::History) => Some(Pane::History),
+            Some(Focus::Pattern | Focus::Download | Focus::Limit) | None => None,
+        };
+        let button = match kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                // A text box takes no drag, so the press is its click.
+                match (control, limit) {
+                    (Some(Focus::Pattern), _) => handle_click(focus, Click::Pattern),
+                    (Some(Focus::Limit), Some(limit)) => handle_click(focus, Click::Limit(limit)),
+                    _ => {}
+                }
+                Button::Press(pane)
+            }
+            MouseEventKind::Drag(MouseButton::Left) => Button::Drag,
+            MouseEventKind::Up(MouseButton::Left) => Button::Release,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                if let Some(pane) = pane {
+                    let items = usize::from(WHEEL_ROWS / render::rows_each(pane));
+                    view.wheel(
+                        pane,
+                        if kind == MouseEventKind::ScrollUp {
+                            Wheel::Up(items)
+                        } else {
+                            Wheel::Down(items)
+                        },
+                    );
+                }
+                return Flow::Continue;
+            }
+            MouseEventKind::Down(MouseButton::Right | MouseButton::Middle)
+            | MouseEventKind::Drag(MouseButton::Right | MouseButton::Middle)
+            | MouseEventKind::Up(MouseButton::Right | MouseButton::Middle)
+            | MouseEventKind::Moved
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => return Flow::Continue,
+        };
+        let held = view.selection.take();
+        let text = |pane| view.pane_text(pane);
+        let (selection, act) = Selection::on_mouse(held, button, at, text, &self.clipboard);
+        view.selection = selection;
+        match act {
+            Act::Nothing => Flow::Continue,
+            Act::Copy { text, mode } => Flow::Copy { text, mode },
+            Act::Click(pane, line) => {
+                view.select_line(pane, line);
+                handle_click(focus, Click::Row(pane));
+                Flow::Continue
+            }
+        }
     }
 
     /// Start the pattern as the current query. The session cancels the one
@@ -735,6 +916,7 @@ impl<S: PageSource> Driver<S> {
     }
 
     fn on_event(&mut self, event: QueryEvent) {
+        let height = self.app.view.height(Pane::Results);
         let QueryView {
             phase,
             rows,
@@ -743,8 +925,8 @@ impl<S: PageSource> Driver<S> {
             history_selected: _,
             deadline: _,
             size_stale: _,
-            results_height,
-            history_height: _,
+            size: _,
+            selection: _,
         } = &mut self.app.view;
         // Events come only from the handle inside `Running`.
         let Phase::Running(running) = phase else {
@@ -760,7 +942,7 @@ impl<S: PageSource> Driver<S> {
                     // drawn.
                     Some(rows) if rows.owner == running.id => {
                         rows.items.extend(batch);
-                        rows.scroll = rows.scroll.follow(rows.items.len(), *results_height);
+                        rows.scroll = rows.scroll.follow(rows.items.len(), height);
                     }
                     Some(_) | None => {
                         *rows = Some(Rows {

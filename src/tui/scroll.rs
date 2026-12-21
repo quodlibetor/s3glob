@@ -3,8 +3,10 @@
 //!
 //! [`Scroll::follow`] is the one decider for the visible window: the
 //! offset moves only as far as it must to keep the selection in view.
-//! [`Scroll::window`] reads it for drawing, and [`Scroll::moved`] applies
-//! a key's move before following. Heights are in items, not rows.
+//! [`Scroll::window`] reads it for drawing, [`Scroll::moved`] applies a
+//! key's move and [`Scroll::select`] a click's before following, and
+//! [`Scroll::scrolled`] turns the wheel, which moves the window itself.
+//! Heights are in items, not rows.
 
 /// The selection's index and the first index shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +24,13 @@ pub(crate) struct Window {
     pub(crate) more: usize,
 }
 
+impl Window {
+    /// The indices of the items shown.
+    pub(crate) fn items(self) -> std::ops::Range<usize> {
+        self.offset..self.offset + self.shown
+    }
+}
+
 /// A selection move, from a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Move {
@@ -31,6 +40,13 @@ pub(crate) enum Move {
     PageDown,
     Home,
     End,
+}
+
+/// A turn of the wheel, in items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wheel {
+    Up(usize),
+    Down(usize),
 }
 
 impl Scroll {
@@ -102,6 +118,38 @@ impl Scroll {
         }
         .follow(len, height)
     }
+
+    /// Select the item at `index`, which must be in the window, so the
+    /// offset stays.
+    pub(crate) fn select(self, index: usize, len: usize, height: usize) -> Scroll {
+        let next = Scroll {
+            selected: index,
+            offset: self.offset,
+        }
+        .follow(len, height);
+        debug_assert_eq!(next.offset, self.offset, "{index} is out of view");
+        next
+    }
+
+    /// Move the window by the wheel, as far as the first item or the last
+    /// one, and the selection as little as keeps it inside.
+    pub(crate) fn scrolled(self, wheel: Wheel, len: usize, height: usize) -> Scroll {
+        let now = self.follow(len, height);
+        if len == 0 || height == 0 {
+            return now;
+        }
+        let offset = match wheel {
+            Wheel::Up(n) => now.offset.saturating_sub(n),
+            // The smallest offset that shows the last item; a pane that grew
+            // can be past it, and stays there.
+            Wheel::Down(n) => (now.offset + n).min(now.offset.max(len.saturating_sub(height))),
+        };
+        let last_shown = (offset + capacity(len, height, offset)).min(len) - 1;
+        Scroll {
+            selected: now.selected.clamp(offset, last_shown),
+            offset,
+        }
+    }
 }
 
 /// How many items fit from `offset`: one row goes to the "… and N more"
@@ -164,15 +212,48 @@ mod tests {
         }
     }
 
-    fn move_strategy() -> impl Strategy<Value = Move> {
-        prop::sample::select(vec![
+    /// The window after the wheel, by trying every offset: up to the first
+    /// that shows the last item, or to `previous` when that is past it.
+    fn oracle_wheel(len: usize, height: usize, previous: usize, wheel: Wheel) -> usize {
+        if len == 0 || height == 0 {
+            return previous;
+        }
+        let end = (0..len).find(|&o| shows(len, height, o, len - 1)).unwrap();
+        let (previous, n) = (isize::try_from(previous).unwrap(), |n| {
+            isize::try_from(n).unwrap()
+        });
+        let target = match wheel {
+            Wheel::Up(by) => previous - n(by),
+            Wheel::Down(by) => previous + n(by),
+        };
+        (0..=end.max(usize::try_from(previous).unwrap()))
+            .min_by_key(|&o| n(o).abs_diff(target))
+            .unwrap()
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Step {
+        Key(Move),
+        Wheel(Wheel),
+        /// A click on a shown item.
+        Click(prop::sample::Index),
+    }
+
+    fn step_strategy() -> impl Strategy<Value = Step> {
+        let moves = prop::sample::select(vec![
             Move::Up,
             Move::Down,
             Move::PageUp,
             Move::PageDown,
             Move::Home,
             Move::End,
-        ])
+        ]);
+        prop_oneof![
+            4 => moves.prop_map(Step::Key),
+            1 => (0usize..6).prop_map(|n| Step::Wheel(Wheel::Up(n))),
+            1 => (0usize..6).prop_map(|n| Step::Wheel(Wheel::Down(n))),
+            1 => any::<prop::sample::Index>().prop_map(Step::Click),
+        ]
     }
 
     proptest! {
@@ -183,19 +264,44 @@ mod tests {
             len in 0usize..40,
             height in 0usize..10,
             start in (0usize..45, 0usize..45),
-            moves in prop::collection::vec(move_strategy(), 0..20),
+            steps in prop::collection::vec(step_strategy(), 0..20),
         ) {
             let mut scroll = Scroll { selected: start.0, offset: start.1 }.follow(len, height);
             let selected = if len == 0 { 0 } else { start.0.min(len - 1) };
             prop_assert_eq!(scroll.selected, selected);
             let first = if len == 0 { 0 } else { oracle_offset(len, height, start.1, selected) };
             prop_assert_eq!(scroll.offset, first);
-            for step in moves {
-                let previous = scroll.offset;
-                let want = oracle_selected(step, scroll.selected, len, height);
-                scroll = scroll.moved(step, len, height);
-                prop_assert_eq!(scroll.selected, want);
-                prop_assert_eq!(scroll.offset, oracle_offset(len, height, previous, want));
+            for step in steps {
+                let previous = scroll;
+                match step {
+                    Step::Key(step) => {
+                        let want = oracle_selected(step, previous.selected, len, height);
+                        scroll = previous.moved(step, len, height);
+                        prop_assert_eq!(scroll.selected, want);
+                        let offset = oracle_offset(len, height, previous.offset, want);
+                        prop_assert_eq!(scroll.offset, offset);
+                    }
+                    Step::Wheel(wheel) => {
+                        scroll = previous.scrolled(wheel, len, height);
+                        let offset = oracle_wheel(len, height, previous.offset, wheel);
+                        prop_assert_eq!(scroll.offset, offset);
+                        let nearest = (0..len)
+                            .filter(|&i| shows(len, height, offset, i))
+                            .min_by_key(|&i| i.abs_diff(previous.selected));
+                        prop_assert_eq!(scroll.selected, nearest.unwrap_or(previous.selected));
+                    }
+                    Step::Click(index) => {
+                        let w = previous.window(len, height);
+                        if w.shown == 0 {
+                            continue;
+                        }
+                        let clicked = w.offset + index.index(w.shown);
+                        scroll = previous.select(clicked, len, height);
+                        prop_assert_eq!(scroll.selected, clicked);
+                        prop_assert_eq!(scroll.offset, previous.offset);
+                    }
+                }
+                prop_assert_eq!(scroll.follow(len, height), scroll);
                 let w = scroll.window(len, height);
                 prop_assert_eq!(w.offset, scroll.offset);
                 prop_assert!(w.shown <= height);
