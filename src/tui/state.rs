@@ -5,23 +5,48 @@ use tui_input::Input;
 
 use super::driver::QueryView;
 
-/// The control that keys go to. Tab and the arrow keys move it; the
-/// rendered control draws a thick border while it has it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The control that keys go to. Tab, Shift-Tab and some arrow keys move
+/// it (`input::handle_key`, its only writer); the focused control draws a
+/// thick border.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Focus {
     /// The glob pattern box: printable keys edit the pattern.
     Pattern,
     /// The Download button beside the pattern box.
     Download,
+    /// The results pane: keys move its selection.
+    Results,
+    /// The history pane: keys select, recall and re-run past queries.
+    History,
 }
 
 impl Focus {
-    /// The next control in Tab order. With two controls, Shift-Tab's order
-    /// is the same.
+    /// Every control, in Tab order.
+    #[cfg(test)]
+    pub(crate) const ALL: [Focus; 4] = [
+        Focus::Pattern,
+        Focus::Download,
+        Focus::Results,
+        Focus::History,
+    ];
+
+    /// The next control in Tab order: left to right, top to bottom.
     pub(crate) fn next(self) -> Self {
         match self {
             Focus::Pattern => Focus::Download,
+            Focus::Download => Focus::Results,
+            Focus::Results => Focus::History,
+            Focus::History => Focus::Pattern,
+        }
+    }
+
+    /// The previous control: Shift-Tab, which undoes `next`.
+    pub(crate) fn prev(self) -> Self {
+        match self {
+            Focus::Pattern => Focus::History,
             Focus::Download => Focus::Pattern,
+            Focus::Results => Focus::Download,
+            Focus::History => Focus::Results,
         }
     }
 }

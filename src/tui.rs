@@ -8,6 +8,7 @@
 mod driver;
 mod input;
 mod render;
+mod scroll;
 mod state;
 mod status;
 #[cfg(test)]
@@ -44,7 +45,8 @@ pub(crate) async fn run<S: PageSource>(
 ) -> Result<()> {
     let guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-    let mut driver = Driver::new(cache, config);
+    let size = terminal.size()?;
+    let mut driver = Driver::new(cache, config, size);
     let mut events = EventStream::new();
     loop {
         terminal.draw(|frame| render::draw(frame, driver.app(), clock.now()))?;

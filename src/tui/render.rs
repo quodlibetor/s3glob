@@ -20,6 +20,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 use unicode_width::UnicodeWidthChar as _;
 
+use super::scroll::Window;
 use super::state::{App, Focus};
 use super::status;
 use crate::session::ListedAt;
@@ -32,17 +33,50 @@ const HISTORY_WIDTH: u16 = 40;
 /// The status block: a border, the status line, the key hints, a border.
 const STATUS_HEIGHT: u16 = 4;
 
-pub(crate) fn draw(frame: &mut Frame, app: &App, now: ListedAt) {
-    let [top, middle, bottom] = Layout::vertical([
+/// Where each control is drawn.
+pub(crate) struct Areas {
+    pub(crate) pattern: Rect,
+    pub(crate) download: Rect,
+    pub(crate) results: Rect,
+    pub(crate) history: Rect,
+    pub(crate) status: Rect,
+}
+
+/// The screen's geometry: the one decider, for drawing and for the
+/// driver's pane heights.
+pub(crate) fn layout(area: Rect) -> Areas {
+    let [top, middle, status] = Layout::vertical([
         Constraint::Length(PATTERN_HEIGHT),
         Constraint::Fill(1),
         Constraint::Length(STATUS_HEIGHT),
     ])
-    .areas(frame.area());
+    .areas(area);
     let [pattern, download] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(DOWNLOAD_WIDTH)]).areas(top);
     let [results, history] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(HISTORY_WIDTH)]).areas(middle);
+    Areas {
+        pattern,
+        download,
+        results,
+        history,
+        status,
+    }
+}
+
+/// The results pane's capacity in rows, inside its border.
+pub(crate) fn results_height(results: Rect) -> usize {
+    usize::from(Block::bordered().inner(results).height)
+}
+
+pub(crate) fn draw(frame: &mut Frame, app: &App, now: ListedAt) {
+    let Areas {
+        pattern,
+        download,
+        results,
+        history,
+        status: bottom,
+    } = layout(frame.area());
 
     draw_pattern(frame, app, pattern);
     draw_download(frame, app, download);
@@ -55,11 +89,12 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, now: ListedAt) {
 }
 
 /// The rows, as `ls` shows them; dim while they are an earlier query's.
-/// What doesn't fit is counted on the last line.
+/// The window comes from the rows' scroll; the rows below it are counted
+/// on the last line.
 fn draw_results(frame: &mut Frame, app: &App, area: Rect) {
     let (title, dim) = status::results_title(app);
-    let block = Block::bordered().title(title);
-    let inner = block.inner(area);
+    let focused = app.focus == Focus::Results;
+    let block = control_block(focused).title(title);
     let Some(rows) = app.view.rows() else {
         frame.render_widget(
             Paragraph::new(format!("Type a glob to list s3://{}/", app.bucket).dark_gray())
@@ -68,26 +103,32 @@ fn draw_results(frame: &mut Frame, app: &App, area: Rect) {
         );
         return;
     };
-    let height = usize::from(inner.height);
     let items = rows.items();
-    let shown = if items.len() > height {
-        height.saturating_sub(1)
-    } else {
-        items.len()
-    };
+    let scroll = rows.scroll();
+    let Window {
+        offset,
+        shown,
+        more,
+    } = scroll.window(items.len(), results_height(area));
     let sizes = crate::decimal_format();
-    let mut lines: Vec<Line> = items[..shown]
+    let mut lines: Vec<Line> = items[offset..offset + shown]
         .iter()
-        .map(|item| {
+        .enumerate()
+        .map(|(i, item)| {
             let crate::MatchColumns { date, size, key } = crate::match_columns(item, sizes);
-            Line::from(format!(
+            let line = Line::from(format!(
                 "{:>20}  {size:>7}  {key}",
                 date.unwrap_or_default()
-            ))
+            ));
+            if focused && offset + i == scroll.selected {
+                line.reversed()
+            } else {
+                line
+            }
         })
         .collect();
-    if shown < items.len() {
-        lines.push(Line::from(format!("… and {} more", items.len() - shown)).dark_gray());
+    if more > 0 {
+        lines.push(Line::from(format!("… and {more} more")).dark_gray());
     }
     let mut paragraph = Paragraph::new(lines).block(block);
     if dim {
@@ -185,6 +226,8 @@ fn draw_status(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
             "type a glob · Enter: list now · Tab or → at the end: Download · Ctrl-C quit"
         }
         Focus::Download => "Tab or ←: pattern · q quit · Ctrl-C quit",
+        Focus::Results => "↑↓ j k PgUp PgDn Home End: move · →: history · type: new glob · q quit",
+        Focus::History => "←: results · type: new glob · Tab: pattern · q quit",
     };
     frame.render_widget(Paragraph::new(hint.dark_gray()), hints);
 }

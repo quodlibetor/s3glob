@@ -23,8 +23,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::driver::{Config, DEBOUNCE, Driver, EndKind, Finished, Flow, Input, LogEntry, Phase};
-use super::input::{KeyOutcome, handle_key};
+use super::input::{KeyOutcome, Pane, handle_key};
 use super::render::draw;
+use super::scroll::{Move, Scroll};
 use super::state::{App, Focus};
 use crate::cache::Cache;
 use crate::glob_matcher::{GlobOptions, PrefixLimit, PrefixResult};
@@ -138,7 +139,7 @@ fn tab_moves_focus_to_download_and_back_and_the_border_follows() {
     assert_eq!(app.focus, Focus::Download);
     assert_eq!(thick_corners(&app), (false, true));
 
-    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::BackTab);
     assert_eq!(app.focus, Focus::Pattern);
     assert_eq!(thick_corners(&app), (true, false));
 
@@ -365,6 +366,7 @@ impl<S: PageSource> Harness<S> {
                 glob_options,
                 error_policy,
             },
+            ratatui::layout::Size::new(WIDTH, HEIGHT),
         );
         let (keys, events) = unbounded();
         Harness {
@@ -894,17 +896,14 @@ async fn an_incomplete_query_says_why() {
     assert_eq!(ended(&h.log()), [("foo/?", EndKind::Incomplete)]);
 }
 
-/// Rows 24 and 25, in every phase: a tick reads a stale cache size; a
-/// resize only redraws.
+/// Row 24, in every phase: a tick reads a stale cache size and changes
+/// nothing else.
 #[tokio::test(start_paused = true)]
-async fn ticks_and_resizes_only_redraw() {
+async fn a_tick_refreshes_a_stale_cache_size_and_nothing_else() {
     let (mut h, _fake) = Harness::fake(&KEYS, 10);
     assert_eq!(h.app().cache_bytes, 0);
     h.list("foo/?").await;
     assert_eq!(h.app().cache_bytes, 0, "a finish only marks the size stale");
-    h.send(Event::Resize(80, 24));
-    assert_eq!(h.step().await.input, "terminal");
-    assert_eq!(h.app().cache_bytes, 0);
     assert_eq!(h.step().await.input, "tick");
     let stored = h.cache.stats().stored_bytes;
     assert!(stored > 0);
@@ -915,8 +914,6 @@ async fn ticks_and_resizes_only_redraw() {
     // before it.
     for kind in PHASES {
         let (mut p, _release) = in_phase(kind).await;
-        p.send(Event::Resize(80, 24));
-        assert_eq!(p.step().await.input, "terminal");
         assert_eq!(p.driver.apply(Input::Tick).unwrap(), Flow::Continue);
         assert_eq!(phase(&p), format!("{kind:?}"));
         assert!(!p.app().view.typing(), "{kind:?}");
@@ -1052,6 +1049,285 @@ async fn another_querys_finish_changes_only_the_log() {
 }
 
 // ---------------------------------------------------------------------
+// Focus and scrolling (task 013)
+// ---------------------------------------------------------------------
+
+/// Fails to compile when `Focus` gains a variant; add it to `Focus::ALL`.
+fn focus_index(focus: Focus) -> usize {
+    match focus {
+        Focus::Pattern => 0,
+        Focus::Download => 1,
+        Focus::Results => 2,
+        Focus::History => 3,
+    }
+}
+
+/// 011's deferral: Shift-Tab is `prev`, which undoes `next`, and both
+/// visit every control.
+#[test]
+fn focus_cycle_visits_every_control_and_shift_tab_reverses_it() {
+    for (i, focus) in Focus::ALL.into_iter().enumerate() {
+        assert_eq!(focus_index(focus), i, "Focus::ALL is in Tab order");
+        assert_eq!(focus.next().prev(), focus);
+        assert_eq!(focus.prev().next(), focus);
+    }
+    let mut app = App::new("bkt".to_owned());
+    let mut tab = Vec::new();
+    let mut back = Vec::new();
+    for _ in Focus::ALL {
+        assert_eq!(press(&mut app, KeyCode::Tab), KeyOutcome::Nothing);
+        tab.push(app.focus);
+    }
+    for _ in Focus::ALL {
+        assert_eq!(press(&mut app, KeyCode::BackTab), KeyOutcome::Nothing);
+        back.push(app.focus);
+    }
+    use Focus as F;
+    assert_eq!(tab, [F::Download, F::Results, F::History, F::Pattern]);
+    assert_eq!(back, [F::History, F::Results, F::Download, F::Pattern]);
+}
+
+/// Forty keys `k/00`..`k/39`, more than the results pane holds.
+fn forty_keys() -> Vec<String> {
+    (0..40).map(|i| format!("k/{i:02}")).collect()
+}
+
+/// The first row inside the results pane.
+const RESULTS_TOP: u16 = 4;
+/// The results pane's rows at 120x36: 36 less the pattern (3), the status
+/// block (4) and the pane's borders (2).
+const RESULTS_ROWS: u16 = 27;
+
+/// The key on each results row of `buf`, or the row's text if none.
+fn results_rows(buf: &Buffer) -> Vec<String> {
+    (RESULTS_TOP..RESULTS_TOP + RESULTS_ROWS)
+        .map(|y| {
+            let line = row(buf, y);
+            let inner: String = line.chars().skip(1).take(78).collect();
+            inner
+                .split_whitespace()
+                .last()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect()
+}
+
+/// The results row drawn reversed, if any.
+fn selected_row(buf: &Buffer) -> Option<u16> {
+    (RESULTS_TOP..RESULTS_TOP + RESULTS_ROWS).find(|&y| {
+        buf[(5, y)]
+            .modifier
+            .contains(ratatui::style::Modifier::REVERSED)
+    })
+}
+
+/// Row 30 for the results: each move key, the view following, and the
+/// "… and N more" line counting only the rows below the view.
+#[tokio::test(start_paused = true)]
+async fn the_results_scroll_and_the_more_line_counts_only_rows_below() {
+    let keys = forty_keys();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let (mut h, _fake) = Harness::fake(&keys, 10);
+    h.list("k/??").await;
+    let more = |h: &Harness<FakeKeyspace>| {
+        row(&h.screen(), RESULTS_TOP + RESULTS_ROWS - 1)
+            .split("… and ")
+            .nth(1)
+            .and_then(|r| r.split(' ').next().map(str::to_owned))
+    };
+    let first_shown = |h: &Harness<FakeKeyspace>| results_rows(&h.screen())[0].clone();
+    // Unfocused: from the top, no selection drawn, 26 rows and the count
+    // of the 14 below.
+    assert_eq!(first_shown(&h), "k/00");
+    assert_eq!(more(&h).as_deref(), Some("14"));
+    assert_eq!(selected_row(&h.screen()), None);
+
+    h.press(KeyCode::Tab).await;
+    h.press(KeyCode::Tab).await;
+    assert_eq!(h.app().focus, Focus::Results);
+    assert_eq!(selected_row(&h.screen()), Some(RESULTS_TOP));
+
+    let mut moves = Vec::new();
+    for (code, selected, first, below) in [
+        // End: the last row, drawn at the bottom; nothing below.
+        (KeyCode::End, 39, "k/13", None),
+        (KeyCode::Home, 0, "k/00", Some("14")),
+        (KeyCode::Char('j'), 1, "k/00", Some("14")),
+        (KeyCode::Down, 2, "k/00", Some("14")),
+        // A page is the height less one; the view moves only as far as
+        // it must.
+        (KeyCode::PageDown, 28, "k/03", Some("11")),
+        (KeyCode::Char('k'), 27, "k/03", Some("11")),
+        (KeyCode::Up, 26, "k/03", Some("11")),
+        (KeyCode::PageUp, 0, "k/00", Some("14")),
+    ] {
+        assert_eq!(h.press(code).await.input, "key");
+        let scroll = h.app().view.rows().unwrap().scroll();
+        moves.push((code, scroll.selected, first_shown(&h), more(&h)));
+        let at = selected_row(&h.screen()).unwrap();
+        assert_eq!(
+            results_rows(&h.screen())[usize::from(at - RESULTS_TOP)],
+            format!("k/{selected:02}"),
+            "{code:?}"
+        );
+        assert_eq!(
+            (scroll.selected, first_shown(&h), more(&h)),
+            (selected, first.to_owned(), below.map(str::to_owned)),
+            "{code:?}"
+        );
+    }
+    assert_eq!(moves.len(), 8);
+}
+
+/// 26 rows of 100 `p/` keys fit; pages from the 41st park, so forty rows
+/// arrive first.
+fn park_from_41st(request: &PageRequest, n: usize) -> bool {
+    request.prefix == "p/" && request.delimiter.is_none() && request.max_keys.is_none() && n >= 40
+}
+
+/// A harness over 100 `p/` keys whose forty first rows have arrived, the
+/// rest parked, with the results focused and `pages` PgDn pressed.
+async fn forty_arrived_then_paged(pages: usize) -> (Harness<Parked>, CancellationToken) {
+    let keys: Vec<String> = (0..100).map(|i| format!("p/{i:03}")).collect();
+    let fake = FakeKeyspace::new(keys, 1);
+    let (parked, reached, release) = Parked::new(&fake, park_from_41st);
+    let mut h = Harness::over(parked, glob_options(10_000), ErrorPolicy::KeepGoing);
+    h.type_text("p/**").await;
+    h.press(KeyCode::Enter).await;
+    h.until_parked(&reached, 1).await;
+    h.step_until(|h| h.row_keys().len() == 40).await;
+    h.press(KeyCode::Tab).await;
+    h.press(KeyCode::Tab).await;
+    for _ in 0..pages {
+        h.press(KeyCode::PageDown).await;
+    }
+    (h, release)
+}
+
+/// The selected row's screen line and key.
+fn selected_line_and_key(buf: &Buffer) -> (u16, String) {
+    let line = selected_row(buf).unwrap();
+    (
+        line,
+        results_rows(buf)[usize::from(line - RESULTS_TOP)].clone(),
+    )
+}
+
+/// Rows arriving while the view is scrolled keep the selected row on its
+/// screen line, and only the count below grows; except once: when the
+/// count line first appears under a view that showed the last row, the
+/// window moves down one and the selection stays visible above it.
+#[tokio::test(start_paused = true)]
+async fn arriving_rows_keep_the_selected_row_in_place() {
+    // Mid-list: the count line is already there.
+    let (mut h, release) = forty_arrived_then_paged(1).await;
+    let (line, key) = selected_line_and_key(&h.screen());
+    let scroll = h.app().view.rows().unwrap().scroll();
+    assert!(scroll.offset > 0, "scrolled: {scroll:?}");
+    assert!(row(&h.screen(), RESULTS_TOP + RESULTS_ROWS - 1).contains("… and "));
+    assert_eq!(key, format!("p/{:03}", scroll.selected));
+    release.cancel();
+    h.run_to_end().await;
+    assert_eq!(h.row_keys().len(), 100);
+    let after = h.screen();
+    assert_eq!(selected_line_and_key(&after), (line, key));
+    assert_eq!(h.app().view.rows().unwrap().scroll(), scroll);
+    let below = 100 - scroll.offset - usize::from(RESULTS_ROWS - 1);
+    let count = row(&after, RESULTS_TOP + RESULTS_ROWS - 1);
+    assert!(count.contains(&format!("… and {below} more")), "{count}");
+
+    // At the bottom: the view showed the last row, with no count line.
+    let (mut b, release) = forty_arrived_then_paged(2).await;
+    let (line, key) = selected_line_and_key(&b.screen());
+    assert_eq!(key, "p/039");
+    assert_eq!(line, RESULTS_TOP + RESULTS_ROWS - 1, "on the last row");
+    release.cancel();
+    b.run_to_end().await;
+    let after = b.screen();
+    assert_eq!(selected_line_and_key(&after), (line - 1, key));
+    assert!(
+        row(&after, line).contains("… and "),
+        "{}",
+        row(&after, line)
+    );
+    // The shifted window is stored, not only drawn: Up moves the highlight
+    // up one line and the content stays.
+    let shown = results_rows(&after);
+    b.press(KeyCode::Up).await;
+    let moved = b.screen();
+    assert_eq!(
+        selected_line_and_key(&moved),
+        (line - 2, "p/038".to_owned())
+    );
+    assert_eq!(results_rows(&moved), shown, "the content stays put");
+}
+
+/// Rows that change hands start at the top: at the new query's first
+/// match, not when it is issued.
+#[tokio::test(start_paused = true)]
+async fn a_new_query_resets_the_selection_to_the_top() {
+    let keys = forty_keys();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let (mut h, _fake) = Harness::fake(&keys, 10);
+    h.list("k/??").await;
+    h.press(KeyCode::Tab).await;
+    h.press(KeyCode::Tab).await;
+    h.press(KeyCode::End).await;
+    let scrolled = h.app().view.rows().unwrap().scroll();
+    assert_eq!(scrolled.selected, 39);
+    h.press(KeyCode::Tab).await;
+    h.press(KeyCode::Tab).await;
+    assert_eq!(h.app().focus, Focus::Pattern);
+    h.backspaces(2).await;
+    h.type_text("3?").await;
+    assert_eq!(h.step().await.input, "deadline");
+    assert_eq!(phase(&h), "Running");
+    assert_eq!(
+        h.app().view.rows().unwrap().scroll(),
+        scrolled,
+        "the previous rows keep their place until new rows replace them"
+    );
+    h.run_to_end().await;
+    assert_eq!(h.row_keys().len(), 10);
+    assert_eq!(h.app().view.rows().unwrap().scroll(), Scroll::TOP);
+}
+
+/// Row 25, in every phase: a resize re-follows the selection with the new
+/// pane height, and changes no query.
+#[tokio::test(start_paused = true)]
+async fn a_resize_keeps_the_selection_in_view() {
+    let keys = forty_keys();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let (mut h, _fake) = Harness::fake(&keys, 10);
+    h.list("k/??").await;
+    h.press(KeyCode::Tab).await;
+    h.press(KeyCode::Tab).await;
+    h.press(KeyCode::End).await;
+    assert_eq!(h.app().view.rows().unwrap().scroll().offset, 13);
+    // 20 rows: 11 inside the results pane; the last row selected shows
+    // at its bottom.
+    h.send(Event::Resize(WIDTH, 20));
+    assert_eq!(h.step().await.input, "terminal");
+    assert_eq!(h.app().view.rows().unwrap().scroll().offset, 29);
+    let mut small = Terminal::new(TestBackend::new(WIDTH, 20)).unwrap();
+    small.draw(|f| draw(f, h.app(), at(0))).unwrap();
+    assert!(row(small.backend().buffer(), 14).contains("k/39"));
+    // Growing again leaves the view where it is: the selection is in it.
+    h.send(Event::Resize(WIDTH, HEIGHT));
+    h.step().await;
+    assert_eq!(h.app().view.rows().unwrap().scroll().offset, 29);
+
+    for kind in PHASES {
+        let (mut p, _release) = in_phase(kind).await;
+        p.send(Event::Resize(80, 24));
+        assert_eq!(p.step().await.input, "terminal");
+        assert_eq!(phase(&p), format!("{kind:?}"));
+        assert!(!p.app().view.typing(), "{kind:?}");
+    }
+}
+
+// ---------------------------------------------------------------------
 // The exhaustiveness guard
 // ---------------------------------------------------------------------
 
@@ -1089,6 +1365,7 @@ enum Case {
     EditEmpty,
     EnterNonEmpty,
     EnterEmpty,
+    MoveResults,
     Quit,
     Resize,
     OtherTerminalEvent,
@@ -1109,10 +1386,11 @@ enum Case {
     Tick,
 }
 
-const KEY_OUTCOMES: [KeyOutcome; 4] = [
+const KEY_OUTCOMES: [KeyOutcome; 5] = [
     KeyOutcome::Nothing,
     KeyOutcome::Edited,
     KeyOutcome::RunNow,
+    KeyOutcome::Move(Pane::Results, Move::Up),
     KeyOutcome::Quit,
 ];
 
@@ -1121,6 +1399,7 @@ fn key_cases(outcome: KeyOutcome) -> Vec<Case> {
         KeyOutcome::Nothing => vec![Case::KeyNothing],
         KeyOutcome::Edited => vec![Case::EditNonEmpty, Case::EditEmpty],
         KeyOutcome::RunNow => vec![Case::EnterNonEmpty, Case::EnterEmpty],
+        KeyOutcome::Move(Pane::Results, _) => vec![Case::MoveResults],
         KeyOutcome::Quit => vec![Case::Quit],
     }
 }
@@ -1373,8 +1652,17 @@ fn classified() -> Vec<(PhaseKind, Case, &'static str)> {
             "unreachable: only Ending has a current finish (row 23)",
         );
     }
-    each(&all, C::Tick, "ticks_and_resizes_only_redraw");
-    each(&all, C::Resize, "ticks_and_resizes_only_redraw");
+    each(
+        &all,
+        C::Tick,
+        "a_tick_refreshes_a_stale_cache_size_and_nothing_else",
+    );
+    each(&all, C::Resize, "a_resize_keeps_the_selection_in_view");
+    each(
+        &all,
+        C::MoveResults,
+        "the_results_scroll_and_the_more_line_counts_only_rows_below",
+    );
     each(
         &all,
         C::OtherTerminalEvent,

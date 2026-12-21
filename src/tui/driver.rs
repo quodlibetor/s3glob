@@ -12,9 +12,12 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, Stream, StreamExt as _};
 use ratatui::crossterm::event::Event;
+use ratatui::layout::{Rect, Size};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
-use super::input::{KeyOutcome, handle_key};
+use super::input::{KeyOutcome, Pane, handle_key};
+use super::render;
+use super::scroll::Scroll;
 use super::state::App;
 use crate::cache::Cache;
 use crate::glob_matcher::{GlobOptions, PrefixLimit, PrefixResult};
@@ -159,6 +162,9 @@ pub(crate) struct Rows {
     /// `CoverageReport::oldest_listed_at` of the owner's terminal status:
     /// no match is older. `None` while it runs, or if it read nothing.
     listed_at: Option<ListedAt>,
+    /// The selection and window. New rows start at the top; arriving
+    /// matches only append, so they leave it alone.
+    scroll: Scroll,
 }
 
 impl Rows {
@@ -180,6 +186,10 @@ impl Rows {
 
     pub(crate) fn listed_at(&self) -> Option<ListedAt> {
         self.listed_at
+    }
+
+    pub(crate) fn scroll(&self) -> Scroll {
+        self.scroll
     }
 }
 
@@ -211,6 +221,9 @@ pub(crate) struct QueryView {
     deadline: Option<Instant>,
     /// A query finished since the cache size was read.
     size_stale: bool,
+    /// The results pane's height in rows, from `render::layout` of the
+    /// terminal's size.
+    results_height: usize,
 }
 
 impl Default for QueryView {
@@ -221,6 +234,7 @@ impl Default for QueryView {
             log: Vec::new(),
             deadline: None,
             size_stale: false,
+            results_height: 0,
         }
     }
 }
@@ -245,6 +259,16 @@ impl QueryView {
     /// Whether the debounce deadline is set.
     pub(crate) fn typing(&self) -> bool {
         self.deadline.is_some()
+    }
+
+    /// Record the pane heights for a terminal of `size`, and re-follow the
+    /// selection with them.
+    fn set_size(&mut self, size: Size) {
+        let areas = render::layout(Rect::new(0, 0, size.width, size.height));
+        self.results_height = render::results_height(areas.results);
+        if let Some(rows) = &mut self.rows {
+            rows.scroll = rows.scroll.follow(rows.items.len(), self.results_height);
+        }
     }
 }
 
@@ -316,8 +340,8 @@ pub(crate) struct Driver<S: PageSource> {
 }
 
 impl<S: PageSource> Driver<S> {
-    /// Must be called inside a tokio runtime.
-    pub(crate) fn new(cache: Arc<Cache<S>>, config: Config) -> Self {
+    /// Must be called inside a tokio runtime. `size` is the terminal's.
+    pub(crate) fn new(cache: Arc<Cache<S>>, config: Config, size: Size) -> Self {
         let Config {
             bucket,
             glob_options,
@@ -332,6 +356,7 @@ impl<S: PageSource> Driver<S> {
         );
         let mut app = App::new(bucket);
         app.cache_bytes = cache.stats().stored_bytes;
+        app.view.set_size(size);
         let mut tick = tokio::time::interval_at(Instant::now() + TICK, TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         Driver {
@@ -404,6 +429,12 @@ impl<S: PageSource> Driver<S> {
                 match handle_key(&mut self.app.focus, &mut self.app.pattern, key) {
                     KeyOutcome::Quit => return Ok(Flow::Quit),
                     KeyOutcome::Nothing => {}
+                    KeyOutcome::Move(Pane::Results, step) => {
+                        let height = self.app.view.results_height;
+                        if let Some(rows) = &mut self.app.view.rows {
+                            rows.scroll = rows.scroll.moved(step, rows.items.len(), height);
+                        }
+                    }
                     KeyOutcome::RunNow => {
                         if !self.app.pattern.value().is_empty() {
                             self.issue();
@@ -418,12 +449,11 @@ impl<S: PageSource> Driver<S> {
                     }
                 }
             }
+            Input::Terminal(Event::Resize(width, height)) => {
+                self.app.view.set_size(Size { width, height });
+            }
             Input::Terminal(
-                Event::Resize(..)
-                | Event::FocusGained
-                | Event::FocusLost
-                | Event::Mouse(_)
-                | Event::Paste(_),
+                Event::FocusGained | Event::FocusLost | Event::Mouse(_) | Event::Paste(_),
             ) => {}
             Input::TerminalEnded => return Ok(Flow::Quit),
             Input::TerminalError(e) => return Err(e),
@@ -511,6 +541,7 @@ impl<S: PageSource> Driver<S> {
             log: _,
             deadline: _,
             size_stale: _,
+            results_height,
         } = &mut self.app.view;
         // Events come only from the handle inside `Running`.
         let Phase::Running(running) = phase else {
@@ -520,7 +551,14 @@ impl<S: PageSource> Driver<S> {
             QueryEvent::Matches(batch) => {
                 running.progress.matches += batch.len();
                 match rows {
-                    Some(rows) if rows.owner == running.id => rows.items.extend(batch),
+                    // Arriving rows can bring the count line under a view
+                    // that showed the last row; the window that follows
+                    // is stored, so the next move starts from what is
+                    // drawn.
+                    Some(rows) if rows.owner == running.id => {
+                        rows.items.extend(batch);
+                        rows.scroll = rows.scroll.follow(rows.items.len(), *results_height);
+                    }
                     Some(_) | None => {
                         *rows = Some(Rows {
                             owner: running.id,
@@ -528,6 +566,7 @@ impl<S: PageSource> Driver<S> {
                             items: batch,
                             state: RowsState::Live,
                             listed_at: None,
+                            scroll: Scroll::TOP,
                         });
                     }
                 }
@@ -575,6 +614,7 @@ impl<S: PageSource> Driver<S> {
                     items: Vec::new(),
                     state: RowsState::Live,
                     listed_at: None,
+                    scroll: Scroll::TOP,
                 });
             }
         }
