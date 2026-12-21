@@ -1064,28 +1064,26 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
         } => {
             let mut total_matches = 0;
             let shortest = matches!(path_mode, PathMode::Shortest | PathMode::S);
-            let pools = download::DlPools::new(opts.max_parallelism, run.root_token());
-            if !shortest {
-                // The last spawn outside a task: seal so the run can drain.
-                run.seal();
-            }
-            let prefix_to_strip = download::extract_prefix_to_strip(&raw_pattern, path_mode, &[]);
-            let (ntfctn_tx, mut ntfctn_rx) =
-                tokio::sync::mpsc::unbounded_channel::<download::Notification>();
-            let base_path = PathBuf::from(dest);
-            let dl = download::Downloader::new(
-                s3_bucket.clone(),
-                prefix_to_strip,
-                flatten,
-                base_path.clone(),
-                ntfctn_tx.clone(),
-            );
+            let mut common = download::CommonDir::default();
+            let base = PathBuf::from(dest);
+            let begin = |strip| {
+                let settings = download::Settings {
+                    strip,
+                    flatten,
+                    base: base.clone(),
+                    max_parallelism: opts.max_parallelism,
+                };
+                download::begin(s3_bucket.clone(), &run, settings)
+            };
+            // Downloads start while the listing runs, except under
+            // `shortest`: what it strips is known only once every key is.
+            let started = (!shortest)
+                .then(|| begin(download::prefix_to_strip(&raw_pattern, path_mode, &common)));
             let matches_progress = if !matcher.is_complete() {
                 Some(progress::get().spinner(progress::matches_spinner_style()))
             } else {
                 None
             };
-            // if the path_mode is shortest then we need to know all the paths to be able to extract the shortest
             let mut objects_to_download = Vec::new();
             while let Some(result) = rx.recv().await {
                 let result = match result {
@@ -1103,20 +1101,20 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                     .count();
                 for obj in result {
                     match obj {
-                        PrefixResult::Object(obj) => {
-                            if shortest {
+                        PrefixResult::Object(obj) => match &started {
+                            None => {
+                                common.add(&obj.key);
                                 objects_to_download.push(obj);
-                            } else {
-                                match pools.download_object(dl.fresh(), obj) {
-                                    download::Queued::Yes => {}
-                                    // Reached when a dispatcher panicked and
-                                    // dropped its receiver (its loss is
-                                    // recorded); dl's root fires only from
-                                    // the notification loop, after queuing.
-                                    download::Queued::RunStopped => break,
-                                }
                             }
-                        }
+                            Some((queue, _)) => match queue.push(obj) {
+                                download::Queued::Yes => {}
+                                // Reached when a dispatcher panicked and
+                                // dropped its receiver (its loss is
+                                // recorded); dl's root fires only from
+                                // the notification loop, after queuing.
+                                download::Queued::RunStopped => break,
+                            },
+                        },
                         PrefixResult::Prefix(prefix) => {
                             debug!("Skipping prefix: {}", prefix);
                         }
@@ -1140,41 +1138,24 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
             if let Some(matches_progress) = matches_progress {
                 matches_progress.finish_and_clear();
             }
-            // close the tx so the downloaders know to finish
-            drop(dl);
-            drop(pools);
-            if shortest {
-                let prefix_to_strip = download::extract_prefix_to_strip(
-                    &raw_pattern,
-                    path_mode,
-                    &objects_to_download,
-                );
-                progressln!(
-                    "Stripping longest common prefix from keys: {}",
-                    prefix_to_strip
-                );
-                let dl = download::Downloader::new(
-                    s3_bucket,
-                    prefix_to_strip,
-                    flatten,
-                    base_path,
-                    ntfctn_tx,
-                );
-                let pools = download::DlPools::new(opts.max_parallelism, run.root_token());
-                // The last spawn outside a task: seal so the run can drain.
-                run.seal();
-                for obj in objects_to_download {
-                    match pools.download_object(dl.fresh(), obj) {
-                        download::Queued::Yes => {}
-                        download::Queued::RunStopped => break,
-                    }
+            let (queue, mut downloads) = match started {
+                Some(started) => started,
+                None => {
+                    let strip = download::prefix_to_strip(&raw_pattern, path_mode, &common);
+                    progressln!("Stripping longest common prefix from keys: {}", strip);
+                    begin(strip)
                 }
-            } else {
-                drop(ntfctn_tx);
+            };
+            for obj in objects_to_download {
+                match queue.push(obj) {
+                    download::Queued::Yes => {}
+                    download::Queued::RunStopped => break,
+                }
             }
+            // Tells the downloads that no more objects are coming.
+            drop(queue);
             let start_time = Instant::now();
-            let mut downloaded_matches = 0;
-            let mut total_bytes = 0_usize;
+            let mut tally = download::Tally::default();
             let mut speed = 0.0;
             let mut records: Vec<DownloadedRecord> = Vec::with_capacity(total_matches);
             let downloads_progress = progress::get().spinner(progress::downloads_count_style());
@@ -1183,11 +1164,13 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
             let mut ndjson_stdout =
                 matches!(output, OutputFormat::Ndjson).then(|| io::stdout().lock());
             let mut reader_gone = false;
-            while let Some(n) = ntfctn_rx.recv().await {
+            while let Some(n) = downloads.recv().await {
+                // A stop fires the root, dropping the downloads still in
+                // flight; what finished is reported below.
+                let outcome = tally.record(&n, &run);
                 match n {
                     download::Notification::ObjectDownloaded { object, local_path } => {
-                        downloaded_matches += 1;
-                        downloads_progress.set_position(downloaded_matches as u64);
+                        downloads_progress.set_position(tally.files as u64);
                         let record = DownloadedRecord { object, local_path };
                         if let Some(out) = &mut ndjson_stdout {
                             let event = JsonDlEvent::Downloaded {
@@ -1203,27 +1186,22 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                         }
                         records.push(record);
                     }
-                    download::Notification::BytesDownloaded(bytes) => {
-                        total_bytes += bytes;
-                        bytes_progress.set_position(total_bytes as u64);
+                    download::Notification::BytesDownloaded(_) => {
+                        bytes_progress.set_position(tally.received as u64);
                     }
-                    download::Notification::Failed(err) => {
-                        failures.record_request(&err);
-                        // A stop fires the root, dropping the downloads
-                        // still in flight; what finished is reported below.
-                        match run.report(FailureKind::Download) {
-                            ReportOutcome::Continue => {}
-                            ReportOutcome::Stopped | ReportOutcome::AlreadyStopped => break,
-                        }
-                    }
+                    download::Notification::Failed(err) => failures.record_request(&err),
+                }
+                match outcome {
+                    ReportOutcome::Continue => {}
+                    ReportOutcome::Stopped | ReportOutcome::AlreadyStopped => break,
                 }
                 let elapsed = start_time.elapsed().as_secs_f64();
-                speed = total_bytes as f64 / elapsed;
+                speed = tally.received as f64 / elapsed;
             }
             // After a download stop, read on to the end, then wait for the
             // run's tasks, so every loss is recorded.
             let run_end =
-                run_end_after(async { while ntfctn_rx.recv().await.is_some() {} }, &run).await;
+                run_end_after(async { while downloads.recv().await.is_some() {} }, &run).await;
             downloads_progress.finish_and_clear();
             bytes_progress.finish_and_clear();
             if records.is_empty() {
@@ -1232,7 +1210,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
             }
             let dl_ms = start_time.elapsed().as_millis() as u64;
             let summary = JsonDlSummary {
-                bytes: total_bytes,
+                bytes: tally.received,
                 discovery_ms: start_time.duration_since(start).as_millis() as u64,
                 download_ms: dl_ms,
                 bytes_per_sec: speed.round() as u64,
@@ -1253,9 +1231,9 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                     }
                     progressln!(
                         "discovered {} objects in {:?} | downloaded {} in {:?} ({}/s)",
-                        downloaded_matches,
+                        tally.files,
                         Duration::from_millis(summary.discovery_ms),
-                        SizeFormatter::new(total_bytes as u64, decimal_format()),
+                        SizeFormatter::new(tally.received as u64, decimal_format()),
                         Duration::from_millis(dl_ms),
                         SizeFormatter::new(speed.round() as u64, decimal_format()),
                     );

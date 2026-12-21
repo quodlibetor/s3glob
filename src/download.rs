@@ -1,72 +1,103 @@
-use crate::glob_matcher::GLOB_CHARS;
+//! The downloader: which file a key is written to, the pools that fetch
+//! and write objects, and the count of what they did.
+//!
+//! [`begin`] starts the pools on a run and returns its two ends: a
+//! [`DownloadQueue`] that takes objects, and the [`Downloads`] that report
+//! what happened to them. A [`Tally`] counts those reports and tells the
+//! run of each failure.
 
-use super::PathMode;
-use super::S3Object;
-use super::add_atomic;
-use crate::bucket::Bucket;
-use crate::run_control::{Lost, RunToken};
-use anyhow::{Context as _, Result};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use tokio::io::AsyncWriteExt as _;
-use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::sync::mpsc::UnboundedSender;
 
+use anyhow::{Context as _, Result};
+use tempfile::TempPath;
+use tokio::io::AsyncWriteExt as _;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+use super::PathMode;
+use super::S3Object;
+use crate::bucket::Bucket;
+use crate::glob_matcher::GLOB_CHARS;
+use crate::run_control::{FailureKind, Lost, ReportOutcome, RunControl, RunToken};
 use crate::spawn::spawn_until_cancelled;
 
-/// A collection of pools for downloading objects
+/// What every download of a run shares.
+#[derive(Debug)]
+pub(crate) struct Settings {
+    /// Taken off the front of each key to make its local path.
+    pub(crate) strip: String,
+    pub(crate) flatten: bool,
+    /// The destination directory.
+    pub(crate) base: PathBuf,
+    pub(crate) max_parallelism: usize,
+}
+
+/// Start the download pools on `run`'s root token and seal the run.
+///
+/// The pools must be the run's last spawn from outside its own tasks:
+/// see [`RunControl::seal`].
+pub(crate) fn begin(
+    bucket: Bucket,
+    run: &RunControl,
+    settings: Settings,
+) -> (DownloadQueue, Downloads) {
+    let Settings {
+        strip,
+        flatten,
+        base,
+        max_parallelism,
+    } = settings;
+    let (notifier, notifications) = tokio::sync::mpsc::unbounded_channel();
+    let downloader = Arc::new(Downloader {
+        bucket,
+        strip,
+        flatten,
+        base,
+        notifier,
+    });
+    let pool = |limit: usize| {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let permits = Arc::new(tokio::sync::Semaphore::new(max_parallelism.min(limit)));
+        start_pool(Arc::clone(&downloader), permits, rx, run.root_token());
+        tx
+    };
+    let queue = DownloadQueue {
+        two_hundred_kb: pool(500),
+        one_mb: pool(50),
+        ten_mb: pool(10),
+        more: pool(5),
+    };
+    run.seal();
+    (queue, Downloads { notifications })
+}
+
+/// Takes the objects to download. Dropping it says there are no more; the
+/// run is not over while it is held.
 ///
 /// The general idea is that we want to saturate pretty fast internet,
 /// while still prioritizing completing downloads over starting a lot of
 /// concurrent downloads.
 ///
 /// So, we have different numbers of parallel downloads allowed simultaneously
-/// (e.g. 500 parallel for objects that are less than 200kb, but 4 for objects
+/// (e.g. 500 parallel for objects that are less than 200kb, but 5 for objects
 /// that are over 10mb).
 ///
 /// These numbers are loosely based on my experience, I haven't done a ton of
 /// benchmarking.
-pub(crate) struct DlPools {
-    pub(crate) two_hundred_kb: UnboundedSender<(Downloader, S3Object)>,
-    pub(crate) one_mb: UnboundedSender<(Downloader, S3Object)>,
-    pub(crate) ten_mb: UnboundedSender<(Downloader, S3Object)>,
-    pub(crate) more: UnboundedSender<(Downloader, S3Object)>,
+pub(crate) struct DownloadQueue {
+    two_hundred_kb: UnboundedSender<S3Object>,
+    one_mb: UnboundedSender<S3Object>,
+    ten_mb: UnboundedSender<S3Object>,
+    more: UnboundedSender<S3Object>,
 }
 
-impl DlPools {
-    /// Create a new set of downloader pools, whose downloads are dropped
-    /// when `token` fires.
-    pub(crate) fn new(max_parallelism: usize, token: &RunToken) -> DlPools {
-        let (two_hundred_kb, rx) = tokio::sync::mpsc::unbounded_channel();
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(max_parallelism.min(500)));
-        start_threadpool(semaphore, rx, token);
-        let (one_mb, rx) = tokio::sync::mpsc::unbounded_channel();
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(max_parallelism.min(50)));
-        start_threadpool(semaphore, rx, token);
-
-        let (ten_mb, rx) = tokio::sync::mpsc::unbounded_channel();
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(max_parallelism.min(10)));
-        start_threadpool(semaphore, rx, token);
-
-        let (more, rx) = tokio::sync::mpsc::unbounded_channel();
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(max_parallelism.min(5)));
-        start_threadpool(semaphore, rx, token);
-
-        Self {
-            two_hundred_kb,
-            one_mb,
-            ten_mb,
-            more,
-        }
-    }
-
+impl DownloadQueue {
     /// Queue `object` for download. Answers `RunStopped` once the pools'
     /// task has stopped taking work after its token fired; a call made just
     /// after the token fires, before that task has stopped, can still
     /// answer `Yes`.
-    pub(crate) fn download_object(&self, dl: Downloader, object: S3Object) -> Queued {
+    pub(crate) fn push(&self, object: S3Object) -> Queued {
         let size = object.size;
         let tx = if size < 200_000 {
             &self.two_hundred_kb
@@ -80,14 +111,14 @@ impl DlPools {
         // The pool's receiver is dropped when its token fired, or when its
         // dispatcher panicked (the helper drops the panicked future, and
         // the loss is recorded as `Lost::PendingDownloads`).
-        match tx.send((dl, object)) {
+        match tx.send(object) {
             Ok(()) => Queued::Yes,
             Err(_) => Queued::RunStopped,
         }
     }
 }
 
-/// Whether [`DlPools::download_object`] took the object.
+/// Whether [`DownloadQueue::push`] took the object.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Queued {
@@ -96,33 +127,39 @@ pub(crate) enum Queued {
     RunStopped,
 }
 
-pub(crate) fn start_threadpool(
-    semaphore: Arc<tokio::sync::Semaphore>,
-    mut rx: UnboundedReceiver<(Downloader, S3Object)>,
+fn start_pool(
+    downloader: Arc<Downloader>,
+    permits: Arc<tokio::sync::Semaphore>,
+    mut rx: UnboundedReceiver<S3Object>,
     token: &RunToken,
 ) {
     let inner = token.clone();
     spawn_until_cancelled(token, Lost::PendingDownloads, async move {
-        while let Some((dl, obj)) = rx.recv().await {
-            let permit = semaphore.clone().acquire_owned().await;
-            let lost = Lost::Download(dl.bucket.uri(&obj.key));
+        while let Some(object) = rx.recv().await {
+            let permit = permits.clone().acquire_owned().await;
+            let lost = Lost::Download(downloader.bucket.uri(&object.key));
+            let downloader = Arc::clone(&downloader);
             spawn_until_cancelled(&inner, lost, async move {
-                dl.download_object(obj).await;
+                downloader.download_object(object).await;
                 drop(permit);
             });
         }
     });
 }
 
-#[derive(Debug)]
-pub(crate) struct Downloader {
-    pub(crate) bucket: Bucket,
-    pub(crate) prefix_to_strip: String,
-    pub(crate) flatten: bool,
-    pub(crate) base_path: PathBuf,
-    pub(crate) obj_counter: Arc<AtomicUsize>,
-    pub(crate) obj_id: usize,
-    pub(crate) notifier: UnboundedSender<Notification>,
+/// What a run's downloads report, as it happens.
+pub(crate) struct Downloads {
+    notifications: UnboundedReceiver<Notification>,
+}
+
+impl Downloads {
+    /// The next notification, or `None` once the queue is dropped and every
+    /// download has ended. A panicked download sends none, and its loss may
+    /// be recorded only after this returns `None`: see
+    /// [`RunControl::drained`].
+    pub(crate) async fn recv(&mut self) -> Option<Notification> {
+        self.notifications.recv().await
+    }
 }
 
 #[derive(Debug)]
@@ -135,99 +172,117 @@ pub(crate) enum Notification {
     Failed(anyhow::Error),
 }
 
+/// What a run's downloads have done so far.
+#[derive(Debug, Default)]
+pub(crate) struct Tally {
+    /// Files completed.
+    pub(crate) files: usize,
+    /// Bytes written, those of unfinished and failed files included.
+    pub(crate) received: usize,
+}
+
+impl Tally {
+    /// Count `notification`, and report a failed download to `run`, whose
+    /// answer says whether the downloads go on. Record each notification
+    /// once.
+    pub(crate) fn record(
+        &mut self,
+        notification: &Notification,
+        run: &RunControl,
+    ) -> ReportOutcome {
+        match notification {
+            Notification::ObjectDownloaded {
+                object: _,
+                local_path: _,
+            } => {
+                self.files += 1;
+                ReportOutcome::Continue
+            }
+            Notification::BytesDownloaded(bytes) => {
+                self.received += bytes;
+                ReportOutcome::Continue
+            }
+            Notification::Failed(_) => run.report(FailureKind::Download),
+        }
+    }
+}
+
+/// Fetches and writes one run's objects. The run's [`Downloads`] ends when
+/// the last holder of `notifier` is gone, so only the run's own tasks may
+/// keep one of these.
+#[derive(Debug)]
+struct Downloader {
+    bucket: Bucket,
+    strip: String,
+    flatten: bool,
+    base: PathBuf,
+    notifier: UnboundedSender<Notification>,
+}
+
 impl Downloader {
-    pub(crate) fn new(
-        bucket: Bucket,
-        prefix_to_strip: String,
-        flatten: bool,
-        base_path: PathBuf,
-        notifier: UnboundedSender<Notification>,
-    ) -> Self {
-        Self {
-            bucket,
-            obj_counter: Arc::new(AtomicUsize::new(0)),
-            obj_id: 0,
-            notifier,
-            base_path,
-            flatten,
-            prefix_to_strip,
-        }
-    }
-
-    /// Create a downloader that can safely download another object
-    pub(crate) fn fresh(&self) -> Self {
-        let obj_id = add_atomic(&self.obj_counter, 1);
-        Self {
-            bucket: self.bucket.clone(),
-            obj_counter: Arc::clone(&self.obj_counter),
-            obj_id,
-            notifier: self.notifier.clone(),
-            prefix_to_strip: self.prefix_to_strip.clone(),
-            flatten: self.flatten,
-            base_path: self.base_path.clone(),
-        }
-    }
-
-    pub(crate) async fn download_object(self, obj: S3Object) {
-        let notifier = self.notifier.clone();
-        let key = obj.key.clone();
-        let bucket = self.bucket.clone();
-        let notification = match self.try_download_object(obj).await {
-            Ok((object, local_path)) => Notification::ObjectDownloaded { object, local_path },
-            Err(e) => Notification::Failed(e.context(format!("downloading {}", bucket.uri(&key)))),
+    async fn download_object(&self, object: S3Object) {
+        let notification = match self.try_download_object(&object.key).await {
+            Ok(local_path) => Notification::ObjectDownloaded { object, local_path },
+            Err(e) => Notification::Failed(
+                e.context(format!("downloading {}", self.bucket.uri(&object.key))),
+            ),
         };
         // The receiver is gone only when the run already stopped (e.g.
         // --fail-fast), so there is nobody left to tell.
-        let _ = notifier.send(notification);
+        let _ = self.notifier.send(notification);
     }
 
-    async fn try_download_object(self, obj: S3Object) -> Result<(S3Object, PathBuf)> {
+    async fn try_download_object(&self, key: &str) -> Result<PathBuf> {
         // Decided before anything is created or requested.
-        let path = local_path(
-            &self.base_path,
-            &obj.key,
-            &self.prefix_to_strip,
-            self.flatten,
-        )?;
+        let path = local_path(&self.base, key, &self.strip, self.flatten)?;
         let dir = path.parent().unwrap();
         std::fs::create_dir_all(dir)
             .with_context(|| format!("creating directory {}", dir.display()))?;
         // Only the request is retried: a failure while streaming the body
         // fails this download. The slot is held until the body is read, so
         // downloads count against the throttling-adjusted limit.
-        let (mut response, _slot) = self.bucket.get_object(&obj.key).await?;
-        let temp_path = path.with_extension(format!(".s3glob-tmp-{}", self.obj_id));
-        let mut file = tokio::fs::File::create(&temp_path)
-            .await
-            .with_context(|| format!("creating file {}", temp_path.display()))?;
-        let written = async {
-            while let Some(bytes) = response.body.try_next().await? {
-                file.write_all(&bytes)
-                    .await
-                    .with_context(|| format!("writing to file {}", temp_path.display()))?;
-                let _ = self
-                    .notifier
-                    .send(Notification::BytesDownloaded(bytes.len()));
-            }
-            file.flush()
+        let (mut response, _slot) = self.bucket.get_object(key).await?;
+        let (file, temp_path) = temporary_file(dir)?;
+        // Declared after `temp_path`, so an early end closes this handle
+        // before it removes the file. A write still in flight can hold the
+        // file open a little longer.
+        let mut file = tokio::fs::File::from_std(file);
+        while let Some(bytes) = response.body.try_next().await? {
+            file.write_all(&bytes)
                 .await
-                .with_context(|| format!("flushing file {}", temp_path.display()))?;
-            drop(file);
-            std::fs::rename(&temp_path, &path).with_context(|| {
-                format!(
-                    "renaming file {} -> {}",
-                    temp_path.display(),
-                    path.display()
-                )
-            })
+                .with_context(|| format!("writing to file {}", temp_path.display()))?;
+            let _ = self
+                .notifier
+                .send(Notification::BytesDownloaded(bytes.len()));
         }
-        .await;
-        if written.is_err() {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-        }
-        written?;
-        Ok((obj, path))
+        file.flush()
+            .await
+            .with_context(|| format!("flushing file {}", temp_path.display()))?;
+        drop(file);
+        temp_path.persist(&path).map_err(|e| {
+            let context = format!("renaming file {} -> {}", e.path.display(), path.display());
+            anyhow::Error::new(e.error).context(context)
+        })?;
+        Ok(path)
     }
+}
+
+/// A new file in `dir`, removed when its [`TempPath`] is dropped.
+///
+/// Synchronous, so a task dropped at an `.await` can't have created the
+/// file without owning its `TempPath`. The name is random, so another
+/// download into `dir`, in this process or another, has its own file.
+fn temporary_file(dir: &Path) -> Result<(std::fs::File, TempPath)> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".s3glob-tmp-");
+    // The mode `File::create` asks for, less the umask: the finished file
+    // keeps it, and `tempfile`'s default is `0o600`.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    let file = builder
+        .tempfile_in(dir)
+        .with_context(|| format!("creating a temporary file in {}", dir.display()))?;
+    Ok(file.into_parts())
 }
 
 /// Why a key has no local path inside the destination directory.
@@ -298,10 +353,42 @@ pub(crate) fn local_path(
     Ok(base.join(suffix))
 }
 
-pub(crate) fn extract_prefix_to_strip(
+/// The common directory of the keys added so far: the longest string
+/// ending in `/` that every one starts with, empty when there is none.
+#[derive(Debug, Default)]
+pub(crate) struct CommonDir {
+    /// `None` until a key is added.
+    dir: Option<String>,
+}
+
+impl CommonDir {
+    pub(crate) fn add(&mut self, key: &str) {
+        let dir = self.dir.get_or_insert_with(|| key.to_owned());
+        let shared = dir
+            .bytes()
+            .zip(key.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        // `shared` may fall inside a character. The end of a `/` never does.
+        let end = dir.as_bytes()[..shared]
+            .iter()
+            .rposition(|b| *b == b'/')
+            .map_or(0, |slash| slash + 1);
+        dir.truncate(end);
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        self.dir.as_deref().unwrap_or_default()
+    }
+}
+
+/// What `path_mode` strips from each key `raw_pattern` matched. Only
+/// [`PathMode::Shortest`] reads `common`, which must then hold every key
+/// to be downloaded.
+pub(crate) fn prefix_to_strip(
     raw_pattern: &str,
     path_mode: PathMode,
-    keys: &[S3Object],
+    common: &CommonDir,
 ) -> String {
     match path_mode {
         PathMode::Abs | PathMode::Absolute => String::new(),
@@ -316,92 +403,271 @@ pub(crate) fn extract_prefix_to_strip(
                 None => up_to_glob,
             }
         }
-        PathMode::S | PathMode::Shortest => {
-            let Some(prefix) = keys.first() else {
-                return String::new();
-            };
-            let mut prefix = prefix.key.to_string();
-            for key_obj in &keys[1..] {
-                prefix = prefix
-                    .chars()
-                    .zip(key_obj.key.chars())
-                    .take_while(|(a, b)| a == b)
-                    .map(|(a, _)| a)
-                    .collect();
-            }
-            // get the prefix up to and including the last slash
-            let suffix = prefix.chars().rev().take_while(|c| *c != '/').count();
-            prefix.truncate(prefix.len() - suffix);
-            prefix
-        }
+        PathMode::S | PathMode::Shortest => common.as_str().to_owned(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DlPools, Downloader, Queued};
-    use crate::run_control::{ErrorPolicy, RunControl};
+    use std::convert::Infallible;
+
+    use assert2::check;
+    use aws_sdk_s3::primitives::DateTime;
+    use aws_smithy_runtime_api::client::http::{
+        HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpConnector,
+    };
+    use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
+    use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
+    use aws_smithy_types::body::SdkBody;
+    use bytes::Bytes;
+    use futures::stream::{self, StreamExt as _};
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::run_control::ErrorPolicy;
+
+    /// An S3 whose `GetObject` answers by the key's file name:
+    ///
+    /// - `whole`: the body `whole`;
+    /// - `panics`: one chunk, then a panic while the body is read, once
+    ///   `release` is notified. Until then the download is in flight, with
+    ///   a chunk written;
+    /// - any other: `404 NoSuchKey`.
+    #[derive(Clone, Debug, Default)]
+    struct FakeS3 {
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl HttpConnector for FakeS3 {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let path = request.uri().split('?').next().unwrap();
+            let (status, body) = match path.rsplit('/').next().unwrap() {
+                "whole" => (200, SdkBody::from("whole")),
+                "panics" => {
+                    let release = Arc::clone(&self.release);
+                    let chunk = stream::once(async { Bytes::from_static(b"part") });
+                    let panic = stream::once(async move {
+                        release.notified().await;
+                        panic!("a body panicked, as the test asked")
+                    });
+                    let frames = chunk
+                        .chain(panic)
+                        .map(|b| Ok::<_, Infallible>(Frame::data(b)));
+                    let body = StreamBody::new(frames);
+                    (200, SdkBody::from_body_1_x(body))
+                }
+                _ => (404, SdkBody::from("<Error><Code>NoSuchKey</Code></Error>")),
+            };
+            HttpConnectorFuture::ready(Ok(HttpResponse::new(status.try_into().unwrap(), body)))
+        }
+    }
+
+    impl HttpClient for FakeS3 {
+        fn http_connector(
+            &self,
+            _settings: &HttpConnectorSettings,
+            _components: &RuntimeComponents,
+        ) -> SharedHttpConnector {
+            SharedHttpConnector::new(self.clone())
+        }
+    }
+
+    impl FakeS3 {
+        fn bucket(&self) -> Bucket {
+            let config = aws_sdk_s3::config::Builder::new()
+                .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+                .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                .allow_no_auth()
+                .http_client(self.clone())
+                .build();
+            Bucket::new(
+                aws_sdk_s3::Client::from_conf(config),
+                crate::retry::Retrier::new(8, 0, std::time::Duration::from_millis(1)),
+                "bucket".to_owned(),
+                None,
+            )
+        }
+
+        /// Downloads of whole keys into `base`, on `run`.
+        fn begin(&self, run: &RunControl, base: &Path) -> (DownloadQueue, Downloads) {
+            let settings = Settings {
+                strip: String::new(),
+                flatten: false,
+                base: base.to_owned(),
+                max_parallelism: 8,
+            };
+            begin(self.bucket(), run, settings)
+        }
+    }
+
+    fn object(key: &str) -> S3Object {
+        S3Object {
+            key: key.to_owned(),
+            size: 0,
+            last_modified: DateTime::from_millis(0),
+            etag: None,
+            storage_class: None,
+            checksum_algorithms: None,
+            restore_status: None,
+        }
+    }
+
+    /// The names in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Queue `panics` and wait until its first chunk is written.
+    async fn hold_one(queue: &DownloadQueue, downloads: &mut Downloads) {
+        check!(queue.push(object("panics")) == Queued::Yes);
+        check!(let Some(Notification::BytesDownloaded(4)) = downloads.recv().await);
+    }
+
+    #[tokio::test]
+    async fn fail_fast_leaves_no_temporary_file() {
+        let s3 = FakeS3::default();
+        let dir = assert_fs::TempDir::new().unwrap();
+        let run = RunControl::new(ErrorPolicy::FailFast);
+        let (queue, mut downloads) = s3.begin(&run, dir.path());
+        hold_one(&queue, &mut downloads).await;
+        // The file that must go is there to begin with.
+        check!(names(dir.path()).len() == 1);
+
+        check!(queue.push(object("missing")) == Queued::Yes);
+        let failed = downloads.recv().await.unwrap();
+        check!(let Notification::Failed(_) = &failed);
+        check!(Tally::default().record(&failed, &run) == ReportOutcome::Stopped);
+        run.drained().await;
+        check!(names(dir.path()) == Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_panicked_download_leaves_no_temporary_file() {
+        let s3 = FakeS3::default();
+        let dir = assert_fs::TempDir::new().unwrap();
+        let run = RunControl::new(ErrorPolicy::KeepGoing);
+        let (queue, mut downloads) = s3.begin(&run, dir.path());
+        hold_one(&queue, &mut downloads).await;
+        check!(names(dir.path()).len() == 1);
+
+        s3.release.notify_one();
+        drop(queue);
+        check!(let None = downloads.recv().await);
+        run.drained().await;
+        check!(run.end().into_parts().1 == [Lost::Download("s3://bucket/panics".to_owned())]);
+        check!(names(dir.path()) == Vec::<String>::new());
+    }
+
+    /// Two processes downloading into one directory are two runs that
+    /// share nothing.
+    #[tokio::test]
+    async fn two_runs_into_one_directory_use_their_own_temporary_files() {
+        let s3 = FakeS3::default();
+        let dir = assert_fs::TempDir::new().unwrap();
+        let runs = [(); 2].map(|()| RunControl::new(ErrorPolicy::KeepGoing));
+        let mut live = Vec::new();
+        for run in &runs {
+            let (queue, mut downloads) = s3.begin(run, dir.path());
+            hold_one(&queue, &mut downloads).await;
+            live.push((queue, downloads));
+        }
+        let temporary = names(dir.path());
+        check!(temporary.len() == 2, "{temporary:?}");
+        check!(temporary.iter().all(|n| n.starts_with(".s3glob-tmp-")));
+    }
+
+    /// A temporary file's own default is `0o600`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_finished_file_is_counted_and_has_the_mode_of_any_new_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        let run = RunControl::new(ErrorPolicy::KeepGoing);
+        let (queue, mut downloads) = FakeS3::default().begin(&run, dir.path());
+        check!(queue.push(object("whole")) == Queued::Yes);
+        drop(queue);
+        let mut tally = Tally::default();
+        while let Some(n) = downloads.recv().await {
+            check!(tally.record(&n, &run) == ReportOutcome::Continue);
+        }
+        check!((tally.files, tally.received) == (1, 5));
+        let file = dir.path().join("whole");
+        check!(std::fs::read(&file).unwrap() == b"whole");
+
+        let created = dir.path().join("created");
+        std::fs::File::create(&created).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode();
+        check!(mode(&file) == mode(&created));
+    }
+
+    /// The longest string ending in `/` that every key starts with, or
+    /// the empty string.
+    fn common_dir_from_scratch(keys: &[String]) -> &str {
+        let Some(first) = keys.first() else {
+            return "";
+        };
+        first
+            .match_indices('/')
+            .map(|(at, slash)| &first[..at + slash.len()])
+            .rfind(|dir| keys.iter().all(|key| key.starts_with(dir)))
+            .unwrap_or("")
+    }
+
+    proptest! {
+        #![proptest_config(crate::proptest_support::config(256))]
+
+        /// Keys branch off one stem at any character of it, so they often
+        /// share a directory, may be prefixes of each other, and may
+        /// differ inside a multi-byte character (`é` and `è` share their
+        /// first byte).
+        #[test]
+        fn prop_the_common_directory_matches_a_from_scratch_one(
+            stem in "[a/éè日]{0,8}",
+            branches in prop::collection::vec((0..=8_usize, "[a/éè日]{0,4}"), 1..6),
+        ) {
+            let keys: Vec<String> = branches
+                .iter()
+                .map(|(shared, rest)| stem.chars().take(*shared).chain(rest.chars()).collect())
+                .collect();
+            let mut common = CommonDir::default();
+            prop_assert_eq!(common.as_str(), common_dir_from_scratch(&[]));
+            for (i, key) in keys.iter().enumerate() {
+                common.add(key);
+                prop_assert_eq!(common.as_str(), common_dir_from_scratch(&keys[..=i]));
+            }
+        }
+    }
 
     /// Once the run's root has fired, the pools refuse work instead of
     /// panicking on their closed queue.
     #[tokio::test]
     async fn stopped_pools_refuse_work() {
-        let control = RunControl::new(ErrorPolicy::KeepGoing);
-        let pools = DlPools::new(1, control.root_token());
-        let client = aws_sdk_s3::Client::from_conf(
-            aws_sdk_s3::config::Builder::new()
-                .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
-                .region(aws_sdk_s3::config::Region::new("us-east-1"))
-                .build(),
-        );
-        let bucket = crate::bucket::Bucket::new(
-            client,
-            crate::retry::Retrier::new(1, 0, std::time::Duration::from_millis(1)),
-            "bucket".to_string(),
-            None,
-        );
-        let (notifier, _notifications) = tokio::sync::mpsc::unbounded_channel();
-        let dl = Downloader::new(bucket, String::new(), false, "unused".into(), notifier);
-        control.cancel();
+        let run = RunControl::new(ErrorPolicy::KeepGoing);
+        let (queue, _downloads) = FakeS3::default().begin(&run, Path::new("unused"));
+        run.cancel();
         // Let the pools' tasks see the cancel and drop their queues.
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
-        let object = crate::S3Object {
-            key: "k".to_string(),
-            size: 0,
-            last_modified: aws_sdk_s3::primitives::DateTime::from_millis(0),
-            etag: None,
-            storage_class: None,
-            checksum_algorithms: None,
-            restore_status: None,
-        };
-        assert2::check!(pools.download_object(dl.fresh(), object) == Queued::RunStopped);
+        check!(queue.push(object("whole")) == Queued::RunStopped);
     }
 
-    use aws_sdk_s3::primitives::DateTime;
-
-    use super::*;
-
-    macro_rules! assert_extract_prefix_to_strip {
+    macro_rules! assert_prefix_to_strip {
         ($pattern:expr, $path_mode:expr, $expected:expr) => {
-            let actual = extract_prefix_to_strip($pattern, $path_mode, &[]);
+            let actual = prefix_to_strip($pattern, $path_mode, &CommonDir::default());
             assert2::check!(
                 actual == $expected,
                 "input: {} path_mode: {:?}",
                 $pattern,
                 $path_mode,
-            );
-        };
-        ($pattern:expr, $path_mode:expr, $expected:expr, $keys:expr) => {
-            let keys: &[S3Object] = $keys;
-            let actual = extract_prefix_to_strip($pattern, $path_mode, keys);
-            assert2::check!(
-                actual == $expected,
-                "input: {} path_mode: {:?} keys: {:?}",
-                $pattern,
-                $path_mode,
-                keys,
             );
         };
     }
@@ -464,16 +730,9 @@ mod tests {
             (Glob, true, "a/**", "a/../b", Err(ParentDir)),
         ];
         for (mode, flatten, pattern, key, expected) in cases.iter().chain(platform) {
-            let object = S3Object {
-                key: key.to_string(),
-                size: 0,
-                last_modified: DateTime::from_millis(0),
-                etag: None,
-                storage_class: None,
-                checksum_algorithms: None,
-                restore_status: None,
-            };
-            let prefix = extract_prefix_to_strip(pattern, *mode, &[object]);
+            let mut common = CommonDir::default();
+            common.add(key);
+            let prefix = prefix_to_strip(pattern, *mode, &common);
             let actual = local_path(Path::new("dest"), key, &prefix, *flatten);
             // As strings: `Path` equality ignores `//` and `/./`. Windows
             // joins with a backslash.
@@ -487,133 +746,40 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_prefix_to_strip() {
+    fn test_prefix_to_strip() {
         // Test absolute path mode
-        assert_extract_prefix_to_strip!("prefix/path/to/*.txt", PathMode::Absolute, "");
-        assert_extract_prefix_to_strip!("bucket/deep/path/*.txt", PathMode::Abs, "");
+        assert_prefix_to_strip!("prefix/path/to/*.txt", PathMode::Absolute, "");
+        assert_prefix_to_strip!("bucket/deep/path/*.txt", PathMode::Abs, "");
 
         // Test from-first-glob path mode
-        assert_extract_prefix_to_strip!(
+        assert_prefix_to_strip!(
             "prefix/path/to/*.txt",
             PathMode::FromFirstGlob,
             "prefix/path/to/"
         );
-        assert_extract_prefix_to_strip!(
+        assert_prefix_to_strip!(
             "prefix/path/*/more/*.txt",
             PathMode::FromFirstGlob,
             "prefix/path/"
         );
-        assert_extract_prefix_to_strip!("prefix/*.txt", PathMode::FromFirstGlob, "prefix/");
-        assert_extract_prefix_to_strip!("*.txt", PathMode::FromFirstGlob, "");
-        assert_extract_prefix_to_strip!("prefix/a.txt", PathMode::FromFirstGlob, "prefix/");
+        assert_prefix_to_strip!("prefix/*.txt", PathMode::FromFirstGlob, "prefix/");
+        assert_prefix_to_strip!("*.txt", PathMode::FromFirstGlob, "");
+        assert_prefix_to_strip!("prefix/a.txt", PathMode::FromFirstGlob, "prefix/");
         // Test with different glob characters
-        assert_extract_prefix_to_strip!(
+        assert_prefix_to_strip!(
             "prefix/path/to/[abc]/*.txt",
             PathMode::FromFirstGlob,
             "prefix/path/to/"
         );
-        assert_extract_prefix_to_strip!(
+        assert_prefix_to_strip!(
             "prefix/path/to/?/*.txt",
             PathMode::FromFirstGlob,
             "prefix/path/to/"
         );
-        assert_extract_prefix_to_strip!(
+        assert_prefix_to_strip!(
             "prefix/path/{a,b}/*.txt",
             PathMode::FromFirstGlob,
             "prefix/path/"
-        );
-    }
-
-    #[test]
-    fn test_extract_prefix_to_strip_shortest() {
-        // Helper function to create S3Objects for testing
-        fn make_objects(keys: &[&str]) -> Vec<S3Object> {
-            keys.iter()
-                .map(|&key| S3Object {
-                    key: key.to_string(),
-                    size: 0,
-                    last_modified: DateTime::from_millis(0),
-                    etag: None,
-                    storage_class: None,
-                    checksum_algorithms: None,
-                    restore_status: None,
-                })
-                .collect()
-        }
-
-        // Different prefixes entirely - no common prefix
-        assert_extract_prefix_to_strip!(
-            "different/*/file*.txt",
-            PathMode::Shortest,
-            "",
-            &make_objects(&["different/path/file1.txt", "alternate/path/file2.txt",])
-        );
-
-        // Partial prefix overlap
-        assert_extract_prefix_to_strip!(
-            "shared-prefix/*/data/*.txt",
-            PathMode::Shortest,
-            "",
-            &make_objects(&[
-                "shared-prefix/abc/data/file1.txt",
-                "shared-prefix-extra/xyz/data/file2.txt",
-            ])
-        );
-
-        // One path is a prefix of another
-        assert_extract_prefix_to_strip!(
-            "deep/nested/*/file*.txt",
-            PathMode::Shortest,
-            "deep/nested/path/",
-            &make_objects(&[
-                "deep/nested/path/file1.txt",
-                "deep/nested/path/more/file2.txt",
-            ])
-        );
-
-        // Empty prefix case - files in root
-        assert_extract_prefix_to_strip!(
-            "*.txt",
-            PathMode::Shortest,
-            "",
-            &make_objects(&["file1.txt", "file2.txt",])
-        );
-
-        // Original test cases
-        assert_extract_prefix_to_strip!(
-            "prefix/2024-*/file*.txt",
-            PathMode::Shortest,
-            "prefix/",
-            &make_objects(&[
-                "prefix/2024-01/file1.txt",
-                "prefix/2024-01/file2.txt",
-                "prefix/2024-02/file2.txt",
-            ])
-        );
-
-        assert_extract_prefix_to_strip!(
-            "prefix/nested/*/file*.txt",
-            PathMode::Shortest,
-            "prefix/nested/",
-            &make_objects(&["prefix/nested/a/file1.txt", "prefix/nested/b/file2.txt",])
-        );
-
-        assert_extract_prefix_to_strip!(
-            "prefix/*/nested/*.txt",
-            PathMode::Shortest,
-            "prefix/a/nested/",
-            &make_objects(&["prefix/a/nested/file1.txt", "prefix/a/nested/file2.txt",])
-        );
-
-        // Edge case: empty keys list
-        assert_extract_prefix_to_strip!("any/pattern/*.txt", PathMode::Shortest, "", &[]);
-
-        // Edge case: single key
-        assert_extract_prefix_to_strip!(
-            "single/path/*.txt",
-            PathMode::Shortest,
-            "single/path/",
-            &make_objects(&["single/path/file.txt"])
         );
     }
 }

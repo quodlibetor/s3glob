@@ -949,11 +949,11 @@ Who seals, and when:
   Between those fan-outs the tracker can be empty while `main` will
   spawn more, so the seal waits until `get_objects` has returned, which
   is `main`'s last spawn outside a task.
-- **`dl`** seals after its last `DlPools::new`. Both modes start one
-  right after `get_objects` returns, while the listing's tasks are still
-  sending; in default mode that is the last spawn from `main`. In
-  shortest-path mode a second `DlPools::new` follows once listing ends,
-  and the seal comes after it. Until then the run is unsealed.
+- **`dl`** seals in `download::begin`, which starts the download pools
+  and is `main`'s last spawn. In default mode that is right after
+  `get_objects` returns, while the listing's tasks are still sending. In
+  shortest-path mode it is once listing ends, and until then the run is
+  unsealed.
 
 The CLI seals so that it can await `drained()` before it reads the
 run's losses (*A panicked task*). What sealing changes for it: a cancel
@@ -991,7 +991,8 @@ Two places report:
   or `AlreadyStopped`. The loop runs after listing has ended, as it does
   today, so **a download failure never stops listing early**. A listing
   stop fires only the listing token: the matches already found still
-  download, and the run waits for them.
+  download, and the run waits for them. The report itself is
+  `download::Tally::record`.
 
 Discovery sends each error through `MatchSender` when it happens, and
 stops because its token fired, not because it checked the policy.
@@ -1119,7 +1120,7 @@ it; nothing else about the run changes.**
   - **The session**: `finish` awaits `drained()` before it reads
     `end()`.
   - **The CLI** seals (*Sealing*: `ls` once `get_objects` returns, `dl`
-    after its last `DlPools::new`). It reads its stream to the end: the
+    in `download::begin`). It reads its stream to the end: the
     match stream for `ls`, the download notifications for `dl`. After an
     early break (`ls` cancels and breaks when its reader goes away; `dl`
     breaks out of its notification loop on a download stop), `main`
@@ -2272,7 +2273,9 @@ review:
 | A limit error is never worded as a failed request | type: `ListingError` is a closed enum, and `Failures::finish` words the summary from one exhaustive `match` |
 | A stopped run reports no missing prefixes | `missing_prefixes_message_only_while_running`: a cancelled check finds nothing, which says nothing about the bucket |
 | No key is written outside the destination directory (*Downloads*) | `download::local_path` decides from the path's components, before the request and before any directory is created; checked by `local_path_stays_inside_the_destination` over the path forms, path modes and `--flatten`, and by `test_dl_refuses_keys_outside_the_destination` through the CLI |
-| Once the root has fired, the download pools refuse work instead of panicking | `DlPools::download_object` returns `Queued::RunStopped`; checked by `stopped_pools_refuse_work` |
+| Once the root has fired, the download pools refuse work instead of panicking | `DownloadQueue::push` returns `Queued::RunStopped`; checked by `stopped_pools_refuse_work` |
+| A download that ends early, by an error, a panic or a stop, leaves no temporary file, and no two downloads share one (*Downloads*) | type: `temporary_file` is the one place a download creates a file, and returns it with the `TempPath` that removes it on drop. `fail_fast_leaves_no_temporary_file`, `a_panicked_download_leaves_no_temporary_file` and `two_runs_into_one_directory_use_their_own_temporary_files`, each with a body held after its first chunk |
+| `CommonDir` is the longest string ending in `/` that every key added starts with | `prop_the_common_directory_matches_a_from_scratch_one`, after every `add`, over keys that include non-ASCII ones, prefixes of each other and keys with no `/` |
 | Every task in a run is tied to its token (the listing token for the matcher, the root for downloads), and counted in its run's task tracker | one spawn helper, and clippy `disallowed-methods` on `tokio::spawn` and every other task or thread spawn everywhere else |
 | The CLI's error behaviour is unchanged: keep-going delivers every sibling, `--fail-fast` shows the matches found before the first error, `dl` downloads the matches found before a listing error, and `dl --fail-fast` stops at the first failed download, also after a listing stop | characterization integration tests of the CLI, each with default and `--fail-fast` cases: `test_ls_discovery_fail_fast_keeps_earlier_matches`, `test_dl_listing_failure_exits_nonzero`, `test_dl_download_failure` (including `fail_fast_after_listing_fault`). The table cells are checked by the unit tests above. |
 | A session reaches S3 only through its `SessionCache` | `Session<C>` holds an `Arc<C>` and no `S`, and the cache owns its source |
@@ -2286,12 +2289,12 @@ review:
 | A panic fires no token, records no `StopCause` and is not a failed request | `transition`'s `panicked` cells, each a `table_cell` case asserting no token fired and the state and cause unchanged; `Failures::record` is never called for a loss |
 | A recorded loss fails the run whatever stopped it | `terminal_status` checks `lost` before the `StopCause`, and `a_loss_beats_a_cancel` (`Cancelled` plus a loss); `Failures::finish` words a loss before its reader-gone arm, pinned by a unit case per loss row of the wording map |
 | A reader of a run's stop cause also receives its losses | type: `RunControl` has no `stop_cause()`; `end()` returns `RunEnd`, whose fields are private and whose one accessor, `into_parts`, returns the `StopCause` and the `Vec<Lost>` together |
-| The CLI reads a run's losses only after the run has drained, early breaks included | `ls` seals once `get_objects` returns and `dl` after its last `DlPools::new`; `main` reads its stream to the end (after an early break, by draining the receiver), then awaits `run.drained()`, then calls `end()`. `main`'s `run_end_after` is the one place it reads them. `the_cli_reads_a_loss_recorded_after_its_stream_ended`: a task's unwind closes its stream and then blocks until the reader has seen the end, and the reader still gets the loss; shown red with the `drained()` wait removed. No integration test drives a panic through the binary: nothing reaches a task's code from outside without a test-only hook |
+| The CLI reads a run's losses only after the run has drained, early breaks included | `ls` seals once `get_objects` returns and `dl` in `download::begin`; `main` reads its stream to the end (after an early break, by draining the receiver), then awaits `run.drained()`, then calls `end()`. `main`'s `run_end_after` is the one place it reads them. `the_cli_reads_a_loss_recorded_after_its_stream_ended`: a task's unwind closes its stream and then blocks until the reader has seen the end, and the reader still gets the loss; shown red with the `drained()` wait removed. No integration test drives a panic through the binary: nothing reaches a task's code from outside without a test-only hook |
 | Only the spawn helper observes a task's end | clippy `disallowed-methods` on `std::panic::catch_unwind`, `futures::FutureExt::catch_unwind` (`allow-invalid`: dev-dependency only), `JoinError::{is_panic, is_cancelled, into_panic, try_into_panic}` and `s3glob::run_control::RunToken::record_panic`, shown failing against a `catch_unwind` call; CI's clippy runs with `--all-targets` so test code is linted too |
 | A panicked future is never polled again, and a panic in its final drop is contained | the wrapper holds `Option<Pin<Box<F>>>` and `take()`s it on a caught panic, dropping what is left under a second `catch_unwind` after the record; its `Drop` does the same on the cancel path. (The state the unwind itself drops is dropped before the first catch returns; a panic there is a double panic and aborts.) |
 | A query that has ended keeps its outcome when superseded or cancelled | `RunControl`'s (`Running`, `cancel()`, sealed and no task live) and (`ListingStopped`, `cancel()`, sealed and no task live) cells, each with a `table_cell` case; a session test that lets a keep-going query with a failed prefix end, supersedes it under `CancelPrevious`, then finishes it and gets `Failed(Incomplete)` with its message |
 | Every task of a run is counted in its tracker until its future, and its leases, are dropped | the spawn helper wraps the whole cancel-select in `track_future`; clippy `disallowed-methods` on every other spawn path (the full list is in § Draining a stopped query), shown failing once against `JoinQueue::spawn`; `RunToken::track` is itself disallowed outside the helper |
-| A new task of a sealed run is spawned only by a live task of that run, or before the seal by the caller that seals | convention: the session's start is its only spawn site outside a task, and it calls `RunControl::seal()` right after spawning the root task; `ls` seals once `get_objects` returns, and `dl` after its last `DlPools::new`, each `main`'s last spawn outside a task. An unsealed run never reaches `Ended`. A `table_cell` case pins that a cancel on an unsealed run with an empty tracker still fires the root. A typed spawn handle that only a live task of the run can hold is the mechanism that would enforce it. |
+| A new task of a sealed run is spawned only by a live task of that run, or before the seal by the caller that seals | convention: the session's start is its only spawn site outside a task, and it calls `RunControl::seal()` right after spawning the root task; `ls` seals once `get_objects` returns, and `dl` in `download::begin`, each `main`'s last spawn outside a task. An unsealed run never reaches `Ended`. A `table_cell` case pins that a cancel on an unsealed run with an empty tracker still fires the root. A typed spawn handle that only a live task of the run can hold is the mechanism that would enforce it. |
 | The matcher's own `Err` reaches `RunControl` and the event stream | the root task sends it through `MatchSender::send_error`; a test under `FailFast` that it is the last event and fires the listing token |
 | A query sends at most one `LimitReached`, as its last event | a check in the session oracle on every query, shown red by sending the limit twice |
 | Dropping an unfinished `QueryHandle` cancels its query | its `Drop`; a test that drops a handle parked mid-listing and sees no further page requested |
@@ -2316,7 +2319,7 @@ review:
 | Whether the bucket is cached at all | `Cache::new` (directory buckets pass through), and row 26 of `apply` (pass-through after an order violation, one-way) | `Cache::plan`, and `apply` (row 29) |
 | What a page that fails the order check becomes (forwarded then an error, or replaced by the error) | `apply`, through its `#[must_use]` `Applied` | the listing and single-page paths of `CachedSource` |
 | How many entries a page holds | `PageSource::page_size`, forwarded by `ListingSource::page_size` | replay cutting, `FirstPage` clamping, `scan_prefixes`'s flat-dense cutoff |
-| Keep going or stop after a failure, and which token a stop fires (listing or root) | `RunControl::report`, the only reader of the `ErrorPolicy`, from the failure's kind and the stop state | `MatchSender` (every producer in a matcher run) and `dl`'s download notification loop |
+| Keep going or stop after a failure, and which token a stop fires (listing or root) | `RunControl::report`, the only reader of the `ErrorPolicy`, from the failure's kind and the stop state | `MatchSender` (every producer in a matcher run) and `download::Tally::record`, for `dl`'s download notification loop |
 | What a discovery step spends requests on (`Scans`, `ChecksOwn`, `Local`) | `step_cost` | `any_output_is_spent`; `find_prefixes` (whether an `Any` scans, and whether a `Choice` step builds candidates) |
 | What a `Choice` after part 0 makes of a prefix: kept, continued into candidates, or dropped | `ChoiceStep` (`keeps`, `continuations`) | the `Choice` step in `find_prefixes` |
 | Whether a listing already reached a prefix or a key: a listed `L` covers `L` + `x`, `x` holding no delimiter | `level_covers`, through `ListedLevels` (`record`, `drop_covered`, `covers_key`) and a step's own roots | `find_prefixes`: every `Any` step (its common prefixes, carried prefixes and the keys its scans return) and every `Choice` step after part 0 (kept and continued prefixes); `scan_roots`; `expand_recursive_frontier` (the keys its probes and scans return); the engine's `get_all_children` (keys of the full listing, through `PrefixSearchResult::listed`) |
@@ -2325,11 +2328,13 @@ review:
 | What held state becomes output (unsent objects, directory matches, a stopped step's matching common prefixes, no directories for a recursive pattern) | `held_output`, which returns `HeldOutput` and sends nothing | two ways out: the normal end of `find_prefixes` (objects into `PrefixSearchResult::objects`, directories unioned into the candidate set, both sent by the engine) and `stop_discovery` (sent through `MatchSender`) |
 | How an incomplete run is worded (failed requests, limit hit, fail-fast, reader gone, losses), and how a limit error is printed | `Failures::finish` and `Failures::record`, each one exhaustive `match`; `PrefixLimit`'s `Display` names no flag | `ls` and `dl` in `main` |
 | Where a key is downloaded to, or why it is refused | `download::local_path`; wording is `KeyRefusal`'s `Display` | `Downloader::try_download_object` |
+| What a path mode strips from the keys | `download::prefix_to_strip`, from the pattern and the `CommonDir` of the keys | `dl` in `main` |
+| Which pool downloads an object | `DownloadQueue::push`, from the object's size | `dl` in `main` |
 | Why a run stopped (`StopCause`) | `RunControl` (first stop wins), through `report` and `cancel` | `session::terminal_status` and `Failures::finish`, through `RunControl::end()` |
 | What a run lost to panics (`Lost`) | the spawn helper, the only catch, through `RunToken::record_panic` into `RunControl`'s `panicked` cells; wording is `Lost`'s `Display` | `session::terminal_status` and `Failures::finish`, through `RunControl::end()` |
 | A query's terminal status | `session::terminal_status` returns the `RunOutcome`, from `RunControl`'s `RunEnd` and the forwarded errors; a rejected glob's `InvalidGlob` comes from the handle's `RejectedAtStart` | `QueryHandle::finish` |
 | Whether a cancel stops a run or finds it ended | `RunControl::cancel`, reading whether the run is sealed and its task tracker empty, under its lock | `Session::supersede`, `QueryCanceller`, the handle's drop |
-| When a run's set of untracked spawns is complete | `RunControl::seal()`, called by the session's start right after it spawns the root task, by `ls` once `get_objects` returns, and by `dl` after its last `DlPools::new` | `RunControl::cancel`, `RunControl::drained()` |
+| When a run's set of untracked spawns is complete | `RunControl::seal()`, called by the session's start right after it spawns the root task, by `ls` once `get_objects` returns, and by `download::begin` for `dl` | `RunControl::cancel`, `RunControl::drained()` |
 | Which registered queries a new query cancels | `Session::supersede`, from the `Supersession` chosen at construction (whether that cancel stops anything is `RunControl::cancel`'s) | `query` and `query_glob`, through the one start; the daemon, MCP and TUI surfaces choose the policy |
 | Which earlier queries a new query waits for before it plans | `Session::drain_set`: listing token fired and a task still live | the new query's root task, bounded by `DRAIN_BOUND` |
 | Whether a run's tasks are all gone | `RunControl::drained()`, over the run's task tracker, which only the spawn helper adds to | `QueryHandle::finish`, the drain wait, registry pruning, and `main` before it reads a run's losses |
@@ -2525,9 +2530,50 @@ Render it with `d2 docs/diagrams/session-lifecycle.d2 docs/diagrams/session-life
 
 ## Downloads
 
-`main` queues each matched object on a `DlPools` pool chosen by its size,
-and a `Downloader` (`src/download.rs`) writes it to a temporary file beside
-its local path, then renames it into place.
+`main` chooses the objects and the settings, and `download`
+(`src/download.rs`) maps keys to paths, fetches, writes and counts:
+
+| Function | Does |
+| --- | --- |
+| `CommonDir::add(&mut self, key)` | keeps the longest common directory of the keys added so far, at one comparison a key |
+| `prefix_to_strip(pattern, PathMode, &CommonDir) -> String` | what the path mode strips from each key |
+| `begin(Bucket, &RunControl, Settings) -> (DownloadQueue, Downloads)` | starts the pools on the run's root token and seals the run |
+| `DownloadQueue::push(object) -> Queued` | queues one object on the pool its size selects |
+| `Downloads::recv() -> Option<Notification>` | the next file finished, chunk written or failure |
+| `Tally::record(&mut self, &Notification, &RunControl) -> ReportOutcome` | counts it, and reports a failure to the run |
+
+- `Settings` is `{ strip, flatten, base, max_parallelism }`.
+- The pools' tasks are the caller's last spawn outside a task, so `begin`
+  seals the run (*Errors and cancellation § Sealing*). `dl` calls it once:
+  right after `get_objects` returns, or after the listing ends for
+  `--path-mode shortest`, which must see every key first.
+- Dropping the queue says there are no more objects. While it is held the
+  pools' tasks wait on it, so the run is not over.
+- The queue holds bare objects. The bucket, `strip`, `base` and `flatten`
+  are held once per run and shared by its tasks, so a large set costs one
+  queued copy of its objects and nothing else that grows with it.
+- `CommonDir` compares bytes and cuts after the last shared `/`, which is
+  never inside a character.
+- `Tally` is `{ files, received }`. `received` also counts the bytes of
+  files in flight and of files that then failed.
+
+**A partial file never has the final name, and is removed.** Each object
+is written to a temporary file in its final directory, made with
+`tempfile::Builder` (prefix `.s3glob-tmp-`; mode `0o666` less the umask on
+Unix, as `File::create` gives), and moved to its name with
+`TempPath::persist` once the body is complete. The name is random, so two
+downloads into one directory can't share a temporary file. `TempPath`
+removes the file when it is dropped, so every way a download's future can
+end cleans up: an error, a panic, and the drop that a cancel or
+`--fail-fast` makes. The file is created with a synchronous call, as the
+directories are, so a drop can't fall between creating it and owning it.
+The process ending before the future is dropped (a kill, a crash, `dl`
+interrupted with Ctrl-C, or `dl` exiting because it can't write its output)
+leaves `.s3glob-tmp-*` files behind; nothing scans for them later.
+
+Only the request is retried: a failure while the body streams fails that
+file. An existing file of the same name is replaced, whole, when its
+download completes.
 
 **A key never chooses a path outside the destination.** Keys are untrusted:
 whoever can write to the bucket names them. `download::local_path` is the
@@ -3534,7 +3580,7 @@ holds the listing engine to, and the TUI test of the pick runs the real
 engine over a fake keyspace holding `a*b.txt` beside `aXb.txt`.
 
 Two consumers of patterns do not yet know the escape, and task 029 owns
-both: `download::extract_prefix_to_strip` treats `[*]` as glob syntax, so
+both: `download::prefix_to_strip` treats `[*]` as glob syntax, so
 under `FromFirstGlob` a picked escaped pattern strips a shorter prefix
 than the key's literal one; and `--delimiter` accepts a glob character,
 which breaks `escape_literal`'s contract.

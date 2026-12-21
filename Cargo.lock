@@ -3197,6 +3197,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "tempfile",
  "testcontainers",
  "tokio",
  "tokio-util",

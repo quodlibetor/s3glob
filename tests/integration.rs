@@ -1309,7 +1309,7 @@ async fn test_ls_format_with_explicit_text_output_is_allowed() -> anyhow::Result
 }
 
 /// Object sizes chosen to land in three different download pools
-/// (`DlPools::download_object`): the 50-byte object goes to the 200KB pool,
+/// (`DownloadQueue::push`): the 50-byte object goes to the 200KB pool,
 /// the 250 KB object to the 1 MB pool, and the 1.5 MB object to the 10 MB
 /// pool. This stresses the assertion that arrival order doesn't break the
 /// JSON / NDJSON contract (summary is always last; JSON wrapper is sorted).
