@@ -466,6 +466,12 @@ impl<C: SessionCache> Session<C> {
         self.history.lock().snapshot()
     }
 
+    /// Keep the history entry of `glob` whatever its later runs do, and
+    /// return its id. Takes only the `history` lock.
+    pub(crate) fn keep_entry(&self, glob: &str) -> Option<history::EntryId> {
+        self.history.lock().keep(glob)
+    }
+
     /// Let a superseded run write over its entry's newer run: the session
     /// oracle's negative control.
     #[cfg(test)]
@@ -1660,7 +1666,7 @@ mod tests {
         check!(fake.requests().len() == 3, "{:?}", fake.requests());
     }
 
-    // --- the history (ARCHITECTURE.md § TUI § History, rows H1-H10) ---
+    // --- the history (ARCHITECTURE.md § TUI § History, rows H1-H11) ---
 
     fn shown(session: &Session<impl SessionCache>) -> Vec<(String, RunState, usize)> {
         session
@@ -2009,6 +2015,27 @@ mod tests {
         check!(history[0].id() != a_id);
     }
 
+    /// H11: kept, an entry stays through a re-run that matches nothing and
+    /// one cancelled before its first match, each followed by a settled
+    /// run. Its neighbour, the same but not kept, goes.
+    #[tokio::test]
+    async fn a_kept_entry_never_folds() {
+        let session = ab_session();
+        check!(session.keep_entry("c/*") == None);
+        list(&session, "c/*").await;
+        let id = session.history()[0].id();
+        check!(session.keep_entry("c/*") == Some(id));
+        check!(session.keep_entry("d/*") == None);
+        list(&session, "d/*").await;
+        list(&session, "a/?").await;
+        let a = ("a/?".to_owned(), RunState::Complete, 2);
+        check!(shown(&session) == [a.clone(), ("c/*".to_owned(), RunState::Complete, 0)]);
+        cancel(&session, "c/*").await;
+        list(&session, "a/?").await;
+        check!(shown(&session) == [a, ("c/*".to_owned(), CANCELLED, 0)]);
+        check!(session.history()[1].id() == id);
+    }
+
     #[test]
     fn run_state_of_every_outcome() {
         check!(RunState::of(&RunOutcome::Completed) == RunState::Complete);
@@ -2051,6 +2078,7 @@ mod tests {
         End(OutcomeKind),
         DropUnfinished,
         DropEnded,
+        Keep,
     }
 
     /// Whether the event's run is its entry's latest.
@@ -2124,6 +2152,9 @@ mod tests {
                 L::Newer,
                 "a_superseded_run_never_overwrites_the_newer_one",
             ),
+            // It names a glob, not a run.
+            (E::Keep, L::ThisRun, "a_kept_entry_never_folds"),
+            (E::Keep, L::Newer, "a_kept_entry_never_folds"),
         ];
         for kind in [
             OutcomeKind::Completed,
@@ -2157,6 +2188,7 @@ mod tests {
             HistoryEvent::Add,
             HistoryEvent::DropUnfinished,
             HistoryEvent::DropEnded,
+            HistoryEvent::Keep,
         ];
         events.extend(outcomes.iter().map(|o| HistoryEvent::End(outcome_kind(o))));
         let mut want = std::collections::BTreeSet::new();

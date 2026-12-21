@@ -3,8 +3,9 @@
 //! exhaustiveness guard over (phase, input, guard case). Each drives a
 //! `Driver` through its real `next_input` and `apply` over a `Session` on a
 //! `Cache` over the fake keyspace, on a paused tokio clock. The mouse's
-//! are in [`mouse`].
+//! are in [`mouse`], and the downloads' in [`download`].
 
+mod download;
 mod mouse;
 
 use std::collections::BTreeSet;
@@ -29,15 +30,18 @@ use tokio_util::sync::CancellationToken;
 use super::clipboard;
 use super::driver::{Config, DEBOUNCE, Driver, Finished, Flow, Input, Matched, Phase, PhaseView};
 use super::input::{
-    Hint, KEY_CLASSES, KeyClass, KeyOutcome, Pane, ResultsAt, StoredFocus, Then, handle_key, hints,
+    Hint, KEY_CLASSES, KeyClass, KeyOutcome, LiveDownload, Pane, Quit, ResultsAt, StoredFocus,
+    Then, handle_key, hints,
 };
 use super::limit::LimitBox;
 use super::line_edit::LineBox;
 use super::render::draw;
 use super::scroll::{Move, Scroll};
+use super::sheet::StartRequest;
 use super::state::{App, Focus, LimitShown};
 use crate::S3Object;
 use crate::cache::Cache;
+use crate::download::fake::FakeS3;
 use crate::glob_matcher::{GlobOptions, PrefixLimit, PrefixResult};
 use crate::listing::fake::{FakeKeyspace, FakeRequest};
 use crate::listing::parked::Parked;
@@ -189,11 +193,14 @@ fn q_is_text_in_the_pattern_and_quits_elsewhere_and_ctrl_c_always_quits() {
     assert_eq!(press(&mut app, KeyCode::Char('q')), KeyOutcome::Edited);
     assert_eq!(app.pattern.value(), "q");
     let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-    assert_eq!(press_event(&mut app, ctrl_c), KeyOutcome::Quit);
+    assert_eq!(press_event(&mut app, ctrl_c), KeyOutcome::Quit(Quit::Now));
     assert_eq!(app.pattern.value(), "q");
 
     press(&mut app, KeyCode::Tab);
-    assert_eq!(press(&mut app, KeyCode::Char('q')), KeyOutcome::Quit);
+    assert_eq!(
+        press(&mut app, KeyCode::Char('q')),
+        KeyOutcome::Quit(Quit::Ask)
+    );
 }
 
 #[test]
@@ -254,6 +261,8 @@ struct Harness<S: PageSource> {
     events: UnboundedReceiver<io::Result<Event>>,
     clock: Arc<TestClock>,
     cache: Arc<Cache<S>>,
+    /// What downloads come from.
+    s3: FakeS3,
 }
 
 /// What one step woke for, and what the loop does next.
@@ -276,6 +285,7 @@ fn input_name(input: &Input) -> &'static str {
         Input::Query(QueryEvent::LimitReached(_)) => "limit_reached",
         Input::StreamEnded => "stream_ended",
         Input::Finished(_) => "finished",
+        Input::Progress => "progress",
         Input::Tick => "tick",
     }
 }
@@ -398,12 +408,27 @@ impl<S: PageSource> Harness<S> {
         glob_options: GlobOptions,
         error_policy: ErrorPolicy,
     ) -> Self {
+        let cache = |clock| Cache::new(source, clock);
+        Self::with_cache(bucket, cache, glob, glob_options, error_policy)
+    }
+
+    /// A harness over the cache that `cache` makes with its clock.
+    fn with_cache(
+        bucket: &str,
+        cache: impl FnOnce(Arc<dyn Clock>) -> Cache<S>,
+        glob: &str,
+        glob_options: GlobOptions,
+        error_policy: ErrorPolicy,
+    ) -> Self {
         let clock = Arc::new(TestClock(AtomicU64::new(1000)));
-        let cache = Arc::new(Cache::new(source, Arc::clone(&clock) as Arc<dyn Clock>));
+        let cache = Arc::new(cache(Arc::clone(&clock) as Arc<dyn Clock>));
+        let s3 = FakeS3::default();
         let driver = Driver::new(
             Arc::clone(&cache),
             Config {
                 bucket: bucket.to_owned(),
+                objects: s3.bucket(),
+                max_parallelism: 8,
                 glob: glob.to_owned(),
                 glob_options,
                 error_policy,
@@ -418,6 +443,7 @@ impl<S: PageSource> Harness<S> {
             events,
             clock,
             cache,
+            s3,
         }
     }
 
@@ -810,12 +836,7 @@ async fn keys_that_leave_the_text_alone_change_no_query() {
     assert!(!h.app().view.typing());
 
     h.list("foo/*").await;
-    for code in [
-        KeyCode::Left,
-        KeyCode::Home,
-        KeyCode::Tab,
-        KeyCode::Char('x'),
-    ] {
+    for code in [KeyCode::Left, KeyCode::Home, KeyCode::Tab, KeyCode::F(5)] {
         assert_eq!(h.press(code).await.flow, Flow::Continue);
     }
     assert_eq!(h.app().focus(), Focus::Download);
@@ -1757,8 +1778,8 @@ async fn an_incomplete_entry_is_marked_and_r_resumes_it_from_the_cache() {
     }
 }
 
-/// Rows 32 and 34, in every phase: with no entry, Enter only moves focus
-/// and `r` does nothing. A parse error is the only way past `Idle` that
+/// Rows 32, 34 and 42, in every phase: with no entry, Enter only moves
+/// focus and `r`, `d` and `x` do nothing. A parse error is the only way past `Idle` that
 /// leaves the history empty.
 #[tokio::test(start_paused = true)]
 async fn recall_and_rerun_on_an_empty_history_do_nothing() {
@@ -1781,10 +1802,13 @@ async fn recall_and_rerun_on_an_empty_history_do_nothing() {
         let pattern = h.app().pattern.value().to_owned();
         let finishing = h.driver.finishing();
 
-        assert_eq!(h.press(KeyCode::Char('r')).await.input, "key");
-        assert_eq!(phase(&h), format!("{kind:?}"), "r issues nothing");
-        assert_eq!(h.driver.finishing(), finishing, "{kind:?}");
-        assert_eq!(h.app().focus(), Focus::History);
+        for command in ['r', 'd', 'x'] {
+            assert_eq!(h.press(KeyCode::Char(command)).await.input, "key");
+            assert_eq!(phase(&h), format!("{kind:?}"), "{command} issues nothing");
+            assert_eq!(h.driver.finishing(), finishing, "{kind:?}");
+            assert_eq!(h.app().focus(), Focus::History);
+            assert!(h.app().sheet.is_none(), "{kind:?}");
+        }
 
         h.press(KeyCode::Enter).await;
         assert_eq!(h.app().focus(), Focus::Pattern, "{kind:?}");
@@ -1838,7 +1862,7 @@ fn key_row(
     };
     match (focus, class) {
         (_, K::Release) => (focus, O::Nothing),
-        (_, K::CtrlC) => (focus, O::Quit),
+        (_, K::CtrlC) => (focus, O::Quit(Quit::Now)),
         (F::Results, K::Tab) => (F::Results, O::Pick(Then::Run)),
         (F::Pattern, K::Tab) => (F::Download, O::Nothing),
         (F::Download, K::Tab) => (past_download, O::Nothing),
@@ -1856,7 +1880,17 @@ fn key_row(
         (F::Pattern, K::Enter) => (F::Pattern, O::RunNow),
         (
             F::Pattern,
-            K::Q | K::R | K::J | K::K | K::Char | K::Digit | K::ShiftChar | K::Backspace,
+            K::Q
+            | K::R
+            | K::D
+            | K::X
+            | K::J
+            | K::K
+            | K::Char
+            | K::Space
+            | K::Digit
+            | K::ShiftChar
+            | K::Backspace,
         ) => (F::Pattern, O::Edited),
         (
             F::Pattern,
@@ -1871,6 +1905,7 @@ fn key_row(
             | K::End
             | K::CtrlChar
             | K::AltChar
+            | K::Esc
             | K::Unused,
         ) => (F::Pattern, O::Nothing),
         (F::Limit, K::Right | K::CtrlRight) => (F::Results, O::Nothing),
@@ -1883,6 +1918,10 @@ fn key_row(
             | K::RightNotAtEnd
             | K::LeftNotAtStart
             | K::R
+            | K::D
+            | K::X
+            | K::Esc
+            | K::Space
             | K::J
             | K::K
             | K::Up
@@ -1902,7 +1941,14 @@ fn key_row(
         (F::Download, K::Right | K::RightNotAtEnd | K::CtrlRight) if shown == LimitShown::Yes => {
             (F::Limit, O::Nothing)
         }
-        (F::Limit | F::Download | F::Results | F::History, K::Q) => (focus, O::Quit),
+        (F::Limit | F::Download | F::Results | F::History, K::Q) => (focus, O::Quit(Quit::Ask)),
+        // The pattern is "ab": an empty one is
+        // `an_empty_pattern_downloads_nothing`'s.
+        (F::Download, K::Enter) => (F::Download, O::OpenSheet),
+        (
+            F::Download,
+            K::R | K::D | K::X | K::J | K::K | K::Char | K::Space | K::Digit | K::ShiftChar,
+        ) => (F::Pattern, O::Edited),
         (
             F::Download,
             K::Right
@@ -1910,10 +1956,6 @@ fn key_row(
             | K::CtrlRight
             | K::CtrlChar
             | K::AltChar
-            | K::Enter
-            | K::R
-            | K::J
-            | K::K
             | K::Up
             | K::Down
             | K::CtrlDown
@@ -1921,9 +1963,7 @@ fn key_row(
             | K::PageDown
             | K::Home
             | K::End
-            | K::Char
-            | K::Digit
-            | K::ShiftChar
+            | K::Esc
             | K::Backspace
             | K::Unused,
         ) => (F::Download, O::Nothing),
@@ -1945,18 +1985,24 @@ fn key_row(
         (F::History, K::Left | K::LeftNotAtStart | K::CtrlLeft) => (F::Results, O::Nothing),
         (F::History, K::Enter) => (F::Pattern, O::Recall),
         (F::History, K::R) => (F::History, O::Rerun),
-        (F::Results, K::R) | (F::Results | F::History, K::Char | K::Digit | K::ShiftChar) => {
+        (F::Results, K::D) => (F::Results, O::OpenSheet),
+        (F::History, K::D) => (F::History, O::OpenSheetForEntry),
+        (F::History, K::X) => (F::History, O::CancelDownloads),
+        (F::Results, K::R | K::X)
+        | (F::Results | F::History, K::Char | K::Space | K::Digit | K::ShiftChar) => {
             (F::Pattern, O::Edited)
         }
         // The pattern box takes a printable key only with no modifier but
         // Shift.
-        (F::Results | F::History, K::CtrlChar | K::AltChar)
+        (F::Results | F::History, K::CtrlChar | K::AltChar | K::Esc)
         | (F::Results, K::Left | K::LeftNotAtStart | K::CtrlLeft | K::Backspace | K::Unused)
         | (F::History, K::Right | K::RightNotAtEnd | K::CtrlRight | K::Backspace | K::Unused) => {
             (focus, O::Nothing)
         }
     }
 }
+
+const LIVE_DOWNLOAD: [LiveDownload; 2] = [LiveDownload::No, LiveDownload::Yes];
 
 const RESULTS_AT: [ResultsAt; 2] = [ResultsAt::FirstRow, ResultsAt::Below];
 
@@ -1992,6 +2038,10 @@ fn did(focus: Focus, class: KeyClass, at: ResultsAt, shown: LimitShown, limit_te
         | KeyClass::Enter
         | KeyClass::Q
         | KeyClass::R
+        | KeyClass::D
+        | KeyClass::X
+        | KeyClass::Esc
+        | KeyClass::Space
         | KeyClass::J
         | KeyClass::K
         | KeyClass::Up
@@ -2050,7 +2100,7 @@ fn key_table_is_exhaustive() {
                         let case = format!("{focus:?} {class:?} {at:?} {shown:?} {text:?}");
                         let got = did(focus, class, at, shown, text);
                         assert_eq!(
-                            (got.focus, got.outcome),
+                            (got.focus, got.outcome.clone()),
                             key_row(focus, class, at, shown, text),
                             "{case}"
                         );
@@ -2087,7 +2137,10 @@ fn key_table_is_exhaustive() {
             if focus == Focus::Limit && shown == LimitShown::No {
                 continue;
             }
-            for Hint { keys, words, to } in hints(focus, shown) {
+            let named = LIVE_DOWNLOAD
+                .iter()
+                .flat_map(|live| hints(focus, shown, *live));
+            for Hint { keys, words, to } in named {
                 for &class in *keys {
                     for at in RESULTS_AT {
                         hinted += 1;
@@ -2109,6 +2162,24 @@ fn key_table_is_exhaustive() {
         }
     }
     assert!(hinted > 0);
+}
+
+/// With no glob there is nothing to download, so `d` and Enter on the
+/// button lead to where one is typed.
+#[test]
+fn an_empty_pattern_downloads_nothing() {
+    for (focus, code) in [
+        (Focus::Download, KeyCode::Enter),
+        (Focus::Results, KeyCode::Char('d')),
+    ] {
+        let mut stored = StoredFocus::new(focus);
+        let mut pattern = LineBox::default();
+        let key = press_key(code);
+        let outcome = handle_key(&mut stored, &mut pattern, None, ResultsAt::FirstRow, key);
+        assert_eq!(outcome, KeyOutcome::Nothing, "{focus:?}");
+        assert_eq!(stored.get(LimitShown::No), Focus::Pattern, "{focus:?}");
+        assert_eq!(pattern.value(), "");
+    }
 }
 
 /// A limit control that goes while it has focus leaves the person in the
@@ -2184,7 +2255,14 @@ enum Case {
     PickEditRows,
     PickEditNoRows,
     Raise,
+    OpenSheetOtherPattern,
+    OpenSheetSamePattern,
+    EntrySheetNonEmpty,
+    EntrySheetEmpty,
+    StartDownload,
+    CancelDownloads,
     Quit,
+    QuitAsks,
     Resize,
     OtherTerminalEvent,
     Mouse,
@@ -2202,22 +2280,30 @@ enum Case {
     FinishedCurrentIncomplete,
     FinishedCurrentInvalidGlob,
     FinishedOther,
+    Progress,
     Tick,
 }
 
-const KEY_OUTCOMES: [KeyOutcome; 11] = [
-    KeyOutcome::Nothing,
-    KeyOutcome::Edited,
-    KeyOutcome::RunNow,
-    KeyOutcome::Move(Pane::Results, Move::Up),
-    KeyOutcome::Move(Pane::History, Move::Up),
-    KeyOutcome::Recall,
-    KeyOutcome::Rerun,
-    KeyOutcome::Pick(Then::Run),
-    KeyOutcome::Pick(Then::Edit),
-    KeyOutcome::Raise(NonZeroUsize::MIN),
-    KeyOutcome::Quit,
-];
+fn key_outcomes() -> [KeyOutcome; 16] {
+    [
+        KeyOutcome::Nothing,
+        KeyOutcome::Edited,
+        KeyOutcome::RunNow,
+        KeyOutcome::Move(Pane::Results, Move::Up),
+        KeyOutcome::Move(Pane::History, Move::Up),
+        KeyOutcome::Recall,
+        KeyOutcome::Rerun,
+        KeyOutcome::Pick(Then::Run),
+        KeyOutcome::Pick(Then::Edit),
+        KeyOutcome::Raise(NonZeroUsize::MIN),
+        KeyOutcome::OpenSheet,
+        KeyOutcome::OpenSheetForEntry,
+        KeyOutcome::StartDownload(StartRequest::sample()),
+        KeyOutcome::CancelDownloads,
+        KeyOutcome::Quit(Quit::Now),
+        KeyOutcome::Quit(Quit::Ask),
+    ]
+}
 
 fn key_cases(outcome: KeyOutcome) -> Vec<Case> {
     match outcome {
@@ -2231,7 +2317,12 @@ fn key_cases(outcome: KeyOutcome) -> Vec<Case> {
         KeyOutcome::Pick(Then::Run) => vec![Case::PickRunRows, Case::PickRunNoRows],
         KeyOutcome::Pick(Then::Edit) => vec![Case::PickEditRows, Case::PickEditNoRows],
         KeyOutcome::Raise(_) => vec![Case::Raise],
-        KeyOutcome::Quit => vec![Case::Quit],
+        KeyOutcome::OpenSheet => vec![Case::OpenSheetOtherPattern, Case::OpenSheetSamePattern],
+        KeyOutcome::OpenSheetForEntry => vec![Case::EntrySheetNonEmpty, Case::EntrySheetEmpty],
+        KeyOutcome::StartDownload(_) => vec![Case::StartDownload],
+        KeyOutcome::CancelDownloads => vec![Case::CancelDownloads],
+        KeyOutcome::Quit(Quit::Now) => vec![Case::Quit],
+        KeyOutcome::Quit(Quit::Ask) => vec![Case::Quit, Case::QuitAsks],
     }
 }
 
@@ -2255,7 +2346,7 @@ fn finished_cases(status: &TerminalStatus) -> Vec<Case> {
 fn input_cases(input: &Input) -> Vec<Case> {
     match input {
         Input::Terminal(event) => match event {
-            Event::Key(_) => KEY_OUTCOMES.into_iter().flat_map(key_cases).collect(),
+            Event::Key(_) => key_outcomes().into_iter().flat_map(key_cases).collect(),
             Event::Resize(..) => vec![Case::Resize],
             Event::Mouse(_) => vec![Case::Mouse],
             Event::FocusGained | Event::FocusLost | Event::Paste(_) => {
@@ -2275,6 +2366,7 @@ fn input_cases(input: &Input) -> Vec<Case> {
         },
         Input::StreamEnded => vec![Case::StreamEnded],
         Input::Finished(done) => finished_cases(done.status()),
+        Input::Progress => vec![Case::Progress],
         Input::Tick => vec![Case::Tick],
     }
 }
@@ -2327,6 +2419,7 @@ fn sample_inputs() -> Vec<Input> {
                 message: String::new(),
             },
         ))),
+        Input::Progress,
         Input::Tick,
     ]
 }
@@ -2556,6 +2649,39 @@ fn classified() -> Vec<(PhaseKind, Case, &'static str)> {
         &[P::Idle],
         C::Raise,
         "unreachable: Idle has no query, so the control is hidden (row 33b)",
+    );
+    each(
+        &all,
+        C::OpenSheetOtherPattern,
+        "opening_the_sheet_issues_the_pattern_in_the_box",
+    );
+    each(
+        &[P::Running, P::Ending, P::Ended],
+        C::OpenSheetSamePattern,
+        "download_from_the_matches_writes_the_files_and_shows_them_on_the_entry",
+    );
+    each(
+        &[P::Idle],
+        C::OpenSheetSamePattern,
+        "unreachable: Idle has no issued pattern to equal (row 39)",
+    );
+    each(
+        &all,
+        C::EntrySheetNonEmpty,
+        "d_in_the_history_downloads_that_entry",
+    );
+    each(
+        &all,
+        C::EntrySheetEmpty,
+        "recall_and_rerun_on_an_empty_history_do_nothing",
+    );
+    for case in [C::StartDownload, C::CancelDownloads, C::Progress] {
+        each(&all, case, "download_table_is_exhaustive");
+    }
+    each(
+        &all,
+        C::QuitAsks,
+        "q_asks_before_stopping_a_download_and_ctrl_c_does_not",
     );
     each(&all, C::Quit, "ctrl_c_quits_from_the_download_button");
     each(&all, C::TerminalEnded, "the_input_ending_quits");
@@ -3065,6 +3191,7 @@ async fn tab_enter_from_the_pattern_never_raises() {
         assert_eq!(h.limit_drawn().is_some(), appears != Appears::Never);
         let query = h.app().view.phase().id();
         h.press(KeyCode::Enter).await;
+        assert!(h.app().sheet.is_some(), "{appears:?}");
         assert_eq!(h.app().focus(), Focus::Download, "{appears:?}");
         assert_eq!(h.app().view.phase().id(), query, "{appears:?}: issued");
         let requests = fake.requests().len();
@@ -3156,9 +3283,16 @@ async fn every_controls_hints_fit_80_columns() {
         let first = h.app().focus();
         loop {
             let focus = h.app().focus();
-            let words: Vec<&str> = hints(focus, shown).iter().map(|hint| hint.words).collect();
-            let line = row(&render_wide(h.app(), h.clock.now(), 80), HEIGHT - 2);
-            assert!(line.contains(&words.join(" · ")), "{focus:?}: {line}");
+            // The widest frame leaves 78 columns.
+            for live in LIVE_DOWNLOAD {
+                let words: Vec<&str> = hints(focus, shown, live).iter().map(|h| h.words).collect();
+                let words = words.join(" · ");
+                assert!(words.chars().count() <= 78, "{focus:?}: {words}");
+                if live == LiveDownload::No {
+                    let line = row(&render_wide(h.app(), h.clock.now(), 80), HEIGHT - 2);
+                    assert!(line.contains(&words), "{focus:?}: {line}");
+                }
+            }
             seen.push((shown == LimitShown::Yes, focus));
             h.press(KeyCode::BackTab).await;
             if h.app().focus() == first {

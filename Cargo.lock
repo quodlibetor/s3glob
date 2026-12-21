@@ -3566,6 +3566,7 @@ dependencies = [
  "rustix",
  "rustls",
  "rustls-platform-verifier",
+ "scopeguard",
  "serde",
  "serde_json",
  "tempfile",

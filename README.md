@@ -35,7 +35,9 @@ You can also download objects:
 s3glob dl "s3://my-bucket/a*/something/1*/other/*" my-local-dir
 ```
 
-Local files will always be unique (two objects with the same filename won't stomp on each other).
+Local paths keep the directories that tell objects apart, so two objects with the same filename
+don't normally overwrite each other. They can with `--flatten`, and where keys differ only by a doubled
+slash (`a/b/c` and `a/b//c`): the file written last wins, without a warning.
 See `s3glob dl --help` to configure exactly how local paths are created.
 A key whose local path contains `..` or is absolute, so that it could land outside the directory, is not
 downloaded: it is reported as an error, and the other downloads go on.
@@ -49,6 +51,14 @@ s3glob tui my-bucket
 ```
 
 ![s3glob tui in action](./static/s3glob-tui.gif)
+
+To download what matched, press Tab then Enter in the pattern box, `d` in the
+results or the history, or click the Download button. A sheet opens with what
+will be saved, where, and the first local paths; Enter starts. While a listing
+is still running you can take the matches so far or also those still to come. To
+starts as `.`, and existing files of the same name are overwritten. The query's
+entry in the history shows the progress: `x` there cancels, which keeps the
+files that are complete. `q` asks before it stops a running download.
 
 In the results and the history, click a row to select it, turn the wheel to
 scroll, and drag to select text, which is copied when you let go. Hold Shift

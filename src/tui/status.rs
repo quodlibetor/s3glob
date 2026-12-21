@@ -9,12 +9,15 @@
 
 use std::time::Duration;
 
-use humansize::{DECIMAL, SizeFormatter};
+use humansize::{DECIMAL, FixedAt, SizeFormatter};
 
+use super::downloads::{DownloadEnd, DownloadOutcome, EntryDownload, SetOf};
 use super::driver::{Matched, Outcome, PhaseView, RowsState};
 use super::limit::{LimitBox, NotALimit};
+use super::line_view::{HIDDEN, columns, graphemes};
 use super::select::Notice;
-use super::state::App;
+use super::sheet::{PlannedSet, set_words};
+use super::state::{App, Focus};
 use crate::session::{HistoryEntry, ListedAt, Partial, RunState};
 
 /// What the status line says.
@@ -25,9 +28,15 @@ pub(crate) struct StatusLine {
     pub(crate) age: Age,
 }
 
-/// The left side: the query's state.
+/// The left side: the query's state, or a download's.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum QueryState {
+    /// `q` was pressed while this many downloads run.
+    QuitAsked {
+        downloads: usize,
+    },
+    /// The history has focus, on an entry with a download.
+    Download(EntryDownload),
     /// The pattern is empty.
     Prompt,
     /// The debounce deadline is set.
@@ -76,8 +85,31 @@ pub(crate) enum Age {
 /// The status line for `app` at `now`.
 pub(crate) fn line(app: &App, now: ListedAt) -> StatusLine {
     let view = &app.view;
-    let phase = view.phase().view();
-    let state = match phase {
+    let download = if app.focus() == Focus::History {
+        view.selected_download()
+    } else {
+        None
+    };
+    let state = match (view.quit_asked(), download) {
+        (Some(downloads), _) => QueryState::QuitAsked { downloads },
+        (None, Some(download)) => QueryState::Download(download),
+        (None, None) => query_state(app),
+    };
+    let age = match view.rows() {
+        None => Age::NotListed,
+        Some(rows) => age(rows.state() == RowsState::Live, rows.listed_at(), now),
+    };
+    StatusLine {
+        state,
+        cache_bytes: app.cache_bytes,
+        age,
+    }
+}
+
+/// The current query's state.
+fn query_state(app: &App) -> QueryState {
+    let view = &app.view;
+    match view.phase().view() {
         // The error stays until the next query replaces it.
         PhaseView::Ended {
             outcome: Outcome::ParseError { message },
@@ -118,15 +150,6 @@ pub(crate) fn line(app: &App, now: ListedAt) -> StatusLine {
                 message: message.clone(),
             },
         },
-    };
-    let age = match view.rows() {
-        None => Age::NotListed,
-        Some(rows) => age(rows.state() == RowsState::Live, rows.listed_at(), now),
-    };
-    StatusLine {
-        state,
-        cache_bytes: app.cache_bytes,
-        age,
     }
 }
 
@@ -140,18 +163,43 @@ pub(crate) fn age(live: bool, listed_at: Option<ListedAt>, now: ListedAt) -> Age
     }
 }
 
-/// An entry's second line, under its glob: its match count and state. Words
-/// for every `RunState` and `Annotation`; the age in the status line's
-/// words, without "listed" before a time (the pane is narrow, and it is
-/// implied there).
-pub(crate) fn history_state(entry: &HistoryEntry, now: ListedAt) -> String {
+/// An entry's second line, under its glob, `width` columns wide: a running
+/// download's progress, else its match count and state, after a mark for how
+/// its newest download ended. Words for every `RunState` and `Annotation`;
+/// the age in the status line's words, without "listed" before a time (the
+/// pane is narrow, and it is implied there).
+pub(crate) fn history_state(
+    entry: &HistoryEntry,
+    download: Option<&EntryDownload>,
+    now: ListedAt,
+    width: usize,
+) -> String {
+    let mark = match download {
+        None => "  ",
+        Some(EntryDownload::Live {
+            files,
+            received,
+            total,
+            growing,
+            to: _,
+        }) => {
+            let short = format!("↓ {}", files_of(*files, *total, *growing));
+            let whole = format!("{short} · {}", bytes_of(*received, *total, *growing));
+            return if columns(&whole) <= width {
+                whole
+            } else {
+                short
+            };
+        }
+        Some(EntryDownload::Ended { end, .. }) => end_mark(end),
+    };
     let state = entry.state();
     let age = age_words(age(state == RunState::Listing, entry.listed_at(), now), "");
     let matches = count(entry.matches());
     let words = match state {
-        RunState::Listing | RunState::Complete => format!("  {matches} · {age}"),
+        RunState::Listing | RunState::Complete => format!("{mark}{matches} · {age}"),
         RunState::Incomplete(Partial::Cancelled | Partial::Failed) => format!(
-            "  {matches} · {} · {age}",
+            "{mark}{matches} · {} · {age}",
             state_word(RowsState::Incomplete)
         ),
     };
@@ -162,14 +210,251 @@ pub(crate) fn history_state(entry: &HistoryEntry, now: ListedAt) -> String {
     words
 }
 
-/// The status line's words: (left, right). The one wording map.
-pub(crate) fn words(line: &StatusLine) -> (String, String) {
+/// The mark of an entry whose newest download ended: whether everything
+/// asked for is there, something isn't, or the person stopped it.
+fn end_mark(end: &DownloadEnd) -> &'static str {
+    let DownloadEnd { outcome, set, lost } = end;
+    match (outcome, set) {
+        (DownloadOutcome::Saved, SetOf::Whole | SetOf::Row) => "✓ ",
+        (DownloadOutcome::Cancelled, _) if lost.is_empty() => "✗ ",
+        (DownloadOutcome::Saved, SetOf::SoFar | SetOf::Incomplete | SetOf::ListingStopped)
+        | (
+            DownloadOutcome::SomeFailed
+            | DownloadOutcome::StoppedAtFailure
+            | DownloadOutcome::Cancelled,
+            _,
+        ) => "! ",
+    }
+}
+
+/// "12 of 42 files", of the objects in `total`.
+fn files_of(files: usize, total: Matched, growing: bool) -> String {
+    let plus = if growing { "+" } else { "" };
+    let s = if total.objects == 1 && !growing {
+        ""
+    } else {
+        "s"
+    };
+    format!("{files} of {}{plus} file{s}", total.objects)
+}
+
+/// "44.10 of 142.80 MB", both in the unit of the total.
+fn bytes_of(received: u64, total: Matched, growing: bool) -> String {
+    let plus = if growing { "+" } else { "" };
+    let (unit, all) = in_unit_of(total.bytes, total.bytes);
+    let (_, done) = in_unit_of(received, total.bytes);
+    format!("{done} of {all}{plus} {unit}")
+}
+
+/// `bytes` in the unit that `of` is shown in, apart from it.
+fn in_unit_of(bytes: u64, of: u64) -> (String, String) {
+    let at = match of {
+        0..1_000 => FixedAt::Base,
+        1_000..1_000_000 => FixedAt::Kilo,
+        1_000_000..1_000_000_000 => FixedAt::Mega,
+        1_000_000_000..1_000_000_000_000 => FixedAt::Giga,
+        1_000_000_000_000..1_000_000_000_000_000 => FixedAt::Tera,
+        _ => FixedAt::Peta,
+    };
+    let sized = SizeFormatter::new(bytes, DECIMAL.fixed_at(Some(at))).to_string();
+    match sized.split_once(' ') {
+        Some((number, unit)) => (unit.to_owned(), number.to_owned()),
+        None => (String::new(), sized),
+    }
+}
+
+/// One part of a download's words, in the order they are drawn. What can be
+/// left out, or cut, when they don't fit is told apart.
+enum Part {
+    /// Never cut.
+    Fixed(String),
+    Prefixes(String),
+    Sizes(String),
+    /// A heading that is never cut, and text whose end is.
+    Message(String, Vec<String>),
+    To(String),
+}
+
+/// `text` as it is drawn, one symbol a grapheme.
+fn symbols(text: &str) -> Vec<String> {
+    graphemes(text).into_iter().map(|g| g.symbol).collect()
+}
+
+fn to_part(to: &std::path::Path) -> Part {
+    Part::To(format!("to {}", symbols(&to.to_string_lossy()).concat()))
+}
+
+fn prefixes_left_out(total: Matched) -> Option<String> {
+    match total.prefixes {
+        0 => None,
+        1 => Some("1 prefix left out".to_owned()),
+        n => Some(format!("{n} prefixes left out")),
+    }
+}
+
+/// What the sheet's plan takes: the count and size, what they cover, and
+/// the prefixes left out.
+pub(crate) fn plan_words(total: Matched, set: PlannedSet) -> String {
+    let s = if total.objects == 1 { "" } else { "s" };
+    let size = SizeFormatter::new(total.bytes, DECIMAL);
+    let mut words = format!("{} object{s} · {size}", total.objects);
+    let (covers, _) = set_words(set);
+    let covers = covers.map(str::to_owned);
+    for part in [covers, prefixes_left_out(total)].into_iter().flatten() {
+        words.push_str(" · ");
+        words.push_str(&part);
+    }
+    words
+}
+
+/// Which part of the matches an ended download covered, when it wasn't what
+/// the words before it say.
+fn set_part(set: SetOf) -> Option<&'static str> {
+    match set {
+        SetOf::Whole | SetOf::Row => None,
+        SetOf::SoFar => Some("matches so far"),
+        SetOf::Incomplete => Some("listing incomplete"),
+        SetOf::ListingStopped => Some("listing stopped early"),
+    }
+}
+
+/// A download's words, in at most `width` columns if they can be.
+fn download_words(download: &EntryDownload, width: usize) -> String {
+    let mut parts = Vec::new();
+    match download {
+        EntryDownload::Live {
+            files,
+            received,
+            total,
+            growing,
+            to,
+        } => {
+            let files = files_of(*files, *total, *growing);
+            parts.push(Part::Fixed(format!("downloading {files}")));
+            if *growing {
+                parts.push(Part::Fixed("still listing".to_owned()));
+            }
+            parts.extend(prefixes_left_out(*total).map(Part::Prefixes));
+            parts.push(Part::Sizes(bytes_of(*received, *total, *growing)));
+            parts.extend(to.as_deref().map(to_part));
+        }
+        EntryDownload::Ended {
+            files,
+            bytes,
+            failed,
+            first_error,
+            total,
+            end: DownloadEnd { outcome, set, lost },
+            to,
+        } => {
+            let s = if *files == 1 { "" } else { "s" };
+            let count = match (outcome, set) {
+                (DownloadOutcome::Saved, SetOf::Whole) if *files != 1 => {
+                    format!("saved all {files} files")
+                }
+                (DownloadOutcome::Saved, _) => format!("saved {files} file{s}"),
+                (
+                    DownloadOutcome::SomeFailed
+                    | DownloadOutcome::StoppedAtFailure
+                    | DownloadOutcome::Cancelled,
+                    _,
+                ) => format!("saved {}", files_of(*files, *total, false)),
+            };
+            parts.push(Part::Fixed(count));
+            parts.extend(set_part(*set).map(|set| Part::Fixed(set.to_owned())));
+            parts.extend(prefixes_left_out(*total).map(Part::Prefixes));
+            let error = || symbols(first_error.as_deref().unwrap_or_default());
+            match outcome {
+                DownloadOutcome::Saved => {
+                    parts.push(Part::Sizes(SizeFormatter::new(*bytes, DECIMAL).to_string()));
+                }
+                DownloadOutcome::SomeFailed if *failed > 0 => {
+                    parts.push(Part::Message(format!("{failed} failed"), error()));
+                }
+                // What it lost says why.
+                DownloadOutcome::SomeFailed => {}
+                DownloadOutcome::StoppedAtFailure => {
+                    parts.push(Part::Message("--fail-fast".to_owned(), error()));
+                }
+                DownloadOutcome::Cancelled => parts.push(Part::Fixed("cancelled".to_owned())),
+            }
+            if let Some(first) = lost.first() {
+                let heading = format!("{} lost", lost.len());
+                parts.push(Part::Message(heading, symbols(&first.to_string())));
+            }
+            parts.push(to_part(to));
+        }
+    }
+    fitted(parts, width)
+}
+
+/// The parts joined, in at most `width` columns if they can be. The
+/// destination goes first, then the sizes, then the ends of the messages,
+/// then the prefixes left out.
+fn fitted(mut parts: Vec<Part>, width: usize) -> String {
+    let too_wide = |parts: &[Part]| columns(&joined(parts, None)) > width;
+    if too_wide(&parts) {
+        parts.retain(|part| !matches!(part, Part::To(_)));
+    }
+    if too_wide(&parts) {
+        parts.retain(|part| !matches!(part, Part::Sizes(_)));
+    }
+    if !too_wide(&parts) {
+        return joined(&parts, None);
+    }
+    if columns(&joined(&parts, Some(0))) > width {
+        parts.retain(|part| !matches!(part, Part::Prefixes(_)));
+    }
+    // The most of each message that fits, all cut at the same length.
+    (0..width)
+        .rev()
+        .map(|kept| joined(&parts, Some(kept)))
+        .find(|words| columns(words) <= width)
+        .unwrap_or_else(|| joined(&parts, Some(0)))
+}
+
+/// The parts joined, each message cut to `kept` of its symbols; 0 leaves its
+/// heading alone.
+fn joined(parts: &[Part], kept: Option<usize>) -> String {
+    let words: Vec<String> = parts
+        .iter()
+        .map(|part| match part {
+            Part::Fixed(words) | Part::Prefixes(words) | Part::Sizes(words) | Part::To(words) => {
+                words.clone()
+            }
+            Part::Message(heading, _) if kept == Some(0) => heading.clone(),
+            Part::Message(heading, text) => match kept {
+                Some(kept) if kept < text.len() => {
+                    format!("{heading}: {}{HIDDEN}", text[..kept].concat())
+                }
+                Some(_) | None => format!("{heading}: {}", text.concat()),
+            },
+        })
+        .collect();
+    words.join(" · ")
+}
+
+/// The status line's words: (left, right), in a line `width` columns wide.
+/// The one wording map. A download and the question before quitting take the
+/// whole line: the right side describes the rows.
+pub(crate) fn words(line: &StatusLine, width: usize) -> (String, String) {
     let StatusLine {
         state,
         cache_bytes,
         age,
     } = line;
     let left = match state {
+        QueryState::QuitAsked { downloads } => {
+            let (s, them) = match downloads {
+                1 => ("", "it"),
+                _ => ("s", "them"),
+            };
+            let words = format!("{downloads} download{s} running · q again: stop {them} and quit");
+            return (words, String::new());
+        }
+        QueryState::Download(download) => {
+            return (download_words(download, width), String::new());
+        }
         QueryState::Prompt => "type a glob".to_owned(),
         QueryState::Typing => "…".to_owned(),
         QueryState::Listing {
@@ -333,11 +618,14 @@ mod tests {
     use super::*;
 
     fn said(state: QueryState, age: Age) -> (String, String) {
-        words(&StatusLine {
-            state,
-            cache_bytes: 1_200_000,
-            age,
-        })
+        words(
+            &StatusLine {
+                state,
+                cache_bytes: 1_200_000,
+                age,
+            },
+            78,
+        )
     }
 
     /// `objects` objects of 1.5 MB in all, and `prefixes` common prefixes.
@@ -481,7 +769,7 @@ mod tests {
         ];
         for (state, matches, listed_at, want) in entries {
             let entry = HistoryEntry::for_test("a/*", state, matches, listed_at);
-            assert_eq!(history_state(&entry, at(42)), want, "{state:?}");
+            assert_eq!(history_state(&entry, None, at(42), 38), want, "{state:?}");
         }
     }
 }

@@ -3,8 +3,9 @@
 //!
 //! An entry is a glob; each query of it is a run, and the entry shows its
 //! latest run. The only mutators are [`History::begin`], which starts a
-//! run, and the [`Recorder`] it returns, whose every write is dropped when
-//! the entry's latest run is another or the entry is gone. Every run's end
+//! run, [`History::keep`], which marks an entry so that it never folds, and
+//! the [`Recorder`] `begin` returns, whose every write is dropped when the
+//! entry's latest run is another or the entry is gone. Every run's end
 //! folds away the empty entries a later run has settled past
 //! ([`History::fold`]). [`HistoryEntry`] is the boundary type every surface
 //! reads: plain values, no shared handle.
@@ -129,6 +130,8 @@ struct Entry {
     /// `matches` to 0 (`begin`), so this is what keeps an entry that has shown results from
     /// counting as empty when its re-run is cancelled.
     ever_matched: bool,
+    /// Asked to be kept ([`History::keep`]), whatever its runs do.
+    kept: bool,
 }
 
 impl Entry {
@@ -139,7 +142,8 @@ impl Entry {
 
     /// Settled with nothing to show for it: typing noise the fold removes.
     fn empty(&self) -> bool {
-        self.shown.matches == 0
+        !self.kept
+            && self.shown.matches == 0
             && match self.shown.state {
                 RunState::Listing => false,
                 RunState::Complete => true,
@@ -200,6 +204,7 @@ impl History {
                     },
                     run,
                     ever_matched: false,
+                    kept: false,
                 });
                 id
             }
@@ -211,6 +216,15 @@ impl History {
             report: report.clone(),
             ended: false,
         }
+    }
+
+    /// Mark the entry of `glob` as kept, for good, and return its id;
+    /// `None` when there is no such entry. It settles nothing, and marking
+    /// an entry can't make another removable, so it doesn't fold.
+    pub(super) fn keep(&mut self, glob: &str) -> Option<EntryId> {
+        let entry = self.entries.iter_mut().find(|e| e.shown.glob == glob)?;
+        entry.kept = true;
+        Some(entry.shown.id)
     }
 
     /// The entries, newest run first.

@@ -14,21 +14,24 @@
 //! ```
 //!
 //! While the limit control is shown it sits between the pattern box and the
-//! Download button, in columns the pattern box gives up.
+//! Download button, in columns the pattern box gives up. The open download
+//! sheet is drawn in the results' place.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect, Size};
-use ratatui::style::{Color, Modifier, Style, Stylize as _};
+use ratatui::style::{Color, Style, Stylize as _};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 
+use super::downloads;
 use super::driver::QueryView;
-use super::input::{self, Pane};
+use super::input::{self, LiveDownload, Pane};
 use super::limit::LimitBox;
 use super::line_edit::LineBox;
 use super::line_view::{LineView, columns, graphemes};
 use super::scroll::Window;
 use super::select::{Selection, runs};
+use super::sheet::{self, Field, Listing, PlannedSet, Sheet, What};
 use super::state::{App, Focus, LimitShown};
 use super::status;
 use crate::session::ListedAt;
@@ -242,9 +245,18 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, now: ListedAt) {
         draw_limit(frame, app, limit_box, limit);
     }
     draw_download(frame, app, download);
-    draw_results(frame, app, results);
+    match &app.sheet {
+        Some(sheet) => draw_sheet(frame, app, sheet, results),
+        None => draw_results(frame, app, results),
+    }
     draw_history(frame, app, now, history);
     draw_status(frame, app, now, bottom);
+}
+
+/// Whether `control` is drawn as having focus. While the sheet is open its
+/// opener keeps the focus, but the keys go to the sheet.
+fn has_focus(app: &App, control: Focus) -> bool {
+    app.sheet.is_none() && app.focus() == control
 }
 
 /// The rows, as `ls` shows them; dim while they are an earlier query's.
@@ -252,7 +264,7 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, now: ListedAt) {
 /// on the last line.
 fn draw_results(frame: &mut Frame, app: &App, area: Rect) {
     let (title, dim) = status::results_title(app);
-    let focused = app.focus() == Focus::Results;
+    let focused = has_focus(app, Focus::Results);
     let block = control_block(focused).title(title);
     let Some(rows) = app.view.rows() else {
         frame.render_widget(
@@ -288,7 +300,7 @@ fn draw_results(frame: &mut Frame, app: &App, area: Rect) {
 /// The session's history, newest first, two lines an entry; the entries
 /// below the window are counted on the last line.
 fn draw_history(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
-    let focused = app.focus() == Focus::History;
+    let focused = has_focus(app, Focus::History);
     let block = control_block(focused).title(" History ");
     let entries = app.view.history();
     if entries.is_empty() {
@@ -308,7 +320,9 @@ fn draw_history(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
     let mut lines: Vec<Line> = Vec::with_capacity(2 * items.len() + 1);
     for (i, (item, entry)) in items.iter().zip(&entries[window.items()]).enumerate() {
         let selected = focused && offset + i == scroll.selected;
-        let state = Line::from(status::history_state(entry, now)).dark_gray();
+        let download = downloads::of_entry(app.view.downloads(), entry.glob());
+        let words = status::history_state(entry, download.as_ref(), now, usize::from(width));
+        let state = Line::from(words).dark_gray();
         lines.push(item_line(
             item,
             width,
@@ -336,14 +350,14 @@ fn control_block(focused: bool) -> Block<'static> {
 }
 
 fn draw_pattern(frame: &mut Frame, app: &App, area: Rect) {
-    let focused = app.focus() == Focus::Pattern;
+    let focused = has_focus(app, Focus::Pattern);
     let block = control_block(focused).title(" Pattern ");
     let bucket = Some(app.bucket.as_str());
     draw_line_box(frame, block, bucket, &app.pattern, focused, area);
 }
 
 fn draw_limit(frame: &mut Frame, app: &App, limit: &LimitBox, area: Rect) {
-    let focused = app.focus() == Focus::Limit;
+    let focused = has_focus(app, Focus::Limit);
     let (above, below) = status::limit_words(limit);
     let block = control_block(focused)
         .title(format!(" {above} "))
@@ -375,19 +389,194 @@ fn draw_line_box(
     }
 }
 
-/// Always a Download button. Disabled until downloads are wired.
 fn draw_download(frame: &mut Frame, app: &App, area: Rect) {
-    let focused = app.focus() == Focus::Download;
-    let mut label = Style::new().fg(Color::DarkGray);
-    if focused {
-        label = label.add_modifier(Modifier::BOLD);
-    }
+    let focused = has_focus(app, Focus::Download);
+    let label = Span::from("Download");
+    let label = if focused { label.bold() } else { label };
     frame.render_widget(
-        Paragraph::new(Span::styled("Download", label))
+        Paragraph::new(label)
             .centered()
             .block(control_block(focused)),
         area,
     );
+}
+
+/// The columns of a field's label.
+const LABEL_WIDTH: usize = 8;
+
+/// The download sheet, in `area`: its fields, then what a start would do or
+/// why it can't. When the area is too short the previews go first, then the
+/// count of those not shown, then the blank line, then the line about
+/// overwriting.
+fn draw_sheet(frame: &mut Frame, app: &App, sheet: &Sheet, area: Rect) {
+    let block = control_block(true).title(" Download ");
+    let inner = block.inner(area);
+    let width = usize::from(inner.width);
+    let plan = sheet::plan(sheet, &app.view);
+
+    let mut lines: Vec<Line> = Field::ALL
+        .into_iter()
+        .map(|field| field_line(app, sheet, field, width))
+        .collect();
+    let said = wrapped(
+        &match &plan {
+            Ok(plan) => status::plan_words(plan.total(), plan.set()),
+            Err(refusal) => sheet::refusal_words(refusal),
+        },
+        width,
+    );
+    let mut room = usize::from(inner.height).saturating_sub(lines.len() + said.len());
+    let mut take = |lines: usize| {
+        let fits = lines <= room;
+        if fits {
+            room -= lines;
+        }
+        fits
+    };
+    let overwrites = plan.is_ok() && take(1);
+    let blank = take(1);
+    if blank {
+        lines.push(Line::default());
+    }
+    lines.extend(said.into_iter().map(Line::from));
+    if overwrites {
+        lines.push(Line::from("Overwrites files already there."));
+    }
+    if let Ok(plan) = &plan {
+        let objects = plan.total().objects;
+        let shown = if objects <= room {
+            objects
+        } else {
+            room.saturating_sub(1)
+        };
+        for path in plan.preview(shown) {
+            // A path keeps its end, the file name; a refusal its start.
+            let (text, at_end) = match path {
+                Ok(path) => {
+                    let path = path.strip_prefix(".").unwrap_or(&path);
+                    (path.to_string_lossy().into_owned(), true)
+                }
+                Err(refusal) => (refusal.to_string(), false),
+            };
+            let cursor = if at_end { text.chars().count() } else { 0 };
+            let mut spans = vec![Span::from("→ ")];
+            spans.extend(cut(&text, cursor, width.saturating_sub(2)).spans);
+            lines.push(Line::from(spans).dark_gray());
+        }
+        if objects > shown && room > 0 {
+            lines.push(Line::from(format!("… and {} more", objects - shown)).dark_gray());
+        }
+    }
+    frame.render_widget(ratatui::widgets::Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+
+    if sheet.field() == Field::To && width > LABEL_WIDTH {
+        let to = to_view(sheet, width);
+        let row = Field::ALL.iter().position(|f| *f == Field::To).unwrap_or(0);
+        let column = u16::try_from(LABEL_WIDTH + to.cursor()).unwrap_or(u16::MAX);
+        let row = u16::try_from(row).unwrap_or(u16::MAX);
+        frame.set_cursor_position(Position::new(
+            inner.x.saturating_add(column),
+            inner.y.saturating_add(row),
+        ));
+    }
+}
+
+/// `text` in `width` columns with the character at `cursor` in view, a
+/// hidden end marked.
+fn cut(text: &str, cursor: usize, width: usize) -> Line<'static> {
+    let view = LineView::new(None, text, cursor, width);
+    let spans = view.line().spans;
+    Line::from(
+        spans
+            .into_iter()
+            .map(|span| Span::styled(span.content.into_owned(), span.style))
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn to_view(sheet: &Sheet, width: usize) -> LineView {
+    let to = sheet.to();
+    let width = width.saturating_sub(LABEL_WIDTH);
+    LineView::new(None, to.value(), to.cursor(), width)
+}
+
+/// A field of the sheet: its label and its value, between `‹ ›` when the
+/// arrows change it.
+fn field_line(app: &App, sheet: &Sheet, field: Field, width: usize) -> Line<'static> {
+    let focused = sheet.field() == field;
+    let label = Span::from(format!("{:<LABEL_WIDTH$}", field.label()));
+    let mut spans = vec![if focused { label.bold() } else { label }];
+    let room = width.saturating_sub(LABEL_WIDTH + if focused { 4 } else { 0 });
+    let value = match field {
+        Field::To => {
+            let view = to_view(sheet, width);
+            for span in view.line().spans {
+                let span = Span::styled(span.content.into_owned(), span.style);
+                spans.push(if sheet.untouched() {
+                    span.reversed()
+                } else {
+                    span
+                });
+            }
+            return Line::from(spans);
+        }
+        Field::What => {
+            let set = PlannedSet::of(sheet, &app.view);
+            let (_, name) = sheet::set_words(set);
+            let key = match sheet.what(Listing::of(&app.view)) {
+                What::Row => sheet::row_key(&app.view),
+                What::Matched | What::WithLater => None,
+            };
+            let name = name.or(key).unwrap_or("the selected row");
+            cut(name, name.chars().count(), room)
+        }
+        Field::Paths => Line::from(sheet.paths_words()),
+        Field::Flatten => Line::from(sheet.flatten_words()),
+    };
+    if focused {
+        spans.push(Span::from("‹ "));
+    }
+    spans.extend(value.spans);
+    if focused {
+        spans.push(Span::from(" ›"));
+    }
+    Line::from(spans)
+}
+
+/// `text` in lines of at most `width` columns, broken at spaces. A ` · `
+/// stays with the words before it, and a word too long for a line is broken.
+fn wrapped(text: &str, width: usize) -> Vec<String> {
+    let marked: String = graphemes(text).into_iter().map(|g| g.symbol).collect();
+    let mut lines = vec![String::new()];
+    let glued = marked.replace(" · ", "\u{a0}· ");
+    for word in glued.split(' ') {
+        let word = word.replace('\u{a0}', " ");
+        let line = lines.last_mut().map_or(0, |line| columns(line));
+        let space = usize::from(line > 0);
+        if line + space + columns(&word) <= width {
+            if let Some(last) = lines.last_mut() {
+                last.push_str(if space > 0 { " " } else { "" });
+                last.push_str(&word);
+            }
+            continue;
+        }
+        if line > 0 {
+            lines.push(String::new());
+        }
+        for symbol in graphemes(&word) {
+            let full = lines
+                .last()
+                .is_some_and(|line| columns(line) + columns(&symbol.symbol) > width);
+            if full {
+                lines.push(String::new());
+            }
+            if let Some(last) = lines.last_mut() {
+                last.push_str(&symbol.symbol);
+            }
+        }
+    }
+    lines
 }
 
 fn draw_status(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
@@ -396,7 +585,7 @@ fn draw_status(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
     frame.render_widget(block, area);
     let [status, hints] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
-    let (left, right) = status::words(&status::line(app, now));
+    let (left, right) = status::words(&status::line(app, now), usize::from(inner.width));
     let [left_area, right_area] = Layout::horizontal([
         Constraint::Fill(1),
         Constraint::Length(u16::try_from(right.chars().count()).unwrap_or(u16::MAX)),
@@ -408,10 +597,22 @@ fn draw_status(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
         frame.render_widget(Paragraph::new(status::copy_words(notice)), hints);
         return;
     }
-    let hint = input::hints(app.focus(), LimitShown::of(app.limit_box()))
+    let hint = current_hints(app)
         .iter()
         .map(|hint| hint.words)
         .collect::<Vec<_>>()
         .join(" · ");
     frame.render_widget(Paragraph::new(hint.dark_gray()), hints);
+}
+
+/// The hints for where the keys go.
+pub(crate) fn current_hints(app: &App) -> &'static [input::Hint] {
+    match &app.sheet {
+        Some(sheet) => sheet::hints(sheet.field(), sheet::plan(sheet, &app.view).is_ok()),
+        None => input::hints(
+            app.focus(),
+            LimitShown::of(app.limit_box()),
+            LiveDownload::of(app.view.selected_download().as_ref()),
+        ),
+    }
 }

@@ -3,8 +3,9 @@
 //! [`Driver::next_input`] waits for the next input, and [`Driver::apply`]
 //! is the one decider for what it does to the phase, the rows and their
 //! scroll, the history snapshot and its selection, the text selected with
-//! the mouse, and the debounce deadline. Those live in [`QueryView`], whose fields
-//! are private to this module, so nothing else writes them.
+//! the mouse, the debounce deadline and the downloads. Those live in
+//! [`QueryView`], whose fields are private to this module, so nothing else
+//! writes them.
 
 use std::io;
 use std::sync::Arc;
@@ -18,13 +19,19 @@ use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tui_panel_select::ClipboardMode;
 
 use super::clipboard;
-use super::input::{Click, KeyOutcome, Pane, ResultsAt, Then, handle_click, handle_key};
+use super::downloads::{self, Download, EntryDownload, SetOf};
+use super::input::{
+    Click, KeyOutcome, Pane, Quit, ResultsAt, Then, handle_click, handle_key, handle_sheet_key,
+};
 use super::limit::LimitBox;
 use super::render;
 use super::scroll::{Move, Scroll, Wheel};
 use super::select::{Act, Button, PaneText, Selection};
+use super::sheet::{self, Listing, Sheet, SheetSettings, StartRequest};
 use super::state::{App, Focus, LimitShown};
+use crate::bucket::Bucket;
 use crate::cache::Cache;
+use crate::download::CommonDir;
 use crate::glob_matcher::{GlobOptions, PrefixResult, pattern_for_match};
 use crate::listing::PageSource;
 use crate::run_control::{ErrorPolicy, Lost};
@@ -42,6 +49,15 @@ pub(crate) const DEBOUNCE: Duration = Duration::from_millis(200);
 
 /// How often the age's words and a stale cache size are refreshed.
 const TICK: Duration = Duration::from_secs(1);
+
+/// How often the running downloads are read and drawn. A fast one reports
+/// thousands of chunks a second, so they are read on a clock, not as they
+/// report.
+pub(crate) const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+
+/// How long the TUI's end waits for the downloads it stopped to remove
+/// their temporary files. It takes a disk that doesn't answer to need more.
+pub(crate) const STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// How far one turn of the wheel scrolls a pane, in screen rows.
 const WHEEL_ROWS: u16 = 3;
@@ -62,6 +78,15 @@ pub(crate) struct Matched {
 impl Matched {
     pub(crate) fn total(self) -> usize {
         self.objects + self.prefixes
+    }
+
+    /// Both sets together.
+    pub(super) fn plus(self, other: Matched) -> Matched {
+        Matched {
+            objects: self.objects + other.objects,
+            prefixes: self.prefixes + other.prefixes,
+            bytes: self.bytes.saturating_add(other.bytes),
+        }
     }
 
     pub(super) fn add(&mut self, batch: &[PrefixResult]) {
@@ -215,6 +240,8 @@ pub(crate) struct Rows {
     owner: QueryId,
     pattern: String,
     items: Vec<PrefixResult>,
+    /// The common directory of the objects among `items`.
+    common: CommonDir,
     state: RowsState,
     /// `CoverageReport::oldest_listed_at` of the owner's terminal status:
     /// no match is older. `None` while it runs, or if it read nothing.
@@ -225,6 +252,41 @@ pub(crate) struct Rows {
 }
 
 impl Rows {
+    fn new(owner: QueryId, pattern: String, batch: Vec<PrefixResult>) -> Self {
+        let mut rows = Rows {
+            owner,
+            pattern,
+            items: Vec::new(),
+            common: CommonDir::default(),
+            state: RowsState::Live,
+            listed_at: None,
+            scroll: Scroll::TOP,
+        };
+        rows.append(batch);
+        rows
+    }
+
+    fn append(&mut self, batch: Vec<PrefixResult>) {
+        for item in &batch {
+            match item {
+                PrefixResult::Object(object) => self.common.add(&object.key),
+                // It is not downloaded.
+                PrefixResult::Prefix(_) => {}
+            }
+        }
+        self.items.extend(batch);
+    }
+
+    pub(crate) fn common(&self) -> &CommonDir {
+        &self.common
+    }
+
+    /// The selected row, if there is any row.
+    pub(crate) fn selected(&self) -> Option<&PrefixResult> {
+        let last = self.items.len().checked_sub(1)?;
+        self.items.get(self.scroll.selected.min(last))
+    }
+
     pub(crate) fn owner(&self) -> QueryId {
         self.owner
     }
@@ -250,7 +312,7 @@ impl Rows {
     }
 }
 
-/// The queries' state as shown. Only `Driver::apply` writes it.
+/// The queries' and the downloads' state as shown. Only `Driver::apply` writes it.
 pub(crate) struct QueryView {
     phase: Phase,
     rows: Option<Rows>,
@@ -260,7 +322,7 @@ pub(crate) struct QueryView {
     /// The history's window; its `selected` is `history_selected`'s index.
     history_scroll: Scroll,
     /// The selected entry, written only by a move, a recall, a re-run, a
-    /// click, or a wheel that moves it.
+    /// download, a click, or a wheel that moves it.
     /// `None` selects the newest entry, worked out again at each refresh.
     history_selected: Option<EntryId>,
     /// The debounce deadline: the last edit plus [`DEBOUNCE`], while set.
@@ -272,6 +334,11 @@ pub(crate) struct QueryView {
     size: Size,
     /// The text selected with the mouse, checked after every input.
     selection: Option<Selection>,
+    /// Every download, in start order. An ended one stays, to be shown on
+    /// its entry.
+    downloads: Vec<Download>,
+    /// `q` was pressed while a download runs: another quits.
+    quit_asked: bool,
 }
 
 impl Default for QueryView {
@@ -286,6 +353,8 @@ impl Default for QueryView {
             size_stale: false,
             size: Size::ZERO,
             selection: None,
+            downloads: Vec::new(),
+            quit_asked: false,
         }
     }
 }
@@ -320,6 +389,32 @@ impl QueryView {
     /// The text selected with the mouse.
     pub(crate) fn selection(&self) -> Option<&Selection> {
         self.selection.as_ref()
+    }
+
+    pub(crate) fn downloads(&self) -> &[Download] {
+        &self.downloads
+    }
+
+    /// What the selected history entry shows of its downloads.
+    pub(crate) fn selected_download(&self) -> Option<EntryDownload> {
+        downloads::of_entry(&self.downloads, self.selected_entry()?.glob())
+    }
+
+    fn live_downloads(&self) -> usize {
+        self.downloads.iter().filter(|d| d.is_live()).count()
+    }
+
+    /// How many downloads run, while the person is asked whether to stop
+    /// them and quit.
+    pub(crate) fn quit_asked(&self) -> Option<usize> {
+        self.quit_asked.then(|| self.live_downloads())
+    }
+
+    /// End the later matches of every download that still takes them.
+    fn fix_downloads(&mut self, set: SetOf) {
+        for download in &mut self.downloads {
+            download.fix(set);
+        }
     }
 
     /// Whether the debounce deadline is set.
@@ -441,7 +536,7 @@ impl QueryView {
     }
 
     /// Keep the entry the history's selection is on.
-    fn keep_entry(&mut self) {
+    fn store_selected_entry(&mut self) {
         self.history_selected = self.selected_entry().map(HistoryEntry::id);
     }
 
@@ -449,7 +544,7 @@ impl QueryView {
     fn move_in(&mut self, pane: Pane, step: Move) {
         self.scroll_pane(pane, |scroll, len, height| scroll.moved(step, len, height));
         if pane == Pane::History {
-            self.keep_entry();
+            self.store_selected_entry();
         }
     }
 
@@ -459,7 +554,7 @@ impl QueryView {
             scroll.select(scroll.offset + line, len, height)
         });
         if pane == Pane::History {
-            self.keep_entry();
+            self.store_selected_entry();
         }
     }
 
@@ -472,7 +567,7 @@ impl QueryView {
         // Else the next refresh would follow the newest entry back to the
         // top.
         if self.history_scroll.selected != entry {
-            self.keep_entry();
+            self.store_selected_entry();
         }
     }
 
@@ -486,9 +581,7 @@ impl QueryView {
 
     /// The selected row of the results, any owner's; `None` with no rows.
     fn selected_row(&self) -> Option<&PrefixResult> {
-        let rows = self.rows.as_ref()?;
-        let last = rows.items.len().checked_sub(1)?;
-        rows.items.get(rows.scroll.selected.min(last))
+        self.rows.as_ref()?.selected()
     }
 
     /// Select the current entry by id, and return its glob.
@@ -502,7 +595,11 @@ impl QueryView {
 
 /// What the TUI's queries are run with.
 pub(crate) struct Config {
+    /// The bucket's name.
     pub(crate) bucket: String,
+    /// What downloads come from: the bucket that the cache lists.
+    pub(crate) objects: Bucket,
+    pub(crate) max_parallelism: usize,
     /// The pattern box's first text, issued at once when non-empty.
     pub(crate) glob: String,
     pub(crate) glob_options: GlobOptions,
@@ -549,6 +646,8 @@ pub(crate) enum Input {
     /// The current query's stream ended.
     StreamEnded,
     Finished(Finished),
+    /// Time to read the running downloads.
+    Progress,
     Tick,
 }
 
@@ -573,9 +672,16 @@ pub(crate) struct Driver<S: PageSource> {
     /// and only its prefix limit, upwards.
     glob_options: GlobOptions,
     clipboard: clipboard::Env,
+    error_policy: ErrorPolicy,
+    objects: Bucket,
+    max_parallelism: usize,
+    /// What the next sheet opens with.
+    sheet_settings: SheetSettings,
     next_id: u64,
     /// The `finish()` of every handle that left `Phase::Running`.
     finishing: FuturesUnordered<BoxFuture<'static, Finished>>,
+    /// Polled only while a download runs.
+    progress: Interval,
     tick: Interval,
 }
 
@@ -584,6 +690,8 @@ impl<S: PageSource> Driver<S> {
     pub(crate) fn new(cache: Arc<Cache<S>>, config: Config, size: Size) -> Self {
         let Config {
             bucket,
+            objects,
+            max_parallelism,
             glob,
             glob_options,
             error_policy,
@@ -599,17 +707,25 @@ impl<S: PageSource> Driver<S> {
         let mut app = App::new(bucket);
         app.cache_bytes = cache.stats().stored_bytes;
         app.view.set_size(size);
-        let mut tick = tokio::time::interval_at(Instant::now() + TICK, TICK);
-        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let every = |period| {
+            let mut interval = tokio::time::interval_at(Instant::now() + period, period);
+            interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            interval
+        };
         let mut driver = Driver {
             app,
             session,
             cache,
             glob_options,
             clipboard,
+            error_policy,
+            objects,
+            max_parallelism,
+            sheet_settings: SheetSettings::default(),
             next_id: 0,
             finishing: FuturesUnordered::new(),
-            tick,
+            progress: every(PROGRESS_EVERY),
+            tick: every(TICK),
         };
         // Row 38: the startup glob is issued as Enter would, cursor at its end.
         if !glob.is_empty() {
@@ -636,6 +752,12 @@ impl<S: PageSource> Driver<S> {
         self.session.history()
     }
 
+    /// Open the next sheet with this text in To.
+    #[cfg(test)]
+    pub(crate) fn set_destination(&mut self, to: &str) {
+        self.sheet_settings.set_to(to);
+    }
+
     #[cfg(test)]
     pub(crate) fn set_clipboard(&mut self, env: clipboard::Env) {
         self.clipboard = env;
@@ -643,8 +765,9 @@ impl<S: PageSource> Driver<S> {
 
     /// Wait for the next input. Input comes first, so typing stays
     /// responsive under a stream of matches; the deadline comes before
-    /// query events, so a long stream can't delay a refinement. Every arm is
-    /// cancel-safe.
+    /// query events, so a long stream can't delay a refinement, and so do
+    /// the downloads, whose clock can't starve what is below it. Every arm
+    /// is cancel-safe.
     pub(crate) async fn next_input<E>(&mut self, events: &mut E) -> Input
     where
         E: Stream<Item = io::Result<Event>> + Unpin,
@@ -655,10 +778,16 @@ impl<S: PageSource> Driver<S> {
             cache: _,
             glob_options: _,
             clipboard: _,
+            error_policy: _,
+            objects: _,
+            max_parallelism: _,
+            sheet_settings: _,
             next_id: _,
             finishing,
+            progress,
             tick,
         } = self;
+        let downloading = app.view.live_downloads() > 0;
         let deadline = app.view.deadline;
         let running = match &mut app.view.phase {
             Phase::Running(r) => Some(&mut r.handle),
@@ -677,6 +806,7 @@ impl<S: PageSource> Driver<S> {
             () = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)),
                 if deadline.is_some() => Input::Deadline,
             Some(done) = finishing.next(), if !finishing.is_empty() => Input::Finished(done),
+            _ = progress.tick(), if downloading => Input::Progress,
             event = next_event(running), if reading => match event {
                 Some(event) => Input::Query(event),
                 None => Input::StreamEnded,
@@ -700,66 +830,28 @@ impl<S: PageSource> Driver<S> {
     fn apply_input(&mut self, input: Input) -> io::Result<Flow> {
         match input {
             Input::Terminal(Event::Key(key)) => {
+                let asked = self.app.view.quit_asked;
                 if key.kind == KeyEventKind::Press {
                     self.app.view.selection = None;
+                    self.app.view.quit_asked = false;
                 }
                 let App {
                     bucket: _,
                     focus,
                     pattern,
                     cache_bytes: _,
+                    sheet,
                     view,
                 } = &mut self.app;
-                let results_at = view.results_at();
-                let limit = view.limit_box_mut(pattern.value());
-                match handle_key(focus, pattern, limit, results_at, key) {
-                    KeyOutcome::Quit => return Ok(Flow::Quit),
-                    KeyOutcome::Nothing => {}
-                    KeyOutcome::Move(pane, step) => self.app.view.move_in(pane, step),
-                    // Recall acts as an edit: the debounce issues it unless
-                    // it is the last issued pattern (row 7).
-                    KeyOutcome::Recall => {
-                        if let Some(glob) = self.app.view.take_selected_glob() {
-                            self.app.pattern.replace(glob);
-                            self.app.view.deadline = Some(Instant::now() + DEBOUNCE);
-                        }
-                    }
-                    KeyOutcome::Rerun => {
-                        if let Some(glob) = self.app.view.take_selected_glob() {
-                            self.app.pattern.replace(glob);
-                            self.issue();
-                        }
-                    }
-                    // Rows 35-37: a pick replaces the pattern with the
-                    // selected match; Tab runs it, Enter leaves it to edit.
-                    KeyOutcome::Pick(then) => {
-                        if let Some(row) = self.app.view.selected_row() {
-                            let text = pattern_for_match(row, self.glob_options.delimiter);
-                            self.app.pattern.replace(text);
-                            match then {
-                                Then::Run => self.issue(),
-                                Then::Edit => self.app.view.deadline = None,
-                            }
-                        }
-                    }
-                    // Row 33a: the raised limit holds for every later query.
-                    KeyOutcome::Raise(limit) => {
-                        self.glob_options.max_prefixes = limit;
-                        self.issue();
-                    }
-                    KeyOutcome::RunNow => {
-                        if !self.app.pattern.value().is_empty() {
-                            self.issue();
-                        }
-                    }
-                    KeyOutcome::Edited => {
-                        if self.app.pattern.value().is_empty() {
-                            self.clear();
-                        } else {
-                            self.app.view.deadline = Some(Instant::now() + DEBOUNCE);
-                        }
-                    }
-                }
+                let outcome = if let Some(open) = sheet {
+                    let plan = sheet::plan(open, view);
+                    handle_sheet_key(focus, pattern, sheet, Listing::of(view), plan, key)
+                } else {
+                    let results_at = view.results_at();
+                    let limit = view.limit_box_mut(pattern.value());
+                    handle_key(focus, pattern, limit, results_at, key)
+                };
+                return Ok(self.apply_outcome(outcome, asked));
             }
             Input::Terminal(Event::Resize(width, height)) => {
                 self.app.view.set_size(Size { width, height });
@@ -781,6 +873,15 @@ impl<S: PageSource> Driver<S> {
             Input::Query(event) => self.on_event(event),
             Input::StreamEnded => self.on_stream_end(),
             Input::Finished(done) => self.on_finished(done),
+            Input::Progress => {
+                let view = &mut self.app.view;
+                for download in &mut view.downloads {
+                    download.drain();
+                }
+                if view.live_downloads() == 0 {
+                    view.quit_asked = false;
+                }
+            }
             Input::Tick => {
                 if self.app.view.size_stale {
                     self.app.cache_bytes = self.cache.stats().stored_bytes;
@@ -791,8 +892,144 @@ impl<S: PageSource> Driver<S> {
         Ok(Flow::Continue)
     }
 
+    /// Act on what a key, or a click on a control, asks for. `quit_asked` is
+    /// whether the question of `q` was on the screen.
+    fn apply_outcome(&mut self, outcome: KeyOutcome, quit_asked: bool) -> Flow {
+        match outcome {
+            KeyOutcome::Quit(Quit::Now) => return Flow::Quit,
+            KeyOutcome::Quit(Quit::Ask) => {
+                if quit_asked || self.app.view.live_downloads() == 0 {
+                    return Flow::Quit;
+                }
+                self.app.view.quit_asked = true;
+            }
+            KeyOutcome::Nothing => {}
+            KeyOutcome::Move(pane, step) => self.app.view.move_in(pane, step),
+            // Recall acts as an edit: the debounce issues it unless it is
+            // the last issued pattern (row 7).
+            KeyOutcome::Recall => {
+                if let Some(glob) = self.app.view.take_selected_glob() {
+                    self.app.pattern.replace(glob);
+                    self.app.view.deadline = Some(Instant::now() + DEBOUNCE);
+                }
+            }
+            KeyOutcome::Rerun => {
+                if let Some(glob) = self.app.view.take_selected_glob() {
+                    self.app.pattern.replace(glob);
+                    self.issue();
+                }
+            }
+            // Rows 35-37: a pick replaces the pattern with the selected
+            // match; Tab runs it, Enter leaves it to edit.
+            KeyOutcome::Pick(then) => {
+                if let Some(row) = self.app.view.selected_row() {
+                    let text = pattern_for_match(row, self.glob_options.delimiter);
+                    self.app.pattern.replace(text);
+                    match then {
+                        Then::Run => self.issue(),
+                        Then::Edit => self.app.view.deadline = None,
+                    }
+                }
+            }
+            // Row 33a: the raised limit holds for every later query.
+            KeyOutcome::Raise(limit) => {
+                self.glob_options.max_prefixes = limit;
+                self.issue();
+            }
+            KeyOutcome::RunNow => {
+                if !self.app.pattern.value().is_empty() {
+                    self.issue();
+                }
+            }
+            KeyOutcome::Edited => {
+                if self.app.pattern.value().is_empty() {
+                    self.clear();
+                } else {
+                    self.app.view.deadline = Some(Instant::now() + DEBOUNCE);
+                }
+            }
+            KeyOutcome::OpenSheet => self.open_sheet(),
+            // Rows 41 and 42.
+            KeyOutcome::OpenSheetForEntry => {
+                if let Some(glob) = self.app.view.take_selected_glob() {
+                    self.app.pattern.replace(glob);
+                    self.open_sheet();
+                }
+            }
+            KeyOutcome::StartDownload(request) => self.start_download(request),
+            // Rows D6 and D8.
+            KeyOutcome::CancelDownloads => {
+                let view = &mut self.app.view;
+                let entry = view.history.get(view.history_scroll.selected);
+                if let Some(entry) = entry {
+                    for download in &mut view.downloads {
+                        if download.glob() == entry.glob() {
+                            download.cancel();
+                        }
+                    }
+                }
+            }
+        }
+        Flow::Continue
+    }
+
+    /// Rows 39 and 40: the sheet is about the pattern box's glob, so that is
+    /// made the current query first. Nothing can issue another while the
+    /// sheet is open.
+    fn open_sheet(&mut self) {
+        if self.app.view.issued_is(self.app.pattern.value()) {
+            self.app.view.deadline = None;
+        } else {
+            self.issue();
+        }
+        self.app.sheet = Some(Sheet::open(&self.sheet_settings));
+    }
+
+    /// Row D1.
+    fn start_download(&mut self, request: StartRequest) {
+        let request = request.into_parts();
+        // `None` would leave the selection where it is; an entry whose query
+        // has matches is never gone.
+        if let Some(id) = self.session.keep_entry(&request.glob) {
+            self.app.view.history_selected = Some(id);
+        }
+        self.sheet_settings = request.settings.clone();
+        self.app.view.downloads.push(Download::start(
+            self.objects.clone(),
+            self.error_policy,
+            self.max_parallelism,
+            request,
+        ));
+    }
+
+    /// Row D11: cancel every running download, and wait, for at most
+    /// [`STOP_WAIT`] in all, until they have removed their temporary files.
+    pub(crate) async fn stop_downloads(&mut self) {
+        for download in &mut self.app.view.downloads {
+            download.cancel();
+        }
+        let drained = async {
+            for run in self
+                .app
+                .view
+                .downloads
+                .iter()
+                .filter_map(Download::live_run)
+            {
+                run.drained().await;
+            }
+        };
+        // Past the bound the files may stay: a disk has stopped answering.
+        let _ = tokio::time::timeout(STOP_WAIT, drained).await;
+    }
+
     /// Apply a mouse event (ARCHITECTURE.md § TUI § The mouse has the table).
     fn on_mouse(&mut self, event: MouseEvent) -> Flow {
+        // The sheet covers the rows, and a click elsewhere would move the
+        // focus from under it.
+        if self.app.sheet.is_some() {
+            return Flow::Continue;
+        }
         let MouseEvent {
             kind,
             column,
@@ -806,8 +1043,12 @@ impl<S: PageSource> Driver<S> {
             focus,
             pattern,
             cache_bytes: _,
+            sheet: _,
             view,
         } = &mut self.app;
+        if kind == MouseEventKind::Down(MouseButton::Left) {
+            view.quit_asked = false;
+        }
         let limit = view.limit_box(pattern.value());
         let control = view.areas(LimitShown::of(limit)).control_at(at);
         let pane = match control {
@@ -817,11 +1058,18 @@ impl<S: PageSource> Driver<S> {
         };
         let button = match kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                // A text box takes no drag, so the press is its click.
-                match (control, limit) {
-                    (Some(Focus::Pattern), _) => handle_click(focus, Click::Pattern),
-                    (Some(Focus::Limit), Some(limit)) => handle_click(focus, Click::Limit(limit)),
-                    _ => {}
+                // A control that takes no drag acts on the press.
+                let click = match (control, limit) {
+                    (Some(Focus::Pattern), _) => Some(Click::Pattern),
+                    (Some(Focus::Limit), Some(limit)) => Some(Click::Limit(limit)),
+                    (Some(Focus::Download), _) => Some(Click::Download(pattern)),
+                    (Some(Focus::Limit), None)
+                    | (Some(Focus::Results | Focus::History) | None, _) => None,
+                };
+                if let Some(click) = click {
+                    let outcome = handle_click(focus, click);
+                    view.selection = None;
+                    return self.apply_outcome(outcome, false);
                 }
                 Button::Press(pane)
             }
@@ -857,8 +1105,8 @@ impl<S: PageSource> Driver<S> {
             Act::Copy { text, mode } => Flow::Copy { text, mode },
             Act::Click(pane, line) => {
                 view.select_line(pane, line);
-                handle_click(focus, Click::Row(pane));
-                Flow::Continue
+                let outcome = handle_click(focus, Click::Row(pane));
+                self.apply_outcome(outcome, false)
             }
         }
     }
@@ -872,32 +1120,32 @@ impl<S: PageSource> Driver<S> {
         let id = QueryId(self.next_id);
         self.next_id += 1;
         let handle = self.session.query_glob(&pattern, &self.glob_options);
-        let old = std::mem::replace(
-            &mut self.app.view.phase,
-            Phase::Running(Running {
-                id,
-                pattern,
-                handle,
-                progress: Progress::default(),
-            }),
-        );
-        match old {
-            Phase::Running(old) => {
-                self.finish(old.id, old.pattern, old.progress.matched, old.handle);
-            }
-            Phase::Idle | Phase::Ending(_) | Phase::Ended(_) => {}
-        }
+        self.retire_current(Phase::Running(Running {
+            id,
+            pattern,
+            handle,
+            progress: Progress::default(),
+        }));
     }
 
     /// The pattern was emptied: cancel the running query, clear the rows.
     fn clear(&mut self) {
         self.app.view.deadline = None;
         self.app.view.rows = None;
-        match std::mem::replace(&mut self.app.view.phase, Phase::Idle) {
-            Phase::Running(running) => {
-                running.handle.canceller().cancel();
-                let matched = running.progress.matched;
-                self.finish(running.id, running.pattern, matched, running.handle);
+        self.retire_current(Phase::Idle);
+    }
+
+    /// Put `next` in place of the current query: the one way it stops being
+    /// current. Its later matches no longer join a download (row D15), and
+    /// it is cancelled if it still runs. A query whose stream or finish ends
+    /// stays current: its phase changes without this.
+    fn retire_current(&mut self, next: Phase) {
+        self.app.view.fix_downloads(SetOf::ListingStopped);
+        match std::mem::replace(&mut self.app.view.phase, next) {
+            Phase::Running(old) => {
+                // The session cancelled it already if `next` is a query.
+                old.handle.canceller().cancel();
+                self.finish(old.id, old.pattern, old.progress.matched, old.handle);
             }
             Phase::Idle | Phase::Ending(_) | Phase::Ended(_) => {}
         }
@@ -927,6 +1175,8 @@ impl<S: PageSource> Driver<S> {
             size_stale: _,
             size: _,
             selection: _,
+            downloads,
+            quit_asked: _,
         } = &mut self.app.view;
         // Events come only from the handle inside `Running`.
         let Phase::Running(running) = phase else {
@@ -935,24 +1185,22 @@ impl<S: PageSource> Driver<S> {
         match event {
             QueryEvent::Matches(batch) => {
                 running.progress.matched.add(&batch);
+                // Row D13: a download that grows does so with the current
+                // query, since one that stops being current ends that.
+                for download in downloads {
+                    download.grow(&batch);
+                }
                 match rows {
                     // Arriving rows can bring the count line under a view
                     // that showed the last row; the window that follows
                     // is stored, so the next move starts from what is
                     // drawn.
                     Some(rows) if rows.owner == running.id => {
-                        rows.items.extend(batch);
+                        rows.append(batch);
                         rows.scroll = rows.scroll.follow(rows.items.len(), height);
                     }
                     Some(_) | None => {
-                        *rows = Some(Rows {
-                            owner: running.id,
-                            pattern: running.pattern.clone(),
-                            items: batch,
-                            state: RowsState::Live,
-                            listed_at: None,
-                            scroll: Scroll::TOP,
-                        });
+                        *rows = Some(Rows::new(running.id, running.pattern.clone(), batch));
                     }
                 }
             }
@@ -998,17 +1246,11 @@ impl<S: PageSource> Driver<S> {
         let current = matches!(&view.phase, Phase::Ending(e) if e.id == id);
         let parse_error = matches!(outcome, Outcome::ParseError { .. });
         if current {
+            view.fix_downloads(SetOf::of_outcome(&outcome));
             // A query that ended having sent no match owns the rows, empty;
             // a parse error never touches them.
             if !parse_error && view.rows.as_ref().is_none_or(|r| r.owner != id) {
-                view.rows = Some(Rows {
-                    owner: id,
-                    pattern: pattern.clone(),
-                    items: Vec::new(),
-                    state: RowsState::Live,
-                    listed_at: None,
-                    scroll: Scroll::TOP,
-                });
+                view.rows = Some(Rows::new(id, pattern.clone(), Vec::new()));
             }
         }
         if let Some(rows) = view.rows.as_mut().filter(|r| r.owner == id) {

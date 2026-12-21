@@ -842,6 +842,9 @@ The helper also counts the task in its run's task tracker
 (*Session and supersession § Draining a stopped query*), and it is the
 one place that sees a task panic: it catches the unwind and records on
 the run what the task lost (*A panicked task*, below).
+A task's call that can block goes to tokio's blocking pool through the
+same module's `run_blocking`, or `clean_up_blocking` for a destructor
+(*Downloads § No filesystem call runs on an async worker*).
 Clippy `disallowed-methods` rejects `tokio::spawn` everywhere else, and
 with it every other way to start a task or a thread (`spawn_blocking`,
 `spawn_local`, `JoinSet::spawn`, `Handle::spawn`, `std::thread::spawn`,
@@ -1064,6 +1067,13 @@ it; nothing else about the run changes.**
   exits 1. A destructor that panics during step 1's unwind is a double
   panic, and the process aborts before any catch returns: nothing is
   recorded and nothing is worded.
+- **Blocking work is caught where it runs.** `run_blocking(token, lost,
+  work)` runs `work` on a pool thread under the same `catch_unwind`, and
+  on a panic calls `record_panic(lost)` there, before the work leaves the
+  tracker. A cancel may have dropped the task that waits for it, so the
+  task can't be the one to record it. A task that still waits then
+  unwinds with the private marker `LossRecorded`, for which its wrapper
+  records nothing more.
 - **Not the `JoinError`.** The matcher detaches its tasks and nobody
   awaits their handles; reading a `JoinError` would take a watcher per
   task (a second spawn, itself tracked) or a caller awaiting every
@@ -1133,7 +1143,8 @@ it; nothing else about the run changes.**
   - **How long `drained()` takes.** Without a cancel, the tracker
     empties when the last task finishes, which is about when its stream
     ends. After a cancel, every task is woken by its token and dropped
-    at its next poll, normally within one scheduler pass. The wait is
+    at its next poll, normally within one scheduler pass, and a download's
+    filesystem call that has begun is waited for. The wait is
     unbounded, as `finish`'s is: a task that never reaches its next
     poll is already blocking a runtime worker, and a bound would let
     the run report itself complete while a task could still record a
@@ -1995,7 +2006,9 @@ query, the start makes it under the session's lock right after it
 spawns the root task, so every task is tracked before the close (the
 CLI's seals are in *Errors and cancellation § Sealing*).
 `RunControl::drained()` resolves once the run is sealed and the tracker
-empty.
+empty. A task's blocking work is counted too, by a tracker token of its
+own, since dropping the task doesn't stop it (*Downloads § No filesystem
+call runs on an async worker*).
 
 The match stream's end is not this signal: a task drops its
 `MatchSender` and its leases in one drop, and the receiver can see the
@@ -2014,8 +2027,9 @@ and `tokio_util::task::JoinMap`'s `spawn*` methods (marked
 feature, which is off), along with tokio's `JoinSet::{spawn_on,
 spawn_local, spawn_local_on, spawn_blocking_on}`, `LocalSet::spawn_local`
 and `Runtime::{spawn, spawn_blocking}`, which the list lacked.
-`RunToken::track` is disallowed too, so only the spawn helper counts a
-task, around its whole cancel-select. The lint was shown failing against
+`RunToken::track` and `RunToken::count_blocking` are disallowed too, so
+only the spawn helper counts a task, around its whole cancel-select, or
+blocking work. The lint was shown failing against
 a `JoinQueue::spawn` call.
 
 **A new task of a session's run is spawned only by a live task of that
@@ -2284,7 +2298,10 @@ review:
 | A stopped run reports no missing prefixes | `missing_prefixes_message_only_while_running`: a cancelled check finds nothing, which says nothing about the bucket |
 | No key is written outside the destination directory (*Downloads*) | `download::local_path` decides from the path's components, before the request and before any directory is created; checked by `local_path_stays_inside_the_destination` over the path forms, path modes and `--flatten`, and by `test_dl_refuses_keys_outside_the_destination` through the CLI |
 | Once the root has fired, the download pools refuse work instead of panicking | `DownloadQueue::push` returns `Queued::RunStopped`; checked by `stopped_pools_refuse_work` |
-| A download that ends early, by an error, a panic or a stop, leaves no temporary file, and no two downloads share one (*Downloads*) | type: `temporary_file` is the one place a download creates a file, and returns it with the `TempPath` that removes it on drop. `fail_fast_leaves_no_temporary_file`, `a_panicked_download_leaves_no_temporary_file` and `two_runs_into_one_directory_use_their_own_temporary_files`, each with a body held after its first chunk |
+| A download that ends early, by an error, a panic or a stop, leaves no temporary file, and no two downloads share one (*Downloads*) | type: `temporary_file` is the one place a download creates a file, and returns it in a guard that removes it on drop, on the blocking pool. `fail_fast_leaves_no_temporary_file`, `a_panicked_download_leaves_no_temporary_file` and `two_runs_into_one_directory_use_their_own_temporary_files`, each with a body held after its first chunk; `a_cancel_while_the_temporary_file_is_created_leaves_none` |
+| No filesystem call of a download runs on an async worker (*Downloads*) | convention: the downloader's calls go through `Downloader::on_disk`, its writes through `tokio::fs::File`, and the removal through `clean_up_blocking`. `a_disk_that_hangs_blocks_neither_the_timers_nor_the_stop` holds a call of each kind but the writes on a runtime with one worker |
+| A run counts the work given to `spawn::run_blocking` until its output has been handed over or dropped, and such work not started at a cancel never runs | by lint only `crate::spawn` uses the blocking pool directly: `run_blocking`, and `clean_up_blocking`, whose work is counted but runs after a cancel too. `tokio::fs::File`'s writes reach the pool inside tokio, uncounted. `an_unread_output_is_dropped_before_the_run_drains`, `work_not_started_at_the_cancel_never_runs` |
+| A panic in blocking work is recorded once, whether or not a cancel has dropped the task that waits for it | `run_blocking` records it on the pool thread. `a_panic_in_blocking_work_is_recorded_once`, `a_panic_in_a_filesystem_call_is_the_downloads_loss` |
 | `CommonDir` is the longest string ending in `/` that every key added starts with | `prop_the_common_directory_matches_a_from_scratch_one`, after every `add`, over keys that include non-ASCII ones, prefixes of each other and keys with no `/` |
 | Every task in a run is tied to its token (the listing token for the matcher, the root for downloads), and counted in its run's task tracker | one spawn helper, and clippy `disallowed-methods` on `tokio::spawn` and every other task or thread spawn everywhere else |
 | The CLI's error behaviour is unchanged: keep-going delivers every sibling, `--fail-fast` shows the matches found before the first error, `dl` downloads the matches found before a listing error, and `dl --fail-fast` stops at the first failed download, also after a listing stop | characterization integration tests of the CLI, each with default and `--fail-fast` cases: `test_ls_discovery_fail_fast_keeps_earlier_matches`, `test_dl_listing_failure_exits_nonzero`, `test_dl_download_failure` (including `fail_fast_after_listing_fault`). The table cells are checked by the unit tests above. |
@@ -2572,18 +2589,48 @@ Render it with `d2 docs/diagrams/session-lifecycle.d2 docs/diagrams/session-life
 
 **A partial file never has the final name, and is removed.** Each object
 is written to a temporary file in its final directory, made with
-`tempfile::Builder` (prefix `.s3glob-tmp-`; mode `0o666` less the umask on
-Unix, as `File::create` gives), and moved to its name with
-`TempPath::persist` once the body is complete. The name is random, so two
-downloads into one directory can't share a temporary file. `TempPath`
-removes the file when it is dropped, so every way a download's future can
-end cleans up: an error, a panic, and the drop that a cancel or
-`--fail-fast` makes. The file is created with a synchronous call, as the
-directories are, so a drop can't fall between creating it and owning it.
-The process ending before the future is dropped (a kill, a crash, `dl`
-interrupted with Ctrl-C, `dl` exiting because it can't write its output,
-or a TUI quit that timed out)
+`tempfile::Builder` (prefix `.s3glob-tmp-`; mode `0o666` less the umask
+on Unix, as `File::create` gives), and moved to its name with
+`TempPath::persist` once the body is complete. The name is random, so
+two downloads into one directory can't share a temporary file.
+`TempPath` removes the file when it is dropped, so every way a
+download's future can end cleans up: an error, a panic, and the drop
+that a cancel or `--fail-fast` makes. The process ending before the
+future is dropped (a kill, a crash, `dl` interrupted with Ctrl-C, `dl`
+exiting because it can't write its output, or a TUI quit that timed out)
 leaves `.s3glob-tmp-*` files behind; nothing scans for them later.
+
+**No filesystem call runs on an async worker.** A disk that stops
+answering holds the thread that calls it, and up to 500 small files are
+written at once. If they held every worker of the runtime, no timer would
+fire: the TUI could neither search nor keep the bound on its stop. So
+making the directory, creating the temporary file, closing and renaming
+it, and removing it when it is dropped each run on tokio's blocking pool.
+The first three go through `crate::spawn::run_blocking`, and the removal
+through `clean_up_blocking`. The body's writes are
+`tokio::fs::File`'s, which makes them on the same pool.
+
+- **The run counts such a call until its output has been handed over or
+  dropped**, so `RunControl::drained()` still means that no temporary file
+  of the run is left or can appear. The call holds a token of the run's
+  tracker and sends its output through a oneshot. When a cancel has
+  dropped the task that waited, the send fails, and the output, with the
+  file it owns, is dropped before the token. A `JoinHandle` would drop it
+  after. The writes are not counted: one still in flight can't create or
+  name a file.
+- **A call that has not begun when the run is cancelled does nothing.**
+  One that has begun is finished, and what it made is removed, except for
+  a directory.
+- **A cancel during the rename leaves the complete file under its final
+  name, or nothing.** The complete file is then not in the count of saved
+  files, since the task that would have reported it is gone.
+- **A panic in a call is that download's loss**, as anywhere in its task
+  (*Errors and cancellation § A panicked task*).
+- **The pool is shared, and a hung disk can still fill it.** It has 512
+  threads, and tokio looks up host names on it. One run can hold
+  more downloads than that, so with enough of them stuck, listings and
+  requests that need a new connection wait for the disk too. Timers, keys and the bound on
+  the TUI's stop don't depend on the pool.
 
 Only the request is retried: a failure while the body streams fails that
 file. An existing file of the same name is replaced, whole, when its
@@ -4197,7 +4244,7 @@ never brings up the control.
 ### The status line
 
 `status::line(&App, now: ListedAt) -> StatusLine` is **the one decider**
-for what the status line says; `status::words(&StatusLine)` is the one
+for what the status line says; `status::words(&StatusLine, width)` is the one
 wording map, an exhaustive `match` with no `_` arm. Render calls both
 and nothing else words a query's state.
 
@@ -4522,7 +4569,7 @@ logs/2026-*/*.gz
   42 matches · 3m ago
 ```
 
-`status::history_state(&HistoryEntry, Option<&EntryDownload>, now) ->
+`status::history_state(&HistoryEntry, Option<&EntryDownload>, now, width) ->
 String` is the one decider
 for the words of an entry's second line, and is an exhaustive `match` over
 `RunState`, `Partial` and `Annotation` with no `_` arm. Line 1 is the
@@ -4676,7 +4723,8 @@ Enter turns that same plan into the `KeyOutcome`:
 
 ```text
 Plan<'a>     = { glob, objects: Objects<'a>, strip, to: PathBuf, flatten,
-                 total: Matched, set: PlannedSet }
+                 total: Matched, set: PlannedSet,
+                 settings: SheetSettings }                       what the next sheet opens with
 Objects      = All(&'a [PrefixResult]) | One(&'a S3Object)       borrowed from the rows
 PlannedSet   = Fixed(SetOf) | Growing
 Plan::take(self) -> StartRequest                                 the same fields, objects cloned
@@ -4712,7 +4760,8 @@ size the status line shows) and `Matched::add` of the one row for the
 selected one. `sheet::refusal_words(&StartRefusal)` is the one wording
 map, an exhaustive `match`; each reason says what to do. `OnlyPrefixes`
 and `RowIsPrefix` read "prefixes hold no data: end the glob with `**` to
-match the objects under them", and `ShortestNeedsAll` "shortest is known
+match the objects under them", the first after its count ("3 prefixes, no
+objects"), and `ShortestNeedsAll` "shortest is known
 only when the listing ends: wait, or take the matches so far". A sheet
 opened before the first match becomes startable by itself.
 
@@ -4795,11 +4844,13 @@ much.
 
 #### Keys in the sheet
 
-`sheet::handle_key(&mut Sheet, Result<Plan, StartRefusal>, KeyEvent) ->
+`sheet::handle_key(&mut Sheet, Listing, Result<Plan, StartRefusal>, KeyEvent) ->
 SheetOutcome` is the decider. `input::handle_sheet_key` calls it, applies
 the focus change, and returns a `KeyOutcome`, so `tui::input` stays the
-only writer of focus. `StartRequest` owns the objects, so `KeyOutcome` can't
-be `Copy`.
+only writer of focus. `Listing::of(&QueryView)`, whether the query still
+lists, is apart from the plan because it decides What's values, and a
+refused plan doesn't always tell. `StartRequest` owns the objects, so
+`KeyOutcome` can't be `Copy`.
 
 | Key | Field | Does | `KeyOutcome` |
 | --- | --- | --- | --- |
@@ -4908,7 +4959,8 @@ What `dl` does and the TUI therefore does too, beside what *Downloads*
 says: the SDK checks a checksum where S3 returns one; an object changed
 since it was listed is downloaded as it now is; a folder marker, a key
 that ends in `/`, is a failed file; and two keys that map to one path
-(possible with flatten) leave the one that finishes last.
+leave the one that finishes last. `a/b/c` and `a/b//c` are one path, and
+with flatten so are `a/b` and `a-b`. Nothing detects this.
 
 #### A download's lifecycle
 
@@ -4954,7 +5006,7 @@ query stays current through `Ending`, and its feeds wait for the outcome
 | D4 | `Live` | a file fails, seen by a drain | `KeepGoing` | counted, first message kept; the rest go on | `Live` | `a_failed_file_is_counted_and_the_rest_are_saved` |
 | D5 | `Live` | a file fails, seen by a drain | `FailFast` | `Tally::record`'s report fires the run's root | `Live`, until D7 | `fail_fast_stops_the_download_at_the_first_failure` |
 | D6 | `Live` | `x` on its entry | — | `RunControl::cancel`: downloads in flight are dropped, and their temporary files with them. A growing one drops its queue and becomes `Fixed(SoFar)` | `Live`, until D7 | `x_cancels_the_download_keeps_whole_files_and_leaves_no_partial_one` |
-| D7 | `Live` | progress frame | the run is over | the last drain; `DownloadOutcome::of`. A feed still growing (its run was stopped by D5, or its pools panicked) ends as `SoFar` | `Ended` | each of D1, D4, D5 and D6's tests, by outcome |
+| D7 | `Live` | progress frame | the run is over | the last drain; `DownloadOutcome::of`. A feed still growing (its run was stopped by D5, or its pools panicked) ends as `SoFar` | `Ended` | each of D1, D4, D5 and D6's tests, by outcome; `a_growing_download_stopped_by_a_failure_took_so_far` |
 | D8 | `Ended` | `x` on its entry | — | nothing | `Ended` | `x_does_nothing_without_a_live_download` |
 | D9 | `Live`, `Fixed` | anything that happens to a query, its entry's re-run included | — | nothing | unchanged | `a_new_query_leaves_the_download_running`, `matches_so_far_are_the_matches_at_enter` |
 | D10 | `Live`, `Ended` | the entry's re-run ends with no matches, and a later run settles | — | nothing: a kept entry doesn't fold | unchanged | `an_entry_with_a_download_survives_a_rerun_that_matches_nothing` |
@@ -4993,15 +5045,20 @@ the loop.
 
 `stop_downloads` cancels every live run and waits for each to drain, for
 at most `STOP_WAIT` (2 s) in all, so that the dropped downloads remove
-their temporary files. The wait is normally one scheduler pass; the bound
-is for a disk that has stopped answering, and **a wait that times out may
-leave temporary files**. Complete files stay.
-`a_stop_that_cannot_drain_returns_after_the_bound` holds a tracked task on
-a paused clock. A panic of the TUI's thread, and a kill, skip the wait and
-may leave temporary files too.
+their temporary files. The wait is normally as long as the filesystem
+calls under way and those removals take; the bound is for a disk that
+has stopped answering, and **a wait that times out may leave temporary
+files**. The bound holds on such a disk because no download calls the
+filesystem on an async worker, whose timers it needs (*Downloads*).
+Complete files stay. `a_stop_that_cannot_drain_returns_after_the_bound`
+holds a tracked task on a paused clock, and
+`a_disk_that_hangs_blocks_neither_the_timers_nor_the_stop` holds real
+filesystem calls on a runtime with one worker. A panic of the TUI's
+thread, and a kill, skip the wait and may leave temporary files too.
 
 **Who owns the tasks.** The pools spawn through
-`crate::spawn::spawn_until_cancelled` on the download's own root token.
+`crate::spawn::spawn_until_cancelled` on the download's own root token,
+and their filesystem calls are counted in the same run.
 `tui` itself still spawns nothing. Only `Driver` cancels a
 download's `RunControl`.
 
@@ -5080,41 +5137,47 @@ how it ended and how many were lost are never cut at 80 columns.
 #### Tests for downloading
 
 Driver tests need objects to fetch, and the downloader takes a concrete
-`Bucket`. `download`'s tests have one: `FakeS3`, an in-memory
-`HttpConnector` under the real client, `Retrier` and body streaming. It
-moves to a `#[cfg(test)]` module that `tui::tests` can use too. It answers
-by the key's file name, a whole body, a 404, or a body that is held after
-its first chunk and then panics (D12), and gains one that is held and then
-completes. Destinations are
-`assert_fs` temporary directories. File writes use tokio's blocking pool,
-so these tests wait on a condition (the download has ended, a byte count)
-and never on elapsed time.
+`Bucket`. `FakeS3` in `download::fake`, a `#[cfg(test)]` module that
+`download`'s tests share, is an in-memory `HttpConnector` under the real
+client, `Retrier` and body streaming. It answers by the key's file name: a
+whole body, a 404, or a body held after its first chunk that then
+completes, or panics (D12). `DiskFault`, beside it, holds one kind of
+filesystem call in one directory, or makes it panic. Destinations are
+`assert_fs` temporary directories. Filesystem calls run on tokio's
+blocking pool, so these tests wait on a condition (the download has ended,
+a byte count) and never on elapsed time.
 
+- `a_disk_that_hangs_blocks_neither_the_timers_nor_the_stop` is the one
+  test on a real clock, since a paused one stands still while a
+  filesystem call blocks. It takes `STOP_WAIT`.
 - One test per row above. `download_table_is_exhaustive` enumerates
   (`Live` with each `Feed`, `Ended`) × the events × `ErrorPolicy`, through
   exhaustive `match`es, and fails until each is a named test or marked
   unreachable.
 - `sheet_key_table_is_exhaustive`: every sheet field × `KeyClass` ×
   whether the plan is `Ok`, as `key_table_is_exhaustive` does for the
-  controls. It also holds `sheet::hints` to keys that do something, and
-  `every_controls_hints_fit_80_columns` draws them.
+  controls. It also holds `sheet::hints` to keys that do something, and to
+  80 columns.
 - `only_the_listed_strings_start_a_download`: from every focus, with
   matches to take and no download live, every string of up to three
   characters over `d`, `j`, `k`, `q`, `r`, `x`, `a` and Space, then Enter,
-  letting each query settle between keys. A string stops at a `q` that
-  quits. The permitted starts are written in the test as patterns, not
-  derived from the key tables: from the results `([jk]|dq)*d`, less those
-  whose `k` is pressed on the first row, which leaves for the pattern box;
-  from the history `([jkrx]|dq)*d`; from the pattern box, the limit
-  control and the button none. A start outside the list fails, and so
-  does a listed string that starts nothing.
+  letting each query settle while a command key could act on it. A string
+  stops at a `q` that quits. Once a character leads to the pattern box the
+  rest is typed there, so its longer strings are the pattern box's. The
+  permitted starts are written in the test as patterns, not derived from
+  the key tables: from the results `([jk]|dq)*d`, less those whose `k` is
+  pressed on the first row, which leaves for the pattern box; from the
+  history `([jkrx]|dq)*d`; from the pattern box, the limit control and the
+  button none. A start outside the list fails, and so does a listed string
+  that starts nothing.
 - `opening_the_sheet_issues_the_pattern_in_the_box`: within the debounce,
   and after Enter picked a match; the sheet never counts the earlier rows.
 - `what_starts_is_what_the_sheet_showed`: for each What, path mode and
   flatten, the paths drawn in the preview are the files written, a single
   row with `shortest` included.
 - `typing_in_the_destination_replaces_the_default`, and an edit key keeps
-  it.
+  it; `the_next_sheet_keeps_all_but_what`; and
+  `an_empty_pattern_downloads_nothing`.
 - `a_listing_that_ends_under_the_sheet_keeps_the_choice`: each What, with
   the listing completing while the sheet is open.
 - `the_sheet_and_the_result_fit_80_columns`: every refusal, every
@@ -5138,16 +5201,6 @@ and never on elapsed time.
   "all", and that every loss shows;
   `every_refusal_has_words`; and in the session, H11's test and a `Keep`
   step in the oracle.
-
-#### What lands
-
-One change: the button, the sheet, the lifecycle with its later matches,
-`Downloads::drain` and the new `Tally` fields, `keep_entry` and the oracle
-step, the progress, cancel and quit rules, the reclassified `RunControl`
-cell (its comment in `transition` still calls it unreachable), the shared
-`FakeS3`, and the demo. The driver's `QueryView::keep_entry`, which stores
-which entry is selected, becomes `store_selected_entry`, so that it can't
-be read as the session's.
 
 #### The demo
 
@@ -5806,7 +5859,7 @@ process-global; its tests rely on nextest's one process per test.
 | A drag moves neither the focus nor a selected row, and a click lands only on the row that was pressed | only M8 selects a row, from `Pressed`, which `Selection::check` drops when its line changes; `a_drag_selects_and_the_release_copies_it`, `a_click_is_lost_when_its_row_moves` |
 | A text box marks everything it hides, and its cursor is inside it and on its character, unless the box is too narrow for that (*The pattern box*) | `LineView::new` decides both; `prop_a_line_view_marks_what_it_hides_and_holds_the_cursor`, over bucket names, texts, cursors and widths, drawn into a ratatui buffer |
 | No TUI download writes outside its destination | it runs on `dl`'s downloader, whose paths come only from `download::local_path` (*Downloads*) |
-| Ending the TUI removes the temporary files of the downloads it stops, unless their tasks outlast `STOP_WAIT` | dropping a download removes its own (*Downloads*), and `tui::run` waits for the drops on every return, errors included. `quitting_stops_downloads_and_leaves_no_partial_file`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file` |
+| Ending the TUI removes the temporary files of the downloads it stops, unless their tasks outlast `STOP_WAIT` | dropping a download removes its own (*Downloads*), and `tui::run` waits for the drops on every return, errors included. `quitting_stops_downloads_and_leaves_no_partial_file`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file`, `a_disk_that_hangs_blocks_neither_the_timers_nor_the_stop` |
 | What starts is what the sheet showed | type: `StartRequest` is built only by `Plan::take`, from the one decider the sheet draws; `what_starts_is_what_the_sheet_showed` |
 | "Saved all" is said only when the listing completed and every matched object was queued; the prefixes left out are counted beside it | only `SetOf::Whole` is worded so, and `of_rows` and `of_outcome` give it only for a completed listing; a growing set that stops for another reason gets another `SetOf` (D6, D7, D15). `every_download_has_words`, `an_incomplete_listing_never_reports_all`, `a_new_glob_ends_the_later_matches_and_the_result_says_so` |
 | Only a download asked for with later matches gets any, and only from the query it started on | type: only `Feed::Growing` holds a queue. Convention: `issue` and `clear` replace the phase only through `Driver::retire_current`, which fixes every growing feed; D15's test, with one case per way of replacing the query, catches a way that doesn't. `matches_so_far_are_the_matches_at_enter`, `a_new_glob_ends_the_later_matches_and_the_result_says_so` |
@@ -5871,16 +5924,19 @@ process-global; its tests rely on nextest's one process per test.
 
 ### Tests
 
-All in `src/tui/tests.rs`, the mouse's in `src/tui/tests/mouse.rs`, on `#[tokio::test(start_paused = true)]`
-(current-thread, paused tokio clock), each driving a `Driver` through
-its real `next_input` and `apply` over a `Session` on a `Cache` over the
-fake keyspace, with keys sent through the event channel and assertions
-on the `TestBackend` buffer and the fake's request log. The paused clock
-makes the debounce exact: `tokio::time::advance` moves time, and a step
-polled with `now_or_never` shows that nothing is ready yet. A test that
-needs a query held mid-listing uses the daemon tests' `Parked` source,
-which moves to a shared test module beside the fake. Listing ages come
-from a settable test `Clock` shared by the cache and the driver.
+All in `src/tui/tests.rs`, the mouse's in `src/tui/tests/mouse.rs` and
+the downloads' in `src/tui/tests/download.rs`, on
+`#[tokio::test(start_paused = true)]` (current-thread, paused tokio
+clock; one download test needs a real one, *Tests for downloading*),
+each driving a `Driver` through its real `next_input` and `apply` over a
+`Session` on a `Cache` over the fake keyspace, with keys sent through
+the event channel and assertions on the `TestBackend` buffer and the
+fake's request log. The paused clock makes the debounce exact:
+`tokio::time::advance` moves time, and a step polled with `now_or_never`
+shows that nothing is ready yet. A test that needs a query held
+mid-listing uses the daemon tests' `Parked` source, which is in a
+shared test module beside the fake. Listing ages come from a settable
+test `Clock` shared by the cache and the driver.
 
 - One named test per transition row, as listed in the table; it runs
   its input in the phases its test names. A test that covers a row in

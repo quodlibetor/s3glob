@@ -852,11 +852,16 @@ async fn run_tui(opts: &Opts, pattern: &str, retrier: &mut Option<retry::Retrier
     let retrier = retrier.insert(new_retrier(opts)?);
     let s3_bucket = connect_bucket(opts, &bucket, retrier).await?;
     let clock: std::sync::Arc<dyn session::Clock> = std::sync::Arc::new(session::WallClock);
-    let cache = std::sync::Arc::new(cache::Cache::new(s3_bucket, std::sync::Arc::clone(&clock)));
+    let cache = std::sync::Arc::new(cache::Cache::new(
+        s3_bucket.clone(),
+        std::sync::Arc::clone(&clock),
+    ));
     tui::run(
         cache,
         tui::Config {
             bucket,
+            objects: s3_bucket,
+            max_parallelism: opts.max_parallelism,
             glob,
             glob_options: opts.glob_options(),
             error_policy: opts.error_policy(),

@@ -4,11 +4,13 @@
 //! and where focus is, [`render`] draws it ([`line_view`] decides what a
 //! text box shows), [`input`] maps keys and clicks onto it, [`select`]
 //! holds the text selected with the mouse and [`clipboard`] sends it,
-//! [`limit`] is the limit control's number, [`driver`] runs the queries and
+//! [`limit`] is the limit control's number, [`sheet`] what a download will
+//! take and [`downloads`] the ones started, [`driver`] runs the queries and
 //! [`status`] words their state; this module owns the terminal and the
 //! event loop.
 
 mod clipboard;
+mod downloads;
 mod driver;
 mod input;
 mod limit;
@@ -17,6 +19,7 @@ mod line_view;
 mod render;
 mod scroll;
 mod select;
+mod sheet;
 mod state;
 mod status;
 #[cfg(test)]
@@ -28,10 +31,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, ThreadId};
 
 use anyhow::Result;
+use futures_util::stream::Stream;
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::crossterm::event::{
-    DisableMouseCapture, EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    DisableMouseCapture, Event, EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
@@ -41,6 +45,8 @@ use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
     supports_keyboard_enhancement,
 };
+
+use tui_panel_select::ClipboardMode;
 
 pub(crate) use clipboard::Env as ClipboardEnv;
 pub(crate) use driver::Config;
@@ -52,31 +58,77 @@ use crate::session::Clock;
 
 /// Run the TUI until the user quits. The terminal is restored on return,
 /// on error and on a panic of this thread. Nothing here spawns: every
-/// future is polled by this loop; the queries' tasks are the session's.
+/// future is polled by this loop; the queries' tasks are the session's, and
+/// the downloads' are `crate::download`'s.
 pub(crate) async fn run<S: PageSource>(
     cache: Arc<Cache<S>>,
     config: Config,
     clock: Arc<dyn Clock>,
 ) -> Result<()> {
     let guard = TerminalGuard::enter()?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+    let terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     let size = terminal.size()?;
-    let mut driver = Driver::new(cache, config, size);
-    let mut events = EventStream::new();
+    let driver = Driver::new(cache, config, size);
+    let restore = || guard.restore();
+    run_on(
+        terminal,
+        restore,
+        driver,
+        EventStream::new(),
+        &*clock,
+        clipboard::copy,
+    )
+    .await
+}
+
+/// Run the loop on `terminal`, then, however the loop ended, restore the
+/// terminal and stop the downloads. An error returned before that would end
+/// the process with temporary files left behind.
+async fn run_on<B, S, E>(
+    mut terminal: Terminal<B>,
+    restore: impl FnOnce() -> io::Result<()>,
+    mut driver: Driver<S>,
+    mut events: E,
+    clock: &dyn Clock,
+    copy: impl FnMut(&str, ClipboardMode),
+) -> Result<()>
+where
+    B: Backend<Error: Send + Sync + 'static>,
+    S: PageSource,
+    E: Stream<Item = io::Result<Event>> + Unpin,
+{
+    let ended = event_loop(&mut terminal, &mut driver, &mut events, clock, copy).await;
+    drop(terminal);
+    let restored = restore();
+    driver.stop_downloads().await;
+    ended?;
+    restored?;
+    Ok(())
+}
+
+async fn event_loop<B, S, E>(
+    terminal: &mut Terminal<B>,
+    driver: &mut Driver<S>,
+    events: &mut E,
+    clock: &dyn Clock,
+    mut copy: impl FnMut(&str, ClipboardMode),
+) -> Result<()>
+where
+    B: Backend<Error: Send + Sync + 'static>,
+    S: PageSource,
+    E: Stream<Item = io::Result<Event>> + Unpin,
+{
     loop {
         terminal.draw(|frame| render::draw(frame, driver.app(), clock.now()))?;
-        let input = driver.next_input(&mut events).await;
+        let input = driver.next_input(events).await;
         match driver.apply(input)? {
             Flow::Continue => {}
             // Between frames: the sequence it may write to stdout can't land
             // inside one.
-            Flow::Copy { text, mode } => clipboard::copy(&text, mode),
-            Flow::Quit => break,
+            Flow::Copy { text, mode } => copy(&text, mode),
+            Flow::Quit => return Ok(()),
         }
     }
-    drop(terminal);
-    guard.restore()?;
-    Ok(())
 }
 
 /// Asks for presses, releases, drags and the wheel, with SGR coordinates.

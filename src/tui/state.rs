@@ -5,6 +5,7 @@ use super::driver::QueryView;
 use super::input::StoredFocus;
 use super::limit::LimitBox;
 use super::line_edit::LineBox;
+use super::sheet::Sheet;
 
 /// The control that keys go to. Keys and clicks move it (`tui::input`, its
 /// only writer); the focused control draws a thick border.
@@ -92,7 +93,11 @@ pub(crate) struct App {
     pub(crate) pattern: LineBox,
     /// `CacheStats::stored_bytes`, as of the last read.
     pub(crate) cache_bytes: usize,
-    /// The queries' state: written only by `Driver::apply`.
+    /// The download sheet, while it is open: keys go to it, and the mouse
+    /// does nothing.
+    pub(crate) sheet: Option<Sheet>,
+    /// The queries' and the downloads' state: written only by
+    /// `Driver::apply`.
     pub(crate) view: QueryView,
 }
 
@@ -103,6 +108,7 @@ impl App {
             focus: StoredFocus::new(Focus::Pattern),
             pattern: LineBox::default(),
             cache_bytes: 0,
+            sheet: None,
             view: QueryView::default(),
         }
     }

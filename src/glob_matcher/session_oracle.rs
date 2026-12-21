@@ -183,6 +183,8 @@ enum Step {
     /// end is the write the history must drop; otherwise an empty run
     /// ending after a newer one settled.
     Overlap { older: usize, newer: usize },
+    /// Keep the glob's history entry, if it has one.
+    Keep { glob: usize },
     /// Change the fake's keys: add `insert`, then remove the keys at these
     /// indexes (modulo the key count).
     Mutate {
@@ -272,13 +274,16 @@ struct ModelEntry {
     /// each `add` instead. They agree because no step supersedes a run
     /// of a glob by a run of the same glob after it has emitted matches.
     ever_matched: bool,
+    /// A `Keep` step named the glob since it was last folded away.
+    kept: bool,
 }
 
 impl ModelEntry {
     /// The fold's predicate, written here from the states the oracle saw.
     fn empty(&self) -> bool {
         use crate::session::Partial::{Cancelled, Failed};
-        self.matches == 0
+        !self.kept
+            && self.matches == 0
             && match self.state {
                 RunState::Listing | RunState::Incomplete(Failed) => false,
                 RunState::Complete => true,
@@ -292,7 +297,10 @@ impl HistoryModel {
     fn start(&mut self, glob: &str) -> u64 {
         let seq = self.next_seq;
         self.next_seq += 1;
-        let ever_matched = self.entries.get(glob).is_some_and(|e| e.ever_matched);
+        let (ever_matched, kept) = self
+            .entries
+            .get(glob)
+            .map_or((false, false), |e| (e.ever_matched, e.kept));
         self.entries.insert(
             glob.to_owned(),
             ModelEntry {
@@ -301,9 +309,16 @@ impl HistoryModel {
                 matches: 0,
                 listed_at: None,
                 ever_matched,
+                kept,
             },
         );
         seq
+    }
+
+    /// `glob`'s entry is kept from now on: its id, if it has an entry.
+    fn keep(&mut self, glob: &str) -> Option<EntryId> {
+        self.entries.get_mut(glob)?.kept = true;
+        self.ids.get(glob).copied()
     }
 
     /// Run `seq` of `glob` finished with `status`, having sent `matches`.
@@ -523,6 +538,14 @@ async fn run_case_with<C: SessionCache>(
                 last_change = Some(now);
                 continue;
             }
+            Step::Keep { glob } => {
+                let glob = &case.globs[glob % case.globs.len()];
+                let id = session.keep_entry(glob);
+                if id != history.keep(glob) {
+                    return Err(format!("step {i}: keeping {glob:?} gave {id:?}"));
+                }
+                continue;
+            }
             Step::Query { glob }
             | Step::Fault { glob, .. }
             | Step::Cancel { glob, .. }
@@ -559,6 +582,7 @@ async fn run_case_with<C: SessionCache>(
             | Step::Fault { .. }
             | Step::Cancel { .. }
             | Step::Overlap { .. }
+            | Step::Keep { .. }
             | Step::Mutate { .. } => None,
         };
         // The older run of an `Overlap`, cancelled before it lists.
@@ -570,9 +594,11 @@ async fn run_case_with<C: SessionCache>(
                 older.canceller().cancel();
                 Some((older, older_glob, history.start(older_glob)))
             }
-            Step::Query { .. } | Step::Fault { .. } | Step::Cancel { .. } | Step::Mutate { .. } => {
-                None
-            }
+            Step::Query { .. }
+            | Step::Fault { .. }
+            | Step::Cancel { .. }
+            | Step::Keep { .. }
+            | Step::Mutate { .. } => None,
         };
         let mut handle = session.query_glob(glob, &options);
         let seq = history.start(glob);
@@ -863,6 +889,7 @@ fn step_strategy() -> impl Strategy<Value = Step> {
             .prop_map(|(glob, after_requests)| Step::Cancel { glob, after_requests }),
         1 => (any::<usize>(), any::<usize>())
             .prop_map(|(older, newer)| Step::Overlap { older, newer }),
+        1 => any::<usize>().prop_map(|glob| Step::Keep { glob }),
         1 => (
             prop::collection::vec(key_strategy(), 0..=2),
             prop::collection::vec(any::<usize>(), 0..=2),

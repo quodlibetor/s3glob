@@ -9,8 +9,9 @@
 //! *Errors and cancellation* section.
 //!
 //! A run also counts its live tasks: the spawn helper tracks every task
-//! it starts on one of the run's tokens. Once the run is sealed
-//! ([`RunControl::seal`]), an empty count means the run is over.
+//! it starts on one of the run's tokens, and the blocking work of those
+//! tasks. Once the run is sealed ([`RunControl::seal`]), an empty count
+//! means the run is over.
 //!
 //! A task that panics records what it lost ([`Lost`]) through its token;
 //! the run's readers get it, with the stop cause, from
@@ -95,6 +96,14 @@ pub(crate) struct RunEnd {
 }
 
 impl RunEnd {
+    pub(crate) fn cause(&self) -> StopCause {
+        self.cause
+    }
+
+    pub(crate) fn lost(&self) -> &[Lost] {
+        &self.lost
+    }
+
     pub(crate) fn into_parts(self) -> (StopCause, Vec<Lost>) {
         let Self { cause, lost } = self;
         (cause, lost)
@@ -227,9 +236,8 @@ fn transition(state: StopState, event: Event, policy: ErrorPolicy) -> Transition
         ) => already(AllStopped),
         // A task whose poll began before the cancel.
         (AllStopped, Event::Panicked, KeepGoing | FailFast) => lose(AllStopped),
-        // A report from an ended run is unreachable: `Ended` needs a sealed
-        // run, whose every report comes from a tracked task, and none is
-        // live.
+        // A TUI download's reader reports what it reads: the last task can
+        // have sent a failure that a cancel overtook.
         (
             Ended,
             Event::Report(Listing | Download) | Event::Cancel(Live | Over),
@@ -289,6 +297,12 @@ impl RunToken {
         fut: F,
     ) -> tokio_util::task::task_tracker::TrackedFuture<F> {
         self.tasks.track_future(fut)
+    }
+
+    /// Count blocking work among the run's tasks until the returned token
+    /// is dropped. Disallowed outside the spawn helper.
+    pub(crate) fn count_blocking(&self) -> tokio_util::task::task_tracker::TaskTrackerToken {
+        self.tasks.token()
     }
 
     /// Record on the run that a task panicked and lost `lost`. Disallowed
@@ -392,9 +406,10 @@ impl RunControl {
         self.liveness() == Liveness::Over
     }
 
-    /// Completes once the run is sealed and every task's future, with
-    /// whatever it held, has been dropped. Never completes on an unsealed
-    /// run.
+    /// Completes once the run is sealed, every task's future, with whatever
+    /// it held, has been dropped, and all the work it gave to
+    /// `crate::spawn`'s blocking functions has ended. A `tokio::fs::File`
+    /// write can still be in flight. Never completes on an unsealed run.
     pub(crate) async fn drained(&self) {
         self.shared.tasks.wait().await;
     }

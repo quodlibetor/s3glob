@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
+use scopeguard::ScopeGuard;
 use tempfile::TempPath;
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -19,8 +20,11 @@ use super::PathMode;
 use super::S3Object;
 use crate::bucket::Bucket;
 use crate::glob_matcher::GLOB_CHARS;
-use crate::run_control::{FailureKind, Lost, ReportOutcome, RunControl, RunToken};
-use crate::spawn::spawn_until_cancelled;
+use crate::run_control::{FailureKind, Lost, ReportOutcome, RunControl, RunEnd, RunToken};
+use crate::spawn::{clean_up_blocking, run_blocking, spawn_until_cancelled};
+
+#[cfg(test)]
+pub(crate) mod fake;
 
 /// What every download of a run shares.
 #[derive(Debug)]
@@ -55,6 +59,7 @@ pub(crate) fn begin(
         flatten,
         base,
         notifier,
+        token: run.root_token().clone(),
     });
     let pool = |limit: usize| {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -160,6 +165,32 @@ impl Downloads {
     pub(crate) async fn recv(&mut self) -> Option<Notification> {
         self.notifications.recv().await
     }
+
+    /// Count in `tally` what has arrived on `run`, without waiting. The
+    /// run's end once it is over; every notification has then been counted.
+    pub(crate) fn drain(&mut self, tally: &mut Tally, run: &RunControl) -> Option<RunEnd> {
+        self.drain_asking(tally, run, || run.is_over())
+    }
+
+    /// As [`Self::drain`], with the question whether the run is over as a
+    /// parameter, so a test can end the run as it is asked.
+    fn drain_asking(
+        &mut self,
+        tally: &mut Tally,
+        run: &RunControl,
+        is_over: impl FnOnce() -> bool,
+    ) -> Option<RunEnd> {
+        // Asked first: the tasks of a run that is over have sent all they
+        // ever will. Asked last, the answer could turn true after the
+        // channel was found empty, with a notification sent in between.
+        let over = is_over();
+        while let Ok(notification) = self.notifications.try_recv() {
+            // A stop fires the run's root, whose tasks then end: the drain
+            // that finds them gone gives the end.
+            let _ = tally.record(&notification, run);
+        }
+        over.then(|| run.end())
+    }
 }
 
 #[derive(Debug)]
@@ -177,8 +208,14 @@ pub(crate) enum Notification {
 pub(crate) struct Tally {
     /// Files completed.
     pub(crate) files: usize,
+    /// The listed size of the completed files.
+    pub(crate) bytes: u64,
     /// Bytes written, those of unfinished and failed files included.
     pub(crate) received: usize,
+    /// Downloads that failed.
+    pub(crate) failed: usize,
+    /// The first failure's message, with its causes.
+    pub(crate) first_error: Option<String>,
 }
 
 impl Tally {
@@ -192,17 +229,23 @@ impl Tally {
     ) -> ReportOutcome {
         match notification {
             Notification::ObjectDownloaded {
-                object: _,
+                object,
                 local_path: _,
             } => {
                 self.files += 1;
+                let size = u64::try_from(object.size).unwrap_or(0);
+                self.bytes = self.bytes.saturating_add(size);
                 ReportOutcome::Continue
             }
             Notification::BytesDownloaded(bytes) => {
                 self.received += bytes;
                 ReportOutcome::Continue
             }
-            Notification::Failed(_) => run.report(FailureKind::Download),
+            Notification::Failed(error) => {
+                self.failed += 1;
+                self.first_error.get_or_insert_with(|| format!("{error:#}"));
+                run.report(FailureKind::Download)
+            }
         }
     }
 }
@@ -210,16 +253,31 @@ impl Tally {
 /// Fetches and writes one run's objects. The run's [`Downloads`] ends when
 /// the last holder of `notifier` is gone, so only the run's own tasks may
 /// keep one of these.
-#[derive(Debug)]
 struct Downloader {
     bucket: Bucket,
     strip: String,
     flatten: bool,
     base: PathBuf,
     notifier: UnboundedSender<Notification>,
+    /// The token the run's downloads are spawned on.
+    token: RunToken,
 }
 
 impl Downloader {
+    /// Make a filesystem call of `key`'s download on the blocking pool: a
+    /// disk that stops answering must not hold an async worker. Two kinds
+    /// of call reach the pool another way: `tokio::fs::File` sends the
+    /// writes there, and a dropped temporary file is removed through
+    /// [`clean_up_blocking`].
+    async fn on_disk<T: Send + 'static>(
+        &self,
+        key: &str,
+        call: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let lost = Lost::Download(self.bucket.uri(key));
+        run_blocking(&self.token, lost, call).await
+    }
+
     async fn download_object(&self, object: S3Object) {
         let notification = match self.try_download_object(&object.key).await {
             Ok(local_path) => Notification::ObjectDownloaded { object, local_path },
@@ -235,18 +293,24 @@ impl Downloader {
     async fn try_download_object(&self, key: &str) -> Result<PathBuf> {
         // Decided before anything is created or requested.
         let path = local_path(&self.base, key, &self.strip, self.flatten)?;
-        let dir = path.parent().unwrap();
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("creating directory {}", dir.display()))?;
+        let dir = path.parent().unwrap().to_owned();
+        let made = dir.clone();
+        self.on_disk(key, move || {
+            #[cfg(test)]
+            fake::at_disk(fake::Disk::MakeDir, &made);
+            std::fs::create_dir_all(&made)
+                .with_context(|| format!("creating directory {}", made.display()))
+        })
+        .await?;
         // Only the request is retried: a failure while streaming the body
         // fails this download. The slot is held until the body is read, so
         // downloads count against the throttling-adjusted limit.
         let (mut response, _slot) = self.bucket.get_object(key).await?;
-        let (file, temp_path) = temporary_file(dir)?;
-        // Declared after `temp_path`, so an early end closes this handle
-        // before it removes the file. A write still in flight can hold the
-        // file open a little longer.
-        let mut file = tokio::fs::File::from_std(file);
+        let token = self.token.clone();
+        let mut temporary = self
+            .on_disk(key, move || temporary_file(&dir, token))
+            .await?;
+        let (file, temp_path) = &mut *temporary;
         while let Some(bytes) = response.body.try_next().await? {
             file.write_all(&bytes)
                 .await
@@ -258,21 +322,37 @@ impl Downloader {
         file.flush()
             .await
             .with_context(|| format!("flushing file {}", temp_path.display()))?;
-        drop(file);
-        temp_path.persist(&path).map_err(|e| {
-            let context = format!("renaming file {} -> {}", e.path.display(), path.display());
-            anyhow::Error::new(e.error).context(context)
-        })?;
-        Ok(path)
+        let (file, temp_path) = ScopeGuard::into_inner(temporary);
+        // A cancel once this has started still leaves the whole file under
+        // its name, uncounted.
+        self.on_disk(key, move || {
+            #[cfg(test)]
+            fake::at_disk(fake::Disk::Persist, &temp_path);
+            // Closed first, which can block too.
+            drop(file);
+            temp_path.persist(&path).map_err(|e| {
+                let context = format!("renaming file {} -> {}", e.path.display(), path.display());
+                anyhow::Error::new(e.error).context(context)
+            })?;
+            Ok(path)
+        })
+        .await
     }
 }
 
-/// A new file in `dir`, removed when its [`TempPath`] is dropped.
+/// A temporary file and the path that removes it.
+type OpenTemporary = (tokio::fs::File, TempPath);
+
+/// A new file in `dir`. Dropping the guard closes and removes it on the
+/// blocking pool, counted in `token`'s run. A write still in flight can
+/// hold the file open a little longer.
 ///
-/// Synchronous, so a task dropped at an `.await` can't have created the
-/// file without owning its `TempPath`. The name is random, so another
-/// download into `dir`, in this process or another, has its own file.
-fn temporary_file(dir: &Path) -> Result<(std::fs::File, TempPath)> {
+/// This call blocks. The name is random, so another download into `dir`,
+/// in this process or another, has its own file.
+fn temporary_file(
+    dir: &Path,
+    token: RunToken,
+) -> Result<ScopeGuard<OpenTemporary, impl FnOnce(OpenTemporary) + use<>>> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(".s3glob-tmp-");
     // The mode `File::create` asks for, less the umask: the finished file
@@ -282,7 +362,18 @@ fn temporary_file(dir: &Path) -> Result<(std::fs::File, TempPath)> {
     let file = builder
         .tempfile_in(dir)
         .with_context(|| format!("creating a temporary file in {}", dir.display()))?;
-    Ok(file.into_parts())
+    let (file, temp_path) = file.into_parts();
+    #[cfg(test)]
+    fake::at_disk(fake::Disk::Create, &temp_path);
+    let temporary = (tokio::fs::File::from_std(file), temp_path);
+    Ok(scopeguard::guard(temporary, move |(file, temp_path)| {
+        clean_up_blocking(&token, move || {
+            #[cfg(test)]
+            fake::at_disk(fake::Disk::Remove, &temp_path);
+            drop(file);
+            drop(temp_path);
+        });
+    }))
 }
 
 /// Why a key has no local path inside the destination directory.
@@ -409,119 +500,19 @@ pub(crate) fn prefix_to_strip(
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
-
     use assert2::check;
-    use aws_sdk_s3::primitives::DateTime;
-    use aws_smithy_runtime_api::client::http::{
-        HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpConnector,
-    };
-    use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
-    use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
-    use aws_smithy_types::body::SdkBody;
-    use bytes::Bytes;
-    use futures::stream::{self, StreamExt as _};
-    use http_body_util::StreamBody;
-    use hyper::body::Frame;
+    use futures::FutureExt as _;
     use proptest::prelude::*;
 
+    use super::fake::{Disk, DiskFault, FakeS3, names, object};
     use super::*;
-    use crate::run_control::ErrorPolicy;
+    use crate::run_control::{ErrorPolicy, StopCause};
 
-    /// An S3 whose `GetObject` answers by the key's file name:
-    ///
-    /// - `whole`: the body `whole`;
-    /// - `panics`: one chunk, then a panic while the body is read, once
-    ///   `release` is notified. Until then the download is in flight, with
-    ///   a chunk written;
-    /// - any other: `404 NoSuchKey`.
-    #[derive(Clone, Debug, Default)]
-    struct FakeS3 {
-        release: Arc<tokio::sync::Notify>,
-    }
-
-    impl HttpConnector for FakeS3 {
-        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-            let path = request.uri().split('?').next().unwrap();
-            let (status, body) = match path.rsplit('/').next().unwrap() {
-                "whole" => (200, SdkBody::from("whole")),
-                "panics" => {
-                    let release = Arc::clone(&self.release);
-                    let chunk = stream::once(async { Bytes::from_static(b"part") });
-                    let panic = stream::once(async move {
-                        release.notified().await;
-                        panic!("a body panicked, as the test asked")
-                    });
-                    let frames = chunk
-                        .chain(panic)
-                        .map(|b| Ok::<_, Infallible>(Frame::data(b)));
-                    let body = StreamBody::new(frames);
-                    (200, SdkBody::from_body_1_x(body))
-                }
-                _ => (404, SdkBody::from("<Error><Code>NoSuchKey</Code></Error>")),
-            };
-            HttpConnectorFuture::ready(Ok(HttpResponse::new(status.try_into().unwrap(), body)))
-        }
-    }
-
-    impl HttpClient for FakeS3 {
-        fn http_connector(
-            &self,
-            _settings: &HttpConnectorSettings,
-            _components: &RuntimeComponents,
-        ) -> SharedHttpConnector {
-            SharedHttpConnector::new(self.clone())
-        }
-    }
-
-    impl FakeS3 {
-        fn bucket(&self) -> Bucket {
-            let config = aws_sdk_s3::config::Builder::new()
-                .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
-                .region(aws_sdk_s3::config::Region::new("us-east-1"))
-                .allow_no_auth()
-                .http_client(self.clone())
-                .build();
-            Bucket::new(
-                aws_sdk_s3::Client::from_conf(config),
-                crate::retry::Retrier::new(8, 0, std::time::Duration::from_millis(1)),
-                "bucket".to_owned(),
-                None,
-            )
-        }
-
-        /// Downloads of whole keys into `base`, on `run`.
-        fn begin(&self, run: &RunControl, base: &Path) -> (DownloadQueue, Downloads) {
-            let settings = Settings {
-                strip: String::new(),
-                flatten: false,
-                base: base.to_owned(),
-                max_parallelism: 8,
-            };
-            begin(self.bucket(), run, settings)
-        }
-    }
-
-    fn object(key: &str) -> S3Object {
+    fn sized(key: &str, size: i64) -> S3Object {
         S3Object {
-            key: key.to_owned(),
-            size: 0,
-            last_modified: DateTime::from_millis(0),
-            etag: None,
-            storage_class: None,
-            checksum_algorithms: None,
-            restore_status: None,
+            size,
+            ..object(key)
         }
-    }
-
-    /// The names in `dir`, sorted.
-    fn names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        names
     }
 
     /// Queue `panics` and wait until its first chunk is written.
@@ -548,6 +539,65 @@ mod tests {
         check!(names(dir.path()) == Vec::<String>::new());
     }
 
+    /// The cancel comes while the file is being created, on the blocking
+    /// pool: the run is over only once that has ended and the file is gone.
+    #[tokio::test]
+    async fn a_cancel_while_the_temporary_file_is_created_leaves_none() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        let mut creating = DiskFault::hold(Disk::Create, dir.path());
+        let run = RunControl::new(ErrorPolicy::KeepGoing);
+        let (queue, mut downloads) = FakeS3::default().begin(&run, dir.path());
+        check!(queue.push(object("whole")) == Queued::Yes);
+        creating.reached().await;
+        check!(names(dir.path()).len() == 1);
+
+        run.cancel();
+        // Every task has been dropped.
+        check!(let None = downloads.recv().await);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        check!(let None = run.drained().now_or_never());
+        check!(names(dir.path()).len() == 1);
+        check!(creating.is_held());
+        creating.release();
+        run.drained().await;
+        check!(names(dir.path()) == Vec::<String>::new());
+    }
+
+    /// A panic in each filesystem call is that download's loss, once, and
+    /// the others go on.
+    #[tokio::test]
+    async fn a_panic_in_a_filesystem_call_is_the_downloads_loss() {
+        for call in [Disk::MakeDir, Disk::Create, Disk::Persist] {
+            let dir = assert_fs::TempDir::new().unwrap();
+            let _fault = DiskFault::panic(call, &dir.path().join("a"));
+            let run = RunControl::new(ErrorPolicy::KeepGoing);
+            let (queue, mut downloads) = FakeS3::default().begin(&run, dir.path());
+            check!(queue.push(object("a/whole")) == Queued::Yes);
+            check!(queue.push(object("b/whole")) == Queued::Yes);
+            drop(queue);
+            let mut tally = Tally::default();
+            while let Some(n) = downloads.recv().await {
+                check!(tally.record(&n, &run) == ReportOutcome::Continue);
+            }
+            run.drained().await;
+            let lost = [Lost::Download("s3://bucket/a/whole".to_owned())];
+            check!(
+                run.end().into_parts() == (StopCause::None, lost.to_vec()),
+                "{call:?}"
+            );
+            check!((tally.files, tally.failed) == (1, 0), "{call:?}");
+            check!(names(&dir.path().join("b")) == ["whole"]);
+            if call != Disk::MakeDir {
+                check!(
+                    names(&dir.path().join("a")) == Vec::<String>::new(),
+                    "{call:?}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_panicked_download_leaves_no_temporary_file() {
         let s3 = FakeS3::default();
@@ -563,6 +613,39 @@ mod tests {
         run.drained().await;
         check!(run.end().into_parts().1 == [Lost::Download("s3://bucket/panics".to_owned())]);
         check!(names(dir.path()) == Vec::<String>::new());
+    }
+
+    /// The held file ends exactly when `drain` asks whether the run is
+    /// over. The workers finish it while this thread waits inside `drain`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drain_counts_everything_before_it_gives_the_end() {
+        let s3 = FakeS3::default();
+        let dir = assert_fs::TempDir::new().unwrap();
+        let run = RunControl::new(ErrorPolicy::KeepGoing);
+        let (queue, mut downloads) = s3.begin(&run, dir.path());
+        check!(queue.push(sized("held", 8)) == Queued::Yes);
+        let first = downloads.recv().await.unwrap();
+        let mut tally = Tally::default();
+        let _ = tally.record(&first, &run);
+        check!(queue.push(sized("whole", 5)) == Queued::Yes);
+        check!(queue.push(object("missing")) == Queued::Yes);
+        drop(queue);
+        check!(let None = downloads.drain(&mut tally, &run));
+        check!(tally.files < 2);
+
+        let end = downloads.drain_asking(&mut tally, &run, || {
+            s3.release.notify_one();
+            while !run.is_over() {
+                std::thread::yield_now();
+            }
+            true
+        });
+        check!(end.unwrap().into_parts() == (StopCause::None, Vec::new()));
+        check!((tally.files, tally.bytes, tally.received) == (2, 13, 13));
+        check!(tally.failed == 1);
+        let error = tally.first_error.unwrap_or_default();
+        check!(error.starts_with("downloading s3://bucket/missing: "));
+        check!(let None = downloads.recv().await);
     }
 
     /// Two processes downloading into one directory are two runs that

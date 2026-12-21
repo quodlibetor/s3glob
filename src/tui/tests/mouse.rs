@@ -12,16 +12,16 @@ use super::*;
 use crate::tui::render;
 use crate::tui::select::{Notice, Run, Selection, runs};
 
-const LEFT_DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
-const LEFT_DRAG: MouseEventKind = MouseEventKind::Drag(MouseButton::Left);
-const LEFT_UP: MouseEventKind = MouseEventKind::Up(MouseButton::Left);
+pub(super) const LEFT_DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
+pub(super) const LEFT_DRAG: MouseEventKind = MouseEventKind::Drag(MouseButton::Left);
+pub(super) const LEFT_UP: MouseEventKind = MouseEventKind::Up(MouseButton::Left);
 
 /// The first column of a key in the results: after the border, the date and
 /// the size.
 const KEY_LEFT: u16 = 32;
 
 impl<S: PageSource> Harness<S> {
-    async fn mouse(&mut self, kind: MouseEventKind, (column, row): (u16, u16)) -> Flow {
+    pub(super) async fn mouse(&mut self, kind: MouseEventKind, (column, row): (u16, u16)) -> Flow {
         self.send(Event::Mouse(MouseEvent {
             kind,
             column,
@@ -33,25 +33,25 @@ impl<S: PageSource> Harness<S> {
         step.flow
     }
 
-    async fn click(&mut self, at: (u16, u16)) {
+    pub(super) async fn click(&mut self, at: (u16, u16)) {
         assert_eq!(self.mouse(LEFT_DOWN, at).await, Flow::Continue);
         assert_eq!(self.mouse(LEFT_UP, at).await, Flow::Continue);
     }
 
     /// Press, drag and release, returning the text copied.
-    async fn drag(&mut self, from: (u16, u16), to: (u16, u16)) -> String {
+    pub(super) async fn drag(&mut self, from: (u16, u16), to: (u16, u16)) -> String {
         assert_eq!(self.mouse(LEFT_DOWN, from).await, Flow::Continue);
         assert_eq!(self.mouse(LEFT_DRAG, to).await, Flow::Continue);
         copied(self.mouse(LEFT_UP, to).await)
     }
 
-    async fn resize(&mut self, width: u16, height: u16) {
+    pub(super) async fn resize(&mut self, width: u16, height: u16) {
         self.send(Event::Resize(width, height));
         assert_eq!(self.step().await.input, "terminal");
     }
 
     /// The app drawn on a terminal of the size the driver was told.
-    fn drawn(&self) -> Buffer {
+    pub(super) fn drawn(&self) -> Buffer {
         let size = self.app().view.size();
         let mut terminal = Terminal::new(TestBackend::new(size.width, size.height)).unwrap();
         let now = self.clock.now();
@@ -130,7 +130,7 @@ impl<S: PageSource> Harness<S> {
         (view.rows().map(|rows| rows.scroll()), view.history_scroll())
     }
 
-    async fn focus_on(&mut self, focus: Focus) {
+    pub(super) async fn focus_on(&mut self, focus: Focus) {
         for _ in Focus::ALL {
             if self.app().focus() == focus {
                 return;
@@ -366,7 +366,6 @@ async fn a_press_elsewhere_drops_the_text_selection() {
     let count = (KEY_LEFT, RESULTS_TOP + RESULTS_ROWS - 1);
     assert!(row(&h.drawn(), count.1).contains("… and 14 more"));
     let places = [
-        ("the Download button", (WIDTH - 5, 1)),
         ("a border", (0, RESULTS_TOP)),
         ("the empty part of a pane", (HISTORY_LEFT, RESULTS_TOP + 10)),
         ("the count line", count),
@@ -749,6 +748,65 @@ async fn a_press_on_a_text_box_focuses_it() {
     assert_eq!(h.app().focus(), Focus::Pattern);
 }
 
+/// M18: from any focus, and with any text selected, a press on the button
+/// is Enter on it. With an empty pattern it leads to the box.
+#[tokio::test(start_paused = true)]
+async fn a_click_on_the_button_opens_the_sheet() {
+    let (mut h, fake) = everything().await;
+    let requests = fake.requests().len();
+    let button = (WIDTH - 5, 1);
+    for focus in Focus::ALL {
+        for held in HELD {
+            h.focus_on(focus).await;
+            h.hold(held).await;
+            assert_eq!(h.mouse(LEFT_DOWN, button).await, Flow::Continue);
+            assert!(h.app().sheet.is_some(), "{focus:?} {held:?}");
+            assert_eq!((h.app().focus(), h.held()), (Focus::Download, "None"));
+            h.mouse(LEFT_UP, button).await;
+            assert!(h.app().sheet.is_some(), "{focus:?} {held:?}");
+            h.press(KeyCode::Esc).await;
+            assert!(h.app().sheet.is_none());
+            assert_eq!(h.app().focus(), Focus::Download);
+        }
+    }
+    assert_eq!(fake.requests().len(), requests);
+
+    h.focus_on(Focus::Pattern).await;
+    h.clear_line().await;
+    h.focus_on(Focus::Results).await;
+    h.click(button).await;
+    assert!(h.app().sheet.is_none());
+    assert_eq!(h.app().focus(), Focus::Pattern);
+}
+
+/// M19: every event, on every control.
+#[tokio::test(start_paused = true)]
+async fn the_open_sheet_ignores_the_mouse() {
+    use MouseEventKind as K;
+    let (mut h, _fake) = everything().await;
+    h.click((WIDTH - 5, 1)).await;
+    let before = (h.scrolls(), h.app().focus(), h.drawn());
+    let mut kinds = vec![K::Moved, K::ScrollUp, K::ScrollDown];
+    for button in [MouseButton::Left, MouseButton::Right] {
+        kinds.extend([K::Down(button), K::Drag(button), K::Up(button)]);
+    }
+    for at in [
+        (5, 1),
+        (WIDTH - 12 - 5, 1),
+        (WIDTH - 5, 1),
+        (KEY_LEFT, RESULTS_TOP + 2),
+        (HISTORY_LEFT, RESULTS_TOP + 2),
+        (5, HEIGHT - 2),
+    ] {
+        for kind in &kinds {
+            assert_eq!(h.mouse(*kind, at).await, Flow::Continue);
+            let after = (h.scrolls(), h.app().focus(), h.drawn());
+            assert_eq!(after, before, "{kind:?} {at:?}");
+            assert_eq!(h.held(), "None", "{kind:?} {at:?}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------
 // What is copied
 // ---------------------------------------------------------------------
@@ -970,6 +1028,10 @@ enum Place {
     OtherCell,
     Elsewhere,
     TextBox,
+    DownloadButton,
+    /// Anywhere, with the download sheet open. A text selection can't be:
+    /// what opens the sheet drops it.
+    UnderSheet,
     /// Over a pane the wheel moves, or can't move further that way.
     PaneMoves,
     PaneAtEnd,
@@ -980,17 +1042,28 @@ enum Place {
 fn places(kind: MouseEventKind) -> &'static [Place] {
     use MouseEventKind as K;
     match kind {
-        K::Down(MouseButton::Left) => &[Place::OtherCell, Place::Elsewhere, Place::TextBox],
+        K::Down(MouseButton::Left) => &[
+            Place::OtherCell,
+            Place::Elsewhere,
+            Place::TextBox,
+            Place::DownloadButton,
+            Place::UnderSheet,
+        ],
         K::Drag(MouseButton::Left) | K::Up(MouseButton::Left) => {
-            &[Place::Pressed, Place::OtherCell]
+            &[Place::Pressed, Place::OtherCell, Place::UnderSheet]
         }
-        K::ScrollUp | K::ScrollDown => &[Place::PaneMoves, Place::PaneAtEnd, Place::NotAPane],
+        K::ScrollUp | K::ScrollDown => &[
+            Place::PaneMoves,
+            Place::PaneAtEnd,
+            Place::NotAPane,
+            Place::UnderSheet,
+        ],
         K::Down(MouseButton::Right | MouseButton::Middle)
         | K::Drag(MouseButton::Right | MouseButton::Middle)
         | K::Up(MouseButton::Right | MouseButton::Middle)
         | K::Moved
         | K::ScrollLeft
-        | K::ScrollRight => &[Place::OtherCell],
+        | K::ScrollRight => &[Place::OtherCell, Place::UnderSheet],
     }
 }
 
@@ -1000,6 +1073,10 @@ fn mouse_row(kind: MouseEventKind, place: Place, held: Held) -> (Held, &'static 
     use MouseEventKind as K;
     use Place as P;
     match (kind, place, held) {
+        (_, P::UnderSheet, _) => (H::Nothing, "the_open_sheet_ignores_the_mouse"),
+        (K::Down(MouseButton::Left), P::DownloadButton, _) => {
+            (H::Nothing, "a_click_on_the_button_opens_the_sheet")
+        }
         (K::Down(MouseButton::Left), P::Pressed | P::OtherCell, _) => {
             (H::Pressed, "a_click_selects_the_row_and_focuses_its_pane")
         }
@@ -1065,6 +1142,9 @@ async fn mouse_table_is_exhaustive() {
     for kind in kinds {
         for &place in places(kind) {
             for held in HELD {
+                if place == Place::UnderSheet && held != Held::Nothing {
+                    continue;
+                }
                 let case = format!("{kind:?} {place:?} {held:?}");
                 // The results are where the wheel can move them that way,
                 // or can't.
@@ -1077,13 +1157,18 @@ async fn mouse_table_is_exhaustive() {
                 };
                 h.press(end).await;
                 h.hold(held).await;
+                if place == Place::UnderSheet {
+                    h.press(KeyCode::Char('d')).await;
+                    assert!(h.app().sheet.is_some());
+                }
                 let at = match place {
-                    Place::Pressed => (KEY_LEFT, RESULTS_TOP),
+                    Place::Pressed | Place::UnderSheet => (KEY_LEFT, RESULTS_TOP),
                     Place::OtherCell | Place::PaneMoves | Place::PaneAtEnd => {
                         (KEY_LEFT + 2, RESULTS_TOP)
                     }
                     Place::Elsewhere | Place::NotAPane => (5, HEIGHT - 2),
                     Place::TextBox => (5, 1),
+                    Place::DownloadButton => (WIDTH - 5, 1),
                 };
                 let flow = h.mouse(kind, at).await;
                 let (want, test) = mouse_row(kind, place, held);
@@ -1094,6 +1179,11 @@ async fn mouse_table_is_exhaustive() {
                     include_str!("mouse.rs").contains(&format!("async fn {test}()")),
                     "{case}: no test {test}"
                 );
+                let opens = matches!(place, Place::DownloadButton | Place::UnderSheet);
+                assert_eq!(h.app().sheet.is_some(), opens, "{case}");
+                if opens {
+                    h.press(KeyCode::Esc).await;
+                }
                 cells += 1;
             }
         }
