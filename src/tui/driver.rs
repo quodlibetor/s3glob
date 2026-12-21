@@ -16,12 +16,12 @@ use ratatui::crossterm::event::Event;
 use ratatui::layout::{Rect, Size};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
-use super::input::{KeyOutcome, Pane, handle_key};
+use super::input::{KeyOutcome, Pane, ResultsAt, Then, handle_key};
 use super::render;
 use super::scroll::{Move, Scroll};
 use super::state::App;
 use crate::cache::Cache;
-use crate::glob_matcher::{GlobOptions, PrefixLimit, PrefixResult};
+use crate::glob_matcher::{GlobOptions, PrefixLimit, PrefixResult, pattern_for_match};
 use crate::listing::PageSource;
 use crate::run_control::{ErrorPolicy, Lost};
 use crate::session::history::EntryId;
@@ -302,6 +302,21 @@ impl QueryView {
         self.history_selected = self.selected_entry().map(HistoryEntry::id);
     }
 
+    /// Where the results' selection is: Up's row in `handle_key`.
+    fn results_at(&self) -> ResultsAt {
+        match &self.rows {
+            Some(rows) if rows.scroll.selected > 0 && !rows.items.is_empty() => ResultsAt::Below,
+            _ => ResultsAt::FirstRow,
+        }
+    }
+
+    /// The selected row of the results, any owner's; `None` with no rows.
+    fn selected_row(&self) -> Option<&PrefixResult> {
+        let rows = self.rows.as_ref()?;
+        let last = rows.items.len().checked_sub(1)?;
+        rows.items.get(rows.scroll.selected.min(last))
+    }
+
     /// Select the current entry by id, and return its glob.
     fn take_selected_glob(&mut self) -> Option<String> {
         let entry = self.selected_entry()?;
@@ -480,7 +495,8 @@ impl<S: PageSource> Driver<S> {
     fn apply_input(&mut self, input: Input) -> io::Result<Flow> {
         match input {
             Input::Terminal(Event::Key(key)) => {
-                match handle_key(&mut self.app.focus, &mut self.app.pattern, key) {
+                let results_at = self.app.view.results_at();
+                match handle_key(&mut self.app.focus, &mut self.app.pattern, results_at, key) {
                     KeyOutcome::Quit => return Ok(Flow::Quit),
                     KeyOutcome::Nothing => {}
                     KeyOutcome::Move(Pane::Results, step) => {
@@ -502,6 +518,18 @@ impl<S: PageSource> Driver<S> {
                         if let Some(glob) = self.app.view.take_selected_glob() {
                             self.app.pattern.replace(glob);
                             self.issue();
+                        }
+                    }
+                    // Rows 35-37: a pick replaces the pattern with the
+                    // selected match; Tab runs it, Enter leaves it to edit.
+                    KeyOutcome::Pick(then) => {
+                        if let Some(row) = self.app.view.selected_row() {
+                            let text = pattern_for_match(row, self.glob_options.delimiter);
+                            self.app.pattern.replace(text);
+                            match then {
+                                Then::Run => self.issue(),
+                                Then::Edit => self.app.view.deadline = None,
+                            }
                         }
                     }
                     KeyOutcome::RunNow => {

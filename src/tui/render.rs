@@ -20,6 +20,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 use unicode_width::UnicodeWidthChar as _;
 
+use super::input;
 use super::scroll::Window;
 use super::state::{App, Focus};
 use super::status;
@@ -259,15 +260,10 @@ fn draw_status(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
     .areas(status);
     frame.render_widget(Paragraph::new(left), left_area);
     frame.render_widget(Paragraph::new(right).right_aligned(), right_area);
-    let hint = match app.focus {
-        Focus::Pattern => {
-            "type a glob · Enter: list now · Tab or → at the end: Download · Ctrl-C quit"
-        }
-        Focus::Download => "Tab or ←: pattern · q quit · Ctrl-C quit",
-        Focus::Results => "↑↓ j k PgUp PgDn Home End: move · →: history · type: new glob · q quit",
-        Focus::History => {
-            "↑↓ j k PgUp PgDn Home End: move · Enter: recall · r: run again · ←: results · q quit"
-        }
-    };
+    let hint = input::hints(app.focus)
+        .iter()
+        .map(|(_, words)| *words)
+        .collect::<Vec<_>>()
+        .join(" · ");
     frame.render_widget(Paragraph::new(hint.dark_gray()), hints);
 }

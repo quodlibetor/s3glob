@@ -3162,7 +3162,7 @@ The words:
 | Focus | Hints |
 | --- | --- |
 | `Pattern` | "type a glob" (`Char`) · "Enter: list now" · "↓: matches" · "Tab or → at the end: Download" · "Ctrl-C quit" |
-| `Download` | "Tab or ←: pattern" · "q quit" · "Ctrl-C quit" |
+| `Download` | "←: pattern" · "Tab: results" · "q quit" · "Ctrl-C quit" |
 | `Results` | "↑↓ j k PgUp PgDn Home End: move" · "Tab: use and run" · "Enter: use and edit" · "→: history" · "type: new glob" · "q quit" |
 | `History` | "↑↓ j k PgUp PgDn Home End: move" · "Enter: recall" · "r: run again" · "←: results" · "q quit" |
 
@@ -3179,7 +3179,10 @@ the query table.
   and issues it at once, as Enter in the pattern box does (row 10).
   Focus stays in the results. The new query's rows replace the old ones
   at its first match and start with the first row selected (row 12), so
-  Down, Tab, Down, Tab drills into a tree one level at a time. Until
+  Down, Tab, Down, Tab drills into a tree one level at a time. The
+  listing of `foo/bar/*` also reports `PRE foo/bar/` itself (task 027),
+  so that row can be the first one, and picking it lists the same level
+  again. Until
   that first match the previous rows stay on screen, dimmed (*Rows*), and
   Tab picks from them as from any rows shown.
 - **Enter** replaces the pattern the same way and moves focus to the

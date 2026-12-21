@@ -23,7 +23,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::driver::{Config, DEBOUNCE, Driver, Finished, Flow, Input, Phase, PhaseView};
-use super::input::{KeyOutcome, Pane, handle_key};
+use super::input::{KEY_CLASSES, KeyClass, KeyOutcome, Pane, ResultsAt, Then, handle_key, hints};
 use super::line_edit::LineBox;
 use super::render::draw;
 use super::scroll::{Move, Scroll};
@@ -81,7 +81,12 @@ fn press_key(code: KeyCode) -> KeyEvent {
 }
 
 fn press(app: &mut App, code: KeyCode) -> KeyOutcome {
-    handle_key(&mut app.focus, &mut app.pattern, press_key(code))
+    handle_key(
+        &mut app.focus,
+        &mut app.pattern,
+        ResultsAt::FirstRow,
+        press_key(code),
+    )
 }
 
 // ---------------------------------------------------------------------
@@ -166,7 +171,12 @@ fn q_is_text_in_the_pattern_and_quits_elsewhere_and_ctrl_c_always_quits() {
     assert_eq!(app.pattern.value(), "q");
     let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
     assert_eq!(
-        handle_key(&mut app.focus, &mut app.pattern, ctrl_c),
+        handle_key(
+            &mut app.focus,
+            &mut app.pattern,
+            ResultsAt::FirstRow,
+            ctrl_c
+        ),
         KeyOutcome::Quit
     );
     assert_eq!(app.pattern.value(), "q");
@@ -183,6 +193,7 @@ fn a_long_wide_pattern_keeps_the_cursor_inside_the_box() {
         handle_key(
             &mut app.focus,
             &mut app.pattern,
+            ResultsAt::FirstRow,
             press_key(KeyCode::Char(c)),
         );
     }
@@ -1089,8 +1100,8 @@ fn focus_index(focus: Focus) -> usize {
     }
 }
 
-/// 011's deferral: Shift-Tab is `prev`, which undoes `next`, and both
-/// visit every control.
+/// 011's deferral: Shift-Tab is `prev`, which undoes `next`, and visits
+/// every control; Tab follows `next` until the results, where it picks.
 #[test]
 fn focus_cycle_visits_every_control_and_shift_tab_reverses_it() {
     for (i, focus) in Focus::ALL.into_iter().enumerate() {
@@ -1101,17 +1112,26 @@ fn focus_cycle_visits_every_control_and_shift_tab_reverses_it() {
     let mut app = App::new("bkt".to_owned());
     let mut tab = Vec::new();
     let mut back = Vec::new();
-    for _ in Focus::ALL {
+    for _ in 0..2 {
         assert_eq!(press(&mut app, KeyCode::Tab), KeyOutcome::Nothing);
         tab.push(app.focus);
     }
+    assert_eq!(press(&mut app, KeyCode::Tab), KeyOutcome::Pick(Then::Run));
+    tab.push(app.focus);
     for _ in Focus::ALL {
         assert_eq!(press(&mut app, KeyCode::BackTab), KeyOutcome::Nothing);
         back.push(app.focus);
     }
     use Focus as F;
-    assert_eq!(tab, [F::Download, F::Results, F::History, F::Pattern]);
-    assert_eq!(back, [F::History, F::Results, F::Download, F::Pattern]);
+    assert_eq!(tab, [F::Download, F::Results, F::Results]);
+    assert_eq!(back, [F::Download, F::Pattern, F::History, F::Results]);
+    app.focus = F::History;
+    assert_eq!(press(&mut app, KeyCode::Tab), KeyOutcome::Nothing);
+    assert_eq!(
+        app.focus,
+        F::Pattern,
+        "Tab from the history wraps to the pattern box"
+    );
 }
 
 /// Forty keys `k/00`..`k/39`, more than the results pane holds.
@@ -1303,8 +1323,8 @@ async fn a_new_query_resets_the_selection_to_the_top() {
     h.press(KeyCode::End).await;
     let scrolled = h.app().view.rows().unwrap().scroll();
     assert_eq!(scrolled.selected, 39);
-    h.press(KeyCode::Tab).await;
-    h.press(KeyCode::Tab).await;
+    h.press(KeyCode::BackTab).await;
+    h.press(KeyCode::BackTab).await;
     assert_eq!(h.app().focus, Focus::Pattern);
     h.backspaces(2).await;
     h.type_text("3?").await;
@@ -1379,11 +1399,9 @@ fn history_selected(buf: &Buffer) -> Vec<u16> {
 }
 
 impl<S: PageSource> Harness<S> {
-    /// Tab from the pattern box to the history.
+    /// Shift-Tab from the pattern box to the history.
     async fn focus_history(&mut self) {
-        for _ in 0..3 {
-            self.press(KeyCode::Tab).await;
-        }
+        self.press(KeyCode::BackTab).await;
         assert_eq!(self.app().focus, Focus::History);
     }
 
@@ -1594,88 +1612,9 @@ async fn recall_and_rerun_on_an_empty_history_do_nothing() {
     }
 }
 
-/// Declares `KeyClass` and `KEY_CLASSES` from one list, so the list
-/// holds every variant by construction.
-macro_rules! key_classes {
-    ($($(#[$meta:meta])* $class:ident),* $(,)?) => {
-        /// A class of key, one per row of ARCHITECTURE.md § TUI § Focus
-        /// and keys.
-        #[derive(Debug, Clone, Copy)]
-        enum KeyClass {
-            $($(#[$meta])* $class),*
-        }
-
-        const KEY_CLASSES: &[KeyClass] = &[$(KeyClass::$class),*];
-    };
-}
-
-key_classes!(
-    Release,
-    CtrlC,
-    Tab,
-    BackTab,
-    Right,
-    /// Right in the pattern box with the cursor before the end.
-    RightNotAtEnd,
-    Left,
-    Enter,
-    Q,
-    R,
-    J,
-    K,
-    Up,
-    Down,
-    PageUp,
-    PageDown,
-    Home,
-    End,
-    Char,
-    ShiftChar,
-    CtrlChar,
-    AltChar,
-    Backspace,
-    Unused,
-);
-
-fn class_key(class: KeyClass) -> KeyEvent {
-    let code = match class {
-        KeyClass::Release => {
-            return KeyEvent {
-                code: KeyCode::Char('x'),
-                modifiers: KeyModifiers::NONE,
-                kind: KeyEventKind::Release,
-                state: KeyEventState::NONE,
-            };
-        }
-        KeyClass::CtrlC => return KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-        KeyClass::ShiftChar => return KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT),
-        KeyClass::CtrlChar => return KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
-        KeyClass::AltChar => return KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
-        KeyClass::Tab => KeyCode::Tab,
-        KeyClass::BackTab => KeyCode::BackTab,
-        KeyClass::Right | KeyClass::RightNotAtEnd => KeyCode::Right,
-        KeyClass::Left => KeyCode::Left,
-        KeyClass::Enter => KeyCode::Enter,
-        KeyClass::Q => KeyCode::Char('q'),
-        KeyClass::R => KeyCode::Char('r'),
-        KeyClass::J => KeyCode::Char('j'),
-        KeyClass::K => KeyCode::Char('k'),
-        KeyClass::Up => KeyCode::Up,
-        KeyClass::Down => KeyCode::Down,
-        KeyClass::PageUp => KeyCode::PageUp,
-        KeyClass::PageDown => KeyCode::PageDown,
-        KeyClass::Home => KeyCode::Home,
-        KeyClass::End => KeyCode::End,
-        KeyClass::Char => KeyCode::Char('x'),
-        KeyClass::Backspace => KeyCode::Backspace,
-        KeyClass::Unused => KeyCode::F(5),
-    };
-    press_key(code)
-}
-
 /// The focus a key leaves and what it returns: the key table, written
-/// out. A new control or key class fails to compile here.
-fn key_row(focus: Focus, class: KeyClass) -> (Focus, KeyOutcome) {
+/// out. A new control, key class or `ResultsAt` fails to compile here.
+fn key_row(focus: Focus, class: KeyClass, at: ResultsAt) -> (Focus, KeyOutcome) {
     use Focus as F;
     use KeyClass as K;
     use KeyOutcome as O;
@@ -1685,18 +1624,24 @@ fn key_row(focus: Focus, class: KeyClass) -> (Focus, KeyOutcome) {
     };
     let step = |class| match class {
         K::Up | K::K => Move::Up,
-        K::Down | K::J => Move::Down,
+        K::Down | K::CtrlDown | K::J => Move::Down,
         K::PageUp => Move::PageUp,
         K::PageDown => Move::PageDown,
         K::Home => Move::Home,
         _ => Move::End,
     };
+    let at_top = match at {
+        ResultsAt::FirstRow => true,
+        ResultsAt::Below => false,
+    };
     match (focus, class) {
         (_, K::Release) => (focus, O::Nothing),
         (_, K::CtrlC) => (focus, O::Quit),
+        (F::Results, K::Tab) => (F::Results, O::Pick(Then::Run)),
         (_, K::Tab) => (focus.next(), O::Nothing),
         (_, K::BackTab) => (focus.prev(), O::Nothing),
-        (F::Pattern, K::Right) => (F::Download, O::Nothing),
+        (F::Pattern, K::Down | K::CtrlDown) => (F::Results, O::Move(Pane::Results, Move::Home)),
+        (F::Pattern, K::Right | K::CtrlRight) => (F::Download, O::Nothing),
         (F::Pattern, K::Enter) => (F::Pattern, O::RunNow),
         (F::Pattern, K::Q | K::R | K::J | K::K | K::Char | K::ShiftChar | K::Backspace) => {
             (F::Pattern, O::Edited)
@@ -1706,7 +1651,6 @@ fn key_row(focus: Focus, class: KeyClass) -> (Focus, KeyOutcome) {
             K::RightNotAtEnd
             | K::Left
             | K::Up
-            | K::Down
             | K::PageUp
             | K::PageDown
             | K::Home
@@ -1721,6 +1665,7 @@ fn key_row(focus: Focus, class: KeyClass) -> (Focus, KeyOutcome) {
             F::Download,
             K::Right
             | K::RightNotAtEnd
+            | K::CtrlRight
             | K::CtrlChar
             | K::AltChar
             | K::Enter
@@ -1729,6 +1674,7 @@ fn key_row(focus: Focus, class: KeyClass) -> (Focus, KeyOutcome) {
             | K::K
             | K::Up
             | K::Down
+            | K::CtrlDown
             | K::PageUp
             | K::PageDown
             | K::Home
@@ -1738,11 +1684,21 @@ fn key_row(focus: Focus, class: KeyClass) -> (Focus, KeyOutcome) {
             | K::Backspace
             | K::Unused,
         ) => (F::Download, O::Nothing),
+        (F::Results, K::Up | K::K) if at_top => (F::Pattern, O::Nothing),
         (
             F::Results | F::History,
-            K::Up | K::K | K::Down | K::J | K::PageUp | K::PageDown | K::Home | K::End,
+            K::Up
+            | K::K
+            | K::Down
+            | K::CtrlDown
+            | K::J
+            | K::PageUp
+            | K::PageDown
+            | K::Home
+            | K::End,
         ) => (focus, O::Move(pane(focus), step(class))),
-        (F::Results, K::Right | K::RightNotAtEnd) => (F::History, O::Nothing),
+        (F::Results, K::Right | K::RightNotAtEnd | K::CtrlRight) => (F::History, O::Nothing),
+        (F::Results, K::Enter) => (F::Pattern, O::Pick(Then::Edit)),
         (F::History, K::Left) => (F::Results, O::Nothing),
         (F::History, K::Enter) => (F::Pattern, O::Recall),
         (F::History, K::R) => (F::History, O::Rerun),
@@ -1752,37 +1708,73 @@ fn key_row(focus: Focus, class: KeyClass) -> (Focus, KeyOutcome) {
         // The pattern box takes a printable key only with no modifier but
         // Shift.
         (F::Results | F::History, K::CtrlChar | K::AltChar)
-        | (F::Results, K::Left | K::Enter | K::Backspace | K::Unused)
-        | (F::History, K::Right | K::RightNotAtEnd | K::Backspace | K::Unused) => {
+        | (F::Results, K::Left | K::Backspace | K::Unused)
+        | (F::History, K::Right | K::RightNotAtEnd | K::CtrlRight | K::Backspace | K::Unused) => {
             (focus, O::Nothing)
         }
     }
 }
 
-/// Every focus against every key class goes through `handle_key` and
-/// lands where the key table says. In the pattern box the cursor is at the
-/// end (but for `RightNotAtEnd`); elsewhere at the start, so a printable
-/// key that moves to the pattern box shows it is typed at the end.
+const RESULTS_AT: [ResultsAt; 2] = [ResultsAt::FirstRow, ResultsAt::Below];
+
+/// Every focus against every key class, at both `ResultsAt` values, goes
+/// through `handle_key` and lands where the key table says. In the pattern
+/// box the cursor is at the end (but for `RightNotAtEnd`); elsewhere at the
+/// start, so a printable key that moves to the pattern box shows it is
+/// typed at the end. Then every key a focus's hints name does something
+/// there.
 #[test]
 fn key_table_is_exhaustive() {
+    let run = |focus: Focus, class: KeyClass, at: ResultsAt| {
+        let at_end = focus == Focus::Pattern && class != KeyClass::RightNotAtEnd;
+        let cursor = if at_end { 2 } else { 0 };
+        let mut pattern = LineBox::with_cursor("ab", cursor);
+        let mut got_focus = focus;
+        let outcome = handle_key(&mut got_focus, &mut pattern, at, class.example());
+        (got_focus, outcome, pattern)
+    };
     for focus in Focus::ALL {
         for &class in KEY_CLASSES {
-            let at_end = focus == Focus::Pattern && !matches!(class, KeyClass::RightNotAtEnd);
-            let cursor = if at_end { 2 } else { 0 };
-            let mut pattern = LineBox::with_cursor("ab", cursor);
-            let mut got_focus = focus;
-            let outcome = handle_key(&mut got_focus, &mut pattern, class_key(class));
-            assert_eq!(
-                (got_focus, outcome),
-                key_row(focus, class),
-                "{focus:?} {class:?}"
-            );
-            if outcome == KeyOutcome::Edited && focus != Focus::Pattern {
-                assert!(pattern.value().starts_with("ab"), "{focus:?} {class:?}");
-                assert_eq!(pattern.cursor(), 3, "typed at the end: {focus:?} {class:?}");
+            for at in RESULTS_AT {
+                let (got_focus, outcome, pattern) = run(focus, class, at);
+                assert_eq!(
+                    (got_focus, outcome),
+                    key_row(focus, class, at),
+                    "{focus:?} {class:?} {at:?}"
+                );
+                if outcome == KeyOutcome::Edited && focus != Focus::Pattern {
+                    assert!(pattern.value().starts_with("ab"), "{focus:?} {class:?}");
+                    assert_eq!(pattern.cursor(), 3, "typed at the end: {focus:?} {class:?}");
+                }
+                if focus == Focus::Results
+                    && got_focus == Focus::Pattern
+                    && outcome == KeyOutcome::Nothing
+                {
+                    assert_eq!(
+                        pattern.cursor(),
+                        0,
+                        "Up keeps the pattern's cursor: {class:?}"
+                    );
+                }
             }
         }
     }
+    let mut hinted = 0;
+    for focus in Focus::ALL {
+        for (classes, words) in hints(focus) {
+            for &class in *classes {
+                for at in RESULTS_AT {
+                    hinted += 1;
+                    let (got_focus, outcome, _) = run(focus, class, at);
+                    assert!(
+                        got_focus != focus || outcome != KeyOutcome::Nothing,
+                        "{focus:?}'s hint {words:?} names {class:?}, which does nothing there ({at:?})"
+                    );
+                }
+            }
+        }
+    }
+    assert!(hinted > 0);
 }
 
 // ---------------------------------------------------------------------
@@ -1829,6 +1821,10 @@ enum Case {
     RecallEmpty,
     RerunNonEmpty,
     RerunEmpty,
+    PickRunRows,
+    PickRunNoRows,
+    PickEditRows,
+    PickEditNoRows,
     Quit,
     Resize,
     OtherTerminalEvent,
@@ -1849,7 +1845,7 @@ enum Case {
     Tick,
 }
 
-const KEY_OUTCOMES: [KeyOutcome; 8] = [
+const KEY_OUTCOMES: [KeyOutcome; 10] = [
     KeyOutcome::Nothing,
     KeyOutcome::Edited,
     KeyOutcome::RunNow,
@@ -1857,6 +1853,8 @@ const KEY_OUTCOMES: [KeyOutcome; 8] = [
     KeyOutcome::Move(Pane::History, Move::Up),
     KeyOutcome::Recall,
     KeyOutcome::Rerun,
+    KeyOutcome::Pick(Then::Run),
+    KeyOutcome::Pick(Then::Edit),
     KeyOutcome::Quit,
 ];
 
@@ -1869,6 +1867,8 @@ fn key_cases(outcome: KeyOutcome) -> Vec<Case> {
         KeyOutcome::Move(Pane::History, _) => vec![Case::MoveHistory],
         KeyOutcome::Recall => vec![Case::RecallNonEmpty, Case::RecallEmpty],
         KeyOutcome::Rerun => vec![Case::RerunNonEmpty, Case::RerunEmpty],
+        KeyOutcome::Pick(Then::Run) => vec![Case::PickRunRows, Case::PickRunNoRows],
+        KeyOutcome::Pick(Then::Edit) => vec![Case::PickEditRows, Case::PickEditNoRows],
         KeyOutcome::Quit => vec![Case::Quit],
     }
 }
@@ -2162,6 +2162,26 @@ fn classified() -> Vec<(PhaseKind, Case, &'static str)> {
         C::OtherTerminalEvent,
         "other_terminal_events_change_nothing",
     );
+    each(
+        &all,
+        C::PickRunRows,
+        "tab_in_the_results_runs_the_match_and_drills_down",
+    );
+    each(
+        &all,
+        C::PickEditRows,
+        "enter_in_the_results_puts_the_match_in_the_pattern_to_edit",
+    );
+    each(
+        &all,
+        C::PickRunNoRows,
+        "picking_from_empty_results_does_nothing",
+    );
+    each(
+        &all,
+        C::PickEditNoRows,
+        "picking_from_empty_results_does_nothing",
+    );
     each(&all, C::Quit, "ctrl_c_quits_from_the_download_button");
     each(&all, C::TerminalEnded, "the_input_ending_quits");
     each(
@@ -2193,4 +2213,270 @@ fn query_table_is_exhaustive() {
     let extra: Vec<_> = got.difference(&want).collect();
     assert!(missing.is_empty(), "unclassified: {missing:?}");
     assert!(extra.is_empty(), "classified but not an input: {extra:?}");
+}
+
+// ---------------------------------------------------------------------
+// Picking a match into the pattern (task 028)
+// ---------------------------------------------------------------------
+
+impl<S: PageSource> Harness<S> {
+    /// Move the results' selection down to the row whose key is `key`,
+    /// from the first row.
+    async fn select_row(&mut self, key: &str) {
+        assert_eq!(self.app().focus, Focus::Results);
+        let index = self
+            .row_keys()
+            .iter()
+            .position(|k| k == key)
+            .unwrap_or_else(|| panic!("{key} not in {:?}", self.row_keys()));
+        self.press(KeyCode::Home).await;
+        for _ in 0..index {
+            self.press(KeyCode::Down).await;
+        }
+        assert_eq!(self.app().view.rows().unwrap().scroll().selected, index);
+    }
+
+    fn selected(&self) -> usize {
+        self.app().view.rows().map_or(0, |r| r.scroll().selected)
+    }
+}
+
+/// Down from the pattern box selects the first row, wherever an earlier
+/// visit left the selection; Up on the first row returns, and the pattern
+/// box keeps its cursor.
+#[tokio::test(start_paused = true)]
+async fn down_from_the_pattern_selects_the_first_row_and_up_returns_with_the_cursor_kept() {
+    let (mut h, _fake) = Harness::fake(&KEYS, 10);
+    // No rows yet: Down still moves focus, and Up comes straight back.
+    h.press(KeyCode::Down).await;
+    assert_eq!(h.app().focus, Focus::Results);
+    h.press(KeyCode::Up).await;
+    assert_eq!(h.app().focus, Focus::Pattern);
+
+    h.list("foo/?").await;
+    h.press(KeyCode::Left).await;
+    h.press(KeyCode::Left).await;
+    assert_eq!(h.app().pattern.cursor(), 3);
+
+    h.press(KeyCode::Down).await;
+    assert_eq!((h.app().focus, h.selected()), (Focus::Results, 0));
+    h.press(KeyCode::End).await;
+    assert_eq!(h.selected(), 2);
+    h.press(KeyCode::Up).await;
+    assert_eq!(
+        (h.app().focus, h.selected()),
+        (Focus::Results, 1),
+        "Up below the top moves"
+    );
+    h.press(KeyCode::Char('k')).await;
+    assert_eq!((h.app().focus, h.selected()), (Focus::Results, 0));
+    h.press(KeyCode::Up).await;
+    assert_eq!(h.app().focus, Focus::Pattern, "Up on the first row returns");
+    assert_eq!(h.app().pattern.value(), "foo/?");
+    assert_eq!(h.app().pattern.cursor(), 3, "the cursor where it was");
+
+    // Leave the selection low and come back by Shift-Tab: Down still
+    // selects the first row, with a modifier too.
+    h.press(KeyCode::Down).await;
+    h.press(KeyCode::End).await;
+    h.press(KeyCode::BackTab).await;
+    h.press(KeyCode::BackTab).await;
+    assert_eq!((h.app().focus, h.selected()), (Focus::Pattern, 2));
+    h.send(Event::Key(KeyEvent::new(
+        KeyCode::Down,
+        KeyModifiers::CONTROL,
+    )));
+    h.step().await;
+    assert_eq!((h.app().focus, h.selected()), (Focus::Results, 0));
+    assert_eq!(phase(&h), "Ended", "moving focus issues nothing");
+}
+
+/// Row 35: Tab in the results puts the selected match in the pattern,
+/// runs it at once and keeps focus in the results; a prefix goes in with
+/// `*`, so Down and Tab drill into a tree, and glob characters in a key
+/// are escaped, so the real engine lists exactly that key.
+#[tokio::test(start_paused = true)]
+async fn tab_in_the_results_runs_the_match_and_drills_down() {
+    let keys = [
+        "logs/a*b.txt",
+        "logs/aXb.txt",
+        "logs/2026/01/x.gz",
+        "logs/2026/02/y.gz",
+    ];
+    let (mut h, fake) = Harness::fake(&keys, 10);
+    h.list("logs/*").await;
+    h.press(KeyCode::Down).await;
+    h.select_row("logs/2026/").await;
+    let requests = fake.requests().len();
+    h.press(KeyCode::Tab).await;
+    assert_eq!(h.app().pattern.value(), "logs/2026/*");
+    assert_eq!(
+        h.app().pattern.cursor(),
+        "logs/2026/*".len(),
+        "cursor at the end"
+    );
+    assert_eq!(phase(&h), "Running", "issued at once");
+    assert!(!h.app().view.typing());
+    assert_eq!(h.app().focus, Focus::Results);
+    h.run_to_end().await;
+    assert!(
+        fake.requests()[requests..].iter().any(|r| matches!(
+            r,
+            FakeRequest::List(PageRequest { prefix, .. }) if prefix == "logs/2026/"
+        )),
+        "{:?}",
+        fake.requests()
+    );
+    // The listing also reports the parent `logs/2026/` itself (task 027).
+    let rows = h.row_keys();
+    assert!(
+        rows.iter().any(|k| k == "logs/2026/01/") && rows.iter().any(|k| k == "logs/2026/02/"),
+        "{rows:?}"
+    );
+    assert_eq!(h.selected(), 0, "the new rows start at the first row");
+
+    // Down to a child, Tab: one more level.
+    h.select_row("logs/2026/02/").await;
+    h.press(KeyCode::Tab).await;
+    assert_eq!(h.app().pattern.value(), "logs/2026/02/*");
+    h.run_to_end().await;
+    assert!(
+        h.row_keys().contains(&"logs/2026/02/y.gz".to_owned()),
+        "{:?}",
+        h.row_keys()
+    );
+
+    // A key holding a glob character is escaped: the pattern matches that
+    // key and not its neighbour.
+    let (mut e, _fake) = Harness::fake(&keys, 10);
+    e.list("logs/a?b.txt").await;
+    assert_eq!(e.row_keys().len(), 2, "{:?}", e.row_keys());
+    e.press(KeyCode::Down).await;
+    e.select_row("logs/a*b.txt").await;
+    e.press(KeyCode::Tab).await;
+    assert_eq!(e.app().pattern.value(), "logs/a[*]b.txt");
+    e.run_to_end().await;
+    assert_eq!(e.row_keys(), ["logs/a*b.txt"]);
+
+    // Running: the pick supersedes the query in flight.
+    let (mut r, _release) = in_phase(PhaseKind::Running).await;
+    r.step_until(|h| h.app().view.rows().is_some()).await;
+    r.press(KeyCode::Down).await;
+    r.press(KeyCode::Tab).await;
+    assert_eq!(r.app().pattern.value(), "p/000");
+    assert_eq!(phase(&r), "Running");
+    assert_eq!(r.driver.finishing(), 1, "the old handle went to finishing");
+
+    // Ending: the rows are there and the pick issues.
+    let (mut g, _release) = in_phase(PhaseKind::Ending).await;
+    g.press(KeyCode::Down).await;
+    g.press(KeyCode::Tab).await;
+    assert_eq!(g.app().pattern.value(), "p/000");
+    assert_eq!(phase(&g), "Running", "Tab in Ending");
+}
+
+/// Row 36: Enter in the results puts the selected match in the pattern
+/// box to edit: focus moves there, cursor at the end, and nothing runs,
+/// not even a deadline armed by typing just before, until an edit or
+/// Enter.
+#[tokio::test(start_paused = true)]
+async fn enter_in_the_results_puts_the_match_in_the_pattern_to_edit() {
+    let (mut h, fake) = Harness::fake(&KEYS, 10);
+    h.list("foo/?").await;
+    h.type_text("x").await;
+    assert!(h.app().view.typing(), "an edit armed the deadline");
+    h.press(KeyCode::Down).await;
+    h.select_row("foo/b").await;
+    let requests = fake.requests().len();
+    h.press(KeyCode::Enter).await;
+    assert_eq!(h.app().focus, Focus::Pattern);
+    assert_eq!(h.app().pattern.value(), "foo/b");
+    assert_eq!(h.app().pattern.cursor(), 5, "cursor at the end");
+    assert!(!h.app().view.typing(), "the deadline is cleared");
+    tokio::time::advance(DEBOUNCE * 2).await;
+    while !h.nothing_ready() {
+        // Only the one-second tick may wake the loop.
+        assert_eq!(h.step().await.input, "tick");
+    }
+    assert_eq!(phase(&h), "Ended");
+    assert_eq!(fake.requests().len(), requests, "nothing issued");
+
+    // An edit arms the debounce again, and it issues the edited text.
+    h.type_text("x").await;
+    assert_eq!(h.step().await.input, "deadline");
+    assert_eq!(phase(&h), "Running");
+    h.run_to_end().await;
+
+    // Or Enter in the pattern box issues the pick as it is: list foo/?
+    // again, pick its first row and run it unedited.
+    h.backspaces(2).await;
+    h.list("?").await;
+    assert_eq!(h.row_keys(), ["foo/a", "foo/b", "foo/c"]);
+    h.press(KeyCode::Down).await;
+    h.press(KeyCode::Enter).await;
+    assert_eq!(h.app().pattern.value(), "foo/a");
+    assert_eq!(phase(&h), "Ended");
+    h.press(KeyCode::Enter).await;
+    assert_eq!(phase(&h), "Running");
+    h.run_to_end().await;
+    assert_eq!(h.row_keys(), ["foo/a"], "the picked text is what ran");
+    assert!(
+        h.history().iter().any(|(glob, _)| *glob == "foo/a"),
+        "{:?}",
+        h.history()
+    );
+
+    // Running and Ending: the pattern changes, the phase does not.
+    let (mut r, _release) = in_phase(PhaseKind::Running).await;
+    r.step_until(|h| h.app().view.rows().is_some()).await;
+    r.press(KeyCode::Down).await;
+    r.press(KeyCode::Enter).await;
+    assert_eq!((phase(&r), r.app().pattern.value()), ("Running", "p/000"));
+    assert_eq!(r.driver.finishing(), 0, "the running query keeps running");
+
+    let (mut g, _release) = in_phase(PhaseKind::Ending).await;
+    g.press(KeyCode::Down).await;
+    g.press(KeyCode::Enter).await;
+    assert_eq!((phase(&g), g.app().pattern.value()), ("Ending", "p/000"));
+}
+
+/// Row 37: with no rows, or rows with no items, Tab and Enter in the
+/// results pick nothing; Enter still moves focus to the pattern box.
+#[tokio::test(start_paused = true)]
+async fn picking_from_empty_results_does_nothing() {
+    for kind in PHASES {
+        let (mut h, _fake) = Harness::fake(&KEYS, 1);
+        match kind {
+            PhaseKind::Idle => {}
+            // Right after Enter no match has arrived: no rows.
+            PhaseKind::Running => {
+                h.type_text("foo/?").await;
+                h.press(KeyCode::Enter).await;
+            }
+            // A query with no matches has no rows until it finishes, and
+            // then rows with no items.
+            PhaseKind::Ending => {
+                h.type_text("zzz/*").await;
+                h.press(KeyCode::Enter).await;
+                h.step_until(|h| phase(h) == "Ending").await;
+            }
+            PhaseKind::Ended => h.list("zzz/*").await,
+        }
+        assert_eq!(phase(&h), format!("{kind:?}"));
+        assert!(h.row_keys().is_empty(), "{kind:?}");
+        let pattern = h.app().pattern.value().to_owned();
+        let finishing = h.driver.finishing();
+        h.press(KeyCode::Down).await;
+
+        h.press(KeyCode::Tab).await;
+        assert_eq!(h.app().focus, Focus::Results, "{kind:?}");
+        assert_eq!(phase(&h), format!("{kind:?}"), "Tab issues nothing");
+        assert_eq!(h.driver.finishing(), finishing, "{kind:?}");
+        assert_eq!(h.app().pattern.value(), pattern, "{kind:?}");
+
+        h.press(KeyCode::Enter).await;
+        assert_eq!(h.app().focus, Focus::Pattern, "{kind:?}");
+        assert_eq!(h.app().pattern.value(), pattern, "{kind:?}");
+        assert_eq!(phase(&h), format!("{kind:?}"));
+    }
 }

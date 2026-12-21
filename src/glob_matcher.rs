@@ -45,10 +45,6 @@ pub(crate) const GLOB_CHARS: &[char] = &['*', '?', '[', '{'];
 /// parser reads as a literal, since it has no escape character.
 ///
 /// Contract: the delimiter is not one of `GLOB_CHARS`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the TUI's pick uses it in the next change")
-)]
 pub(crate) fn escape_literal(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
@@ -68,10 +64,6 @@ pub(crate) fn escape_literal(text: &str) -> String {
 /// common prefix (or a folder-marker object, which no pattern can match
 /// exactly) lists the level below it. ARCHITECTURE.md § TUI § Picking a
 /// match.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the TUI's pick uses it in the next change")
-)]
 pub(crate) fn pattern_for_match(result: &PrefixResult, delimiter: char) -> String {
     let key = match result {
         PrefixResult::Object(obj) => obj.key.as_str(),
