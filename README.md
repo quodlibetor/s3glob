@@ -74,6 +74,11 @@ brew install quodlibetor/tap/s3glob
 Glob syntax supported:
 
 - `*` matches any number of non-delimiter characters. The default delimiter is `/`.
+  A `*` that is a whole path component (between delimiters, or at the
+  start or end of the pattern) matches at least one character, as in a
+  shell: `foo/*` matches what is inside `foo/`, not `foo/` itself, and
+  `a/*/b` does not match `a//b`. A `*` inside a component (`a*`, `*.txt`)
+  may still match nothing.
 - `?` matches any single character. By default this includes the
   delimiter; pass `--no-cross-delim` to restrict `?` to a single
   segment.
@@ -90,8 +95,8 @@ Glob syntax supported:
   list them in parallel; if your bucket shape isn't suited to that, pass
   `--no-recursive-auto-parallel` to skip the walk.
 - A pattern (or any brace alternative) ending in `/` implicitly matches
-  everything inside that directory: `s3glob ls 'foo/'` lists every object
-  under `foo/`.
+  everything inside that directory: `s3glob ls 'foo/'` lists what is inside
+  `foo/`, like `foo/*`. To name the directory `foo/` itself, use `foo`.
 
 ### Differences from standard glob and globset
 

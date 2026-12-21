@@ -548,7 +548,7 @@ const FAILED: RunState = RunState::Incomplete(Partial::Failed);
 #[tokio::test(start_paused = true)]
 async fn typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys() {
     let (mut h, fake) = Harness::fake(&KEYS, 1);
-    h.type_text("foo/?").await;
+    h.type_text("foo/*").await;
     let typed = Instant::now();
     assert_eq!(phase(&h), "Idle");
     assert!(h.status().starts_with("│…"), "{}", h.status());
@@ -568,14 +568,14 @@ async fn typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys() 
     assert_eq!(h.row_keys(), ["foo/a", "foo/b", "foo/c"]);
     let screen = h.screen();
     assert!(
-        row(&screen, 3).contains("Results: foo/? · 3 "),
+        row(&screen, 3).contains("Results: foo/* · 3 "),
         "{}",
         row(&screen, 3)
     );
     assert!(row(&screen, 4).contains("0B  foo/a"), "{}", row(&screen, 4));
     assert!(h.status().starts_with("│3 matches"), "{}", h.status());
     assert!(h.status().contains("listed just now"), "{}", h.status());
-    assert_eq!(h.history(), [("foo/?", RunState::Complete)]);
+    assert_eq!(h.history(), [("foo/*", RunState::Complete)]);
 }
 
 /// Rows 8 and 21: the old query has sent its first pages' matches, which
@@ -627,19 +627,19 @@ async fn a_refining_key_cancels_the_running_query_and_issues_the_next() {
 #[tokio::test(start_paused = true)]
 async fn a_parse_error_shows_in_the_status_line_and_keeps_the_results() {
     let (mut h, _fake) = Harness::fake(&KEYS, 10);
-    h.list("foo/?").await;
+    h.list("foo/*").await;
     assert_eq!(h.row_keys(), ["foo/a", "foo/b", "foo/c"]);
     h.type_text("{").await;
     h.run_to_end().await;
     assert_eq!(
         h.history(),
-        [("foo/?", RunState::Complete)],
+        [("foo/*", RunState::Complete)],
         "a parse error never reaches the history"
     );
     assert!(h.status().starts_with("│parse error: "), "{}", h.status());
     assert_eq!(h.row_keys(), ["foo/a", "foo/b", "foo/c"]);
     assert!(
-        h.results_title().contains("previous results: foo/? "),
+        h.results_title().contains("previous results: foo/* "),
         "{}",
         h.results_title()
     );
@@ -686,7 +686,7 @@ async fn an_invalid_startup_glob_shows_its_parse_error() {
 #[tokio::test(start_paused = true)]
 async fn a_cache_hit_shows_its_listing_age() {
     let (mut h, fake) = Harness::fake(&KEYS, 10);
-    h.list("foo/?").await;
+    h.list("foo/*").await;
     assert!(h.status().contains("listed just now"), "{}", h.status());
     let requests = fake.requests().len();
     h.clock.0.store(1180, Ordering::SeqCst);
@@ -722,7 +722,7 @@ async fn an_edit_arms_the_debounce_and_the_next_edit_resets_it() {
     assert!(h.app().view.typing(), "an edit in Ended arms it");
 
     let (mut p, _fake, reached, _release) = Harness::parked();
-    p.type_text("foo/?").await;
+    p.type_text("foo/*").await;
     assert_eq!(p.step().await.input, "deadline");
     p.until_parked(&reached, 1).await;
     p.type_text("x").await;
@@ -740,7 +740,7 @@ async fn an_edit_arms_the_debounce_and_the_next_edit_resets_it() {
 async fn an_edit_that_empties_the_pattern_clears_the_results() {
     // Ended (and Idle: the edits on the way down do nothing more).
     let (mut h, _fake) = Harness::fake(&KEYS, 10);
-    h.list("foo/?").await;
+    h.list("foo/*").await;
     h.backspaces(5).await;
     assert_eq!(phase(&h), "Idle");
     assert!(h.app().view.rows().is_none());
@@ -751,25 +751,25 @@ async fn an_edit_that_empties_the_pattern_clears_the_results() {
 
     // Running: the query is cancelled and finished.
     let (mut p, _fake, reached, _release) = Harness::parked();
-    p.type_text("foo/?").await;
+    p.type_text("foo/*").await;
     assert_eq!(p.step().await.input, "deadline");
     p.until_parked(&reached, 1).await;
     p.backspaces(5).await;
     assert_eq!(phase(&p), "Idle");
     assert_eq!(p.driver.finishing(), 1);
     p.step_until(Harness::settled).await;
-    assert_eq!(p.history(), [("foo/?", CANCELLED)]);
+    assert_eq!(p.history(), [("foo/*", CANCELLED)]);
     assert!(p.app().view.rows().is_none());
 
     // Ending: its finish becomes another's.
     let (mut e, _fake) = Harness::fake(&KEYS, 10);
-    e.type_text("foo/?").await;
+    e.type_text("foo/*").await;
     e.step_until(|e| phase(e) == "Ending").await;
     e.backspaces(5).await;
     assert_eq!(phase(&e), "Idle");
     e.step_until(Harness::settled).await;
     assert_eq!(phase(&e), "Idle");
-    assert_eq!(e.history(), [("foo/?", RunState::Complete)]);
+    assert_eq!(e.history(), [("foo/*", RunState::Complete)]);
     assert!(e.app().view.rows().is_none());
 }
 
@@ -791,7 +791,7 @@ async fn keys_that_leave_the_text_alone_change_no_query() {
     assert_eq!(h.app().focus, Focus::Pattern, "a release acts never");
     assert!(!h.app().view.typing());
 
-    h.list("foo/?").await;
+    h.list("foo/*").await;
     for code in [
         KeyCode::Left,
         KeyCode::Home,
@@ -801,10 +801,10 @@ async fn keys_that_leave_the_text_alone_change_no_query() {
         assert_eq!(h.press(code).await.flow, Flow::Continue);
     }
     assert_eq!(h.app().focus, Focus::Download);
-    assert_eq!(h.app().pattern.value(), "foo/?");
+    assert_eq!(h.app().pattern.value(), "foo/*");
     assert!(!h.app().view.typing());
     assert_eq!(phase(&h), "Ended");
-    assert_eq!(h.history(), [("foo/?", RunState::Complete)]);
+    assert_eq!(h.history(), [("foo/*", RunState::Complete)]);
 
     for kind in [PhaseKind::Running, PhaseKind::Ending] {
         let (mut p, _release) = in_phase(kind).await;
@@ -820,7 +820,7 @@ async fn keys_that_leave_the_text_alone_change_no_query() {
 #[tokio::test(start_paused = true)]
 async fn a_deadline_on_the_issued_pattern_issues_nothing() {
     let (mut h, fake) = Harness::fake(&KEYS, 10);
-    h.list("foo/?").await;
+    h.list("foo/*").await;
     let requests = fake.requests().len();
     h.type_text("x").await;
     h.backspaces(1).await;
@@ -828,11 +828,11 @@ async fn a_deadline_on_the_issued_pattern_issues_nothing() {
     assert!(!h.app().view.typing());
     assert_eq!(phase(&h), "Ended");
     assert!(h.nothing_ready());
-    assert_eq!(h.history(), [("foo/?", RunState::Complete)]);
+    assert_eq!(h.history(), [("foo/*", RunState::Complete)]);
     assert_eq!(fake.requests().len(), requests);
 
     let (mut p, _fake, reached, _release) = Harness::parked();
-    p.type_text("foo/?").await;
+    p.type_text("foo/*").await;
     assert_eq!(p.step().await.input, "deadline");
     p.until_parked(&reached, 1).await;
     p.type_text("x").await;
@@ -859,7 +859,7 @@ async fn enter_issues_at_once_even_for_the_same_pattern() {
     let (mut h, _fake) = Harness::fake(&KEYS, 10);
     assert_eq!(h.press(KeyCode::Enter).await.input, "key");
     assert_eq!(phase(&h), "Idle", "Enter on an empty pattern does nothing");
-    h.type_text("foo/?").await;
+    h.type_text("foo/*").await;
     h.press(KeyCode::Enter).await;
     assert_eq!(phase(&h), "Running");
     assert!(!h.app().view.typing());
@@ -868,14 +868,14 @@ async fn enter_issues_at_once_even_for_the_same_pattern() {
     assert_eq!(phase(&h), "Running", "the same pattern again");
     assert_eq!(
         h.history(),
-        [("foo/?", RunState::Listing)],
+        [("foo/*", RunState::Listing)],
         "one entry per glob"
     );
     h.run_to_end().await;
-    assert_eq!(h.history(), [("foo/?", RunState::Complete)]);
+    assert_eq!(h.history(), [("foo/*", RunState::Complete)]);
 
     let (mut p, _fake, reached, release) = Harness::parked();
-    p.type_text("foo/?").await;
+    p.type_text("foo/*").await;
     p.press(KeyCode::Enter).await;
     p.until_parked(&reached, 1).await;
     p.press(KeyCode::Enter).await;
@@ -885,7 +885,7 @@ async fn enter_issues_at_once_even_for_the_same_pattern() {
     p.step_until(Harness::settled).await;
     assert_eq!(
         p.history(),
-        [("foo/?", RunState::Complete)],
+        [("foo/*", RunState::Complete)],
         "the superseded run's cancel does not overwrite the newer run"
     );
 
@@ -924,7 +924,7 @@ async fn the_first_matches_replace_the_rows_and_later_ones_append() {
 async fn listing_failures_and_the_limit_show_while_listing() {
     let (mut h, fake) = Harness::fake(&KEYS, 1);
     fake.fail_page("foo/", Some("/"), None, 1);
-    h.type_text("foo/?").await;
+    h.type_text("foo/*").await;
     h.step_until(|h| {
         matches!(h.app().view.phase().view(), super::driver::PhaseView::Listing(p) if !p.failures.is_empty())
     })
@@ -946,7 +946,7 @@ async fn listing_failures_and_the_limit_show_while_listing() {
 #[tokio::test(start_paused = true)]
 async fn a_query_with_no_matches_empties_the_results() {
     let (mut h, _fake) = Harness::fake(&KEYS, 10);
-    h.list("foo/?").await;
+    h.list("foo/*").await;
     h.backspaces(5).await;
     h.list("zzz/*").await;
     assert_eq!(h.row_keys(), Vec::<String>::new());
@@ -963,7 +963,7 @@ async fn a_query_with_no_matches_empties_the_results() {
 async fn an_incomplete_query_says_why() {
     let (mut h, fake) = Harness::fake(&KEYS, 1);
     fake.fail_page("foo/", Some("/"), None, 1);
-    h.list("foo/?").await;
+    h.list("foo/*").await;
     let status = h.status();
     assert!(
         status.contains("· incomplete · 1 listing error: "),
@@ -974,7 +974,7 @@ async fn an_incomplete_query_says_why() {
         "{}",
         h.results_title()
     );
-    assert_eq!(h.history(), [("foo/?", FAILED)]);
+    assert_eq!(h.history(), [("foo/*", FAILED)]);
 }
 
 /// Row 24, in every phase: a tick reads a stale cache size and changes
@@ -983,7 +983,7 @@ async fn an_incomplete_query_says_why() {
 async fn a_tick_refreshes_a_stale_cache_size_and_nothing_else() {
     let (mut h, _fake) = Harness::fake(&KEYS, 10);
     assert_eq!(h.app().cache_bytes, 0);
-    h.list("foo/?").await;
+    h.list("foo/*").await;
     assert_eq!(h.app().cache_bytes, 0, "a finish only marks the size stale");
     assert_eq!(h.step().await.input, "tick");
     let stored = h.cache.stats().stored_bytes;
@@ -1059,7 +1059,7 @@ async fn ctrl_c_quits_from_the_download_button() {
 #[tokio::test(start_paused = true)]
 async fn quitting_cancels_the_running_query() {
     let (mut h, fake, reached, release) = Harness::parked();
-    h.type_text("foo/?").await;
+    h.type_text("foo/*").await;
     h.press(KeyCode::Enter).await;
     h.until_parked(&reached, 1).await;
     h.send(Event::Key(KeyEvent::new(
@@ -1479,7 +1479,7 @@ async fn with_history(kind: PhaseKind) -> (Harness<Parked>, CancellationToken) {
 async fn the_history_lists_queries_newest_first_and_enter_recalls_one() {
     let (mut h, _fake) = Harness::fake(&KEYS, 1);
     assert_eq!(history_text(&h.screen(), RESULTS_TOP), "No queries yet");
-    h.type_text("foo/?").await;
+    h.type_text("foo/*").await;
     let mut checked = 0;
     while phase(&h) != "Ended" {
         h.step().await;
@@ -1491,7 +1491,7 @@ async fn the_history_lists_queries_newest_first_and_enter_recalls_one() {
     assert!(checked > 1, "the query ran over several steps: {checked}");
     h.clock.0.store(1042, Ordering::SeqCst);
     h.backspaces(5).await;
-    h.list("bar/?").await;
+    h.list("bar/*").await;
 
     assert_eq!(h.app().view.history(), h.driver.session_history());
     let screen = h.screen();
@@ -1501,9 +1501,9 @@ async fn the_history_lists_queries_newest_first_and_enter_recalls_one() {
     assert_eq!(
         lines,
         [
-            "bar/?",
+            "bar/*",
             "  1 match · just now",
-            "foo/?",
+            "foo/*",
             "  3 matches · 42s ago"
         ]
     );
@@ -1536,18 +1536,18 @@ async fn the_history_lists_queries_newest_first_and_enter_recalls_one() {
 
     h.press(KeyCode::Enter).await;
     assert_eq!(h.app().focus, Focus::Pattern);
-    assert_eq!(h.app().pattern.value(), "foo/?");
+    assert_eq!(h.app().pattern.value(), "foo/*");
     assert_eq!(h.app().pattern.cursor(), 5, "the cursor at the end");
     assert!(h.app().view.typing(), "a recall arms the debounce");
     assert_eq!(h.step().await.input, "deadline");
     h.run_to_end().await;
     assert_eq!(
         h.history(),
-        [("foo/?", RunState::Complete), ("bar/?", RunState::Complete)]
+        [("foo/*", RunState::Complete), ("bar/*", RunState::Complete)]
     );
     assert_eq!(
         h.selected_glob().as_deref(),
-        Some("foo/?"),
+        Some("foo/*"),
         "the selection follows its entry to the top"
     );
 
@@ -1597,8 +1597,8 @@ async fn a_selected_entry_that_folds_away_selects_the_newest() {
 async fn an_incomplete_entry_is_marked_and_r_resumes_it_from_the_cache() {
     let (mut h, fake) = Harness::fake(&KEYS, 1);
     fake.fail_page("foo/", Some("/"), None, 1);
-    h.list("foo/?").await;
-    assert_eq!(h.history(), [("foo/?", FAILED)]);
+    h.list("foo/*").await;
+    assert_eq!(h.history(), [("foo/*", FAILED)]);
     let state = history_text(&h.screen(), RESULTS_TOP + 1);
     assert!(state.ends_with(" · incomplete · just now"), "{state}");
 
@@ -1607,7 +1607,7 @@ async fn an_incomplete_entry_is_marked_and_r_resumes_it_from_the_cache() {
     h.focus_history().await;
     assert_eq!(h.press(KeyCode::Char('r')).await.input, "key");
     assert_eq!(phase(&h), "Running", "r issues at once");
-    assert_eq!(h.app().pattern.value(), "foo/?");
+    assert_eq!(h.app().pattern.value(), "foo/*");
     h.run_to_end().await;
 
     let listings: Vec<Option<crate::listing::Position>> = fake.requests()[requests..]
@@ -1627,7 +1627,7 @@ async fn an_incomplete_entry_is_marked_and_r_resumes_it_from_the_cache() {
         listings.iter().all(Option::is_some),
         "resumed, never from the start: {listings:?}"
     );
-    assert_eq!(h.history(), [("foo/?", RunState::Complete)]);
+    assert_eq!(h.history(), [("foo/*", RunState::Complete)]);
     assert_eq!(h.row_keys(), ["foo/a", "foo/b", "foo/c"]);
     assert_eq!(
         history_text(&h.screen(), RESULTS_TOP + 1),
@@ -2324,7 +2324,7 @@ async fn down_from_the_pattern_selects_the_first_row_and_up_returns_with_the_cur
     h.press(KeyCode::Up).await;
     assert_eq!(h.app().focus, Focus::Pattern);
 
-    h.list("foo/?").await;
+    h.list("foo/*").await;
     h.press(KeyCode::Left).await;
     h.press(KeyCode::Left).await;
     assert_eq!(h.app().pattern.cursor(), 3);
@@ -2343,7 +2343,7 @@ async fn down_from_the_pattern_selects_the_first_row_and_up_returns_with_the_cur
     assert_eq!((h.app().focus, h.selected()), (Focus::Results, 0));
     h.press(KeyCode::Up).await;
     assert_eq!(h.app().focus, Focus::Pattern, "Up on the first row returns");
-    assert_eq!(h.app().pattern.value(), "foo/?");
+    assert_eq!(h.app().pattern.value(), "foo/*");
     assert_eq!(h.app().pattern.cursor(), 3, "the cursor where it was");
 
     // Leave the selection low and come back by Shift-Tab: Down still
@@ -2398,12 +2398,11 @@ async fn tab_in_the_results_runs_the_match_and_drills_down() {
         "{:?}",
         fake.requests()
     );
-    // The listing also reports the parent `logs/2026/` itself (task 027).
-    let rows = h.row_keys();
-    assert!(
-        rows.iter().any(|k| k == "logs/2026/01/") && rows.iter().any(|k| k == "logs/2026/02/"),
-        "{rows:?}"
-    );
+    // The folder's children, and no row for the folder itself: the `*`
+    // after it is a whole component.
+    let mut rows = h.row_keys();
+    rows.sort();
+    assert_eq!(rows, ["logs/2026/01/", "logs/2026/02/"]);
     assert_eq!(h.selected(), 0, "the new rows start at the first row");
 
     // Down to a child, Tab: one more level.
@@ -2453,7 +2452,7 @@ async fn tab_in_the_results_runs_the_match_and_drills_down() {
 #[tokio::test(start_paused = true)]
 async fn enter_in_the_results_puts_the_match_in_the_pattern_to_edit() {
     let (mut h, fake) = Harness::fake(&KEYS, 10);
-    h.list("foo/?").await;
+    h.list("foo/*").await;
     h.type_text("x").await;
     assert!(h.app().view.typing(), "an edit armed the deadline");
     h.press(KeyCode::Down).await;
@@ -2478,7 +2477,7 @@ async fn enter_in_the_results_puts_the_match_in_the_pattern_to_edit() {
     assert_eq!(phase(&h), "Running");
     h.run_to_end().await;
 
-    // Or Enter in the pattern box issues the pick as it is: list foo/?
+    // Or Enter in the pattern box issues the pick as it is: list foo/*
     // again, pick its first row and run it unedited.
     h.backspaces(2).await;
     h.list("?").await;
@@ -2521,7 +2520,7 @@ async fn picking_from_empty_results_does_nothing() {
             PhaseKind::Idle => {}
             // Right after Enter no match has arrived: no rows.
             PhaseKind::Running => {
-                h.type_text("foo/?").await;
+                h.type_text("foo/*").await;
                 h.press(KeyCode::Enter).await;
             }
             // A query with no matches has no rows until it finishes, and

@@ -97,6 +97,10 @@ pub struct S3GlobMatcher {
     raw: String,
     delimiter: char,
     parts: Vec<glob::Glob>,
+    /// Each part's regex, in order, rendered once over the whole pattern
+    /// by [`part_regexes`]. The full regex and every partial regex
+    /// discovery builds are made of these.
+    part_res: Vec<String>,
     regex: Regex,
     max_parallelism: usize,
     min_prefixes: usize,
@@ -225,16 +229,14 @@ impl S3GlobMatcher {
 
         debug!(pattern = %raw, parsed = ?new_parts, "parsed pattern");
         let is_complete = new_parts.iter().all(|p| !p.is_recursive());
-        let regex = Regex::new(&Self::build_full_regex(
-            &new_parts,
-            delimiter.chars().next().unwrap(),
-            cross_delim,
-        ))
-        .unwrap();
+        let delimiter = delimiter.chars().next().unwrap();
+        let part_res = part_regexes(&new_parts, delimiter, cross_delim);
+        let regex = Regex::new(&Self::build_full_regex(&part_res, delimiter)).unwrap();
         Ok(S3GlobMatcher {
             raw,
-            delimiter: delimiter.chars().next().unwrap(),
+            delimiter,
             parts: new_parts,
+            part_res,
             regex,
             max_parallelism: 500,
             min_prefixes: DESIRED_MIN_PREFIXES,
@@ -261,22 +263,10 @@ impl S3GlobMatcher {
         self.regex.is_match(key)
     }
 
-    fn build_full_regex(parts: &[glob::Glob], delimiter: char, cross_delim: bool) -> String {
-        let mut regex = "^".to_string();
-        for (i, part) in parts.iter().enumerate() {
-            // TODO: This is the existing behavior, should it be kept?
-            // the delimiter is optional if the previous part is recursive, so **/*.txt is equivalent to **.txt
-            if i > 0 && parts[i - 1].is_recursive() && part.is(&delimiter.to_string()) {
-                regex.push(delimiter);
-                regex.push('?');
-            } else {
-                regex.push_str(&part.re_string(&delimiter.to_string(), cross_delim));
-            }
-        }
-        // prefixes end with the delimiter
-        regex.push(delimiter);
-        regex.push_str("?$");
-        regex
+    /// The full regex: every part's regex, then an optional delimiter, so
+    /// a pattern that names `x` also accepts the common prefix `x/`.
+    fn build_full_regex(part_res: &[String], delimiter: char) -> String {
+        format!("^{}{delimiter}?$", part_res.concat())
     }
 
     /// Find all S3 prefixes that could match this pattern
@@ -347,7 +337,7 @@ impl S3GlobMatcher {
             max_candidate_prefixes = max_candidate_prefixes.max(prefixes.len());
             // only included prefixes in trace logs
             trace!(?prefixes, objects = ?objects.iter().map(|o| &o.key).collect::<Vec<_>>(), "scanning for part");
-            debug!(%regex_so_far, new_part = %part.re_string(&delimiter, self.cross_delim), prefix_count = prefixes.len(), object_count = objects.len(), "scanning for part");
+            debug!(%regex_so_far, new_part = %self.part_res[part_idx], prefix_count = prefixes.len(), object_count = objects.len(), "scanning for part");
             prefix_progress.set_position(prefixes.len() as u64);
             // We always want to scan for things including the last part,
             // finding more prefixes in it is guaranteed to be slower than
@@ -429,10 +419,7 @@ impl S3GlobMatcher {
                         };
                         let (scanned, carried) = split_reached(
                             scanned,
-                            &format!(
-                                "{regex_so_far}{}",
-                                part.re_string(&delimiter, self.cross_delim)
-                            ),
+                            &format!("{regex_so_far}{}", self.part_res[part_idx]),
                         );
                         let spent = self.any_output_is_spent(part_idx);
                         // What this step lists, fixed before any request:
@@ -569,11 +556,9 @@ impl S3GlobMatcher {
                     max_candidate_prefixes = max_candidate_prefixes.max(prefixes.len());
                     if part.is_negated() {
                         // if this part is a negated character class then we should filter
-                        let matcher = Regex::new(&format!(
-                            "{regex_so_far}{}",
-                            part.re_string(&self.delimiter.to_string(), self.cross_delim)
-                        ))
-                        .unwrap();
+                        let matcher =
+                            Regex::new(&format!("{regex_so_far}{}", self.part_res[part_idx]))
+                                .unwrap();
                         debug!(regex = %matcher.as_str(), "filtering for negated Any");
                         prefixes.retain(|p| matcher.is_match(p));
                     }
@@ -639,11 +624,8 @@ impl S3GlobMatcher {
                         candidates.retain_found(&found);
                         prefixes = Stage::Checked(candidates);
                     } else {
-                        let step = ChoiceStep::new(
-                            &regex_so_far,
-                            &part.re_string(&delimiter, self.cross_delim),
-                            allowed,
-                        );
+                        let step =
+                            ChoiceStep::new(&regex_so_far, &self.part_res[part_idx], allowed);
                         let continues =
                             step_cost(prev_part, part, self.delimiter, self.cross_delim)
                                 == StepCost::ChecksOwn;
@@ -778,11 +760,7 @@ impl S3GlobMatcher {
             }
 
             // clean up state-tracking
-            regex_so_far = format!(
-                "{}{}",
-                regex_so_far.as_str(),
-                part.re_string(&self.delimiter.to_string(), self.cross_delim)
-            );
+            regex_so_far.push_str(&self.part_res[part_idx]);
 
             prev_part = Some(part);
         }
@@ -1338,6 +1316,65 @@ fn missing_prefixes_message(
         }
     }
     Some(message.join("\n"))
+}
+
+/// Each part's regex, in order: the one rendering the full regex and
+/// discovery's partial regexes are built from. ARCHITECTURE.md § *Glob
+/// semantics* has the rule.
+///
+/// Reads the whole `parts`, never a truncated slice: whether a `*` is a
+/// whole component depends on the part after it. A whole `*` (see
+/// [`is_whole_component`]) matches one or more non-delimiter characters.
+/// A delimiter right after `**` is optional, so `**/*.txt` also matches
+/// `x.txt`.
+fn part_regexes(parts: &[glob::Glob], delimiter: char, cross_delim: bool) -> Vec<String> {
+    let d = delimiter.to_string();
+    parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            if i > 0 && parts[i - 1].is_recursive() && part.is(&d) {
+                format!("{delimiter}?")
+            } else if is_whole_component(parts, i, delimiter) {
+                format!("[^{delimiter}]+")
+            } else {
+                part.re_string(&d, cross_delim)
+            }
+        })
+        .collect()
+}
+
+/// True if `parts[i]` is a `*` (written, or the `SyntheticAny` after a
+/// trailing delimiter) with a boundary on each side in the pattern text,
+/// so it may not match an empty component.
+///
+/// A left boundary is the pattern's start or a `Choice` whose every
+/// alternative ends with the delimiter (or is empty, with the `Choice`
+/// starting the pattern). A right boundary is the pattern's end or a
+/// `Choice` whose every alternative starts with the delimiter (or is
+/// empty, with the `Choice` ending the pattern). A `Choice` with mixed
+/// alternatives is not a boundary: deciding per alternative would need
+/// lookaround, which the regex crate lacks. `?` and `[!x]` are `Any`
+/// parts, never boundaries, even when `cross_delim` lets them match the
+/// delimiter. The `SyntheticAny` after `**/` is exempt, so `a/**/` reads
+/// as `a/**` and still matches a folder marker `a/`.
+fn is_whole_component(parts: &[glob::Glob], i: usize, delimiter: char) -> bool {
+    let is_star = match &parts[i] {
+        glob::Glob::Any { raw, not: None } => raw == "*",
+        glob::Glob::SyntheticAny => {
+            !(i >= 2 && parts[i - 2].is_recursive() && parts[i - 1].is(&delimiter.to_string()))
+        }
+        glob::Glob::Any { not: Some(_), .. }
+        | glob::Glob::Choice { .. }
+        | glob::Glob::Recursive => false,
+    };
+    let left = i == 0
+        || matches!(&parts[i - 1], glob::Glob::Choice { allowed, .. }
+            if allowed.iter().all(|a| a.ends_with(delimiter) || (a.is_empty() && i == 1)));
+    let right = i + 1 == parts.len()
+        || matches!(&parts[i + 1], glob::Glob::Choice { allowed, .. }
+            if allowed.iter().all(|a| a.starts_with(delimiter) || (a.is_empty() && i + 2 == parts.len())));
+    is_star && left && right
 }
 
 /// What a discovery step spends requests on, given the part before it.
@@ -3565,6 +3602,208 @@ mod tests {
         Ok(())
     }
 
+    /// `(kind key)` of every match of `glob` over `keys`, sorted, through
+    /// the real engine in the given `cross_delim` mode.
+    async fn list_in_mode(glob: &str, keys: &[&str], cross_delim: bool) -> Result<Vec<String>> {
+        let scanner = S3GlobMatcher::parse(glob.to_string(), "/", cross_delim)?;
+        let fake = FakeKeyspace::new(keys.iter().copied(), 1000);
+        let mut run = scanner
+            .get_objects_keep_going(S3Engine::new(Direct::new(fake)))
+            .await?;
+        let mut got = Vec::new();
+        while let Some(batch) = run.rx.recv().await {
+            got.extend(
+                batch?
+                    .into_iter()
+                    .map(|r| format!("{} {}", r.kind(), r.key())),
+            );
+        }
+        got.sort();
+        Ok(got)
+    }
+
+    /// ARCHITECTURE.md § *Glob semantics*: a `*` that is a whole path
+    /// component matches one or more characters. Each row runs in both
+    /// `cross_delim` modes; `(off, on)` is the output in each.
+    #[tokio::test]
+    async fn a_star_component_never_matches_an_empty_component() -> Result<()> {
+        type Row = (
+            &'static str,
+            &'static str,
+            &'static [&'static str],
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        const FOO: &[&str] = &["OBJ foo/a", "OBJ foo/b", "OBJ foo/c"];
+        let rows: &[Row] = &[
+            // The `*` ends the pattern: the parent `foo/` is not a match.
+            (
+                "parent_prefix",
+                "foo/*",
+                &["foo/a", "foo/b", "foo/c"],
+                FOO,
+                FOO,
+            ),
+            // Nor is a folder-marker key `foo/`.
+            (
+                "folder_marker",
+                "foo/*",
+                &["foo/", "foo/a"],
+                &["OBJ foo/a"],
+                &["OBJ foo/a"],
+            ),
+            // In the middle: `a//b` has an empty second component.
+            (
+                "empty_middle",
+                "a/*/b",
+                &["a//b", "a/x/b"],
+                &["OBJ a/x/b"],
+                &["OBJ a/x/b"],
+            ),
+            // A trailing delimiter's `SyntheticAny` is a whole `*`.
+            (
+                "trailing_delimiter",
+                "foo/",
+                &["foo/", "foo/a"],
+                &["OBJ foo/a"],
+                &["OBJ foo/a"],
+            ),
+            // A class is a `Choice`, merged with the literals beside it.
+            (
+                "class_is_a_literal",
+                "foo[/]*",
+                &["foo/", "foo/a"],
+                &["OBJ foo/a"],
+                &["OBJ foo/a"],
+            ),
+            // Every left alternative ends with the delimiter.
+            (
+                "brace_left",
+                "{a/,b/}*",
+                &["a/", "a/x", "b/y"],
+                &["OBJ a/x", "OBJ b/y"],
+                &["OBJ a/x", "OBJ b/y"],
+            ),
+            // Every right alternative starts with it: `/a` has an empty
+            // first component.
+            (
+                "brace_right",
+                "*{/a,/b}",
+                &["/a", "x/a", "x/c"],
+                &["OBJ x/a"],
+                &["OBJ x/a"],
+            ),
+            // An empty alternative where the brace starts the pattern.
+            (
+                "empty_alternative_left",
+                "{,a/}*",
+                &["/", "a//", "b"],
+                &["OBJ b", "PRE a/"],
+                &["OBJ b", "PRE a/"],
+            ),
+            // An empty alternative where the brace ends the pattern.
+            (
+                "empty_alternative_right",
+                "*{/a,}",
+                &["/", "/a", "x", "x/a"],
+                &["OBJ x", "OBJ x/a", "PRE x/"],
+                &["OBJ x", "OBJ x/a", "PRE x/"],
+            ),
+            // The empty prefix is never a match.
+            (
+                "star_alone",
+                "*",
+                &["root.txt", "dir/x"],
+                &["OBJ root.txt", "PRE dir/"],
+                &["OBJ root.txt", "PRE dir/"],
+            ),
+            // The `*` takes `a` and the optional delimiter after `**` lets
+            // the trailing `delimiter?` take the `/`.
+            (
+                "star_after_recursive_delimiter",
+                "**/*",
+                &["a/"],
+                &["OBJ a/"],
+                &["OBJ a/"],
+            ),
+            // A `*` written after `**/` is whole: the marker `foo/` is out.
+            (
+                "star_after_recursive",
+                "foo/**/*",
+                &["foo/", "foo/a"],
+                &["OBJ foo/a"],
+                &["OBJ foo/a"],
+            ),
+            // A synthetic `*` after `**/` is exempt: `a/**/` reads as `a/**`.
+            (
+                "synthetic_after_recursive",
+                "a/**/",
+                &["a/", "a/x"],
+                &["OBJ a/", "OBJ a/x"],
+                &["OBJ a/", "OBJ a/x"],
+            ),
+            // With `cross_delim` on, a `?` that takes the delimiter is not
+            // a literal one, so the `*` after it may be empty.
+            (
+                "question_takes_the_delimiter",
+                "a?*",
+                &["a/x"],
+                &[],
+                &["OBJ a/x", "PRE a/"],
+            ),
+            // Controls: a `*` inside a component, `**`, a literal and a
+            // mixed brace still match the empty string.
+            (
+                "inside_a_component",
+                "a*",
+                &["a/x"],
+                &["PRE a/"],
+                &["PRE a/"],
+            ),
+            (
+                "recursive",
+                "foo/**",
+                &["foo/", "foo/a"],
+                &["OBJ foo/", "OBJ foo/a"],
+                &["OBJ foo/", "OBJ foo/a"],
+            ),
+            ("literal", "foo", &["foo/a"], &["PRE foo/"], &["PRE foo/"]),
+            (
+                "mixed_brace",
+                "{a/,b}*",
+                &["a/x"],
+                &["OBJ a/x", "PRE a/"],
+                &["OBJ a/x", "PRE a/"],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, glob, keys, off, on) in rows {
+            for (cross_delim, want) in [(false, off), (true, on)] {
+                let got = list_in_mode(glob, keys, cross_delim).await?;
+                if got != *want {
+                    wrong.push(format!(
+                        "{name}: {glob:?} over {keys:?} (cross_delim {cross_delim}): got {got:?}, want {want:?}"
+                    ));
+                }
+            }
+        }
+        // A key starting with the delimiter never reaches the pipeline's
+        // output for `*{/a,}` (task 027's Divergence names that loss), so
+        // the empty right alternative is checked on the regex itself.
+        for cross_delim in [false, true] {
+            let m = S3GlobMatcher::parse("*{/a,}".to_owned(), "/", cross_delim)?;
+            for key in ["/a", "/"] {
+                if m.matches_key(key) {
+                    wrong.push(format!(
+                        "empty_alternative_right_regex: \"*{{/a,}}\" matches {key:?} (cross_delim {cross_delim})"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        Ok(())
+    }
+
     /// Each match is emitted once, however many of discovery's paths reach
     /// it. A folder-marker key `a/` and the directory `a/` are two matches.
     #[tokio::test]
@@ -3580,9 +3819,15 @@ mod tests {
             ("{a,b}*", &["a", "b", "b/c"], &["OBJ a", "OBJ b", "PRE b/"]),
             // Prefixes found by an earlier scan, a level down.
             ("a*/b*", &["a/b", "a/b/c"], &["OBJ a/b", "PRE a/b/"]),
-            ("a/*", &["a/", "a/x"], &["OBJ a/", "OBJ a/x", "PRE a/"]),
-            // A directory match is not scanned again by a later `Any`.
-            ("*{a,b}*/", &["ab/a"], &["OBJ ab/a", "PRE ab/"]),
+            // The marker key `a/` beside the directory `a/` it names. The
+            // brace's alternatives disagree about ending in the delimiter,
+            // so its `*` may match empty (ARCHITECTURE.md § *Glob
+            // semantics*, brace neighbours).
+            ("a/{,b}*", &["a/", "a/x"], &["OBJ a/", "OBJ a/x", "PRE a/"]),
+            // A directory match is not scanned again by a later `Any`. The
+            // empty alternative keeps the trailing `SyntheticAny` from being
+            // a whole component, so `ab/` itself matches.
+            ("*{a,b}*{/,}", &["ab/a"], &["OBJ ab/a", "PRE ab/"]),
             // Scanning `a` lists everything scanning `aa` would.
             ("{aa,a}[!b]", &["aa"], &["OBJ aa"]),
             // Listing `d` lists everything under `dc` too.
@@ -3669,19 +3914,26 @@ mod tests {
             ("*d", 1, None),
             ("*{c,d}", 1, None),
             // The `Any` site: a scanning `Any` comes next. The first-level
-            // directories match `*/*` themselves.
+            // directories don't match `*/*`: its last `*` is a whole
+            // component.
+            ("*/*", 3, Some(("*", &[]))),
+            // The `Any` site: a filter, then a scanning `Any`.
+            ("*d/*", 1, Some(("*", &[]))),
+            // The same sites, where the stopped scan's common prefixes
+            // match the whole pattern and reach the output: the empty
+            // alternative keeps the last `*` from being whole.
             (
-                "*/*",
+                "*{/,}*",
                 3,
                 Some((
                     "*",
                     &[
-                        "PRE a/", "PRE aa/", "PRE ab/", "PRE bd/", "PRE ce/", "PRE e/",
+                        "OBJ a", "OBJ b", "OBJ bc", "OBJ c", "OBJ cd", "PRE a/", "PRE aa/",
+                        "PRE ab/", "PRE bd/", "PRE ce/", "PRE e/",
                     ],
                 )),
             ),
-            // The `Any` site: a filter, then a scanning `Any`.
-            ("*d/*", 1, Some(("*", &["PRE bd/"]))),
+            ("*d{/,}*", 1, Some(("*", &["OBJ cd", "PRE bd/"]))),
             // An `Any` followed by appends is held unchecked: the appends
             // check their own six candidates, and name the glob through
             // them.

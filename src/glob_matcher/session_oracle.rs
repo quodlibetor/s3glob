@@ -978,10 +978,11 @@ async fn data_star_then_data_a_star_returns_the_data_a_keys() {
     let case = data_star_then_data_a_star();
     assert_catches(&case, Break::Subtree, DIFFERS).await;
     // The oracle compares with the uncached matcher; this pins the answer
-    // itself. `*` matches the empty string, so `data/a/` is a match too.
-    let mut want = objects(&["data/a/x.txt", "data/a/y.txt"]);
-    want.insert(("PRE".to_owned(), "data/a/".to_owned()), 1);
-    check_eq(session_results(&case, "data/a/*").await, want);
+    // itself. The `*` is a whole component, so `data/a/` is not a match.
+    check_eq(
+        session_results(&case, "data/a/*").await,
+        objects(&["data/a/x.txt", "data/a/y.txt"]),
+    );
 }
 
 /// A failed scan of `""` falls back to a recursive listing of `""`. The

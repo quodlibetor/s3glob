@@ -11,3 +11,4 @@ cc 5e9bf67529049523620e9bf83c78a9263ff000b3aa095882f89808e2d2bb225b # shrinks to
 cc f1768c4c686950a5ba710e96fa85a7f8bf143937905bb78546621d561d9758ad # shrinks to case = Case { delim: '/', pattern: "*[d]*{/a,/da}/{c,a}", bucket: ["d/a/c/"], page_size: 1, limit: Default }
 cc 221aff69f1a47d50a17d1c1d53ad5f6a072dbab54d0bdb63d80cda54a3d23fe7 # shrinks to case = Case { delim: '/', cross_delim: false, pattern: "{b/,}*a", bucket: ["b/"], page_size: 1, limit: Default }
 cc a31a5fce27f6652fc71a6af3b069916bfd5f65b9ae14be5e5f02308e6d4ca6b7 # shrinks to case = Case { delim: '/', cross_delim: false, pattern: "{c,cc/c}*/[c]", bucket: ["cc/c/"], page_size: 1, limit: Default }
+cc f2c9f01612c4695c230b7e15865d1d592ec3a21b26ed5ebf5ad5985ab7b66ab7 # shrinks to case = Case { delim: ':', cross_delim: true, pattern: "[!a]", bucket: ["::"], page_size: 1, limit: Default }

@@ -367,8 +367,8 @@ async fn test_glob_prefixes_specific(
 
 /// Invariants for canonical `PrefixResult` output.
 #[rstest]
-// A pattern whose regex matches the empty string (e.g. `*`) must not
-// surface a blank `PRE` line for the empty initial prefix.
+// `*` alone must not surface a blank `PRE` line for the empty initial
+// prefix: a whole-component `*` matches at least one character.
 #[case::no_empty_pre_line(
     &["root.txt", "dir/file.txt"],
     "*",
@@ -400,6 +400,14 @@ async fn test_glob_prefixes_specific(
     &["abc"],
     "{ab}",
     &[],
+    &[r"(?m)^PRE"],
+)]
+// A `*` that is a whole path component never matches an empty one, so
+// `foo/*` lists what is inside `foo/` and not `foo/` itself.
+#[case::star_component_skips_the_parent_prefix(
+    &["foo/a", "foo/b", "foo/c"],
+    "foo/*",
+    &[r"(?m) foo/a$", r"(?m) foo/b$", r"(?m) foo/c$"],
     &[r"(?m)^PRE"],
 )]
 // In the Choice handler's filter+append branch, an empty alternative
@@ -494,8 +502,8 @@ async fn test_ls_prints_each_match_once() -> anyhow::Result<()> {
 
 /// The `ls` summary must count objects and logical prefixes
 /// (directories) separately. A pattern ending in `/*` matches the
-/// directories it descends into as well as their contents, so the
-/// summary must not lump the directories in with "objects" — that was
+/// directories inside the ones it descends into as well as their keys, so
+/// the summary must not lump the directories in with "objects" — that was
 /// the bug behind a run reporting thousands of "matched objects" when
 /// only a handful of real objects existed.
 #[tokio::test]
@@ -505,11 +513,11 @@ async fn test_summary_counts_objects_and_prefixes_separately() -> anyhow::Result
     let bucket = "test-bucket";
     client.create_bucket().bucket(bucket).send().await?;
 
-    // Pattern `p/*/RUN0/*CLONE997/*` against these keys matches six
-    // entities: the three `*CLONE997/` directories themselves (`*`
-    // matches the empty trailing segment), the two nested `results/`
-    // directories, and the one object sitting directly in a CLONE997
-    // dir. That's 1 object + 5 prefixes.
+    // Pattern `p/*/RUN0/*CLONE997/*` against these keys matches three
+    // entities: the two nested `results/` directories and the one object
+    // sitting directly in a CLONE997 dir. The `*CLONE997/` directories
+    // themselves don't match: the last `*` is a whole component, which
+    // never matches an empty one. That's 1 object + 2 prefixes.
     let test_objects = &[
         "p/a/RUN0/xCLONE997/results/frame.xtc",
         "p/b/RUN0/yCLONE997/results/frame.xtc",
@@ -525,12 +533,12 @@ async fn test_summary_counts_objects_and_prefixes_separately() -> anyhow::Result
     let stderr = std::str::from_utf8(&res.get_output().stderr).unwrap();
 
     assert!(
-        stderr.contains("Discovered matches:     6"),
-        "expected 'Discovered matches: 6' in stderr, got:\n{stderr}",
+        stderr.contains("Discovered matches:     3"),
+        "expected 'Discovered matches: 3' in stderr, got:\n{stderr}",
     );
     assert!(
-        stderr.contains("Matched 1 objects and 5 prefixes"),
-        "expected 'Matched 1 objects and 5 prefixes' in stderr, got:\n{stderr}",
+        stderr.contains("Matched 1 objects and 2 prefixes"),
+        "expected 'Matched 1 objects and 2 prefixes' in stderr, got:\n{stderr}",
     );
 
     Ok(())

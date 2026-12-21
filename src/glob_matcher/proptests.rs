@@ -200,18 +200,26 @@ fn overlap_then_scan_strategy(delim: char) -> impl Strategy<Value = (Vec<Tok>, S
 }
 
 /// A key of one to four segments; about a quarter are folder markers,
-/// ending in the delimiter.
+/// ending in the delimiter. A segment is sometimes empty, so a key can
+/// hold two delimiters in a row or start with one: the empty components
+/// a whole-component `*` must not match (ARCHITECTURE.md § *Glob
+/// semantics*).
 fn key_strategy(delim: char) -> impl Strategy<Value = String> {
-    let segment = prop::collection::vec(alpha_char_strategy(), 1..=3)
-        .prop_map(|cs| cs.into_iter().collect::<String>());
-    (prop::collection::vec(segment, 1..=4), 0..4).prop_map(move |(segs, marker)| {
-        let key = segs.join(&delim.to_string());
-        if marker == 0 {
-            format!("{key}{delim}")
-        } else {
-            key
-        }
-    })
+    let segment = prop_oneof![
+        6 => prop::collection::vec(alpha_char_strategy(), 1..=3)
+            .prop_map(|cs| cs.into_iter().collect::<String>()),
+        1 => Just(String::new()),
+    ];
+    (prop::collection::vec(segment, 1..=4), 0..4)
+        .prop_map(move |(segs, marker)| {
+            let key = segs.join(&delim.to_string());
+            if marker == 0 {
+                format!("{key}{delim}")
+            } else {
+                key
+            }
+        })
+        .prop_filter("an S3 key is not empty", |key| !key.is_empty())
 }
 
 fn bucket_strategy(delim: char) -> impl Strategy<Value = Vec<String>> {
@@ -671,11 +679,16 @@ fn coverage_drop_populations() {
 fn generators_produce_folder_markers_and_delimiter_alternatives() {
     let mut runner = TestRunner::deterministic();
     let strategy = case_strategy();
-    let (mut markers, mut delim_alts, mut empty_alts) = (0, 0, 0);
+    let (mut markers, mut delim_alts, mut empty_alts, mut empty_components) = (0, 0, 0, 0);
     for _ in 0..200 {
         let case = strategy.new_tree(&mut runner).unwrap().current();
         let d = case.delim;
         markers += case.bucket.iter().filter(|k| k.ends_with(d)).count();
+        empty_components += case
+            .bucket
+            .iter()
+            .filter(|k| k.starts_with(d) || k.contains(&format!("{d}{d}")))
+            .count();
         if case.pattern.contains(&format!("{{{d}")) || case.pattern.contains(&format!(",{d}")) {
             delim_alts += 1;
         }
@@ -685,8 +698,8 @@ fn generators_produce_folder_markers_and_delimiter_alternatives() {
         }
     }
     assert!(
-        markers > 0 && delim_alts > 0 && empty_alts > 0,
-        "{markers} {delim_alts} {empty_alts}"
+        markers > 0 && delim_alts > 0 && empty_alts > 0 && empty_components > 0,
+        "{markers} {delim_alts} {empty_alts} {empty_components}"
     );
 }
 
@@ -916,12 +929,14 @@ fn near_keys(key: &str) -> Vec<String> {
 /// Whether the pattern picked for `key` should match `near`: for a key
 /// not ending in the delimiter, the key itself or the key plus the
 /// delimiter (the matcher's rule for a literal pattern); for one ending in
-/// it, a name one level below with at most a final delimiter.
+/// it, one or more non-delimiter characters below it, then at most one
+/// delimiter: the appended `*` is a whole component, so the folder itself
+/// (`k/`) and an empty component under it (`k//`) don't match.
 fn picked_should_match(key: &str, near: &str) -> bool {
     if key.ends_with('/') {
         near.strip_prefix(key).is_some_and(|rest| {
             let rest = rest.strip_suffix('/').unwrap_or(rest);
-            !rest.contains('/')
+            !rest.is_empty() && !rest.contains('/')
         })
     } else {
         near == key || near.strip_prefix(key) == Some("/")
@@ -969,6 +984,32 @@ proptest! {
                 picked_should_match(&key, &near),
                 "{} for {:?} against {:?}", pattern, key, near
             );
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(crate::proptest_support::config(256))]
+
+    /// Discovery's partial regex through part `i` (`part_res[..=i]`) is a
+    /// prefix of the full regex for every part before the first `**`, so
+    /// discovery and the final decider read one rendering of each part.
+    #[test]
+    fn partial_regexes_are_prefixes_of_the_full_regex(
+        (delim, pattern) in delimiter_strategy().prop_flat_map(|d| (Just(d), pattern_strategy(d))),
+        cross_delim in any::<bool>(),
+    ) {
+        let m = S3GlobMatcher::parse(pattern.clone(), &delim.to_string(), cross_delim)
+            .map_err(|e| TestCaseError::fail(format!("{pattern}: {e:#}")))?;
+        prop_assert_eq!(m.part_res.len(), m.parts.len(), "{}", pattern);
+        let full = m.regex.as_str();
+        let mut so_far = "^".to_owned();
+        for (part, re) in m.parts.iter().zip(&m.part_res) {
+            if part.is_recursive() {
+                break;
+            }
+            so_far.push_str(re);
+            prop_assert!(full.starts_with(&so_far), "{} : {} is not a prefix of {}", pattern, so_far, full);
         }
     }
 }

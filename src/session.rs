@@ -1574,11 +1574,9 @@ mod tests {
         let a = session.query_glob("a/*", &glob_options());
         check!(shown(&session) == [("a/*".to_owned(), RunState::Listing, 0)]);
         check!(session.history()[0].listed_at() == None);
-        // Counted from the events, not the keys: `a/*` may also send a
-        // phantom `a/` (task 027).
         let (events, _) = run(a).await;
         let a_matches = keys(&events).len();
-        check!(a_matches >= 2);
+        check!(a_matches == 2);
         check!(shown(&session) == [("a/*".to_owned(), RunState::Complete, a_matches)]);
         check!(session.history()[0].listed_at() == Some(at(0)));
         check!(session.history()[0].annotation() == None);
