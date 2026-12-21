@@ -6,7 +6,10 @@
 //! one [`ListingSource`] per query and records in that query's
 //! [`CoverageReport`] how it served each question and how old the answer
 //! is. [`PassThrough`] is the cache that stores nothing; `crate::cache`'s
-//! `Cache` is the one that caches.
+//! `Cache` is the one that caches. [`history`] records the globs the
+//! session has run, for the surfaces to list.
+
+pub(crate) mod history;
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -27,6 +30,16 @@ use crate::listing::{
 };
 use crate::run_control::{ErrorPolicy, Lost, RunControl, RunEnd, StopCause};
 use crate::spawn::spawn_until_cancelled;
+pub(crate) use history::HistoryEntry;
+use history::{History, Recorder};
+#[cfg_attr(
+    not(test),
+    expect(
+        unused_imports,
+        reason = "the TUI's history pane reads them (task 013's next change)"
+    )
+)]
+pub(crate) use history::{Partial, RunState};
 
 /// Where `listed_at` times come from. Wall time, so a time still means
 /// something after a restart.
@@ -418,6 +431,9 @@ pub(crate) struct Session<C> {
     /// Every query that may still do something. Pruned at each start of
     /// the queries that are over.
     queries: Mutex<Vec<RunControl>>,
+    /// The globs run so far. Taken after `queries` when both are held,
+    /// never before.
+    history: Arc<Mutex<History>>,
     /// Called when a new query's root task starts waiting on a non-empty
     /// drain set.
     #[cfg(test)]
@@ -433,6 +449,7 @@ impl<C: SessionCache> Session<C> {
             cache,
             options,
             queries: Mutex::new(Vec::new()),
+            history: Arc::new(Mutex::new(History::default())),
             #[cfg(test)]
             on_drain_wait: Mutex::new(None),
             #[cfg(test)]
@@ -445,7 +462,29 @@ impl<C: SessionCache> Session<C> {
     /// like any other, runs nothing, and finishes `Failed(InvalidGlob)`.
     /// Must be called inside a tokio runtime.
     pub(crate) fn query_glob(&self, glob: &str, options: &GlobOptions) -> QueryHandle {
-        self.start(options.matcher(glob).map_err(|e| format!("{e:#}")))
+        self.start(
+            options.matcher(glob).map_err(|e| format!("{e:#}")),
+            Some(glob),
+        )
+    }
+
+    /// Every glob this session has run, newest run first.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the TUI's history pane reads it (task 013's next change)"
+        )
+    )]
+    pub(crate) fn history(&self) -> Vec<HistoryEntry> {
+        self.history.lock().snapshot()
+    }
+
+    /// Let a superseded run write over its entry's newer run: the session
+    /// oracle's negative control.
+    #[cfg(test)]
+    pub(crate) fn break_history_run_check(&self) {
+        self.history.lock().skip_run_check();
     }
 
     /// Start a parsed `matcher` over the cache. Must be called inside a
@@ -458,13 +497,15 @@ impl<C: SessionCache> Session<C> {
         )
     )]
     pub(crate) fn query(&self, matcher: S3GlobMatcher) -> QueryHandle {
-        self.start(Ok(matcher))
+        // No glob text, so no history entry.
+        self.start(Ok(matcher), None)
     }
 
-    /// The one start both entry points go through.
-    fn start(&self, parsed: Result<S3GlobMatcher, String>) -> QueryHandle {
+    /// The one start both entry points go through. A parsed query with a
+    /// `glob` is recorded in the history; a rejected one never is.
+    fn start(&self, parsed: Result<S3GlobMatcher, String>, glob: Option<&str>) -> QueryHandle {
         match parsed {
-            Ok(matcher) => self.launch(move |engine, tx| async move {
+            Ok(matcher) => self.launch(glob, move |engine, tx| async move {
                 matcher.get_objects(engine, tx).await.map(drop)
             }),
             Err(message) => {
@@ -479,7 +520,7 @@ impl<C: SessionCache> Session<C> {
     /// Supersede, take the drain set, and spawn `body` as the query's root
     /// task once the drain set has drained. An `Err` from `body` is sent
     /// through the run's `MatchSender`, like every other producer's.
-    fn launch<B, Fut>(&self, body: B) -> QueryHandle
+    fn launch<B, Fut>(&self, glob: Option<&str>, body: B) -> QueryHandle
     where
         B: FnOnce(S3Engine<C::Source>, MatchSender) -> Fut + Send + 'static,
         Fut: Future<Output = Result<()>> + Send + 'static,
@@ -489,6 +530,8 @@ impl<C: SessionCache> Session<C> {
         let drain = drain_set(&mut queries);
         let control = RunControl::new(self.options.error_policy);
         let report = CoverageReport::default();
+        // Under `queries`: the lock order is `queries`, then `history`.
+        let recorder = glob.map(|glob| History::begin(&self.history, glob, &report));
         let engine = S3Engine::new(self.cache.source(&report));
         let (tx, rx) = MatchSender::channel(&control);
         #[cfg(test)]
@@ -523,6 +566,7 @@ impl<C: SessionCache> Session<C> {
             report,
             errors: Vec::new(),
             limit: None,
+            recorder,
         }))
     }
 
@@ -611,6 +655,9 @@ struct RunningQuery {
     errors: Vec<String>,
     /// The discovery limit the query stopped at, if it did.
     limit: Option<PrefixLimit>,
+    /// Its history entry's writer; `None` for a query started without glob
+    /// text. Dropped unfinished, it records the run cancelled.
+    recorder: Option<Recorder>,
 }
 
 /// Cancels its run when dropped, unless disarmed.
@@ -701,7 +748,12 @@ impl RunningQuery {
                 // match, and at the end of its fan-out, which can come after
                 // a limit. An empty event tells the client nothing.
                 Ok(matches) if matches.is_empty() => continue,
-                Ok(matches) => QueryEvent::Matches(matches),
+                Ok(matches) => {
+                    if let Some(recorder) = &self.recorder {
+                        recorder.add(matches.len());
+                    }
+                    QueryEvent::Matches(matches)
+                }
                 Err(ListingError::Request(e)) => {
                     let message = format!("{e:#}");
                     self.errors.push(message.clone());
@@ -733,8 +785,13 @@ impl RunningQuery {
             report,
             errors,
             limit,
+            recorder,
         } = self;
-        match terminal_status(control.end(), errors) {
+        let outcome = terminal_status(control.end(), errors);
+        if let Some(recorder) = recorder {
+            recorder.end(&outcome);
+        }
+        match outcome {
             RunOutcome::Completed => TerminalStatus::Completed { report },
             RunOutcome::Cancelled => TerminalStatus::Cancelled { report },
             RunOutcome::Incomplete { messages, lost } => {
@@ -1310,7 +1367,7 @@ mod tests {
                 Supersession::RunConcurrently,
                 policy,
             );
-            let mut handle = session.launch(|_, tx| async move {
+            let mut handle = session.launch(None, |_, tx| async move {
                 tx.send_matches(vec![PrefixResult::Prefix("a/".to_owned())]);
                 Err(anyhow::anyhow!("the matcher gave up"))
             });
@@ -1365,7 +1422,7 @@ mod tests {
             Supersession::RunConcurrently,
             ErrorPolicy::KeepGoing,
         );
-        let handle = session.launch(|_, _| async move {
+        let handle = session.launch(None, |_, _| async move {
             if std::hint::black_box(true) {
                 panic!("payload-with-user-data");
             }
@@ -1493,5 +1550,342 @@ mod tests {
         control.drained().await;
         check!(control.end().into_parts().0 == StopCause::Cancelled);
         check!(fake.requests().len() == 3, "{:?}", fake.requests());
+    }
+
+    // --- the history (ARCHITECTURE.md § TUI § History, rows H1-H8) ---
+
+    fn shown(session: &Session<impl SessionCache>) -> Vec<(String, RunState, usize)> {
+        session
+            .history()
+            .iter()
+            .map(|e| (e.glob().to_owned(), e.state(), e.matches()))
+            .collect()
+    }
+
+    fn ab_session() -> Session<PassThrough<FakeKeyspace>> {
+        session_over(
+            PassThrough::new(FakeKeyspace::new(["a/1", "a/2", "b/1"], 1), Arc::new(Epoch)),
+            Supersession::CancelPrevious,
+            ErrorPolicy::KeepGoing,
+        )
+    }
+
+    /// H1, H2, H4, H5: a run starts `Listing` at the top, counts what its
+    /// `next()` returns, and ends with its outcome and age; a glob run again
+    /// keeps its entry and id and moves to the top. H8: `finish` consumed
+    /// the recorder, so its drop wrote nothing over `Complete`.
+    #[tokio::test]
+    async fn the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top() {
+        let session = ab_session();
+        check!(session.history().is_empty());
+        let a = session.query_glob("a/*", &glob_options());
+        check!(shown(&session) == [("a/*".to_owned(), RunState::Listing, 0)]);
+        check!(session.history()[0].listed_at() == None);
+        // Counted from the events, not the keys: `a/*` may also send a
+        // phantom `a/` (task 027).
+        let (events, _) = run(a).await;
+        let a_matches = keys(&events).len();
+        check!(a_matches >= 2);
+        check!(shown(&session) == [("a/*".to_owned(), RunState::Complete, a_matches)]);
+        check!(session.history()[0].listed_at() == Some(at(0)));
+        check!(session.history()[0].annotation() == None);
+        let a_id = session.history()[0].id();
+        let (events, _) = run(session.query_glob("b/*", &glob_options())).await;
+        let b_matches = keys(&events).len();
+        check!(
+            shown(&session)
+                == [
+                    ("b/*".to_owned(), RunState::Complete, b_matches),
+                    ("a/*".to_owned(), RunState::Complete, a_matches),
+                ]
+        );
+        let again = session.query_glob("a/*", &glob_options());
+        check!(
+            shown(&session)
+                == [
+                    ("a/*".to_owned(), RunState::Listing, 0),
+                    ("b/*".to_owned(), RunState::Complete, b_matches),
+                ]
+        );
+        check!(session.history()[0].id() == a_id);
+        check!(session.history()[0].id() != session.history()[1].id());
+        let (events, _) = run(again).await;
+        check!(shown(&session)[0] == ("a/*".to_owned(), RunState::Complete, keys(&events).len()));
+    }
+
+    /// H3: a glob that fails to parse supersedes, but creates and changes
+    /// no entry.
+    #[tokio::test]
+    async fn an_invalid_glob_leaves_the_history_alone() {
+        let session = ab_session();
+        run(session.query_glob("a/*", &glob_options())).await;
+        let before = session.history();
+        let (_, status) = run(session.query_glob("{", &glob_options())).await;
+        check!(let TerminalStatus::Failed(Failure::InvalidGlob { .. }) = status);
+        check!(session.history() == before);
+    }
+
+    /// H6: a handle dropped mid-listing marks its run cancelled, with the
+    /// age of what it had read.
+    #[tokio::test]
+    async fn dropping_a_handle_marks_its_run_cancelled() {
+        let fake = FakeKeyspace::new(src_keys(), 1);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (gate, reached) = Gate::new(&fake, 3, Hold::Await(Arc::clone(&release)));
+        let session = session_over(
+            PassThrough::new(gate, Arc::new(Epoch)),
+            Supersession::RunConcurrently,
+            ErrorPolicy::KeepGoing,
+        );
+        let handle = session.query_glob("src/**", &glob_options());
+        reached.notified().await;
+        check!(session.history()[0].state() == RunState::Listing);
+        drop(handle);
+        let entry = &session.history()[0];
+        check!(entry.state() == RunState::Incomplete(Partial::Cancelled));
+        check!(entry.listed_at() == Some(at(0)));
+        release.notify_one();
+    }
+
+    /// How the older run of `a_superseded_run_never_overwrites_the_newer_one`
+    /// ends, after the newer one completed.
+    #[derive(Debug, Clone, Copy)]
+    enum OlderEnd {
+        /// Its matches arrive (stale adds), then it completes.
+        Completed,
+        Cancelled,
+        /// A page fails after some matches arrived.
+        Incomplete,
+        /// Its handle is dropped unfinished.
+        Dropped,
+    }
+
+    /// H7: an older run of the same glob that adds or ends after the newer
+    /// one started changes nothing, however it ends. The keyspace grows
+    /// after the newer run, so an older run that wrote would show more
+    /// matches.
+    #[tokio::test]
+    async fn a_superseded_run_never_overwrites_the_newer_one() {
+        let mut overwritten = Vec::new();
+        for end in [
+            OlderEnd::Completed,
+            OlderEnd::Cancelled,
+            OlderEnd::Incomplete,
+            OlderEnd::Dropped,
+        ] {
+            let fake = FakeKeyspace::new(src_keys(), 1);
+            let release = Arc::new(tokio::sync::Notify::new());
+            let (gate, reached) = Gate::new(&fake, 0, Hold::Await(Arc::clone(&release)));
+            let session = session_over(
+                PassThrough::new(gate, Arc::new(Epoch)),
+                Supersession::RunConcurrently,
+                ErrorPolicy::KeepGoing,
+            );
+            let older = session.query_glob("src/**", &glob_options());
+            reached.notified().await;
+            let (events, status) = run(session.query_glob("src/**", &glob_options())).await;
+            check!(let TerminalStatus::Completed { .. } = status);
+            let newer = (RunState::Complete, keys(&events).len());
+            check!(newer.1 > 0);
+            fake.insert("src/98");
+            fake.insert("src/99");
+            match end {
+                OlderEnd::Completed => {
+                    release.notify_one();
+                    let (events, status) = run(older).await;
+                    check!(let TerminalStatus::Completed { .. } = status);
+                    check!(keys(&events).len() > newer.1, "the older run added matches");
+                }
+                OlderEnd::Cancelled => {
+                    older.canceller().cancel();
+                    release.notify_one();
+                    check!(let TerminalStatus::Cancelled { .. } = older.finish().await);
+                }
+                OlderEnd::Incomplete => {
+                    fake.fail_page("src/", None, None, 3);
+                    release.notify_one();
+                    let (events, status) = run(older).await;
+                    check!(let TerminalStatus::Failed(Failure::Incomplete { .. }) = status);
+                    check!(!keys(&events).is_empty(), "the older run added matches");
+                }
+                OlderEnd::Dropped => {
+                    drop(older);
+                    release.notify_one();
+                }
+            }
+            let history = session.history();
+            check!(history.len() == 1);
+            let got = (history[0].state(), history[0].matches());
+            if got != newer {
+                overwritten.push((end, got, newer));
+            }
+        }
+        check!(
+            overwritten.is_empty(),
+            "(older end, entry, newer run): {overwritten:?}"
+        );
+    }
+
+    #[test]
+    fn run_state_of_every_outcome() {
+        check!(RunState::of(&RunOutcome::Completed) == RunState::Complete);
+        check!(RunState::of(&RunOutcome::Cancelled) == RunState::Incomplete(Partial::Cancelled));
+        check!(
+            RunState::of(&RunOutcome::Incomplete {
+                messages: Vec::new(),
+                lost: Vec::new(),
+            }) == RunState::Incomplete(Partial::Failed)
+        );
+    }
+
+    /// The kinds of `RunOutcome`, through an exhaustive match, so a new
+    /// outcome must be classified in `history_classified`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum OutcomeKind {
+        Completed,
+        Cancelled,
+        Incomplete,
+    }
+
+    fn outcome_kind(outcome: &RunOutcome) -> OutcomeKind {
+        match outcome {
+            RunOutcome::Completed => OutcomeKind::Completed,
+            RunOutcome::Cancelled => OutcomeKind::Cancelled,
+            RunOutcome::Incomplete {
+                messages: _,
+                lost: _,
+            } => OutcomeKind::Incomplete,
+        }
+    }
+
+    /// A history event, as the H rows split them.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum HistoryEvent {
+        BeginNew,
+        BeginExisting,
+        Rejected,
+        Add,
+        End(OutcomeKind),
+        DropUnfinished,
+        DropEnded,
+    }
+
+    /// Whether the event's run is its entry's latest.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Latest {
+        ThisRun,
+        Newer,
+    }
+
+    fn history_classified() -> Vec<(HistoryEvent, Latest, &'static str)> {
+        use HistoryEvent as E;
+        use Latest as L;
+        let mut table = vec![
+            (
+                E::BeginNew,
+                L::ThisRun,
+                "the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top",
+            ),
+            (
+                E::BeginExisting,
+                L::ThisRun,
+                "the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top",
+            ),
+            (
+                E::BeginNew,
+                L::Newer,
+                "unreachable: begin makes its run the latest",
+            ),
+            (
+                E::BeginExisting,
+                L::Newer,
+                "unreachable: begin makes its run the latest",
+            ),
+            (
+                E::Rejected,
+                L::ThisRun,
+                "an_invalid_glob_leaves_the_history_alone",
+            ),
+            (
+                E::Rejected,
+                L::Newer,
+                "an_invalid_glob_leaves_the_history_alone",
+            ),
+            (
+                E::Add,
+                L::ThisRun,
+                "the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top",
+            ),
+            (
+                E::Add,
+                L::Newer,
+                "a_superseded_run_never_overwrites_the_newer_one",
+            ),
+            (
+                E::DropUnfinished,
+                L::ThisRun,
+                "dropping_a_handle_marks_its_run_cancelled",
+            ),
+            (
+                E::DropUnfinished,
+                L::Newer,
+                "a_superseded_run_never_overwrites_the_newer_one",
+            ),
+            (
+                E::DropEnded,
+                L::ThisRun,
+                "the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top",
+            ),
+            (
+                E::DropEnded,
+                L::Newer,
+                "a_superseded_run_never_overwrites_the_newer_one",
+            ),
+        ];
+        for kind in [
+            OutcomeKind::Completed,
+            OutcomeKind::Cancelled,
+            OutcomeKind::Incomplete,
+        ] {
+            table.push((E::End(kind), L::ThisRun, "run_state_of_every_outcome"));
+            table.push((
+                E::End(kind),
+                L::Newer,
+                "a_superseded_run_never_overwrites_the_newer_one",
+            ));
+        }
+        table
+    }
+
+    #[test]
+    fn history_table_is_exhaustive() {
+        let outcomes = [
+            RunOutcome::Completed,
+            RunOutcome::Cancelled,
+            RunOutcome::Incomplete {
+                messages: Vec::new(),
+                lost: Vec::new(),
+            },
+        ];
+        let mut events = vec![
+            HistoryEvent::BeginNew,
+            HistoryEvent::BeginExisting,
+            HistoryEvent::Rejected,
+            HistoryEvent::Add,
+            HistoryEvent::DropUnfinished,
+            HistoryEvent::DropEnded,
+        ];
+        events.extend(outcomes.iter().map(|o| HistoryEvent::End(outcome_kind(o))));
+        let mut want = std::collections::BTreeSet::new();
+        for event in events {
+            for latest in [Latest::ThisRun, Latest::Newer] {
+                want.insert((event, latest));
+            }
+        }
+        let mut got = std::collections::BTreeSet::new();
+        for (event, latest, _) in history_classified() {
+            assert!(got.insert((event, latest)), "{event:?} {latest:?} twice");
+        }
+        check!(want == got);
     }
 }

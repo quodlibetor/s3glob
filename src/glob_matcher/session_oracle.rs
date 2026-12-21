@@ -25,6 +25,11 @@
 //!   replays an older keyspace, where discovery may find a different
 //!   number of prefixes.
 //!
+//! After every step it also compares the session's history with a model
+//! it keeps from scratch: per glob, the latest run started, that run's
+//! state, match count and listing age. An `Overlap` step ends an older run
+//! of a glob after a newer one, the write the history must drop.
+//!
 //! The clock is a counter advanced once per step, so the whole run is
 //! deterministic. ARCHITECTURE.md § *Derived state and oracles* has the
 //! design.
@@ -46,7 +51,8 @@ use parking_lot::Mutex;
 use proptest::prelude::*;
 
 use super::{
-    DEFAULT_MAX_PREFIXES, ListingError, PrefixLimit, PrefixResult, S3Engine, S3GlobMatcher,
+    DEFAULT_MAX_PREFIXES, DESIRED_MIN_PREFIXES, GlobOptions, ListingError, PrefixLimit,
+    PrefixResult, S3Engine, S3GlobMatcher,
 };
 use crate::S3Object;
 use crate::cache::{self, Cache, Question, Recording, ServeMode};
@@ -57,10 +63,11 @@ use crate::listing::{
 };
 use crate::messaging;
 use crate::run_control::ErrorPolicy;
+use crate::session::history::EntryId;
 use crate::session::{
-    Clock, CoverageReport, Failure, ListedAt, PassThrough, PassThroughPages, PassThroughSource,
-    QueryCanceller, QueryEvent, Session, SessionCache, SessionOptions, Supersession,
-    TerminalStatus,
+    Clock, CoverageReport, Failure, HistoryEntry, ListedAt, PassThrough, PassThroughPages,
+    PassThroughSource, QueryCanceller, QueryEvent, RunState, Session, SessionCache, SessionOptions,
+    Supersession, TerminalStatus,
 };
 
 const DELIMITER: &str = "/";
@@ -169,6 +176,10 @@ enum Step {
     Fault { glob: usize, request: usize },
     /// Cancel the query when it makes its `after_requests`th request.
     Cancel { glob: usize, after_requests: usize },
+    /// Start a run of the glob and cancel it, run the glob again as a
+    /// query step, and only then finish the first run: its late end is the
+    /// write the history must drop.
+    Overlap { glob: usize },
     /// Change the fake's keys: add `insert`, then remove the keys at these
     /// indexes (modulo the key count).
     Mutate {
@@ -211,16 +222,127 @@ fn repeats(got: &Multiset) -> Vec<&(String, String)> {
         .collect()
 }
 
+/// The options every query of the case is started with, in the session
+/// through `query_glob` and uncached through `matcher`.
+fn glob_options(case: &Case) -> GlobOptions {
+    GlobOptions {
+        delimiter: '/',
+        cross_delim: false,
+        max_prefixes: case.max_prefixes.unwrap_or(DEFAULT_MAX_PREFIXES),
+        min_prefixes: if case.expand_always {
+            0
+        } else {
+            DESIRED_MIN_PREFIXES
+        },
+        max_parallelism: 500,
+    }
+}
+
 fn matcher(case: &Case, glob: &str) -> Result<S3GlobMatcher, String> {
-    let mut matcher = S3GlobMatcher::parse(glob.to_owned(), DELIMITER, false)
-        .map_err(|e| format!("{glob:?} does not parse: {e:#}"))?;
-    if case.expand_always {
-        matcher.set_min_prefixes(0);
+    glob_options(case)
+        .matcher(glob)
+        .map_err(|e| format!("{glob:?} does not parse: {e:#}"))
+}
+
+/// The history the session should hold: built from what the oracle asked
+/// for and saw, never from the session's own deciders.
+#[derive(Default)]
+struct HistoryModel {
+    next_seq: u64,
+    entries: BTreeMap<String, ModelEntry>,
+    /// The id each glob's entry first had; it must never change.
+    ids: BTreeMap<String, EntryId>,
+}
+
+struct ModelEntry {
+    /// The latest run's start, in the order runs started.
+    seq: u64,
+    state: RunState,
+    matches: usize,
+    listed_at: Option<ListedAt>,
+}
+
+impl HistoryModel {
+    /// A run of `glob` started; returns its sequence number.
+    fn start(&mut self, glob: &str) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.entries.insert(
+            glob.to_owned(),
+            ModelEntry {
+                seq,
+                state: RunState::Listing,
+                matches: 0,
+                listed_at: None,
+            },
+        );
+        seq
     }
-    if let Some(max) = case.max_prefixes {
-        matcher.set_max_prefixes(max);
+
+    /// Run `seq` of `glob` finished with `status`, having sent `matches`.
+    /// Only the latest run counts. The mapping is written here, not taken
+    /// from `RunState::of`, so a wrong decider shows.
+    fn end(
+        &mut self,
+        glob: &str,
+        seq: u64,
+        status: &TerminalStatus,
+        matches: usize,
+    ) -> Result<(), String> {
+        let (state, report) = match status {
+            TerminalStatus::Completed { report } => (RunState::Complete, report),
+            TerminalStatus::Cancelled { report } => (
+                RunState::Incomplete(crate::session::Partial::Cancelled),
+                report,
+            ),
+            TerminalStatus::Failed(Failure::Incomplete { report, .. }) => (
+                RunState::Incomplete(crate::session::Partial::Failed),
+                report,
+            ),
+            TerminalStatus::Failed(Failure::InvalidGlob { message }) => {
+                return Err(format!(
+                    "{glob:?} failed to parse in the session: {message}"
+                ));
+            }
+        };
+        if let Some(entry) = self.entries.get_mut(glob).filter(|e| e.seq == seq) {
+            entry.state = state;
+            entry.matches = matches;
+            entry.listed_at = report.oldest_listed_at();
+        }
+        Ok(())
     }
-    Ok(matcher)
+
+    /// The session's history, newest first, against the model.
+    fn check(&mut self, got: &[HistoryEntry]) -> Result<(), String> {
+        let mut want: Vec<(&String, &ModelEntry)> = self.entries.iter().collect();
+        want.sort_by_key(|e| std::cmp::Reverse(e.1.seq));
+        let want: Vec<_> = want
+            .into_iter()
+            .map(|(glob, e)| (glob.clone(), e.state, e.matches, e.listed_at))
+            .collect();
+        let shown: Vec<_> = got
+            .iter()
+            .map(|e| (e.glob().to_owned(), e.state(), e.matches(), e.listed_at()))
+            .collect();
+        if shown != want {
+            return Err(format!("got {shown:?}, model {want:?}"));
+        }
+        let mut distinct = BTreeSet::new();
+        for entry in got {
+            let first = *self
+                .ids
+                .entry(entry.glob().to_owned())
+                .or_insert(entry.id());
+            if first != entry.id() {
+                return Err(format!("{:?} changed its id", entry.glob()));
+            }
+            if !distinct.insert(entry.id()) {
+                return Err(format!("{:?} reuses an id", entry.glob()));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One run of the uncached matcher.
@@ -299,6 +421,8 @@ enum SessionBreak {
     None,
     /// Report a cancelled query as completed.
     IgnoreCancel,
+    /// Let a superseded run write over its entry's newer run.
+    StaleRunWrites,
 }
 
 /// Run `case` against one long-lived session over the cache `make` builds,
@@ -326,6 +450,11 @@ async fn run_case_with<C: SessionCache>(
             error_policy: case.policy,
         },
     );
+    if session_break == SessionBreak::StaleRunWrites {
+        session.break_history_run_check();
+    }
+    let options = glob_options(case);
+    let mut history = HistoryModel::default();
     let mut last_change: Option<ListedAt> = None;
     for (i, step) in case.steps.iter().enumerate() {
         let now = clock.advance();
@@ -343,9 +472,10 @@ async fn run_case_with<C: SessionCache>(
                 last_change = Some(now);
                 continue;
             }
-            Step::Query { glob } | Step::Fault { glob, .. } | Step::Cancel { glob, .. } => {
-                &case.globs[glob % case.globs.len()]
-            }
+            Step::Query { glob }
+            | Step::Fault { glob, .. }
+            | Step::Cancel { glob, .. }
+            | Step::Overlap { glob } => &case.globs[glob % case.globs.len()],
         };
         let matcher = matcher(case, glob)?;
         let (expected, requests, limit) = uncached(&matcher, &fake).await?;
@@ -374,16 +504,30 @@ async fn run_case_with<C: SessionCache>(
                     .map_err(|e| format!("step {i}: {e}"))?;
                 Some(target)
             }
+            Step::Query { .. }
+            | Step::Fault { .. }
+            | Step::Cancel { .. }
+            | Step::Overlap { .. }
+            | Step::Mutate { .. } => None,
+        };
+        // The older run of an `Overlap`, cancelled before it lists.
+        let older = match step {
+            Step::Overlap { .. } => {
+                let older = session.query_glob(glob, &options);
+                older.canceller().cancel();
+                Some((older, history.start(glob)))
+            }
             Step::Query { .. } | Step::Fault { .. } | Step::Cancel { .. } | Step::Mutate { .. } => {
                 None
             }
         };
-        let matcher_again = matcher.clone();
-        let mut handle = session.query(matcher);
+        let mut handle = session.query_glob(glob, &options);
+        let seq = history.start(glob);
         if let Step::Cancel { after_requests, .. } = step {
             hooked.arm(*after_requests, handle.canceller());
         }
         let mut got = Multiset::new();
+        let mut matched = 0;
         let mut limit_seen = false;
         while let Some(event) = handle.next().await {
             // At most one `LimitReached`, and nothing after it.
@@ -391,18 +535,39 @@ async fn run_case_with<C: SessionCache>(
                 return Err(format!("step {i}: {glob:?} sent {event:?} after its limit"));
             }
             match event {
-                QueryEvent::Matches(results) => add_results(&mut got, results),
+                QueryEvent::Matches(results) => {
+                    matched += results.len();
+                    add_results(&mut got, results);
+                }
                 QueryEvent::ListingFailed { .. } => {}
                 QueryEvent::LimitReached(_) => limit_seen = true,
             }
         }
-        let status = match (handle.finish().await, session_break) {
+        let raw = handle.finish().await;
+        history
+            .end(glob, seq, &raw, matched)
+            .map_err(|e| format!("step {i}: {e}"))?;
+        if let Some((older, older_seq)) = older {
+            let status = older.finish().await;
+            if !matches!(status, TerminalStatus::Cancelled { .. }) {
+                return Err(format!(
+                    "step {i}: the older run of an overlap ended {status:?}, not cancelled"
+                ));
+            }
+            history
+                .end(glob, older_seq, &status, 0)
+                .map_err(|e| format!("step {i}: {e}"))?;
+        }
+        let status = match (raw, session_break) {
             (TerminalStatus::Cancelled { .. }, SessionBreak::IgnoreCancel) => {
                 let report = CoverageReport::default();
                 record_read(&report, now);
                 TerminalStatus::Completed { report }
             }
-            (status, SessionBreak::None | SessionBreak::IgnoreCancel) => status,
+            (
+                status,
+                SessionBreak::None | SessionBreak::IgnoreCancel | SessionBreak::StaleRunWrites,
+            ) => status,
         };
         let fault_fired = fault.is_some() && fake.clear_faults() == 0;
         // The same fault, injected into the uncached matcher: whether the
@@ -411,7 +576,7 @@ async fn run_case_with<C: SessionCache>(
             Some(target) if fault_fired => {
                 fake.fail_request(target)
                     .map_err(|e| format!("step {i}: {e}"))?;
-                let run = run_uncached(&matcher_again, &fake).await;
+                let run = run_uncached(&matcher, &fake).await;
                 if fake.clear_faults() != 0 {
                     return Err(format!(
                         "step {i}: the faulted uncached run never reached {target:?}"
@@ -526,6 +691,11 @@ async fn run_case_with<C: SessionCache>(
                 return fail(format!("injected {injected:?}, wrong terminal status"));
             }
         }
+        // After the step's other checks, so a case that breaks one of them
+        // fails with its message.
+        if let Err(e) = history.check(&session.history()) {
+            return fail(format!("the history differs from its model: {e}"));
+        }
     }
     Ok(())
 }
@@ -628,6 +798,7 @@ fn step_strategy() -> impl Strategy<Value = Step> {
             .prop_map(|(glob, request)| Step::Fault { glob, request }),
         2 => (any::<usize>(), 0usize..6)
             .prop_map(|(glob, after_requests)| Step::Cancel { glob, after_requests }),
+        1 => any::<usize>().prop_map(|glob| Step::Overlap { glob }),
         1 => (
             prop::collection::vec(key_strategy(), 0..=2),
             prop::collection::vec(any::<usize>(), 0..=2),
@@ -1273,6 +1444,25 @@ async fn oracle_catches_an_ignored_cancel() {
         err.contains("injected CancelFired, wrong terminal status"),
         "{err}"
     );
+}
+
+/// The older run of an overlap ends after the newer one; with the history's
+/// `RunId` check off, its cancel overwrites the newer run's `Complete`.
+#[tokio::test]
+async fn oracle_catches_a_stale_run_overwriting_the_newer_one() {
+    messaging::silence_for_tests();
+    let overlap = case(
+        &["a/1", "a/2"],
+        1,
+        &["a/*"],
+        vec![Step::Overlap { glob: 0 }],
+    );
+    run_case(&overlap, pass_through).await.unwrap();
+    run_case(&overlap, real_cache).await.unwrap();
+    let err = run_case_with(&overlap, pass_through, SessionBreak::StaleRunWrites)
+        .await
+        .expect_err("the oracle should catch a stale run's write");
+    assert!(err.contains("the history differs from its model"), "{err}");
 }
 
 /// The swallowed page holds only `b`, which `*a` doesn't match, so the
