@@ -1346,6 +1346,121 @@ mod tests {
         }
     }
 
+    /// Raising the limit over the same cache: the re-run's results are an
+    /// uncached run's at that limit, and it asks for no page the stopped run
+    /// received and skips none it needs. One case per place discovery can
+    /// stop (ARCHITECTURE.md § TUI § The limit control).
+    ///
+    /// The requests are compared with a cold cache's, not with the uncached
+    /// run's: one cached run already answers some of its own questions.
+    #[tokio::test]
+    async fn a_raised_limit_requests_only_what_the_stopped_run_did_not_receive() {
+        use crate::cache::Cache;
+        use crate::listing::PageRequest;
+        use crate::listing::fake::FakeRequest;
+        use crate::listing::parked::Parked;
+
+        /// `b/`'s second page, so its scan is aborted with one received.
+        fn park_late_b(request: &PageRequest, _n: usize) -> bool {
+            request.prefix == "b/" && request.position.is_some()
+        }
+        fn sorted(fake: &FakeKeyspace) -> Vec<String> {
+            let mut requests: Vec<String> = fake
+                .requests()
+                .iter()
+                .map(|r: &FakeRequest| format!("{r:?}"))
+                .collect();
+            requests.sort();
+            requests
+        }
+        let limited = |max: usize| GlobOptions {
+            max_prefixes: NonZeroUsize::new(max).unwrap(),
+            ..glob_options()
+        };
+        // (glob, keys, whether the stopped run made requests, whether the
+        // re-run resumes a listing)
+        let cases: [(&str, &[&str], bool, bool); 5] = [
+            // An `Any` whose output is spent, with a scan aborted.
+            (
+                "{a,b}/*/*",
+                &["a/1/x", "a/2/x", "a/3/x", "b/1/x", "b/2/x"],
+                true,
+                true,
+            ),
+            // The same, before a `**`.
+            ("a/*/**", &["a/1/x", "a/2/x", "a/3/x"], true, false),
+            // Appends after an `Any`.
+            ("*/x", &["d0/x", "d1/x", "d2/x", "d3/y"], true, false),
+            // A simple append: nothing is asked before it stops.
+            (
+                "{d0,d1,d2,d3}/*",
+                &["d0/x", "d1/x", "d2/x", "d3/x"],
+                false,
+                false,
+            ),
+            // A scanning `Any` over a set held unchecked.
+            (
+                "*{q,b/x}*",
+                &["q", "ab/k", "cb/k", "d/k", "e/k", "f/k"],
+                true,
+                false,
+            ),
+        ];
+        for (glob, all, requested, resumes) in cases {
+            let keyspace = || FakeKeyspace::new(all.iter().copied(), 1);
+
+            let fake = keyspace();
+            let (parked, reached, release) = Parked::new(&fake, park_late_b);
+            let session = session_over(
+                Cache::new(parked, Arc::new(Epoch)),
+                Supersession::CancelPrevious,
+                ErrorPolicy::KeepGoing,
+            );
+            let (_, status) = run(session.query_glob(glob, &limited(2))).await;
+            check!(
+                let TerminalStatus::Failed(Failure::Incomplete { limit: Some(_), .. }) = status,
+                "{glob}"
+            );
+            check!(fake.requests().is_empty() != requested, "{glob}");
+            check!(
+                reached.load(std::sync::atomic::Ordering::SeqCst) == usize::from(resumes),
+                "{glob}"
+            );
+            release.cancel();
+            let (events, status) = run(session.query_glob(glob, &limited(20))).await;
+            let TerminalStatus::Completed { report } = status else {
+                panic!("{glob}: {status:?}");
+            };
+            check!(
+                report.entries().iter().any(|e| e.mode == ServeMode::Resume) == resumes,
+                "{glob}: {:?}",
+                report.entries()
+            );
+
+            let (uncached, status) = run(session_over(
+                PassThrough::new(keyspace(), Arc::new(Epoch)),
+                Supersession::CancelPrevious,
+                ErrorPolicy::KeepGoing,
+            )
+            .query_glob(glob, &limited(20)))
+            .await;
+            check!(let TerminalStatus::Completed { .. } = status);
+            check!(!keys(&uncached).is_empty(), "{glob}");
+            check!(keys(&events) == keys(&uncached), "{glob}");
+
+            let cold = keyspace();
+            let (_, status) = run(session_over(
+                Cache::new(cold.clone(), Arc::new(Epoch)),
+                Supersession::CancelPrevious,
+                ErrorPolicy::KeepGoing,
+            )
+            .query_glob(glob, &limited(20)))
+            .await;
+            check!(let TerminalStatus::Completed { .. } = status);
+            check!(sorted(&fake) == sorted(&cold), "{glob}");
+        }
+    }
+
     /// The root task's own `Err` goes through the run's `MatchSender`: a
     /// `ListingFailed` event and a listing failure reported to
     /// `RunControl`. Under fail-fast that report stops the run and is the

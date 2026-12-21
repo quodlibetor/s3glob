@@ -174,16 +174,6 @@ impl LineBox {
         self.input.cursor()
     }
 
-    /// The cursor's display column.
-    pub(crate) fn visual_cursor(&self) -> usize {
-        self.input.visual_cursor()
-    }
-
-    /// The first display column shown in a box `width` columns wide.
-    pub(crate) fn visual_scroll(&self, width: usize) -> usize {
-        self.input.visual_scroll(width)
-    }
-
     fn handle(&mut self, request: InputRequest) {
         #[expect(
             clippy::disallowed_methods,

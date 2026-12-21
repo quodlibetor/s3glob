@@ -25,7 +25,7 @@ fn at(secs: u64, nanos: u32) -> ListedAt {
 }
 
 fn limit() -> PrefixLimit {
-    PrefixLimit::at(NonZeroUsize::new(3).unwrap(), "a/*")
+    PrefixLimit::at(NonZeroUsize::new(3).unwrap(), "a/*", 4)
 }
 
 const LIMIT_JSON: &str = r#"{"max_prefixes":3,"glob":"a/*","message":"discovery stopped: \"a/*\" expanded to more than 3 prefixes to search; the listing may be missing matches","remedy":"restart the daemon with a higher --max-prefixes"}"#;

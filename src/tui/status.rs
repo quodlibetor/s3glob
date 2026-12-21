@@ -3,14 +3,15 @@
 //!
 //! [`line`] is the one decider for the status line and [`words`] its one
 //! wording map; [`results_title`] shares the state words. [`history_lines`]
-//! words an entry, and [`age`] is the one rule from a listing's time to an
-//! [`Age`].
+//! words an entry, [`limit_words`] words the limit control, and [`age`] is
+//! the one rule from a listing's time to an [`Age`].
 
 use std::time::Duration;
 
 use humansize::{DECIMAL, SizeFormatter};
 
 use super::driver::{Matched, Outcome, PhaseView, RowsState};
+use super::limit::{LimitBox, NotALimit};
 use super::state::App;
 use crate::session::{HistoryEntry, ListedAt, Partial, RunState};
 
@@ -52,7 +53,7 @@ pub(crate) enum QueryState {
 /// Why a query is incomplete, the first that applies.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Why {
-    /// Discovery stopped at `--max-prefixes`.
+    /// Discovery stopped at the prefix limit.
     Limit,
     Failed {
         count: usize,
@@ -87,17 +88,13 @@ pub(crate) fn line(app: &App, now: ListedAt) -> StatusLine {
         PhaseView::Listing(progress) => QueryState::Listing {
             matched: progress.matched,
             failures: progress.failures.len(),
-            limit: progress.limit.is_some(),
+            limit: view.limit_hit(),
         },
         PhaseView::Ended { matched, outcome } => match outcome {
             Outcome::Complete => QueryState::Complete { matched },
             Outcome::Cancelled => QueryState::Cancelled { matched },
-            Outcome::Incomplete {
-                messages,
-                lost,
-                limit,
-            } => {
-                let why = if limit.is_some() {
+            Outcome::Incomplete { messages, lost } => {
+                let why = if view.limit_hit() {
                     Why::Limit
                 } else if let Some(first) = messages.first() {
                     Why::Failed {
@@ -183,16 +180,14 @@ pub(crate) fn words(line: &StatusLine) -> (String, String) {
                 s.push_str(&format!(" · {}", errors(*failures)));
             }
             if *limit {
-                s.push_str(" · discovery stopped at --max-prefixes");
+                s.push_str(" · prefix limit");
             }
             s
         }
         QueryState::Complete { matched } => count_and_size(*matched),
         QueryState::Incomplete { matched, why } => {
             let why = match why {
-                Why::Limit => {
-                    "discovery stopped at the prefix limit; raise --max-prefixes".to_owned()
-                }
+                Why::Limit => "prefix limit".to_owned(),
                 Why::Failed { count, first } => format!("{}: {first}", errors(*count)),
                 Why::Lost(lost) => format!("a listing task failed: {lost}"),
             };
@@ -222,6 +217,20 @@ pub(crate) fn words(line: &StatusLine) -> (String, String) {
         SizeFormatter::new(*cache_bytes as u64, DECIMAL)
     );
     (left, right)
+}
+
+/// The limit control's words, for its top border and its bottom one. The
+/// bottom one says why the text is refused, before Enter is tried.
+pub(crate) fn limit_words(limit: &LimitBox) -> (String, String) {
+    let hit = limit.hit();
+    let below = match limit.raised() {
+        // A lower bound: scans aborted at the stop might have added more.
+        Ok(_) => format!("{}+ found", hit.found()),
+        Err(NotALimit::Empty) => "type a number".to_owned(),
+        Err(NotALimit::TooLarge) => "too large".to_owned(),
+        Err(NotALimit::NotAbove(limit)) => format!("not over {limit}"),
+    };
+    (format!("Raise {} to", hit.limit()), below)
 }
 
 /// The results pane's title, and whether it, and its rows, are dim: the
@@ -357,7 +366,7 @@ mod tests {
                     failures: 1,
                     limit: true,
                 },
-                "listing · 3 matches · 1.50 MB · 1 listing error · discovery stopped at --max-prefixes",
+                "listing · 3 matches · 1.50 MB · 1 listing error · prefix limit",
             ),
             (
                 QueryState::Complete {
@@ -370,7 +379,7 @@ mod tests {
                     matched: matched(2, 0),
                     why: Why::Limit,
                 },
-                "2 matches · 1.50 MB · incomplete · discovery stopped at the prefix limit; raise --max-prefixes",
+                "2 matches · 1.50 MB · incomplete · prefix limit",
             ),
             (
                 QueryState::Incomplete {

@@ -12,17 +12,22 @@
 //! │ key hints                                                  │
 //! └────────────────────────────────────────────────────────────┘
 //! ```
+//!
+//! While the limit control is shown it sits between the pattern box and the
+//! Download button, in columns the pattern box gives up.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize as _};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
-use unicode_width::UnicodeWidthChar as _;
 
 use super::input;
+use super::limit::LimitBox;
+use super::line_edit::LineBox;
+use super::line_view::LineView;
 use super::scroll::Window;
-use super::state::{App, Focus};
+use super::state::{App, Focus, LimitShown};
 use super::status;
 use crate::session::ListedAt;
 
@@ -30,6 +35,8 @@ use crate::session::ListedAt;
 /// Download button is the same height so it adds no row.
 const PATTERN_HEIGHT: u16 = 3;
 const DOWNLOAD_WIDTH: u16 = 12;
+/// Fits both borders' words for a limit of nine digits.
+const LIMIT_WIDTH: u16 = 22;
 const HISTORY_WIDTH: u16 = 40;
 /// The status block: a border, the status line, the key hints, a border.
 const STATUS_HEIGHT: u16 = 4;
@@ -37,6 +44,8 @@ const STATUS_HEIGHT: u16 = 4;
 /// Where each control is drawn.
 pub(crate) struct Areas {
     pub(crate) pattern: Rect,
+    /// The limit control, empty while it is hidden.
+    pub(crate) limit: Rect,
     pub(crate) download: Rect,
     pub(crate) results: Rect,
     pub(crate) history: Rect,
@@ -45,19 +54,28 @@ pub(crate) struct Areas {
 
 /// The screen's geometry: the one decider, for drawing and for the
 /// driver's pane heights.
-pub(crate) fn layout(area: Rect) -> Areas {
+pub(crate) fn layout(area: Rect, limit: LimitShown) -> Areas {
     let [top, middle, status] = Layout::vertical([
         Constraint::Length(PATTERN_HEIGHT),
         Constraint::Fill(1),
         Constraint::Length(STATUS_HEIGHT),
     ])
     .areas(area);
-    let [pattern, download] =
-        Layout::horizontal([Constraint::Fill(1), Constraint::Length(DOWNLOAD_WIDTH)]).areas(top);
+    let limit_width = match limit {
+        LimitShown::Yes => LIMIT_WIDTH,
+        LimitShown::No => 0,
+    };
+    let [pattern, limit, download] = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length(limit_width),
+        Constraint::Length(DOWNLOAD_WIDTH),
+    ])
+    .areas(top);
     let [results, history] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(HISTORY_WIDTH)]).areas(middle);
     Areas {
         pattern,
+        limit,
         download,
         results,
         history,
@@ -77,15 +95,20 @@ pub(crate) fn history_height(history: Rect) -> usize {
 }
 
 pub(crate) fn draw(frame: &mut Frame, app: &App, now: ListedAt) {
+    let limit_box = app.limit_box();
     let Areas {
         pattern,
+        limit,
         download,
         results,
         history,
         status: bottom,
-    } = layout(frame.area());
+    } = layout(frame.area(), LimitShown::of(limit_box));
 
     draw_pattern(frame, app, pattern);
+    if let Some(limit_box) = limit_box {
+        draw_limit(frame, app, limit_box, limit);
+    }
     draw_download(frame, app, download);
     draw_results(frame, app, results);
     draw_history(frame, app, now, history);
@@ -97,7 +120,7 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, now: ListedAt) {
 /// on the last line.
 fn draw_results(frame: &mut Frame, app: &App, area: Rect) {
     let (title, dim) = status::results_title(app);
-    let focused = app.focus == Focus::Results;
+    let focused = app.focus() == Focus::Results;
     let block = control_block(focused).title(title);
     let Some(rows) = app.view.rows() else {
         frame.render_widget(
@@ -144,7 +167,7 @@ fn draw_results(frame: &mut Frame, app: &App, area: Rect) {
 /// The session's history, newest first, two lines an entry; the entries
 /// below the window are counted on the last line.
 fn draw_history(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
-    let focused = app.focus == Focus::History;
+    let focused = app.focus() == Focus::History;
     let block = control_block(focused).title(" History ");
     let entries = app.view.history();
     if entries.is_empty() {
@@ -189,34 +212,48 @@ fn control_block(focused: bool) -> Block<'static> {
 }
 
 fn draw_pattern(frame: &mut Frame, app: &App, area: Rect) {
-    let focused = app.focus == Focus::Pattern;
+    let focused = app.focus() == Focus::Pattern;
     let block = control_block(focused).title(" Pattern ");
+    let bucket = Some(app.bucket.as_str());
+    draw_line_box(frame, block, bucket, &app.pattern, focused, area);
+}
+
+fn draw_limit(frame: &mut Frame, app: &App, limit: &LimitBox, area: Rect) {
+    let focused = app.focus() == Focus::Limit;
+    let (above, below) = status::limit_words(limit);
+    let block = control_block(focused)
+        .title(format!(" {above} "))
+        .title_bottom(format!(" {below} "));
+    draw_line_box(frame, block, None, limit.text(), focused, area);
+}
+
+/// A text box in `block`, after the prefix of `bucket`, and the cursor
+/// while it is `focused`.
+fn draw_line_box(
+    frame: &mut Frame,
+    block: Block,
+    bucket: Option<&str>,
+    text: &LineBox,
+    focused: bool,
+    area: Rect,
+) {
     let inner = block.inner(area);
-    let prefix = format!("s3://{}/", app.bucket);
-    let prefix_width = u16::try_from(prefix.chars().count()).unwrap_or(u16::MAX);
-    // The last column stays free for the cursor at the end of the text.
-    let text_width = inner
-        .width
-        .saturating_sub(prefix_width)
-        .saturating_sub(1)
-        .max(1);
-    let scroll = app.pattern.visual_scroll(usize::from(text_width));
-    let visible = from_column(app.pattern.value(), scroll);
-    let line = Line::from(vec![Span::from(prefix).dark_gray(), Span::from(visible)]);
-    frame.render_widget(Paragraph::new(line).block(block), area);
-    if focused {
-        let cursor = app.pattern.visual_cursor().saturating_sub(scroll);
-        let cursor = u16::try_from(cursor).unwrap_or(u16::MAX);
-        frame.set_cursor_position(Position::new(
-            inner.x.saturating_add(prefix_width).saturating_add(cursor),
-            inner.y,
-        ));
+    let view = LineView::new(
+        bucket,
+        text.value(),
+        text.cursor(),
+        usize::from(inner.width),
+    );
+    frame.render_widget(Paragraph::new(view.line()).block(block), area);
+    if focused && inner.width > 0 {
+        let cursor = u16::try_from(view.cursor()).unwrap_or(u16::MAX);
+        frame.set_cursor_position(Position::new(inner.x.saturating_add(cursor), inner.y));
     }
 }
 
 /// Always a Download button. Disabled until downloads are wired.
 fn draw_download(frame: &mut Frame, app: &App, area: Rect) {
-    let focused = app.focus == Focus::Download;
+    let focused = app.focus() == Focus::Download;
     let mut label = Style::new().fg(Color::DarkGray);
     if focused {
         label = label.add_modifier(Modifier::BOLD);
@@ -227,23 +264,6 @@ fn draw_download(frame: &mut Frame, app: &App, area: Rect) {
             .block(control_block(focused)),
         area,
     );
-}
-
-/// The text from display column `scroll` on. A wide character cut by the
-/// scroll edge shows as a space.
-fn from_column(text: &str, scroll: usize) -> String {
-    let mut column = 0;
-    let mut out = String::new();
-    for c in text.chars() {
-        let width = c.width().unwrap_or(0);
-        if column >= scroll {
-            out.push(c);
-        } else if column + width > scroll {
-            out.push(' ');
-        }
-        column += width;
-    }
-    out
 }
 
 fn draw_status(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
@@ -260,9 +280,9 @@ fn draw_status(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
     .areas(status);
     frame.render_widget(Paragraph::new(left), left_area);
     frame.render_widget(Paragraph::new(right).right_aligned(), right_area);
-    let hint = input::hints(app.focus)
+    let hint = input::hints(app.focus(), LimitShown::of(app.limit_box()))
         .iter()
-        .map(|(_, words)| *words)
+        .map(|hint| hint.words)
         .collect::<Vec<_>>()
         .join(" · ");
     frame.render_widget(Paragraph::new(hint.dark_gray()), hints);

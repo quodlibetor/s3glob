@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 093995af80fe3808be13f0752e90055c905d547e06f5899d17de8acfad970657 # shrinks to bucket = None, pieces = ["k", "l", "の", "2", "長", "👩\u{200d}💻", "-", ".", "ｶﾞ", "\n", "[", "3", "日", "p", "u\u{308}", "/", "4", "い", "0", "_", "n", "?", "本", "1", "{", "🎉", "m", "é", "*"], cursor = Index(6510615555426900571), width = 5

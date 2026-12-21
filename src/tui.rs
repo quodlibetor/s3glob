@@ -1,13 +1,17 @@
 //! `s3glob tui`: the interactive terminal app.
 //!
 //! ARCHITECTURE.md § *TUI* is the design. [`state`] holds what is shown
-//! and where focus is, [`render`] draws it, [`input`] maps keys onto it,
-//! [`driver`] runs the queries and [`status`] words their state; this
-//! module owns the terminal and the event loop.
+//! and where focus is, [`render`] draws it ([`line_view`] decides what a
+//! text box shows), [`input`] maps keys onto it,
+//! [`limit`] is the limit control's number, [`driver`] runs the queries and
+//! [`status`] words their state; this module owns the terminal and the
+//! event loop.
 
 mod driver;
 mod input;
+mod limit;
 mod line_edit;
+mod line_view;
 mod render;
 mod scroll;
 mod state;

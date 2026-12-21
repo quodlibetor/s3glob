@@ -1,11 +1,14 @@
 //! Keys to state changes. The one decider for what a key does, and the
 //! only writer of focus.
 
+use std::num::NonZeroUsize;
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use super::limit::LimitBox;
 use super::line_edit::{Applied, LineBox};
 use super::scroll::Move;
-use super::state::Focus;
+use super::state::{Focus, LimitShown, StoredFocus};
 
 /// A pane with a selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -41,6 +44,9 @@ pub(crate) enum KeyOutcome {
     /// Tab or Enter in the results: put the selected match in the pattern
     /// box.
     Pick(Then),
+    /// Enter in the limit control: raise the prefix limit to this and issue
+    /// the pattern now. The number is always `LimitBox::raised`'s.
+    Raise(NonZeroUsize),
     Quit,
 }
 
@@ -59,11 +65,13 @@ pub(crate) enum ResultsAt {
 /// pattern box: in it, `q` is part of a glob. Shift-Tab moves to the
 /// previous control everywhere; Tab to the next, except in the results,
 /// where it picks. Arrows cross controls only where they have no other
-/// use. A key that changes the text is `Edited`; one that only moves the
-/// cursor is `Nothing`.
+/// use. A key that changes the pattern is `Edited`; one that only moves the
+/// cursor, or edits the limit control, is `Nothing`. `limit` is the limit
+/// control, `None` while it is hidden.
 pub(crate) fn handle_key(
-    focus: &mut Focus,
+    focus: &mut StoredFocus,
     pattern: &mut LineBox,
+    limit: Option<&mut LimitBox>,
     results_at: ResultsAt,
     key: KeyEvent,
 ) -> KeyOutcome {
@@ -74,40 +82,68 @@ pub(crate) fn handle_key(
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         return KeyOutcome::Quit;
     }
-    match (*focus, key.code) {
+    let shown = LimitShown::of(limit.as_deref());
+    let at = focus.get(shown);
+    // A control that went while it had focus doesn't get it back when it
+    // comes again: the person has been typing in the pattern box.
+    focus.set(at);
+    match (at, key.code) {
         (Focus::Results, KeyCode::Tab) => return KeyOutcome::Pick(Then::Run),
-        (_, KeyCode::Tab) => *focus = focus.next(),
-        (_, KeyCode::BackTab) => *focus = focus.prev(),
+        (_, KeyCode::Tab) => focus.set(at.next(shown)),
+        (_, KeyCode::BackTab) => focus.set(at.prev(shown)),
         // The crossing keys match any modifiers: no line edit binds Down,
         // and a modified Right at the end has nothing left to move over.
-        (Focus::Pattern, KeyCode::Down) => {
-            *focus = Focus::Results;
+        (Focus::Pattern | Focus::Limit, KeyCode::Down) => {
+            focus.set(Focus::Results);
             return KeyOutcome::Move(Pane::Results, Move::Home);
         }
-        (Focus::Pattern, KeyCode::Right) if at_end(pattern) => *focus = Focus::Download,
+        (Focus::Pattern, KeyCode::Right) if at_end(pattern) => focus.set(at.next(shown)),
         (Focus::Pattern, KeyCode::Enter) => return KeyOutcome::RunNow,
         (Focus::Pattern, _) => return edit(pattern, key),
-        (Focus::Download, KeyCode::Left) => *focus = Focus::Pattern,
-        (Focus::Download | Focus::Results | Focus::History, KeyCode::Char('q')) => {
+        (Focus::Download, KeyCode::Left) => focus.set(at.prev(shown)),
+        (Focus::Download, KeyCode::Right) if shown == LimitShown::Yes => {
+            focus.set(at.next(shown));
+        }
+        (Focus::Limit | Focus::Download | Focus::Results | Focus::History, KeyCode::Char('q')) => {
             return KeyOutcome::Quit;
         }
         // The button is disabled until downloads are wired.
         (Focus::Download, _) => {}
+        (Focus::Limit, code) => {
+            // `StoredFocus::get` gives `Limit` only with a box.
+            let Some(limit) = limit else {
+                return KeyOutcome::Nothing;
+            };
+            match code {
+                KeyCode::Right if at_end(limit.text()) => focus.set(at.next(shown)),
+                KeyCode::Left if limit.text().cursor() == 0 => focus.set(at.prev(shown)),
+                KeyCode::Enter => {
+                    // The control already shows why a text is refused.
+                    if let Ok(raised) = limit.raised() {
+                        // Not left here: a second Enter pressed by habit
+                        // would raise the limit again.
+                        focus.set(Focus::Pattern);
+                        return KeyOutcome::Raise(raised);
+                    }
+                }
+                _ => limit.apply(&key),
+            }
+        }
         (Focus::Results, code) => {
             let up = matches!(code, KeyCode::Up | KeyCode::Char('k'));
             if up && results_at == ResultsAt::FirstRow {
                 // The pattern box keeps its cursor: leaving it changed nothing.
-                *focus = Focus::Pattern;
+                focus.set(Focus::Pattern);
                 return KeyOutcome::Nothing;
             }
             if let Some(step) = selection_move(code) {
                 return KeyOutcome::Move(Pane::Results, step);
             }
             match code {
-                KeyCode::Right => *focus = Focus::History,
+                KeyCode::Right => focus.set(Focus::History),
                 // Focus moves even with nothing to pick.
                 KeyCode::Enter => {
-                    *focus = Focus::Pattern;
+                    focus.set(Focus::Pattern);
                     return KeyOutcome::Pick(Then::Edit);
                 }
                 _ => return type_into_pattern(focus, pattern, key),
@@ -118,10 +154,10 @@ pub(crate) fn handle_key(
                 return KeyOutcome::Move(Pane::History, step);
             }
             match code {
-                KeyCode::Left => *focus = Focus::Results,
+                KeyCode::Left => focus.set(Focus::Results),
                 // Focus moves even with no entry to recall.
                 KeyCode::Enter => {
-                    *focus = Focus::Pattern;
+                    focus.set(Focus::Pattern);
                     return KeyOutcome::Recall;
                 }
                 KeyCode::Char('r') => return KeyOutcome::Rerun,
@@ -148,13 +184,13 @@ fn selection_move(code: KeyCode) -> Option<Move> {
 /// A printable character with no command in a pane moves focus to the
 /// pattern box and is typed there, so typing starts a new ls. Any other
 /// key does nothing.
-fn type_into_pattern(focus: &mut Focus, pattern: &mut LineBox, key: KeyEvent) -> KeyOutcome {
+fn type_into_pattern(focus: &mut StoredFocus, pattern: &mut LineBox, key: KeyEvent) -> KeyOutcome {
     let printable =
         matches!(key.code, KeyCode::Char(_)) && (key.modifiers - KeyModifiers::SHIFT).is_empty();
     if !printable {
         return KeyOutcome::Nothing;
     }
-    *focus = Focus::Pattern;
+    focus.set(Focus::Pattern);
     // The cursor goes to the end first, so the key extends the glob.
     pattern.go_to_end();
     edit(pattern, key)
@@ -167,8 +203,8 @@ fn edit(pattern: &mut LineBox, key: KeyEvent) -> KeyOutcome {
     }
 }
 
-fn at_end(pattern: &LineBox) -> bool {
-    pattern.cursor() == pattern.value().chars().count()
+fn at_end(text: &LineBox) -> bool {
+    text.cursor() == text.value().chars().count()
 }
 
 /// Declares `KeyClass` and `KEY_CLASSES` from one list, so the list holds
@@ -198,10 +234,13 @@ key_classes!(
     Tab,
     BackTab,
     Right,
-    /// Right in the pattern box with the cursor before the end.
+    /// Right in a text box with the cursor before the end.
     RightNotAtEnd,
     CtrlRight,
     Left,
+    /// Left in a text box with the cursor past the start.
+    LeftNotAtStart,
+    CtrlLeft,
     Enter,
     Q,
     R,
@@ -215,6 +254,7 @@ key_classes!(
     Home,
     End,
     Char,
+    Digit,
     ShiftChar,
     CtrlChar,
     AltChar,
@@ -245,7 +285,8 @@ impl KeyClass {
             KeyClass::Tab => plain(KeyCode::Tab),
             KeyClass::BackTab => plain(KeyCode::BackTab),
             KeyClass::Right | KeyClass::RightNotAtEnd => plain(KeyCode::Right),
-            KeyClass::Left => plain(KeyCode::Left),
+            KeyClass::Left | KeyClass::LeftNotAtStart => plain(KeyCode::Left),
+            KeyClass::CtrlLeft => ctrl(KeyCode::Left),
             KeyClass::Enter => plain(KeyCode::Enter),
             KeyClass::Q => plain(KeyCode::Char('q')),
             KeyClass::R => plain(KeyCode::Char('r')),
@@ -258,55 +299,127 @@ impl KeyClass {
             KeyClass::Home => plain(KeyCode::Home),
             KeyClass::End => plain(KeyCode::End),
             KeyClass::Char => plain(KeyCode::Char('x')),
+            KeyClass::Digit => plain(KeyCode::Char('7')),
             KeyClass::Backspace => plain(KeyCode::Backspace),
             KeyClass::Unused => plain(KeyCode::F(5)),
         }
     }
 }
 
-/// The key hints for a focus: the classes each names, and its words.
-/// `key_table_is_exhaustive` checks that every named class does something
-/// in that focus.
-pub(crate) fn hints(focus: Focus) -> &'static [(&'static [KeyClass], &'static str)] {
+/// One entry of a focus's key hints.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Hint {
+    /// The keys the words name.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "`key_table_is_exhaustive` checks the words by it")
+    )]
+    pub(crate) keys: &'static [KeyClass],
+    pub(crate) words: &'static str,
+    /// The control the words say the key goes to, if they name one.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "`key_table_is_exhaustive` checks the words by it")
+    )]
+    pub(crate) to: Option<Focus>,
+}
+
+/// The key hints for a focus. `key_table_is_exhaustive` checks that every
+/// named key does something in that focus, and goes where its words say.
+pub(crate) fn hints(focus: Focus, limit: LimitShown) -> &'static [Hint] {
     use KeyClass as K;
-    const MOVES: &[KeyClass] = &[
-        K::Up,
-        K::Down,
-        K::J,
-        K::K,
-        K::PageUp,
-        K::PageDown,
-        K::Home,
-        K::End,
-    ];
+    const fn acts(keys: &'static [KeyClass], words: &'static str) -> Hint {
+        Hint {
+            keys,
+            words,
+            to: None,
+        }
+    }
+    const fn goes(keys: &'static [KeyClass], words: &'static str, to: Focus) -> Hint {
+        Hint {
+            keys,
+            words,
+            to: Some(to),
+        }
+    }
+    const MOVES: Hint = acts(
+        &[
+            K::Up,
+            K::Down,
+            K::J,
+            K::K,
+            K::PageUp,
+            K::PageDown,
+            K::Home,
+            K::End,
+        ],
+        "↑↓ j k PgUp PgDn Home End: move",
+    );
+    const Q_QUITS: Hint = acts(&[K::Q], "q quit");
+    const CTRL_C_QUITS: Hint = acts(&[K::CtrlC], "Ctrl-C quit");
+    const TO_PATTERN: Hint = goes(&[K::Left], "←: pattern", Focus::Pattern);
+    const TAB_TO_RESULTS: Hint = goes(&[K::Tab], "Tab: results", Focus::Results);
     match focus {
-        Focus::Pattern => &[
-            (&[K::Char], "type a glob"),
-            (&[K::Enter], "Enter: list now"),
-            (&[K::Down], "↓: matches"),
-            (&[K::Tab, K::Right], "Tab or → at the end: Download"),
-            (&[K::CtrlC], "Ctrl-C quit"),
-        ],
-        Focus::Download => &[
-            (&[K::Left], "←: pattern"),
-            (&[K::Tab], "Tab: results"),
-            (&[K::Q], "q quit"),
-            (&[K::CtrlC], "Ctrl-C quit"),
-        ],
-        Focus::Results => &[
-            (MOVES, "↑↓ j k PgUp PgDn Home End: move"),
-            (&[K::Tab], "Tab: use and run"),
-            (&[K::Enter], "Enter: use and edit"),
-            (&[K::Right], "→: history"),
-            (&[K::Char], "type: new glob"),
-            (&[K::Q], "q quit"),
-        ],
-        Focus::History => &[
-            (MOVES, "↑↓ j k PgUp PgDn Home End: move"),
-            (&[K::Enter], "Enter: recall"),
-            (&[K::R], "r: run again"),
-            (&[K::Left], "←: results"),
-            (&[K::Q], "q quit"),
-        ],
+        Focus::Pattern => {
+            const {
+                &[
+                    acts(&[K::Char], "type a glob"),
+                    acts(&[K::Enter], "Enter: list now"),
+                    goes(&[K::Down], "↓: matches", Focus::Results),
+                    goes(&[K::Tab], "Tab: Download", Focus::Download),
+                    CTRL_C_QUITS,
+                ]
+            }
+        }
+        Focus::Limit => {
+            const {
+                &[
+                    acts(&[K::Enter], "Enter: raise, rerun (more requests)"),
+                    acts(&[K::Digit], "type: edit"),
+                    TAB_TO_RESULTS,
+                    Q_QUITS,
+                ]
+            }
+        }
+        Focus::Download => match limit {
+            LimitShown::No => const { &[TO_PATTERN, TAB_TO_RESULTS, Q_QUITS, CTRL_C_QUITS] },
+            LimitShown::Yes => {
+                const {
+                    &[
+                        TO_PATTERN,
+                        goes(
+                            &[K::Tab, K::Right],
+                            "Tab or →: raise the limit",
+                            Focus::Limit,
+                        ),
+                        Q_QUITS,
+                        CTRL_C_QUITS,
+                    ]
+                }
+            }
+        },
+        Focus::Results => {
+            const {
+                &[
+                    MOVES,
+                    acts(&[K::Tab], "Tab: use and run"),
+                    acts(&[K::Enter], "Enter: use and edit"),
+                    goes(&[K::Right], "→: history", Focus::History),
+                    acts(&[K::Char], "type: new glob"),
+                    Q_QUITS,
+                ]
+            }
+        }
+        Focus::History => {
+            const {
+                &[
+                    MOVES,
+                    acts(&[K::Enter], "Enter: recall"),
+                    acts(&[K::R], "r: run again"),
+                    goes(&[K::Left], "←: results", Focus::Results),
+                    Q_QUITS,
+                ]
+            }
+        }
     }
 }

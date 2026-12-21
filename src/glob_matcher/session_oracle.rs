@@ -696,7 +696,10 @@ async fn run_case_with<C: SessionCache>(
                     ..
                 }),
             ) => {
-                if fresh(report) && limit.as_ref() != Some(got_limit) {
+                // `found` is left out: it can depend on the order scans
+                // arrive in.
+                let stopped_at = |l: &PrefixLimit| (l.limit(), l.glob().to_owned());
+                if fresh(report) && limit.as_ref().map(stopped_at) != Some(stopped_at(got_limit)) {
                     return fail(format!(
                         "stopped at {got_limit}, but the uncached run stopped at {limit:?}"
                     ));

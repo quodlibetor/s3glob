@@ -417,8 +417,9 @@ struct Opts {
     /// A pattern like `*/x/*` makes s3glob list every prefix that `*`
     /// matches. If one step of the pattern expands to more than N
     /// prefixes, s3glob stops, prints the matches it has found, and exits
-    /// non-zero because the listing may be incomplete. Raise this to let it go
-    /// further, at the cost of one request per prefix.
+    /// non-zero because the listing may be incomplete. Raise this to let it
+    /// go further, at the cost of one or more requests for each prefix it
+    /// goes on to search.
     #[clap(
         long,
         global = true,
@@ -2020,7 +2021,11 @@ mod tests {
             let failures = Failures {
                 count,
                 limit: limit.then(|| {
-                    glob_matcher::PrefixLimit::at(NonZeroUsize::new(100_000).unwrap(), "x/*")
+                    glob_matcher::PrefixLimit::at(
+                        NonZeroUsize::new(100_000).unwrap(),
+                        "x/*",
+                        100_001,
+                    )
                 }),
             };
             let end = run_end(fail_fast, &[Lost::Subtree("s3://b/x/".to_owned())]);

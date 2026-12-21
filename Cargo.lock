@@ -3205,7 +3205,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tui-input",
- "unicode-width",
  "url",
 ]
 

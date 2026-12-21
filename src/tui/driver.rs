@@ -17,11 +17,12 @@ use ratatui::layout::{Rect, Size};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 use super::input::{KeyOutcome, Pane, ResultsAt, Then, handle_key};
+use super::limit::LimitBox;
 use super::render;
 use super::scroll::{Move, Scroll};
-use super::state::App;
+use super::state::{App, LimitShown};
 use crate::cache::Cache;
-use crate::glob_matcher::{GlobOptions, PrefixLimit, PrefixResult, pattern_for_match};
+use crate::glob_matcher::{GlobOptions, PrefixResult, pattern_for_match};
 use crate::listing::PageSource;
 use crate::run_control::{ErrorPolicy, Lost};
 use crate::session::history::EntryId;
@@ -72,12 +73,13 @@ impl Matched {
 }
 
 /// What a query has sent so far.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Progress {
     pub(crate) matched: Matched,
     /// The messages of its `ListingFailed` events.
     pub(crate) failures: Vec<String>,
-    pub(crate) limit: Option<PrefixLimit>,
+    /// The limit control, once the query stopped at the prefix limit.
+    limit: Option<LimitBox>,
 }
 
 /// The current query while its events are read.
@@ -102,6 +104,7 @@ pub(crate) struct Ended {
     pattern: String,
     matched: Matched,
     outcome: Outcome,
+    limit: Option<LimitBox>,
 }
 
 pub(crate) enum Phase {
@@ -130,6 +133,25 @@ impl Phase {
             Phase::Running(r) => Some(&r.pattern),
             Phase::Ending(e) => Some(&e.pattern),
             Phase::Ended(e) => Some(&e.pattern),
+        }
+    }
+
+    /// The current query's limit control, if it stopped at the limit.
+    fn limit(&self) -> Option<&LimitBox> {
+        match self {
+            Phase::Idle => None,
+            Phase::Running(r) => r.progress.limit.as_ref(),
+            Phase::Ending(e) => e.progress.limit.as_ref(),
+            Phase::Ended(e) => e.limit.as_ref(),
+        }
+    }
+
+    fn limit_mut(&mut self) -> Option<&mut LimitBox> {
+        match self {
+            Phase::Idle => None,
+            Phase::Running(r) => r.progress.limit.as_mut(),
+            Phase::Ending(e) => e.progress.limit.as_mut(),
+            Phase::Ended(e) => e.limit.as_mut(),
         }
     }
 }
@@ -166,7 +188,6 @@ pub(crate) enum Outcome {
     Incomplete {
         messages: Vec<String>,
         lost: Vec<Lost>,
-        limit: Option<PrefixLimit>,
     },
     Cancelled,
     ParseError {
@@ -290,10 +311,40 @@ impl QueryView {
         self.deadline.is_some()
     }
 
+    /// Whether the current query stopped at the prefix limit, whatever the
+    /// pattern box holds now.
+    pub(crate) fn limit_hit(&self) -> bool {
+        self.phase.limit().is_some()
+    }
+
+    /// The limit control, when it is shown: the current query stopped at
+    /// the limit, and the pattern box, holding `pattern`, still has its
+    /// glob. So Enter in the control runs what the box shows.
+    pub(crate) fn limit_box(&self, pattern: &str) -> Option<&LimitBox> {
+        self.phase.limit().filter(|_| self.issued_is(pattern))
+    }
+
+    /// As [`Self::limit_box`], to edit. It takes the text, so the driver
+    /// can lend the pattern box and the focus out beside it.
+    pub(super) fn limit_box_mut(&mut self, pattern: &str) -> Option<&mut LimitBox> {
+        if self.issued_is(pattern) {
+            self.phase.limit_mut()
+        } else {
+            None
+        }
+    }
+
+    /// Whether `pattern` is the current query's glob.
+    fn issued_is(&self, pattern: &str) -> bool {
+        self.phase.pattern() == Some(pattern)
+    }
+
     /// Record the pane heights for a terminal of `size`, and re-follow the
     /// selection with them.
     fn set_size(&mut self, size: Size) {
-        let areas = render::layout(Rect::new(0, 0, size.width, size.height));
+        // The limit control takes its room from the pattern box alone, so
+        // the panes' heights are the same with it and without.
+        let areas = render::layout(Rect::new(0, 0, size.width, size.height), LimitShown::No);
         self.results_height = render::results_height(areas.results);
         self.history_height = render::history_height(areas.history);
         if let Some(rows) = &mut self.rows {
@@ -416,6 +467,8 @@ pub(crate) struct Driver<S: PageSource> {
     app: App,
     session: Session<Cache<S>>,
     cache: Arc<Cache<S>>,
+    /// What every query is issued with. Only a raise (row 33a) changes it,
+    /// and only its prefix limit, upwards.
     glob_options: GlobOptions,
     next_id: u64,
     /// The `finish()` of every handle that left `Phase::Running`.
@@ -534,8 +587,16 @@ impl<S: PageSource> Driver<S> {
     fn apply_input(&mut self, input: Input) -> io::Result<Flow> {
         match input {
             Input::Terminal(Event::Key(key)) => {
-                let results_at = self.app.view.results_at();
-                match handle_key(&mut self.app.focus, &mut self.app.pattern, results_at, key) {
+                let App {
+                    bucket: _,
+                    focus,
+                    pattern,
+                    cache_bytes: _,
+                    view,
+                } = &mut self.app;
+                let results_at = view.results_at();
+                let limit = view.limit_box_mut(pattern.value());
+                match handle_key(focus, pattern, limit, results_at, key) {
                     KeyOutcome::Quit => return Ok(Flow::Quit),
                     KeyOutcome::Nothing => {}
                     KeyOutcome::Move(Pane::Results, step) => {
@@ -571,6 +632,11 @@ impl<S: PageSource> Driver<S> {
                             }
                         }
                     }
+                    // Row 33a: the raised limit holds for every later query.
+                    KeyOutcome::Raise(limit) => {
+                        self.glob_options.max_prefixes = limit;
+                        self.issue();
+                    }
                     KeyOutcome::RunNow => {
                         if !self.app.pattern.value().is_empty() {
                             self.issue();
@@ -598,7 +664,7 @@ impl<S: PageSource> Driver<S> {
                 let pattern = self.app.pattern.value();
                 // In `Idle` the rows are empty, so even a pattern an earlier
                 // query had is issued.
-                let issued = self.app.view.phase.pattern() == Some(pattern);
+                let issued = self.app.view.issued_is(pattern);
                 if !issued && !pattern.is_empty() {
                     self.issue();
                 }
@@ -635,7 +701,9 @@ impl<S: PageSource> Driver<S> {
             }),
         );
         match old {
-            Phase::Running(old) => self.finish(old),
+            Phase::Running(old) => {
+                self.finish(old.id, old.pattern, old.progress.matched, old.handle);
+            }
             Phase::Idle | Phase::Ending(_) | Phase::Ended(_) => {}
         }
     }
@@ -647,24 +715,20 @@ impl<S: PageSource> Driver<S> {
         match std::mem::replace(&mut self.app.view.phase, Phase::Idle) {
             Phase::Running(running) => {
                 running.handle.canceller().cancel();
-                self.finish(running);
+                let matched = running.progress.matched;
+                self.finish(running.id, running.pattern, matched, running.handle);
             }
             Phase::Idle | Phase::Ending(_) | Phase::Ended(_) => {}
         }
     }
 
-    fn finish(&mut self, running: Running) {
-        let Running {
-            id,
-            pattern,
-            handle,
-            progress,
-        } = running;
+    /// Wait for a query that left `Running` among the finishing ones.
+    fn finish(&mut self, id: QueryId, pattern: String, matched: Matched, handle: QueryHandle) {
         self.finishing.push(Box::pin(async move {
             Finished {
                 id,
                 pattern,
-                matched: progress.matched,
+                matched,
                 status: handle.finish().await,
             }
         }));
@@ -711,19 +775,27 @@ impl<S: PageSource> Driver<S> {
                 }
             }
             QueryEvent::ListingFailed { message } => running.progress.failures.push(message),
-            QueryEvent::LimitReached(limit) => running.progress.limit = Some(limit),
+            QueryEvent::LimitReached(limit) => {
+                running.progress.limit = Some(LimitBox::new(limit));
+            }
         }
     }
 
     fn on_stream_end(&mut self) {
         match std::mem::replace(&mut self.app.view.phase, Phase::Idle) {
             Phase::Running(running) => {
+                let Running {
+                    id,
+                    pattern,
+                    handle,
+                    progress,
+                } = running;
+                self.finish(id, pattern.clone(), progress.matched, handle);
                 self.app.view.phase = Phase::Ending(Ending {
-                    id: running.id,
-                    pattern: running.pattern.clone(),
-                    progress: running.progress.clone(),
+                    id,
+                    pattern,
+                    progress,
                 });
-                self.finish(running);
             }
             other @ (Phase::Idle | Phase::Ending(_) | Phase::Ended(_)) => {
                 self.app.view.phase = other;
@@ -764,11 +836,18 @@ impl<S: PageSource> Driver<S> {
             rows.listed_at = listed_at;
         }
         if current {
+            let limit = match std::mem::replace(&mut view.phase, Phase::Idle) {
+                Phase::Running(Running { progress, .. })
+                | Phase::Ending(Ending { progress, .. }) => progress.limit,
+                Phase::Ended(ended) => ended.limit,
+                Phase::Idle => None,
+            };
             view.phase = Phase::Ended(Ended {
                 id,
                 pattern,
                 matched,
                 outcome,
+                limit,
             });
         }
     }
@@ -792,14 +871,11 @@ fn outcome_of(status: TerminalStatus) -> (Outcome, Option<ListedAt>) {
         TerminalStatus::Failed(Failure::Incomplete {
             messages,
             lost,
-            limit,
+            // Its `LimitReached` event put the control in the query's phase.
+            limit: _,
             report,
         }) => (
-            Outcome::Incomplete {
-                messages,
-                lost,
-                limit,
-            },
+            Outcome::Incomplete { messages, lost },
             report.oldest_listed_at(),
         ),
     }

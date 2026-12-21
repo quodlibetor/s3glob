@@ -1762,8 +1762,9 @@ through to `S3GlobMatcher::set_max_prefixes`. Help text:
     A pattern like `*/x/*` makes s3glob list every prefix that `*`
     matches. If one step of the pattern expands to more than N
     prefixes, s3glob stops, prints the matches it has found, and exits
-    non-zero because the listing may be incomplete. Raise this to let it go
-    further, at the cost of one request per prefix.
+    non-zero because the listing may be incomplete. Raise this to let it
+    go further, at the cost of one or more requests for each prefix it
+    goes on to search.
 ```
 
 A session takes the limit per query: it rides on the `S3GlobMatcher`
@@ -3366,7 +3367,7 @@ the Download button is disabled.
 - When the current query stopped at the prefix limit, the limit control
   sits between the two at the same height, `LIMIT_WIDTH` (22) columns
   wide (*The limit control*). The pattern box gives up the width: on 80
-  columns it keeps 46, and its text scrolls as in any narrow box. So the
+  columns it keeps 46, and shows what fits (*The pattern box*). So the
   control moves nothing but the pattern box's right edge: the button, the
   rows and the panes' heights stay as they were. `render::layout` takes
   the `LimitShown`; `LIMIT_WIDTH` fits both borders' words for a limit of
@@ -3531,15 +3532,18 @@ that names the wrong control for what is shown, fails. The words, with
 
 | Focus | Hints |
 | --- | --- |
-| `Pattern` | "type a glob" (`Char`) · "Enter: list now" · "↓: matches" ⇒ `Results` · "Tab or → at the end: Download" ⇒ `Download` · "Ctrl-C quit" |
-| `Limit` | "Enter: raise, rerun" · "type: edit (≤1 request/prefix)" (`Digit`) · "Tab: results" ⇒ `Results` · "q quit" |
+| `Pattern` | "type a glob" (`Char`) · "Enter: list now" · "↓: matches" ⇒ `Results` · "Tab: Download" ⇒ `Download` · "Ctrl-C quit" |
+| `Limit` | "Enter: raise, rerun (more requests)" · "type: edit" (`Digit`) · "Tab: results" ⇒ `Results` · "q quit" |
 | `Download`, control hidden | "←: pattern" ⇒ `Pattern` · "Tab: results" ⇒ `Results` · "q quit" · "Ctrl-C quit" |
 | `Download`, control shown | "←: pattern" ⇒ `Pattern` · "Tab or →: raise the limit" ⇒ `Limit` · "q quit" · "Ctrl-C quit" |
 | `Results` | "↑↓ j k PgUp PgDn Home End: move" · "Tab: use and run" · "Enter: use and edit" · "→: history" ⇒ `History` · "type: new glob" · "q quit" |
 | `History` | "↑↓ j k PgUp PgDn Home End: move" · "Enter: recall" · "r: run again" · "←: results" ⇒ `Results` · "q quit" |
 
 "↑" leaving the results at the first row is not hinted: Up also moves
-the selection, so the hint would read as a move.
+the selection, so the hint would read as a move. "→" from the pattern box
+to the Download button isn't either: it needs the cursor at the end, and
+the pattern box's hints must fit an 80-column terminal, "Ctrl-C quit"
+included.
 
 #### Picking a match
 
@@ -3671,7 +3675,7 @@ LineBox                                                       a text box's text;
   LineBox::apply(&mut self, &KeyEvent) -> Applied             Changed | Unchanged | Unbound
   LineBox::replace(&mut self, text: String)                   the whole text; cursor at the end; kill buffer kept
   LineBox::go_to_end(&mut self)                               cursor to the end; text unchanged
-  LineBox::value(&self) -> &str, cursor(&self) -> usize, visual_scroll(&self, width) -> usize
+  LineBox::value(&self) -> &str, cursor(&self) -> usize
 ```
 
 **Every text box is a `LineBox`**: `App::pattern` is one, and so are the
@@ -3960,10 +3964,13 @@ what the stopped run received.
 ```
 
 The top border names the limit in force and the bottom one how many
-prefixes the stopped step had. Going on costs up to about one request
-per prefix at the next step, fewer when the pattern filters them first:
-in `*foo/*` the `foo/` drops most of what the first `*` found before
-anything is requested, though the limit counts them all. The box starts
+prefixes the stopped step had. Going on costs one or more requests for
+each prefix discovery goes on to search: a check may be followed by a
+head, and a listing takes a request a page (*Discovery limits*, the table
+of what consuming a frontier costs). There is no upper bound to state. It
+isn't every prefix found, though: in `*foo/*` the `foo/` drops most of
+what the first `*` found before anything is requested, and the limit
+counts them all. The box starts
 out holding a limit that lets that step pass, so from the pattern box the
 whole raise is Tab, Tab, Enter.
 
@@ -3990,8 +3997,8 @@ NotALimit = Empty | TooLarge | NotAbove(NonZeroUsize)
   limit in force are `NotAbove`: such a run would stop at the same place
   or sooner. Text that doesn't fit a `usize` is `TooLarge`.
 - **There is no other maximum.** A very large limit is what
-  `--max-prefixes` accepts too. The box shows the cost it can know, and a
-  run that turns out too big is stopped like any other, by refining the
+  `--max-prefixes` accepts too. The box shows the size of the step it
+  knows of, and a run that turns out too big is stopped like any other, by refining the
   pattern.
 - `status::limit_words(&LimitBox) -> (String, String)` words both
   borders, an exhaustive `match` over `NotALimit`: "Raise 100000 to", and
@@ -4003,9 +4010,9 @@ NotALimit = Empty | TooLarge | NotAbove(NonZeroUsize)
 have held: `Frontier::checked_extend` has the count in hand when it
 refuses. It is a lower bound. At an `Any` whose other scans were aborted
 they might have added more, and a later step can expand further; hence
-the "+". It predicts the next step's cost only as an upper estimate: up
-to about one request per prefix, fewer when the pattern filters them
-first or the cache answers. **The number accepted in the box, not
+the "+". It says how big the step is, not what it costs: a prefix the
+pattern goes on to search takes one or more requests, and one a filter
+drops, or the cache answers for, takes none. **The number accepted in the box, not
 `found`, is what guards every later step.** `PrefixLimit`'s `Display` and the daemon's
 `Limit` don't carry it. At an `Any` with several roots it depends on the
 order the scans arrive in, so the session oracle compares a stop's glob
@@ -4058,9 +4065,11 @@ is private. `StoredFocus::get(LimitShown) -> Focus` is the only way to
 read it, and reads a stored `Limit` as `Pattern` when the control is
 hidden; `StoredFocus::set` is the only way to write it. `render` reads it
 through `App::focus()`, and `handle_key` with whether it was given a box,
-after the `Press` filter. The newtype, not a private field of `App`,
-holds the rule, because the driver must lend the focus to `handle_key`
-beside the pattern box and the limit box.
+after the `Press` filter. `handle_key` stores what it read, so a control
+that comes back doesn't take the focus again from a person who has pressed
+a key since. The newtype, not a private field of `App`, holds the rule,
+because the driver must lend the focus to `handle_key` beside the pattern
+box and the limit box.
 
 Nothing hides the control under focus today: a successful Enter moves
 focus to the pattern box itself, and no other key there changes the
@@ -4621,12 +4630,38 @@ channel of `Event`s and the terminal by `TestBackend`.
 
 ### The pattern box
 
-The visible text starts at `visual_scroll`, which counts display
-columns, so the render skips characters by their display width
-(`unicode-width`, the version ratatui uses), not by count; a wide
-character cut by the scroll edge shows as a space. The text area keeps
-its last column free for the cursor, so a cursor at the end of a long
-pattern sits inside the box, not on its border.
+`LineView::new(bucket, text, cursor, width)`, in `tui::line_view`, is
+**the one decider for what a text box shows**: the bucket's prefix, the
+markers, the visible text and the cursor's column. The limit control's
+number goes through it too, with no bucket. It is pure, and `render` only
+draws it.
+
+```text
+┃s3://abcdefghijklm…/…5/20/K*/*_2358*.gz.tmp ┃    the bucket's end and the glob's start hidden
+┃s3://abcdefghijklm…/2013/05/20/K*/*_2358*.g…┃    the glob's end hidden, the cursor at its start
+```
+
+- **The bucket gives way first.** `s3://bucket/` is whole when that leaves
+  the glob 24 columns (`MIN_TEXT`; the cursor and the markers count).
+  Otherwise its end is cut and it reads `s3://buck…/`, so the glob always
+  has those 24. The status block's title has the whole name. In a box
+  of 26 columns or fewer the prefix is `…/` alone and the glob has the
+  rest; under 7 there is no prefix.
+- **What is hidden is marked.** When the glob's start or end is out of
+  view, a dim `…` takes a column on that side. So `2013/05/20/K*/x` can't
+  read as `s3://bucket/05/20/K*/x`.
+- **The view follows the cursor**: it starts at the first character with
+  which the cursor still fits, and is worked out afresh from the cursor on
+  each draw. At the end of the text the cursor takes a column of its own.
+- **It counts what the terminal draws**: whole graphemes, split by
+  ratatui's own `Span::styled_graphemes` and measured by its `CellWidth`,
+  which gives some characters more columns than `unicode-width` does. So the cursor is
+  on its character after wide, combining and joined ones, and a grapheme
+  is shown whole or not at all. A control character, or one that takes no
+  column, which ratatui would leave out, shows as `�`.
+- The cursor is inside the box at every width. In a text area under 5
+  columns, which may not hold a wide character between two markers, it may
+  sit on a marker instead of on its character.
 
 ### The terminal
 
@@ -4708,7 +4743,8 @@ process-global; its tests rely on nextest's one process per test.
 | The limit control's box is the current query's | type: it is inside `Phase`, so it goes when the phase is replaced |
 | The TUI's limit never goes down, and the control's limit in force is the driver's | type: `KeyOutcome::Raise`'s number comes only from `LimitBox::raised`, which is above the hit limit; row 33a is the only writer of `max_prefixes`, and it issues, which replaces the phase and the box in it. `a_raised_limit_holds_for_later_queries` |
 | A raised re-run requests no page the stopped run received, and its results equal a fresh uncached run's | the cache's questions carry no limit, so the re-run asks the same ones; `a_raised_limit_requests_only_what_the_stopped_run_did_not_receive`, one case per stop site |
-| Only `handle_key` moves focus | `StoredFocus::set` is called in `handle_key` alone; `Recall`'s move to the pattern is its row, not the driver's |
+| Only `handle_key` moves focus | `StoredFocus::set` is called in `tui::input` alone, by `handle_key` and its helper `type_into_pattern`; `Recall`'s move to the pattern is its row, not the driver's |
+| A text box marks everything it hides, and its cursor is inside it and on its character, unless the box is too narrow for that (*The pattern box*) | `LineView::new` decides both; `prop_a_line_view_marks_what_it_hides_and_holds_the_cursor`, over bucket names, texts, cursors and widths, drawn into a ratatui buffer |
 | A key acts once | the `Press` filter in `handle_key`; `keys_that_leave_the_text_alone_change_no_query` sends a release |
 | The TUI spawns no task or thread | the spawn lint, with no exception in `tui` |
 | Nothing the crate writes to stderr reaches the terminal while the TUI is up: no log line, no panic message, no progress output | `stderr_capture`'s active flag, read by its writer and by `main`'s panic hook; `Progress::print` writes through it and `progress` is hidden for `tui`; clippy `disallowed-macros` on `std::eprintln`, `std::eprint`, `std::println` and `std::print`, with the untriaged `expect`s above. `held_output_is_written_after_the_capture_ends` writes a log line and reports a panic during a capture, and asserts nothing reached the sink until the capture ended, then both in order. `a_throttle_during_a_capture_writes_nothing_to_the_sink` drives `Retrier` through a throttled request (as `retry`'s own throttle tests do) with `progress` hidden and a capture active, and asserts the sink is empty until the capture ends, which then replays the notice |
@@ -4719,6 +4755,7 @@ process-global; its tests rely on nextest's one process per test.
 | --- | --- | --- |
 | What a key does, and where focus goes | `input::handle_key`, returning `KeyOutcome`; `Focus::next` and `Focus::prev` for the order | `Driver::apply` |
 | Which key is which line edit, and whether it changed the text | `line_edit::request` (`ADDED`, then `tui-input`'s map), run by `LineBox::apply` | `handle_key` for the pattern box; `LimitBox::apply`; task 026's destination box |
+| What a text box shows: prefix, markers, text and cursor column | `LineView::new` | `render`, for the pattern box and the limit control |
 | A text box's whole new text | `LineBox::replace` | `Driver::apply` (rows 31, 33, 35, 36) |
 | Whether the limit control is shown | `QueryView::issued_is` with the phase's box, asked through `limit_box` and `limit_box_mut` | `render` and its `layout` (through `App::limit_box`), `handle_key` |
 | Which control has focus | `StoredFocus::get` | `handle_key`; `render`, through `App::focus()` |
@@ -4911,8 +4948,12 @@ from a settable test `Clock` shared by the cache and the driver.
   - `the_limit_control_fits_80_columns`: on an 80-column `TestBackend`,
     both borders' words for a nine-digit limit and count, every
     `NotALimit`'s words, the "· incomplete · prefix limit" state beside
-    the cache size and age, and the control's hints are drawn whole, and
+    the cache size and age, and the hints of the pattern box, the button
+    and the control are drawn whole, and
     the Download button is where it was.
+  - `a_long_bucket_name_leaves_the_glob_its_room`: at 80 columns, buckets
+    of 30, 38 and 63 characters, with the control and without, against the
+    row as drawn and the cursor's position.
   - `suggested_passes_the_step_that_stopped`, a unit table: ten times,
     a hundred times when more were found, and saturation.
   - `a_frontier_holds_at_most_its_limit` also checks `found`.
@@ -4979,6 +5020,7 @@ from a settable test `Clock` shared by the cache and the driver.
 - `tui::line_edit`: `ADDED`, `request` and `LineBox` (`apply`, `replace`,
   `go_to_end` and read accessors), the line-editing keymap and the text
   box every box is, over a private `tui-input` `Input`.
+- `tui::line_view`: `LineView`, what a text box shows of its line.
 - `glob_matcher` (outside `tui`) gains `escape_literal` and
   `pattern_for_match`, beside `GLOB_CHARS` and the parser.
 - `session::history` (outside `tui`): `History`, `HistoryEntry`,

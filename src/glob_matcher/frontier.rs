@@ -24,20 +24,22 @@ pub(crate) struct Frontier {
 ///
 /// Its `Display` names no surface's knob: each surface says how to raise
 /// the limit in its own words.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct PrefixLimit {
     limit: NonZeroUsize,
     glob: String,
+    found: usize,
 }
 
 impl PrefixLimit {
     /// A limit error as discovery would make it, for tests of how a
     /// surface words one.
     #[cfg(test)]
-    pub(crate) fn at(limit: NonZeroUsize, glob: &str) -> Self {
+    pub(crate) fn at(limit: NonZeroUsize, glob: &str, found: usize) -> Self {
         Self {
             limit,
             glob: glob.to_owned(),
+            found,
         }
     }
 
@@ -53,6 +55,14 @@ impl PrefixLimit {
     )]
     pub(crate) fn glob(&self) -> &str {
         &self.glob
+    }
+
+    /// How many prefixes the refused set would have held: a lower bound on
+    /// what the step finds, since some of its scans may have been aborted.
+    /// It can depend on the order scans arrive in, so two runs that stop at
+    /// the same place can differ here.
+    pub(crate) fn found(&self) -> usize {
+        self.found
     }
 }
 
@@ -104,10 +114,12 @@ impl Frontier {
             .into_iter()
             .filter(|p| !self.prefixes.contains(p))
             .collect();
-        if self.prefixes.len() + new.len() > limit.get() {
+        let found = self.prefixes.len() + new.len();
+        if found > limit.get() {
             return Err(PrefixLimit {
                 limit,
                 glob: glob.to_owned(),
+                found,
             });
         }
         self.prefixes.extend(new);
@@ -225,6 +237,7 @@ mod tests {
         let err = Frontier::checked(set(&["a", "b", "c"]), limit(2), "{a,b,c}").unwrap_err();
         check!(err.limit() == limit(2));
         check!(err.glob() == "{a,b,c}");
+        check!(err.found() == 3);
 
         let mut frontier = Frontier::checked(set(&["a"]), limit(2), "g").unwrap();
         // A prefix already present doesn't count twice.
@@ -233,7 +246,11 @@ mod tests {
                 .checked_extend(set(&["a", "b"]), limit(2), "g")
                 .is_ok()
         );
-        check!(frontier.checked_extend(set(&["c"]), limit(2), "g").is_err());
+        // The refused set is what was held and the new ones together.
+        let err = frontier
+            .checked_extend(set(&["b", "c", "d"]), limit(2), "g")
+            .unwrap_err();
+        check!(err.found() == 4);
         check!(frontier.as_set() == &set(&["a", "b"]));
         check!(Frontier::root().len() == 1);
     }
