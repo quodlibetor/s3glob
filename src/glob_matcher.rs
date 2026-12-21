@@ -40,6 +40,50 @@ mod session_oracle;
 
 pub(crate) const GLOB_CHARS: &[char] = &['*', '?', '[', '{'];
 
+/// `text` as a pattern that matches it literally: each of `GLOB_CHARS`
+/// becomes a one-character class (`*` → `[*]`, `[` → `[[]`), which the
+/// parser reads as a literal, since it has no escape character.
+///
+/// Contract: the delimiter is not one of `GLOB_CHARS`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the TUI's pick uses it in the next change")
+)]
+pub(crate) fn escape_literal(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if GLOB_CHARS.contains(&c) {
+            escaped.push('[');
+            escaped.push(c);
+            escaped.push(']');
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
+/// The pattern a picked match goes into the pattern box as: its key,
+/// escaped, with `*` appended when the key ends with the delimiter, so a
+/// common prefix (or a folder-marker object, which no pattern can match
+/// exactly) lists the level below it. ARCHITECTURE.md § TUI § Picking a
+/// match.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the TUI's pick uses it in the next change")
+)]
+pub(crate) fn pattern_for_match(result: &PrefixResult, delimiter: char) -> String {
+    let key = match result {
+        PrefixResult::Object(obj) => obj.key.as_str(),
+        PrefixResult::Prefix(prefix) => prefix.as_str(),
+    };
+    let mut pattern = escape_literal(key);
+    if key.ends_with(delimiter) {
+        pattern.push('*');
+    }
+    pattern
+}
+
 /// The default discovery limit: the most prefixes one step of discovery may
 /// expand to. ARCHITECTURE.md § *Discovery limits*.
 pub(crate) const DEFAULT_MAX_PREFIXES: NonZeroUsize = NonZeroUsize::new(100_000).unwrap();
@@ -3254,6 +3298,15 @@ mod tests {
         PrefixResult::Object(crate::bucket::s3_object_for_test(
             aws_sdk_s3::types::Object::builder().key(key).build(),
         ))
+    }
+
+    #[test]
+    fn pattern_for_match_appends_a_star_to_a_prefix_only() {
+        check!(pattern_for_match(&object("logs/a*b.txt"), '/') == "logs/a[*]b.txt");
+        check!(pattern_for_match(&PrefixResult::Prefix("logs/{x}/".into()), '/') == "logs/[{]x}/*");
+        // A folder marker: no pattern matches exactly it, so it is drilled into.
+        check!(pattern_for_match(&object("logs/[old]/"), '/') == "logs/[[]old]/*");
+        check!(pattern_for_match(&object("a?b|c"), '|') == "a[?]b|c");
     }
 
     /// Under fail-fast the stopping error is the last item forwarded:

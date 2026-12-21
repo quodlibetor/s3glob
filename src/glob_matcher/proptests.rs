@@ -854,3 +854,121 @@ fn check_one_result(
         .map(|_| ())
         .map_err(|e| format!("{pattern} over {keys:?} (cross_delim {cross_delim}): {e}"))
 }
+
+// ---------------------------------------------------------------------
+// Picking a match into the pattern box (ARCHITECTURE.md § TUI § Picking
+// a match)
+// ---------------------------------------------------------------------
+
+/// Every character the parser treats specially anywhere, plus letters and
+/// the delimiter.
+const PICK_ALPHABET: &[char] = &['a', 'b', '/', '*', '?', '[', ']', '{', '}', ',', '!', '-'];
+
+/// A key holding at least one of `GLOB_CHARS`: a run of the alphabet, one
+/// glob character, another run, and sometimes a final delimiter (a common
+/// prefix or a folder marker).
+fn pick_key() -> impl Strategy<Value = String> {
+    let run = prop::collection::vec(prop::sample::select(PICK_ALPHABET), 0..6);
+    (
+        run.clone(),
+        prop::sample::select(super::GLOB_CHARS),
+        run,
+        any::<bool>(),
+    )
+        .prop_map(|(before, glob, after, folder)| {
+            let mut key: String = before.into_iter().collect();
+            key.push(glob);
+            key.extend(after);
+            if folder && !key.ends_with('/') {
+                key.push('/');
+            }
+            key
+        })
+}
+
+/// The key and keys near it: the key with each glob character made a
+/// letter, one shorter, one longer, and one, two and three levels below.
+fn near_keys(key: &str) -> Vec<String> {
+    let mut near = vec![
+        key.to_owned(),
+        key.chars()
+            .map(|c| {
+                if super::GLOB_CHARS.contains(&c) {
+                    'a'
+                } else {
+                    c
+                }
+            })
+            .collect(),
+        format!("{key}x"),
+        format!("{key}/"),
+        format!("{key}/x"),
+        format!("{key}/x/y"),
+    ];
+    let mut shorter = key.to_owned();
+    shorter.pop();
+    if !shorter.is_empty() {
+        near.push(shorter);
+    }
+    near
+}
+
+/// Whether the pattern picked for `key` should match `near`: for a key
+/// not ending in the delimiter, the key itself or the key plus the
+/// delimiter (the matcher's rule for a literal pattern); for one ending in
+/// it, a name one level below with at most a final delimiter.
+fn picked_should_match(key: &str, near: &str) -> bool {
+    if key.ends_with('/') {
+        near.strip_prefix(key).is_some_and(|rest| {
+            let rest = rest.strip_suffix('/').unwrap_or(rest);
+            !rest.contains('/')
+        })
+    } else {
+        near == key || near.strip_prefix(key) == Some("/")
+    }
+}
+
+proptest! {
+    #![proptest_config(crate::proptest_support::config(256))]
+
+    /// `pattern_for_match`'s pattern parses to one literal part holding
+    /// exactly the key (and `*` when the key ends with the delimiter), and
+    /// matches exactly the key among its near keys.
+    #[test]
+    fn pattern_for_match_matches_exactly_its_key(key in pick_key(), cross_delim in any::<bool>()) {
+        prop_assert!(key.contains(super::GLOB_CHARS), "the population holds glob characters: {key}");
+        let result = if key.ends_with('/') {
+            super::PrefixResult::Prefix(key.clone())
+        } else {
+            super::PrefixResult::Object(crate::bucket::s3_object_for_test(
+                aws_sdk_s3::types::Object::builder().key(&key).build(),
+            ))
+        };
+        let pattern = super::pattern_for_match(&result, '/');
+        let matcher = S3GlobMatcher::parse(pattern.clone(), "/", cross_delim)
+            .map_err(|e| TestCaseError::fail(format!("{pattern} for {key:?}: {e:#}")))?;
+        match matcher.parts.as_slice() {
+            [super::glob::Glob::Choice { allowed, .. }] if !key.ends_with('/') => {
+                prop_assert_eq!(allowed, &vec![key.clone()], "{}", pattern);
+            }
+            [
+                super::glob::Glob::Choice { allowed, .. },
+                super::glob::Glob::Any { raw, not: None },
+            ] if key.ends_with('/') => {
+                prop_assert_eq!(allowed, &vec![key.clone()], "{}", pattern);
+                prop_assert_eq!(raw.as_str(), "*", "{}", pattern);
+            }
+            other => {
+                let parts: Vec<String> = other.iter().map(super::glob::Glob::display).collect();
+                return Err(TestCaseError::fail(format!("{pattern} for {key:?} parsed to {parts:?}")));
+            }
+        }
+        for near in near_keys(&key) {
+            prop_assert_eq!(
+                matcher.matches_key(&near),
+                picked_should_match(&key, &near),
+                "{} for {:?} against {:?}", pattern, key, near
+            );
+        }
+    }
+}
