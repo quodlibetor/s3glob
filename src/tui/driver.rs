@@ -43,10 +43,38 @@ const TICK: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct QueryId(u64);
 
+/// What a query matched. A common prefix has no size, so `bytes` is the
+/// objects' alone and the two are counted apart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Matched {
+    pub(crate) objects: usize,
+    pub(crate) prefixes: usize,
+    pub(crate) bytes: u64,
+}
+
+impl Matched {
+    pub(crate) fn total(self) -> usize {
+        self.objects + self.prefixes
+    }
+
+    pub(super) fn add(&mut self, batch: &[PrefixResult]) {
+        for item in batch {
+            match item {
+                PrefixResult::Object(object) => {
+                    self.objects += 1;
+                    let size = u64::try_from(object.size).unwrap_or(0);
+                    self.bytes = self.bytes.saturating_add(size);
+                }
+                PrefixResult::Prefix(_) => self.prefixes += 1,
+            }
+        }
+    }
+}
+
 /// What a query has sent so far.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Progress {
-    pub(crate) matches: usize,
+    pub(crate) matched: Matched,
     /// The messages of its `ListingFailed` events.
     pub(crate) failures: Vec<String>,
     pub(crate) limit: Option<PrefixLimit>,
@@ -72,7 +100,7 @@ pub(crate) struct Ending {
 pub(crate) struct Ended {
     id: QueryId,
     pattern: String,
-    matches: usize,
+    matched: Matched,
     outcome: Outcome,
 }
 
@@ -112,7 +140,7 @@ pub(crate) enum PhaseView<'a> {
     /// `Running` or `Ending`.
     Listing(&'a Progress),
     Ended {
-        matches: usize,
+        matched: Matched,
         outcome: &'a Outcome,
     },
 }
@@ -124,7 +152,7 @@ impl Phase {
             Phase::Running(r) => PhaseView::Listing(&r.progress),
             Phase::Ending(e) => PhaseView::Listing(&e.progress),
             Phase::Ended(e) => PhaseView::Ended {
-                matches: e.matches,
+                matched: e.matched,
                 outcome: &e.outcome,
             },
         }
@@ -339,7 +367,7 @@ pub(crate) struct Config {
 pub(crate) struct Finished {
     id: QueryId,
     pattern: String,
-    matches: usize,
+    matched: Matched,
     status: TerminalStatus,
 }
 
@@ -354,7 +382,7 @@ impl Finished {
         Finished {
             id: QueryId(u64::MAX),
             pattern: String::new(),
-            matches: 0,
+            matched: Matched::default(),
             status,
         }
     }
@@ -636,7 +664,7 @@ impl<S: PageSource> Driver<S> {
             Finished {
                 id,
                 pattern,
-                matches: progress.matches,
+                matched: progress.matched,
                 status: handle.finish().await,
             }
         }));
@@ -660,7 +688,7 @@ impl<S: PageSource> Driver<S> {
         };
         match event {
             QueryEvent::Matches(batch) => {
-                running.progress.matches += batch.len();
+                running.progress.matched.add(&batch);
                 match rows {
                     // Arriving rows can bring the count line under a view
                     // that showed the last row; the window that follows
@@ -707,7 +735,7 @@ impl<S: PageSource> Driver<S> {
         let Finished {
             id,
             pattern,
-            matches,
+            matched,
             status,
         } = done;
         let (outcome, listed_at) = outcome_of(status);
@@ -739,7 +767,7 @@ impl<S: PageSource> Driver<S> {
             view.phase = Phase::Ended(Ended {
                 id,
                 pattern,
-                matches,
+                matched,
                 outcome,
             });
         }

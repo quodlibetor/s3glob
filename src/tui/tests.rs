@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
+use aws_sdk_s3::primitives::DateTime;
 use futures::FutureExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use ratatui::Terminal;
@@ -22,12 +23,13 @@ use ratatui::crossterm::event::{
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::driver::{Config, DEBOUNCE, Driver, Finished, Flow, Input, Phase, PhaseView};
+use super::driver::{Config, DEBOUNCE, Driver, Finished, Flow, Input, Matched, Phase, PhaseView};
 use super::input::{KEY_CLASSES, KeyClass, KeyOutcome, Pane, ResultsAt, Then, handle_key, hints};
 use super::line_edit::LineBox;
 use super::render::draw;
 use super::scroll::{Move, Scroll};
 use super::state::{App, Focus};
+use crate::S3Object;
 use crate::cache::Cache;
 use crate::glob_matcher::{GlobOptions, PrefixLimit, PrefixResult};
 use crate::listing::fake::{FakeKeyspace, FakeRequest};
@@ -573,7 +575,7 @@ async fn typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys() 
         row(&screen, 3)
     );
     assert!(row(&screen, 4).contains("0B  foo/a"), "{}", row(&screen, 4));
-    assert!(h.status().starts_with("│3 matches"), "{}", h.status());
+    assert!(h.status().starts_with("│3 matches · 0 B"), "{}", h.status());
     assert!(h.status().contains("listed just now"), "{}", h.status());
     assert_eq!(h.history(), [("foo/*", RunState::Complete)]);
 }
@@ -940,6 +942,34 @@ async fn listing_failures_and_the_limit_show_while_listing() {
     })
     .await;
     assert!(l.status().contains("--max-prefixes"), "{}", l.status());
+}
+
+/// The status line's size is the sum over every batch, of objects alone.
+#[test]
+fn matched_adds_up_batches_and_counts_prefixes_apart() {
+    let object = |key: &str, size: i64| {
+        PrefixResult::Object(S3Object {
+            key: key.to_owned(),
+            size,
+            last_modified: DateTime::from_secs(0),
+            etag: None,
+            storage_class: None,
+            checksum_algorithms: None,
+            restore_status: None,
+        })
+    };
+    let mut matched = Matched::default();
+    matched.add(&[object("a", 5), PrefixResult::Prefix("b/".to_owned())]);
+    matched.add(&[object("c", 7)]);
+    assert_eq!(
+        matched,
+        Matched {
+            objects: 2,
+            prefixes: 1,
+            bytes: 12
+        }
+    );
+    assert_eq!(matched.total(), 3);
 }
 
 /// Row 17's other case.
@@ -1484,7 +1514,10 @@ async fn the_history_lists_queries_newest_first_and_enter_recalls_one() {
     while phase(&h) != "Ended" {
         h.step().await;
         if let PhaseView::Listing(progress) = h.app().view.phase().view() {
-            assert_eq!(h.app().view.history()[0].matches(), progress.matches);
+            assert_eq!(
+                h.app().view.history()[0].matches(),
+                progress.matched.total()
+            );
             checked += 1;
         }
     }

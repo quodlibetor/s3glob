@@ -3825,12 +3825,13 @@ and nothing else words a query's state.
 StatusLine = { state: QueryState, cache_bytes: usize, age: Age }
 QueryState = Prompt                                   empty pattern
            | Typing                                   the deadline is set
-           | Listing    { matches, failures, limit }  Running or Ending
-           | Complete   { matches }
-           | Incomplete { matches, why }
-           | Cancelled  { matches }
+           | Listing    { matched, failures, limit }  Running or Ending
+           | Complete   { matched }
+           | Incomplete { matched, why }
+           | Cancelled  { matched }
            | ParseError { message }
 Age        = NotListed | Listing | Listed(Duration)
+Matched    = { objects, prefixes: usize, bytes: u64 }  the query's matches so far
 ```
 
 The left side, decided in this order:
@@ -3846,6 +3847,15 @@ that raises it (`--max-prefixes`, per *A discovery limit is reported,
 never silent*); listing failures give their count and the first message;
 losses give `Lost`'s `Display`. A message is cut to the line's width,
 first line only.
+
+**Matched size.** The driver's `Progress` adds each batch to a `Matched`
+as it arrives (`Matched::add`), so the count and the size always cover
+the same matches, and both grow while the query lists. A common prefix
+has no size, so `bytes` is the objects' alone, and the words say so:
+"27 matches · 142.80 MB" when every match is an object, "5 matches ·
+1.20 MB in 3 objects" when some are prefixes, and the count alone when
+none is an object. `count_and_size` is the one wording. The size is in
+the status line because the Download button is only as wide as its label.
 
 The right side describes **the rows**, so the age always belongs to the
 results on screen. `cache_bytes` is `App::cache_bytes`. `Age` comes from
@@ -4353,7 +4363,7 @@ process-global; its tests rely on nextest's one process per test.
 | Every field the history pane shows comes from the session | type: `HistoryEntry`'s fields are private to `session::history` and it has no non-test constructor (`for_test` is `#[cfg(test)]`), so production TUI code can only hold what `Session::history()` returned; the driver has no query log of its own. `the_history_lists_queries_newest_first_and_enter_recalls_one` asserts the pane's entries against `Session::history()` |
 | An entry shows its latest run: a superseded run's matches, end or drop never change it | the `RunId` check in each of `Recorder::add`, `end` and `Drop`, the only mutators after `begin` (`session::history`'s privacy); `a_superseded_run_never_overwrites_the_newer_one` re-issues a parked glob, grows the keyspace, then lets the old run add and complete, fail, be cancelled or be dropped after the new one completes |
 | The history equals a from-scratch model of the runs the session was asked for | `prop_session_matches_uncached` compares `Session::history()` with its model after every step (*Tests*); `oracle_catches_a_stale_run_overwriting_the_newer_one` shows it red with the `RunId` check off |
-| For the current query, its entry's `matches` equals the driver's `Progress.matches` | the two count the same `next()` returns; `the_history_lists_queries_newest_first_and_enter_recalls_one` asserts the equality after each step while a query runs |
+| For the current query, its entry's `matches` equals the driver's `Progress.matched.total()` | the two count the same `next()` returns; `the_history_lists_queries_newest_first_and_enter_recalls_one` asserts the equality after each step while a query runs |
 | Locks are taken `queries` before `history`, never the reverse | `History::begin`'s contract: it is called with the session's `queries` lock held, and takes `history` itself (its docblock says so). The recorder and `history()` take only `history`, and `session::history` cannot name `queries`, so nothing there can take the locks in the other order |
 | A `RunState` other than `Listing` comes only from `RunState::of` | H5 and H6 both call it; `RunState`'s variants are built nowhere else in non-test code (by review: an enum's variants can't be made private; the test-only `HistoryEntry::for_test` takes one; `run_state_of_every_outcome` pins the mapping) |
 | An invalid glob never reaches the history | type: `RunState::of` takes `RunOutcome`, which has no invalid-glob variant, and a query rejected at the start carries no recorder; `an_invalid_glob_leaves_the_history_alone` |

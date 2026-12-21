@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use humansize::{DECIMAL, SizeFormatter};
 
-use super::driver::{Outcome, PhaseView, RowsState};
+use super::driver::{Matched, Outcome, PhaseView, RowsState};
 use super::state::App;
 use crate::session::{HistoryEntry, ListedAt, Partial, RunState};
 
@@ -30,19 +30,19 @@ pub(crate) enum QueryState {
     /// The debounce deadline is set.
     Typing,
     Listing {
-        matches: usize,
+        matched: Matched,
         failures: usize,
         limit: bool,
     },
     Complete {
-        matches: usize,
+        matched: Matched,
     },
     Incomplete {
-        matches: usize,
+        matched: Matched,
         why: Why,
     },
     Cancelled {
-        matches: usize,
+        matched: Matched,
     },
     ParseError {
         message: String,
@@ -85,13 +85,13 @@ pub(crate) fn line(app: &App, now: ListedAt) -> StatusLine {
         _ if view.typing() => QueryState::Typing,
         PhaseView::Idle => QueryState::Prompt,
         PhaseView::Listing(progress) => QueryState::Listing {
-            matches: progress.matches,
+            matched: progress.matched,
             failures: progress.failures.len(),
             limit: progress.limit.is_some(),
         },
-        PhaseView::Ended { matches, outcome } => match outcome {
-            Outcome::Complete => QueryState::Complete { matches },
-            Outcome::Cancelled => QueryState::Cancelled { matches },
+        PhaseView::Ended { matched, outcome } => match outcome {
+            Outcome::Complete => QueryState::Complete { matched },
+            Outcome::Cancelled => QueryState::Cancelled { matched },
             Outcome::Incomplete {
                 messages,
                 lost,
@@ -112,7 +112,7 @@ pub(crate) fn line(app: &App, now: ListedAt) -> StatusLine {
                             .join("; "),
                     )
                 };
-                QueryState::Incomplete { matches, why }
+                QueryState::Incomplete { matched, why }
             }
             // Matched by the first arm.
             Outcome::ParseError { message } => QueryState::ParseError {
@@ -174,11 +174,11 @@ pub(crate) fn words(line: &StatusLine) -> (String, String) {
         QueryState::Prompt => "type a glob".to_owned(),
         QueryState::Typing => "…".to_owned(),
         QueryState::Listing {
-            matches,
+            matched,
             failures,
             limit,
         } => {
-            let mut s = format!("listing · {}", count(*matches));
+            let mut s = format!("listing · {}", count_and_size(*matched));
             if *failures > 0 {
                 s.push_str(&format!(" · {}", errors(*failures)));
             }
@@ -187,8 +187,8 @@ pub(crate) fn words(line: &StatusLine) -> (String, String) {
             }
             s
         }
-        QueryState::Complete { matches } => count(*matches),
-        QueryState::Incomplete { matches, why } => {
+        QueryState::Complete { matched } => count_and_size(*matched),
+        QueryState::Incomplete { matched, why } => {
             let why = match why {
                 Why::Limit => {
                     "discovery stopped at the prefix limit; raise --max-prefixes".to_owned()
@@ -198,12 +198,16 @@ pub(crate) fn words(line: &StatusLine) -> (String, String) {
             };
             format!(
                 "{} · {} · {why}",
-                count(*matches),
+                count_and_size(*matched),
                 state_word(RowsState::Incomplete)
             )
         }
-        QueryState::Cancelled { matches } => {
-            format!("{} · {}", count(*matches), state_word(RowsState::Cancelled))
+        QueryState::Cancelled { matched } => {
+            format!(
+                "{} · {}",
+                count_and_size(*matched),
+                state_word(RowsState::Cancelled)
+            )
         }
         QueryState::ParseError { message } => {
             format!(
@@ -257,6 +261,20 @@ fn count(matches: usize) -> String {
     }
 }
 
+/// The match count, then the objects' total size. Common prefixes have no
+/// size: when some matched, the words say how many objects the size is
+/// of, and with no object there is no size to show.
+fn count_and_size(matched: Matched) -> String {
+    let count = count(matched.total());
+    let size = SizeFormatter::new(matched.bytes, DECIMAL);
+    match matched {
+        Matched { objects: 0, .. } => count,
+        Matched { prefixes: 0, .. } => format!("{count} · {size}"),
+        Matched { objects: 1, .. } => format!("{count} · {size} in 1 object"),
+        Matched { objects, .. } => format!("{count} · {size} in {objects} objects"),
+    }
+}
+
 fn errors(count: usize) -> String {
     match count {
         1 => "1 listing error".to_owned(),
@@ -296,6 +314,38 @@ mod tests {
         })
     }
 
+    /// `objects` objects of 1.5 MB in all, and `prefixes` common prefixes.
+    fn matched(objects: usize, prefixes: usize) -> Matched {
+        Matched {
+            objects,
+            prefixes,
+            bytes: if objects == 0 { 0 } else { 1_500_000 },
+        }
+    }
+
+    #[test]
+    fn the_size_says_which_matches_it_covers() {
+        let cases = [
+            (matched(0, 0), "0 matches"),
+            (matched(1, 0), "1 match · 1.50 MB"),
+            (matched(3, 0), "3 matches · 1.50 MB"),
+            (matched(0, 2), "2 matches"),
+            (matched(1, 2), "3 matches · 1.50 MB in 1 object"),
+            (matched(3, 2), "5 matches · 1.50 MB in 3 objects"),
+            // Empty objects have a size, and it is zero.
+            (
+                Matched {
+                    bytes: 0,
+                    ..matched(2, 0)
+                },
+                "2 matches · 0 B",
+            ),
+        ];
+        for (matched, want) in cases {
+            assert_eq!(count_and_size(matched), want);
+        }
+    }
+
     #[test]
     fn every_status_has_words() {
         let cases = [
@@ -303,40 +353,47 @@ mod tests {
             (QueryState::Typing, "…"),
             (
                 QueryState::Listing {
-                    matches: 3,
+                    matched: matched(3, 0),
                     failures: 1,
                     limit: true,
                 },
-                "listing · 3 matches · 1 listing error · discovery stopped at --max-prefixes",
+                "listing · 3 matches · 1.50 MB · 1 listing error · discovery stopped at --max-prefixes",
             ),
-            (QueryState::Complete { matches: 1 }, "1 match"),
+            (
+                QueryState::Complete {
+                    matched: matched(1, 0),
+                },
+                "1 match · 1.50 MB",
+            ),
             (
                 QueryState::Incomplete {
-                    matches: 2,
+                    matched: matched(2, 0),
                     why: Why::Limit,
                 },
-                "2 matches · incomplete · discovery stopped at the prefix limit; raise --max-prefixes",
+                "2 matches · 1.50 MB · incomplete · discovery stopped at the prefix limit; raise --max-prefixes",
             ),
             (
                 QueryState::Incomplete {
-                    matches: 2,
+                    matched: matched(2, 0),
                     why: Why::Failed {
                         count: 2,
                         first: "boom".into(),
                     },
                 },
-                "2 matches · incomplete · 2 listing errors: boom",
+                "2 matches · 1.50 MB · incomplete · 2 listing errors: boom",
             ),
             (
                 QueryState::Incomplete {
-                    matches: 0,
+                    matched: matched(0, 0),
                     why: Why::Lost("x".into()),
                 },
                 "0 matches · incomplete · a listing task failed: x",
             ),
             (
-                QueryState::Cancelled { matches: 4 },
-                "4 matches · cancelled",
+                QueryState::Cancelled {
+                    matched: matched(4, 0),
+                },
+                "4 matches · 1.50 MB · cancelled",
             ),
             (
                 QueryState::ParseError {
