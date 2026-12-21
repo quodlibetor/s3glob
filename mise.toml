@@ -8,6 +8,36 @@ lockfile = true
 "github:axodotdev/cargo-dist" = { version = "0.34", exe = "dist" }
 gh = "latest"
 git-cliff = "latest"
+vhs = "latest"
+ttyd = "latest"
+ffmpeg = "latest"
+
+[tasks.demo]
+description = """
+Render the README demo gifs from the VHS tapes in demo/
+
+Builds the release binary, puts it first on PATH, and renders
+`demo/<name>.tape` to `static/`. With no argument every tape is rendered;
+`mise run demo ls` or `mise run demo tui` renders one. The tapes record
+real S3 requests (public bucket, no credentials), so timings vary and a
+stalled network means re-running.
+"""
+usage = '''
+arg "[tape]" help="Which tape to render: ls or tui (default: both)" {
+  choices "ls" "tui"
+}
+'''
+run = '''
+set -eu
+cargo build --release
+PATH="$PWD/target/release:$PATH"
+export PATH
+tapes="${usage_tape:-ls tui}"
+for tape in $tapes; do
+  echo "rendering demo/$tape.tape"
+  vhs "demo/$tape.tape"
+done
+'''
 
 [tasks.test]
 description = "Run the full test suite (unit + integration)"

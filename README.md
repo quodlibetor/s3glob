@@ -46,6 +46,8 @@ s3glob tui "s3://my-bucket/a*/something/"
 s3glob tui my-bucket
 ```
 
+![s3glob tui in action](./static/s3glob-tui.gif)
+
 TLS certificates are verified using your OS's trust settings (via `rustls-platform-verifier`).
 To use the AWS SDK's built-in verifier instead, set `S3GLOB_PLATFORM_TLS=false`.
 
