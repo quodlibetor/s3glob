@@ -70,13 +70,6 @@ pub(crate) struct HistoryEntry {
     annotation: Option<Annotation>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the TUI's history pane reads them (task 013's next change)"
-    )
-)]
 impl HistoryEntry {
     pub(crate) fn id(&self) -> EntryId {
         self.id
@@ -104,6 +97,25 @@ impl HistoryEntry {
 
     pub(crate) fn annotation(&self) -> Option<Annotation> {
         self.annotation
+    }
+
+    /// An entry built without a session, for wording tests: the only
+    /// constructor outside `History`.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        glob: &str,
+        state: RunState,
+        matches: usize,
+        listed_at: Option<ListedAt>,
+    ) -> Self {
+        HistoryEntry {
+            id: EntryId(u64::MAX),
+            glob: glob.to_owned(),
+            state,
+            matches,
+            listed_at,
+            annotation: None,
+        }
     }
 }
 
@@ -171,13 +183,6 @@ impl History {
     }
 
     /// The entries, newest run first.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the TUI's history pane reads it (task 013's next change)"
-        )
-    )]
     pub(super) fn snapshot(&self) -> Vec<HistoryEntry> {
         let mut entries: Vec<&Entry> = self.entries.iter().collect();
         entries.sort_by_key(|e| Reverse(e.run));

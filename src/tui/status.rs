@@ -1,7 +1,10 @@
-//! What the status line says, and the results pane's title.
+//! What the status line says, the results pane's title, and the history's
+//! entries.
 //!
 //! [`line`] is the one decider for the status line and [`words`] its one
-//! wording map; [`results_title`] shares the state words.
+//! wording map; [`results_title`] shares the state words. [`history_lines`]
+//! words an entry, and [`age`] is the one rule from a listing's time to an
+//! [`Age`].
 
 use std::time::Duration;
 
@@ -9,7 +12,7 @@ use humansize::{DECIMAL, SizeFormatter};
 
 use super::driver::{Outcome, PhaseView, RowsState};
 use super::state::App;
-use crate::session::ListedAt;
+use crate::session::{HistoryEntry, ListedAt, Partial, RunState};
 
 /// What the status line says.
 #[derive(Debug, Clone, PartialEq)]
@@ -119,17 +122,45 @@ pub(crate) fn line(app: &App, now: ListedAt) -> StatusLine {
     };
     let age = match view.rows() {
         None => Age::NotListed,
-        Some(rows) => match (rows.state(), rows.listed_at()) {
-            (RowsState::Live, _) => Age::Listing,
-            (_, None) => Age::NotListed,
-            (_, Some(at)) => Age::Listed(at.age_at(now)),
-        },
+        Some(rows) => age(rows.state() == RowsState::Live, rows.listed_at(), now),
     };
     StatusLine {
         state,
         cache_bytes: app.cache_bytes,
         age,
     }
+}
+
+/// A listing's age at `now`: `Listing` while it is `live`, otherwise how
+/// long ago `listed_at` was, if it read anything.
+pub(crate) fn age(live: bool, listed_at: Option<ListedAt>, now: ListedAt) -> Age {
+    match (live, listed_at) {
+        (true, _) => Age::Listing,
+        (false, None) => Age::NotListed,
+        (false, Some(at)) => Age::Listed(at.age_at(now)),
+    }
+}
+
+/// An entry's two lines: its glob, then its match count and state. Words
+/// for every `RunState` and `Annotation`; the age in the status line's
+/// words, without "listed" before a time (the pane is narrow, and it is
+/// implied there).
+pub(crate) fn history_lines(entry: &HistoryEntry, now: ListedAt) -> (String, String) {
+    let state = entry.state();
+    let age = age_words(age(state == RunState::Listing, entry.listed_at(), now), "");
+    let matches = count(entry.matches());
+    let second = match state {
+        RunState::Listing | RunState::Complete => format!("  {matches} · {age}"),
+        RunState::Incomplete(Partial::Cancelled | Partial::Failed) => format!(
+            "  {matches} · {} · {age}",
+            state_word(RowsState::Incomplete)
+        ),
+    };
+    // Task 007 words each variant here, at the end of the second line.
+    if let Some(annotation) = entry.annotation() {
+        match annotation {}
+    }
+    (entry.glob().to_owned(), second)
 }
 
 /// The status line's words: (left, right). The one wording map.
@@ -181,11 +212,7 @@ pub(crate) fn words(line: &StatusLine) -> (String, String) {
             )
         }
     };
-    let age = match age {
-        Age::NotListed => "not listed yet".to_owned(),
-        Age::Listing => "listing".to_owned(),
-        Age::Listed(age) => format!("listed {}", ago(*age)),
-    };
+    let age = age_words(*age, "listed ");
     let right = format!(
         "cache {} · {age}",
         SizeFormatter::new(*cache_bytes as u64, DECIMAL)
@@ -234,6 +261,15 @@ fn errors(count: usize) -> String {
     match count {
         1 => "1 listing error".to_owned(),
         n => format!("{n} listing errors"),
+    }
+}
+
+/// The one wording of an `Age`; `before_time` goes before a time ago.
+fn age_words(age: Age, before_time: &str) -> String {
+    match age {
+        Age::NotListed => "not listed yet".to_owned(),
+        Age::Listing => "listing".to_owned(),
+        Age::Listed(age) => format!("{before_time}{}", ago(age)),
     }
 }
 
@@ -338,6 +374,35 @@ mod tests {
         ];
         for (age, want) in ages {
             assert_eq!(said(QueryState::Prompt, age).1, want);
+        }
+
+        let at = |secs| {
+            ListedAt::from_clock(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+        };
+        let entries = [
+            (RunState::Listing, 2, None, "  2 matches · listing"),
+            (RunState::Complete, 1, Some(at(0)), "  1 match · 42s ago"),
+            (RunState::Complete, 0, None, "  0 matches · not listed yet"),
+            (
+                RunState::Incomplete(Partial::Cancelled),
+                3,
+                Some(at(40)),
+                "  3 matches · incomplete · just now",
+            ),
+            (
+                RunState::Incomplete(Partial::Failed),
+                3,
+                Some(at(0)),
+                "  3 matches · incomplete · 42s ago",
+            ),
+        ];
+        for (state, matches, listed_at, want) in entries {
+            let entry = HistoryEntry::for_test("a/*", state, matches, listed_at);
+            assert_eq!(
+                history_lines(&entry, at(42)),
+                ("a/*".to_owned(), want.to_owned()),
+                "{state:?}"
+            );
         }
     }
 }

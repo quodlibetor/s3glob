@@ -69,6 +69,12 @@ pub(crate) fn results_height(results: Rect) -> usize {
     usize::from(Block::bordered().inner(results).height)
 }
 
+/// The history pane's capacity in entries, inside its border: an entry
+/// takes two lines, rounded down.
+pub(crate) fn history_height(history: Rect) -> usize {
+    usize::from(Block::bordered().inner(history).height) / 2
+}
+
 pub(crate) fn draw(frame: &mut Frame, app: &App, now: ListedAt) {
     let Areas {
         pattern,
@@ -81,10 +87,7 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, now: ListedAt) {
     draw_pattern(frame, app, pattern);
     draw_download(frame, app, download);
     draw_results(frame, app, results);
-    frame.render_widget(
-        Paragraph::new("No queries yet".dark_gray()).block(Block::bordered().title(" History ")),
-        history,
-    );
+    draw_history(frame, app, now, history);
     draw_status(frame, app, now, bottom);
 }
 
@@ -135,6 +138,41 @@ fn draw_results(frame: &mut Frame, app: &App, area: Rect) {
         paragraph = paragraph.dark_gray();
     }
     frame.render_widget(paragraph, area);
+}
+
+/// The session's history, newest first, two lines an entry; the entries
+/// below the window are counted on the last line.
+fn draw_history(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
+    let focused = app.focus == Focus::History;
+    let block = control_block(focused).title(" History ");
+    let entries = app.view.history();
+    if entries.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No queries yet".dark_gray()).block(block),
+            area,
+        );
+        return;
+    }
+    let scroll = app.view.history_scroll();
+    let Window {
+        offset,
+        shown,
+        more,
+    } = scroll.window(entries.len(), history_height(area));
+    let mut lines: Vec<Line> = Vec::with_capacity(2 * shown + 1);
+    for (i, entry) in entries[offset..offset + shown].iter().enumerate() {
+        let (glob, state) = status::history_lines(entry, now);
+        let (glob, state) = (Line::from(glob), Line::from(state).dark_gray());
+        if focused && offset + i == scroll.selected {
+            lines.extend([glob.reversed(), state.reversed()]);
+        } else {
+            lines.extend([glob, state]);
+        }
+    }
+    if more > 0 {
+        lines.push(Line::from(format!("… and {more} older")).dark_gray());
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 /// A control's frame: thick and coloured while it has focus, so focus is
@@ -227,7 +265,9 @@ fn draw_status(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
         }
         Focus::Download => "Tab or ←: pattern · q quit · Ctrl-C quit",
         Focus::Results => "↑↓ j k PgUp PgDn Home End: move · →: history · type: new glob · q quit",
-        Focus::History => "←: results · type: new glob · Tab: pattern · q quit",
+        Focus::History => {
+            "↑↓ j k PgUp PgDn Home End: move · Enter: recall · r: run again · ←: results · q quit"
+        }
     };
     frame.render_widget(Paragraph::new(hint.dark_gray()), hints);
 }

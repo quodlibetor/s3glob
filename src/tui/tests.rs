@@ -22,18 +22,20 @@ use ratatui::crossterm::event::{
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::driver::{Config, DEBOUNCE, Driver, EndKind, Finished, Flow, Input, LogEntry, Phase};
+use super::driver::{Config, DEBOUNCE, Driver, Finished, Flow, Input, Phase, PhaseView};
 use super::input::{KeyOutcome, Pane, handle_key};
 use super::render::draw;
 use super::scroll::{Move, Scroll};
 use super::state::{App, Focus};
 use crate::cache::Cache;
 use crate::glob_matcher::{GlobOptions, PrefixLimit, PrefixResult};
-use crate::listing::fake::FakeKeyspace;
+use crate::listing::fake::{FakeKeyspace, FakeRequest};
 use crate::listing::parked::Parked;
 use crate::listing::{PageRequest, PageSource};
 use crate::run_control::{ErrorPolicy, Lost};
-use crate::session::{Clock, CoverageReport, Failure, ListedAt, QueryEvent, TerminalStatus};
+use crate::session::{
+    Clock, CoverageReport, Failure, ListedAt, Partial, QueryEvent, RunState, TerminalStatus,
+};
 
 const WIDTH: u16 = 120;
 const HEIGHT: u16 = 36;
@@ -470,8 +472,21 @@ impl<S: PageSource> Harness<S> {
             .unwrap_or_default()
     }
 
-    fn log(&self) -> Vec<LogEntry> {
-        self.app().view.log().to_vec()
+    /// The session's history as the driver last read it, newest first:
+    /// each entry's glob and state.
+    fn history(&self) -> Vec<(&str, RunState)> {
+        self.app()
+            .view
+            .history()
+            .iter()
+            .map(|e| (e.glob(), e.state()))
+            .collect()
+    }
+
+    /// Every finish has been applied: none is pending and the current
+    /// query, if any, has ended. Replaces 012's wait on the log's length.
+    fn settled(&self) -> bool {
+        self.driver.finishing() == 0 && !matches!(phase(self), "Running" | "Ending")
     }
 
     /// Yield until `parked` requests have parked.
@@ -499,12 +514,8 @@ fn phase_name(phase: &Phase) -> &'static str {
     }
 }
 
-fn ended(entries: &[LogEntry]) -> Vec<(&str, EndKind)> {
-    entries
-        .iter()
-        .map(|e| (e.pattern.as_str(), e.ended))
-        .collect()
-}
+const CANCELLED: RunState = RunState::Incomplete(Partial::Cancelled);
+const FAILED: RunState = RunState::Incomplete(Partial::Failed);
 
 // ---------------------------------------------------------------------
 // The acceptance criterion
@@ -541,7 +552,7 @@ async fn typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys() 
     assert!(row(&screen, 4).contains("0B  foo/a"), "{}", row(&screen, 4));
     assert!(h.status().starts_with("│3 matches"), "{}", h.status());
     assert!(h.status().contains("listed just now"), "{}", h.status());
-    assert_eq!(ended(&h.log()), [("foo/?", EndKind::Complete)]);
+    assert_eq!(h.history(), [("foo/?", RunState::Complete)]);
 }
 
 /// Rows 8 and 21: the old query has sent its first pages' matches, which
@@ -565,15 +576,10 @@ async fn a_refining_key_cancels_the_running_query_and_issues_the_next() {
     assert_eq!(h.row_keys(), p_keys(0..10));
     let new_owner = h.app().view.rows().unwrap().owner();
     assert_eq!(h.app().view.phase().id(), Some(new_owner));
-    h.step_until(|h| h.log().len() == 2).await;
-    let log = h.log();
-    assert!(
-        ended(&log).contains(&("p/**", EndKind::Cancelled)),
-        "{log:?}"
-    );
-    assert!(
-        ended(&log).contains(&("p/00?", EndKind::Complete)),
-        "{log:?}"
+    h.step_until(Harness::settled).await;
+    assert_eq!(
+        h.history(),
+        [("p/00?", RunState::Complete), ("p/**", CANCELLED)]
     );
 
     // In `Ending`, the refinement is issued and the old finish, already in
@@ -586,8 +592,12 @@ async fn a_refining_key_cancels_the_running_query_and_issues_the_next() {
     assert_eq!(phase(&e), "Running");
     assert_eq!(e.app().view.phase().pattern(), Some("p/001"));
     e.run_to_end().await;
-    e.step_until(|e| e.log().len() == 2).await;
+    e.step_until(Harness::settled).await;
     assert_eq!(e.row_keys(), ["p/001"]);
+    assert_eq!(
+        e.history(),
+        [("p/001", RunState::Complete), ("p/00?", RunState::Complete)]
+    );
 }
 
 /// Row 19.
@@ -598,6 +608,11 @@ async fn a_parse_error_shows_in_the_status_line_and_keeps_the_results() {
     assert_eq!(h.row_keys(), ["foo/a", "foo/b", "foo/c"]);
     h.type_text("{").await;
     h.run_to_end().await;
+    assert_eq!(
+        h.history(),
+        [("foo/?", RunState::Complete)],
+        "a parse error never reaches the history"
+    );
     assert!(h.status().starts_with("│parse error: "), "{}", h.status());
     assert_eq!(h.row_keys(), ["foo/a", "foo/b", "foo/c"]);
     assert!(
@@ -686,8 +701,8 @@ async fn an_edit_that_empties_the_pattern_clears_the_results() {
     p.backspaces(5).await;
     assert_eq!(phase(&p), "Idle");
     assert_eq!(p.driver.finishing(), 1);
-    p.step_until(|p| p.log().len() == 1).await;
-    assert_eq!(ended(&p.log()), [("foo/?", EndKind::Cancelled)]);
+    p.step_until(Harness::settled).await;
+    assert_eq!(p.history(), [("foo/?", CANCELLED)]);
     assert!(p.app().view.rows().is_none());
 
     // Ending: its finish becomes another's.
@@ -696,8 +711,9 @@ async fn an_edit_that_empties_the_pattern_clears_the_results() {
     e.step_until(|e| phase(e) == "Ending").await;
     e.backspaces(5).await;
     assert_eq!(phase(&e), "Idle");
-    e.step_until(|e| e.log().len() == 1).await;
+    e.step_until(Harness::settled).await;
     assert_eq!(phase(&e), "Idle");
+    assert_eq!(e.history(), [("foo/?", RunState::Complete)]);
     assert!(e.app().view.rows().is_none());
 }
 
@@ -732,7 +748,7 @@ async fn keys_that_leave_the_text_alone_change_no_query() {
     assert_eq!(h.app().pattern.value(), "foo/?");
     assert!(!h.app().view.typing());
     assert_eq!(phase(&h), "Ended");
-    assert_eq!(h.log().len(), 1);
+    assert_eq!(h.history(), [("foo/?", RunState::Complete)]);
 
     for kind in [PhaseKind::Running, PhaseKind::Ending] {
         let (mut p, _release) = in_phase(kind).await;
@@ -756,7 +772,7 @@ async fn a_deadline_on_the_issued_pattern_issues_nothing() {
     assert!(!h.app().view.typing());
     assert_eq!(phase(&h), "Ended");
     assert!(h.nothing_ready());
-    assert_eq!(h.log().len(), 1);
+    assert_eq!(h.history(), [("foo/?", RunState::Complete)]);
     assert_eq!(fake.requests().len(), requests);
 
     let (mut p, _fake, reached, _release) = Harness::parked();
@@ -794,8 +810,13 @@ async fn enter_issues_at_once_even_for_the_same_pattern() {
     h.run_to_end().await;
     h.press(KeyCode::Enter).await;
     assert_eq!(phase(&h), "Running", "the same pattern again");
+    assert_eq!(
+        h.history(),
+        [("foo/?", RunState::Listing)],
+        "one entry per glob"
+    );
     h.run_to_end().await;
-    assert_eq!(h.log().len(), 2);
+    assert_eq!(h.history(), [("foo/?", RunState::Complete)]);
 
     let (mut p, _fake, reached, release) = Harness::parked();
     p.type_text("foo/?").await;
@@ -805,8 +826,12 @@ async fn enter_issues_at_once_even_for_the_same_pattern() {
     assert_eq!(p.driver.finishing(), 1, "the old handle went to finishing");
     release.cancel();
     p.run_to_end().await;
-    p.step_until(|p| p.log().len() == 2).await;
-    assert!(ended(&p.log()).contains(&("foo/?", EndKind::Cancelled)));
+    p.step_until(Harness::settled).await;
+    assert_eq!(
+        p.history(),
+        [("foo/?", RunState::Complete)],
+        "the superseded run's cancel does not overwrite the newer run"
+    );
 
     let (mut e, _release) = in_phase(PhaseKind::Ending).await;
     e.press(KeyCode::Enter).await;
@@ -893,7 +918,7 @@ async fn an_incomplete_query_says_why() {
         "{}",
         h.results_title()
     );
-    assert_eq!(ended(&h.log()), [("foo/?", EndKind::Incomplete)]);
+    assert_eq!(h.history(), [("foo/?", FAILED)]);
 }
 
 /// Row 24, in every phase: a tick reads a stale cache size and changes
@@ -941,7 +966,7 @@ async fn other_terminal_events_change_nothing() {
     for kind in PHASES {
         let (mut h, _release) = in_phase(kind).await;
         let pattern = h.app().pattern.value().to_owned();
-        let log = h.log().len();
+        let history = h.app().view.history().to_vec();
         for event in other_events() {
             h.send(event);
             assert_eq!(
@@ -955,7 +980,7 @@ async fn other_terminal_events_change_nothing() {
         assert_eq!(phase(&h), format!("{kind:?}"));
         assert_eq!(h.app().pattern.value(), pattern);
         assert!(!h.app().view.typing());
-        assert_eq!(h.log().len(), log);
+        assert_eq!(h.app().view.history(), history);
     }
 }
 
@@ -1026,15 +1051,16 @@ async fn an_input_error_ends_the_loop_with_it() {
     }
 }
 
-/// Row 21, in every phase: another query's finish adds to the log and
-/// changes neither the phase nor the rows. It is applied directly, since
-/// the phase a real superseded finish lands in depends on scheduling.
+/// Row 21, in every phase: another query's finish changes neither the
+/// phase nor the rows, and the TUI keeps no history of its own: the
+/// session recorded that run. It is applied directly, since the phase a
+/// real superseded finish lands in depends on scheduling.
 #[tokio::test(start_paused = true)]
-async fn another_querys_finish_changes_only_the_log() {
+async fn another_querys_finish_changes_neither_the_phase_nor_the_rows() {
     for kind in PHASES {
         let (mut h, _release) = in_phase(kind).await;
         let rows = h.row_keys();
-        let log = h.log().len();
+        let history = h.app().view.history().to_vec();
         let other = Finished::sample(TerminalStatus::Cancelled {
             report: CoverageReport::default(),
         });
@@ -1044,7 +1070,7 @@ async fn another_querys_finish_changes_only_the_log() {
         );
         assert_eq!(phase(&h), format!("{kind:?}"));
         assert_eq!(h.row_keys(), rows, "{kind:?}");
-        assert_eq!(h.log().len(), log + 1, "{kind:?}");
+        assert_eq!(h.app().view.history(), history, "{kind:?}");
     }
 }
 
@@ -1328,6 +1354,437 @@ async fn a_resize_keeps_the_selection_in_view() {
 }
 
 // ---------------------------------------------------------------------
+// The history pane (task 013)
+// ---------------------------------------------------------------------
+
+/// The first column inside the history pane, 40 wide at the right.
+const HISTORY_LEFT: u16 = WIDTH - 39;
+
+/// The history pane's text on row `y`, inside its border.
+fn history_text(buf: &Buffer, y: u16) -> String {
+    let text: String = (HISTORY_LEFT..WIDTH - 1).map(|x| cell(buf, x, y)).collect();
+    text.trim_end().to_owned()
+}
+
+/// The rows of the history pane drawn reversed: the selected entry's two.
+fn history_selected(buf: &Buffer) -> Vec<u16> {
+    (RESULTS_TOP..RESULTS_TOP + RESULTS_ROWS)
+        .filter(|&y| {
+            buf[(HISTORY_LEFT, y)]
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        })
+        .collect()
+}
+
+impl<S: PageSource> Harness<S> {
+    /// Tab from the pattern box to the history.
+    async fn focus_history(&mut self) {
+        for _ in 0..3 {
+            self.press(KeyCode::Tab).await;
+        }
+        assert_eq!(self.app().focus, Focus::History);
+    }
+
+    fn selected_glob(&self) -> Option<String> {
+        self.app()
+            .view
+            .selected_entry()
+            .map(|e| e.glob().to_owned())
+    }
+}
+
+/// A harness over `parked_p` in `kind` with a history: `in_phase`'s, and
+/// for `Idle` a listed `p/00?` then an emptied pattern.
+async fn with_history(kind: PhaseKind) -> (Harness<Parked>, CancellationToken) {
+    let (mut h, release) = in_phase(kind).await;
+    if kind == PhaseKind::Idle {
+        h.list("p/00?").await;
+        h.backspaces(5).await;
+        h.step_until(Harness::settled).await;
+        assert_eq!(phase(&h), "Idle");
+    }
+    assert!(!h.app().view.history().is_empty(), "{kind:?}");
+    (h, release)
+}
+
+/// Rows 30 and 31 for the history: the entries come from the session,
+/// newest first, each with its glob, match count and age; the move keys
+/// select; Enter recalls into the pattern box, in every phase. While a
+/// query runs, its entry counts what the driver counted.
+#[tokio::test(start_paused = true)]
+async fn the_history_lists_queries_newest_first_and_enter_recalls_one() {
+    let (mut h, _fake) = Harness::fake(&KEYS, 1);
+    assert_eq!(history_text(&h.screen(), RESULTS_TOP), "No queries yet");
+    h.type_text("foo/?").await;
+    let mut checked = 0;
+    while phase(&h) != "Ended" {
+        h.step().await;
+        if let PhaseView::Listing(progress) = h.app().view.phase().view() {
+            assert_eq!(h.app().view.history()[0].matches(), progress.matches);
+            checked += 1;
+        }
+    }
+    assert!(checked > 1, "the query ran over several steps: {checked}");
+    h.clock.0.store(1042, Ordering::SeqCst);
+    h.backspaces(5).await;
+    h.list("bar/?").await;
+
+    assert_eq!(h.app().view.history(), h.driver.session_history());
+    let screen = h.screen();
+    let lines: Vec<String> = (RESULTS_TOP..RESULTS_TOP + 4)
+        .map(|y| history_text(&screen, y))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "bar/?",
+            "  1 match · just now",
+            "foo/?",
+            "  3 matches · 42s ago"
+        ]
+    );
+    assert!(
+        history_selected(&screen).is_empty(),
+        "drawn only with focus"
+    );
+
+    h.focus_history().await;
+    let newest = vec![RESULTS_TOP, RESULTS_TOP + 1];
+    let older = vec![RESULTS_TOP + 2, RESULTS_TOP + 3];
+    assert_eq!(
+        history_selected(&h.screen()),
+        newest,
+        "the newest by default"
+    );
+    for (code, want) in [
+        (KeyCode::Char('j'), &older),
+        (KeyCode::Char('k'), &newest),
+        (KeyCode::Down, &older),
+        (KeyCode::Up, &newest),
+        (KeyCode::End, &older),
+        (KeyCode::Home, &newest),
+        (KeyCode::PageDown, &older),
+    ] {
+        assert_eq!(h.press(code).await.input, "key");
+        assert_eq!(&history_selected(&h.screen()), want, "{code:?}");
+    }
+    assert_eq!(phase(&h), "Ended", "a move changes no query");
+
+    h.press(KeyCode::Enter).await;
+    assert_eq!(h.app().focus, Focus::Pattern);
+    assert_eq!(h.app().pattern.value(), "foo/?");
+    assert_eq!(h.app().pattern.cursor(), 5, "the cursor at the end");
+    assert!(h.app().view.typing(), "a recall arms the debounce");
+    assert_eq!(h.step().await.input, "deadline");
+    h.run_to_end().await;
+    assert_eq!(
+        h.history(),
+        [("foo/?", RunState::Complete), ("bar/?", RunState::Complete)]
+    );
+    assert_eq!(
+        h.selected_glob().as_deref(),
+        Some("foo/?"),
+        "the selection follows its entry to the top"
+    );
+
+    for kind in PHASES {
+        let (mut p, _release) = with_history(kind).await;
+        p.focus_history().await;
+        let glob = p.selected_glob().unwrap();
+        p.press(KeyCode::Enter).await;
+        assert_eq!(p.app().focus, Focus::Pattern, "{kind:?}");
+        assert_eq!(p.app().pattern.value(), glob, "{kind:?}");
+        assert!(p.app().view.typing(), "{kind:?}");
+        assert_eq!(phase(&p), format!("{kind:?}"));
+    }
+}
+
+/// Rows 18 and 33: a listing that fails partway leaves an entry marked
+/// incomplete; `r` issues it again at once, in every phase, and the
+/// cache resumes it where it stopped.
+#[tokio::test(start_paused = true)]
+async fn an_incomplete_entry_is_marked_and_r_resumes_it_from_the_cache() {
+    let (mut h, fake) = Harness::fake(&KEYS, 1);
+    fake.fail_page("foo/", Some("/"), None, 1);
+    h.list("foo/?").await;
+    assert_eq!(h.history(), [("foo/?", FAILED)]);
+    let state = history_text(&h.screen(), RESULTS_TOP + 1);
+    assert!(state.ends_with(" · incomplete · just now"), "{state}");
+
+    let requests = fake.requests().len();
+    h.backspaces(5).await;
+    h.focus_history().await;
+    assert_eq!(h.press(KeyCode::Char('r')).await.input, "key");
+    assert_eq!(phase(&h), "Running", "r issues at once");
+    assert_eq!(h.app().pattern.value(), "foo/?");
+    h.run_to_end().await;
+
+    let listings: Vec<Option<crate::listing::Position>> = fake.requests()[requests..]
+        .iter()
+        .filter_map(|r| match r {
+            FakeRequest::List(PageRequest {
+                prefix,
+                delimiter,
+                max_keys: None,
+                position,
+            }) if prefix == "foo/" && delimiter.as_deref() == Some("/") => Some(position.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!listings.is_empty(), "the rerun listed foo/");
+    assert!(
+        listings.iter().all(Option::is_some),
+        "resumed, never from the start: {listings:?}"
+    );
+    assert_eq!(h.history(), [("foo/?", RunState::Complete)]);
+    assert_eq!(h.row_keys(), ["foo/a", "foo/b", "foo/c"]);
+    assert_eq!(
+        history_text(&h.screen(), RESULTS_TOP + 1),
+        "  3 matches · just now"
+    );
+
+    for kind in PHASES {
+        let (mut p, _release) = with_history(kind).await;
+        p.focus_history().await;
+        let glob = p.selected_glob().unwrap();
+        p.press(KeyCode::Char('r')).await;
+        assert_eq!(phase(&p), "Running", "{kind:?}");
+        assert_eq!(p.app().view.phase().pattern(), Some(glob.as_str()));
+        assert_eq!(p.app().pattern.value(), glob, "{kind:?}");
+        assert_eq!(p.app().focus, Focus::History, "{kind:?}");
+    }
+}
+
+/// Rows 32 and 34, in every phase: with no entry, Enter only moves focus
+/// and `r` does nothing. A parse error is the only way past `Idle` that
+/// leaves the history empty.
+#[tokio::test(start_paused = true)]
+async fn recall_and_rerun_on_an_empty_history_do_nothing() {
+    for kind in PHASES {
+        let (mut h, _fake) = Harness::fake(&KEYS, 1);
+        if kind != PhaseKind::Idle {
+            h.type_text("{").await;
+            h.press(KeyCode::Enter).await;
+        }
+        match kind {
+            PhaseKind::Idle | PhaseKind::Running => {}
+            PhaseKind::Ending => {
+                h.step_until(|h| phase(h) == "Ending").await;
+            }
+            PhaseKind::Ended => h.run_to_end().await,
+        }
+        h.focus_history().await;
+        assert_eq!(phase(&h), format!("{kind:?}"));
+        assert!(h.app().view.history().is_empty(), "{kind:?}");
+        let pattern = h.app().pattern.value().to_owned();
+        let finishing = h.driver.finishing();
+
+        assert_eq!(h.press(KeyCode::Char('r')).await.input, "key");
+        assert_eq!(phase(&h), format!("{kind:?}"), "r issues nothing");
+        assert_eq!(h.driver.finishing(), finishing, "{kind:?}");
+        assert_eq!(h.app().focus, Focus::History);
+
+        h.press(KeyCode::Enter).await;
+        assert_eq!(h.app().focus, Focus::Pattern, "{kind:?}");
+        assert_eq!(h.app().pattern.value(), pattern, "{kind:?}");
+        assert!(!h.app().view.typing(), "{kind:?}");
+        assert_eq!(phase(&h), format!("{kind:?}"));
+    }
+}
+
+/// Declares `KeyClass` and `KEY_CLASSES` from one list, so the list
+/// holds every variant by construction.
+macro_rules! key_classes {
+    ($($(#[$meta:meta])* $class:ident),* $(,)?) => {
+        /// A class of key, one per row of ARCHITECTURE.md § TUI § Focus
+        /// and keys.
+        #[derive(Debug, Clone, Copy)]
+        enum KeyClass {
+            $($(#[$meta])* $class),*
+        }
+
+        const KEY_CLASSES: &[KeyClass] = &[$(KeyClass::$class),*];
+    };
+}
+
+key_classes!(
+    Release,
+    CtrlC,
+    Tab,
+    BackTab,
+    Right,
+    /// Right in the pattern box with the cursor before the end.
+    RightNotAtEnd,
+    Left,
+    Enter,
+    Q,
+    R,
+    J,
+    K,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Char,
+    ShiftChar,
+    CtrlChar,
+    AltChar,
+    Backspace,
+    Unused,
+);
+
+fn class_key(class: KeyClass) -> KeyEvent {
+    let code = match class {
+        KeyClass::Release => {
+            return KeyEvent {
+                code: KeyCode::Char('x'),
+                modifiers: KeyModifiers::NONE,
+                kind: KeyEventKind::Release,
+                state: KeyEventState::NONE,
+            };
+        }
+        KeyClass::CtrlC => return KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        KeyClass::ShiftChar => return KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT),
+        KeyClass::CtrlChar => return KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        KeyClass::AltChar => return KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+        KeyClass::Tab => KeyCode::Tab,
+        KeyClass::BackTab => KeyCode::BackTab,
+        KeyClass::Right | KeyClass::RightNotAtEnd => KeyCode::Right,
+        KeyClass::Left => KeyCode::Left,
+        KeyClass::Enter => KeyCode::Enter,
+        KeyClass::Q => KeyCode::Char('q'),
+        KeyClass::R => KeyCode::Char('r'),
+        KeyClass::J => KeyCode::Char('j'),
+        KeyClass::K => KeyCode::Char('k'),
+        KeyClass::Up => KeyCode::Up,
+        KeyClass::Down => KeyCode::Down,
+        KeyClass::PageUp => KeyCode::PageUp,
+        KeyClass::PageDown => KeyCode::PageDown,
+        KeyClass::Home => KeyCode::Home,
+        KeyClass::End => KeyCode::End,
+        KeyClass::Char => KeyCode::Char('x'),
+        KeyClass::Backspace => KeyCode::Backspace,
+        KeyClass::Unused => KeyCode::F(5),
+    };
+    press_key(code)
+}
+
+/// The focus a key leaves and what it returns: the key table, written
+/// out. A new control or key class fails to compile here.
+fn key_row(focus: Focus, class: KeyClass) -> (Focus, KeyOutcome) {
+    use Focus as F;
+    use KeyClass as K;
+    use KeyOutcome as O;
+    let pane = |focus| match focus {
+        F::History => Pane::History,
+        F::Pattern | F::Download | F::Results => Pane::Results,
+    };
+    let step = |class| match class {
+        K::Up | K::K => Move::Up,
+        K::Down | K::J => Move::Down,
+        K::PageUp => Move::PageUp,
+        K::PageDown => Move::PageDown,
+        K::Home => Move::Home,
+        _ => Move::End,
+    };
+    match (focus, class) {
+        (_, K::Release) => (focus, O::Nothing),
+        (_, K::CtrlC) => (focus, O::Quit),
+        (_, K::Tab) => (focus.next(), O::Nothing),
+        (_, K::BackTab) => (focus.prev(), O::Nothing),
+        (F::Pattern, K::Right) => (F::Download, O::Nothing),
+        (F::Pattern, K::Enter) => (F::Pattern, O::RunNow),
+        (F::Pattern, K::Q | K::R | K::J | K::K | K::Char | K::ShiftChar | K::Backspace) => {
+            (F::Pattern, O::Edited)
+        }
+        (
+            F::Pattern,
+            K::RightNotAtEnd
+            | K::Left
+            | K::Up
+            | K::Down
+            | K::PageUp
+            | K::PageDown
+            | K::Home
+            | K::End
+            | K::CtrlChar
+            | K::AltChar
+            | K::Unused,
+        ) => (F::Pattern, O::Nothing),
+        (F::Download, K::Left) => (F::Pattern, O::Nothing),
+        (F::Download | F::Results | F::History, K::Q) => (focus, O::Quit),
+        (
+            F::Download,
+            K::Right
+            | K::RightNotAtEnd
+            | K::CtrlChar
+            | K::AltChar
+            | K::Enter
+            | K::R
+            | K::J
+            | K::K
+            | K::Up
+            | K::Down
+            | K::PageUp
+            | K::PageDown
+            | K::Home
+            | K::End
+            | K::Char
+            | K::ShiftChar
+            | K::Backspace
+            | K::Unused,
+        ) => (F::Download, O::Nothing),
+        (
+            F::Results | F::History,
+            K::Up | K::K | K::Down | K::J | K::PageUp | K::PageDown | K::Home | K::End,
+        ) => (focus, O::Move(pane(focus), step(class))),
+        (F::Results, K::Right | K::RightNotAtEnd) => (F::History, O::Nothing),
+        (F::History, K::Left) => (F::Results, O::Nothing),
+        (F::History, K::Enter) => (F::Pattern, O::Recall),
+        (F::History, K::R) => (F::History, O::Rerun),
+        (F::Results, K::R) | (F::Results | F::History, K::Char | K::ShiftChar) => {
+            (F::Pattern, O::Edited)
+        }
+        // The pattern box takes a printable key only with no modifier but
+        // Shift.
+        (F::Results | F::History, K::CtrlChar | K::AltChar)
+        | (F::Results, K::Left | K::Enter | K::Backspace | K::Unused)
+        | (F::History, K::Right | K::RightNotAtEnd | K::Backspace | K::Unused) => {
+            (focus, O::Nothing)
+        }
+    }
+}
+
+/// Every focus against every key class goes through `handle_key` and
+/// lands where the key table says. In the pattern box the cursor is at the
+/// end (but for `RightNotAtEnd`); elsewhere at the start, so a printable
+/// key that moves to the pattern box shows it is typed at the end.
+#[test]
+fn key_table_is_exhaustive() {
+    for focus in Focus::ALL {
+        for &class in KEY_CLASSES {
+            let at_end = focus == Focus::Pattern && !matches!(class, KeyClass::RightNotAtEnd);
+            let cursor = if at_end { 2 } else { 0 };
+            let mut pattern = tui_input::Input::new("ab".to_owned()).with_cursor(cursor);
+            let mut got_focus = focus;
+            let outcome = handle_key(&mut got_focus, &mut pattern, class_key(class));
+            assert_eq!(
+                (got_focus, outcome),
+                key_row(focus, class),
+                "{focus:?} {class:?}"
+            );
+            if outcome == KeyOutcome::Edited && focus != Focus::Pattern {
+                assert!(pattern.value().starts_with("ab"), "{focus:?} {class:?}");
+                assert_eq!(pattern.cursor(), 3, "typed at the end: {focus:?} {class:?}");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
 // The exhaustiveness guard
 // ---------------------------------------------------------------------
 
@@ -1366,6 +1823,11 @@ enum Case {
     EnterNonEmpty,
     EnterEmpty,
     MoveResults,
+    MoveHistory,
+    RecallNonEmpty,
+    RecallEmpty,
+    RerunNonEmpty,
+    RerunEmpty,
     Quit,
     Resize,
     OtherTerminalEvent,
@@ -1386,11 +1848,14 @@ enum Case {
     Tick,
 }
 
-const KEY_OUTCOMES: [KeyOutcome; 5] = [
+const KEY_OUTCOMES: [KeyOutcome; 8] = [
     KeyOutcome::Nothing,
     KeyOutcome::Edited,
     KeyOutcome::RunNow,
     KeyOutcome::Move(Pane::Results, Move::Up),
+    KeyOutcome::Move(Pane::History, Move::Up),
+    KeyOutcome::Recall,
+    KeyOutcome::Rerun,
     KeyOutcome::Quit,
 ];
 
@@ -1400,6 +1865,9 @@ fn key_cases(outcome: KeyOutcome) -> Vec<Case> {
         KeyOutcome::Edited => vec![Case::EditNonEmpty, Case::EditEmpty],
         KeyOutcome::RunNow => vec![Case::EnterNonEmpty, Case::EnterEmpty],
         KeyOutcome::Move(Pane::Results, _) => vec![Case::MoveResults],
+        KeyOutcome::Move(Pane::History, _) => vec![Case::MoveHistory],
+        KeyOutcome::Recall => vec![Case::RecallNonEmpty, Case::RecallEmpty],
+        KeyOutcome::Rerun => vec![Case::RerunNonEmpty, Case::RerunEmpty],
         KeyOutcome::Quit => vec![Case::Quit],
     }
 }
@@ -1613,7 +2081,7 @@ fn classified() -> Vec<(PhaseKind, Case, &'static str)> {
     each(
         &all,
         C::FinishedOther,
-        "another_querys_finish_changes_only_the_log",
+        "another_querys_finish_changes_neither_the_phase_nor_the_rows",
     );
     each(
         &[P::Idle, P::Ending, P::Ended],
@@ -1662,6 +2130,31 @@ fn classified() -> Vec<(PhaseKind, Case, &'static str)> {
         &all,
         C::MoveResults,
         "the_results_scroll_and_the_more_line_counts_only_rows_below",
+    );
+    each(
+        &all,
+        C::MoveHistory,
+        "the_history_lists_queries_newest_first_and_enter_recalls_one",
+    );
+    each(
+        &all,
+        C::RecallNonEmpty,
+        "the_history_lists_queries_newest_first_and_enter_recalls_one",
+    );
+    each(
+        &all,
+        C::RerunNonEmpty,
+        "an_incomplete_entry_is_marked_and_r_resumes_it_from_the_cache",
+    );
+    each(
+        &all,
+        C::RecallEmpty,
+        "recall_and_rerun_on_an_empty_history_do_nothing",
+    );
+    each(
+        &all,
+        C::RerunEmpty,
+        "recall_and_rerun_on_an_empty_history_do_nothing",
     );
     each(
         &all,

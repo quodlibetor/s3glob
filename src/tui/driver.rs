@@ -1,8 +1,9 @@
 //! The query state machine (ARCHITECTURE.md § TUI § Queries).
 //!
 //! [`Driver::next_input`] waits for the next input, and [`Driver::apply`]
-//! is the one decider for what it does to the phase, the rows, the query
-//! log and the debounce deadline. Those live in [`QueryView`], whose fields
+//! is the one decider for what it does to the phase, the rows and their
+//! scroll, the history snapshot and its selection, and the debounce
+//! deadline. Those live in [`QueryView`], whose fields
 //! are private to this module, so nothing else writes them.
 
 use std::io;
@@ -17,15 +18,16 @@ use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 use super::input::{KeyOutcome, Pane, handle_key};
 use super::render;
-use super::scroll::Scroll;
+use super::scroll::{Move, Scroll};
 use super::state::App;
 use crate::cache::Cache;
 use crate::glob_matcher::{GlobOptions, PrefixLimit, PrefixResult};
 use crate::listing::PageSource;
 use crate::run_control::{ErrorPolicy, Lost};
+use crate::session::history::EntryId;
 use crate::session::{
-    Failure, ListedAt, QueryEvent, QueryHandle, Session, SessionOptions, Supersession,
-    TerminalStatus,
+    Failure, HistoryEntry, ListedAt, QueryEvent, QueryHandle, Session, SessionOptions,
+    Supersession, TerminalStatus,
 };
 
 /// How long typing must pause before the pattern is issued. About the pause
@@ -193,30 +195,18 @@ impl Rows {
     }
 }
 
-/// How a query in the log ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EndKind {
-    Complete,
-    Incomplete,
-    Cancelled,
-    ParseError,
-}
-
-/// One finished query, current or superseded. Task 013 renders the log as
-/// the history.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LogEntry {
-    pub(crate) id: QueryId,
-    pub(crate) pattern: String,
-    pub(crate) matches: usize,
-    pub(crate) ended: EndKind,
-}
-
 /// The queries' state as shown. Only `Driver::apply` writes it.
 pub(crate) struct QueryView {
     phase: Phase,
     rows: Option<Rows>,
-    log: Vec<LogEntry>,
+    /// `Session::history()` as of the last input: the TUI keeps no record
+    /// of past queries of its own.
+    history: Vec<HistoryEntry>,
+    /// The history's window; its `selected` is `history_selected`'s index.
+    history_scroll: Scroll,
+    /// The selected entry, written only by a move, a recall or a re-run.
+    /// `None` selects the newest entry, worked out again at each refresh.
+    history_selected: Option<EntryId>,
     /// The debounce deadline: the last edit plus [`DEBOUNCE`], while set.
     deadline: Option<Instant>,
     /// A query finished since the cache size was read.
@@ -224,6 +214,8 @@ pub(crate) struct QueryView {
     /// The results pane's height in rows, from `render::layout` of the
     /// terminal's size.
     results_height: usize,
+    /// The history pane's height in entries, likewise.
+    history_height: usize,
 }
 
 impl Default for QueryView {
@@ -231,10 +223,13 @@ impl Default for QueryView {
         QueryView {
             phase: Phase::Idle,
             rows: None,
-            log: Vec::new(),
+            history: Vec::new(),
+            history_scroll: Scroll::TOP,
+            history_selected: None,
             deadline: None,
             size_stale: false,
             results_height: 0,
+            history_height: 0,
         }
     }
 }
@@ -248,12 +243,18 @@ impl QueryView {
         self.rows.as_ref()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "task 013 renders the log as the history")
-    )]
-    pub(crate) fn log(&self) -> &[LogEntry] {
-        &self.log
+    /// The history, newest first, as the session last reported it.
+    pub(crate) fn history(&self) -> &[HistoryEntry] {
+        &self.history
+    }
+
+    pub(crate) fn history_scroll(&self) -> Scroll {
+        self.history_scroll
+    }
+
+    /// The selected history entry, if there is any entry.
+    pub(crate) fn selected_entry(&self) -> Option<&HistoryEntry> {
+        self.history.get(self.history_scroll.selected)
     }
 
     /// Whether the debounce deadline is set.
@@ -266,9 +267,47 @@ impl QueryView {
     fn set_size(&mut self, size: Size) {
         let areas = render::layout(Rect::new(0, 0, size.width, size.height));
         self.results_height = render::results_height(areas.results);
+        self.history_height = render::history_height(areas.history);
         if let Some(rows) = &mut self.rows {
             rows.scroll = rows.scroll.follow(rows.items.len(), self.results_height);
         }
+        self.follow_history();
+    }
+
+    /// Replace the history snapshot and re-follow its selection.
+    fn refresh_history(&mut self, history: Vec<HistoryEntry>) {
+        self.history = history;
+        self.follow_history();
+    }
+
+    /// Point the history's scroll at the selected id (the newest entry when
+    /// there is none, or it is not listed) and follow it.
+    fn follow_history(&mut self) {
+        let selected = self
+            .history_selected
+            .and_then(|id| self.history.iter().position(|e| e.id() == id))
+            .unwrap_or(0);
+        self.history_scroll = Scroll {
+            selected,
+            offset: self.history_scroll.offset,
+        }
+        .follow(self.history.len(), self.history_height);
+    }
+
+    /// Move the history's selection, and keep the entry it lands on.
+    fn move_history(&mut self, step: Move) {
+        self.history_scroll =
+            self.history_scroll
+                .moved(step, self.history.len(), self.history_height);
+        self.history_selected = self.selected_entry().map(HistoryEntry::id);
+    }
+
+    /// Select the current entry by id, and return its glob.
+    fn take_selected_glob(&mut self) -> Option<String> {
+        let entry = self.selected_entry()?;
+        let glob = entry.glob().to_owned();
+        self.history_selected = Some(entry.id());
+        Some(glob)
     }
 }
 
@@ -379,6 +418,12 @@ impl<S: PageSource> Driver<S> {
         self.finishing.len()
     }
 
+    /// The session's history now, to check the driver's snapshot against.
+    #[cfg(test)]
+    pub(crate) fn session_history(&self) -> Vec<HistoryEntry> {
+        self.session.history()
+    }
+
     /// Wait for the next input. Input comes first, so typing stays
     /// responsive under a stream of matches; the deadline comes before
     /// query events, so a long stream can't delay a refinement. Every arm is
@@ -422,8 +467,17 @@ impl<S: PageSource> Driver<S> {
         }
     }
 
-    /// Apply `input`: the one decider for the query state machine.
+    /// Apply `input`: the one decider for the query state machine. After
+    /// every input, whatever it was, the history snapshot is refreshed
+    /// from the session.
     pub(crate) fn apply(&mut self, input: Input) -> io::Result<Flow> {
+        let flow = self.apply_input(input);
+        let history = self.session.history();
+        self.app.view.refresh_history(history);
+        flow
+    }
+
+    fn apply_input(&mut self, input: Input) -> io::Result<Flow> {
         match input {
             Input::Terminal(Event::Key(key)) => {
                 match handle_key(&mut self.app.focus, &mut self.app.pattern, key) {
@@ -433,6 +487,21 @@ impl<S: PageSource> Driver<S> {
                         let height = self.app.view.results_height;
                         if let Some(rows) = &mut self.app.view.rows {
                             rows.scroll = rows.scroll.moved(step, rows.items.len(), height);
+                        }
+                    }
+                    KeyOutcome::Move(Pane::History, step) => self.app.view.move_history(step),
+                    // Recall acts as an edit: the debounce issues it unless
+                    // it is the last issued pattern (row 7).
+                    KeyOutcome::Recall => {
+                        if let Some(glob) = self.app.view.take_selected_glob() {
+                            self.app.pattern = tui_input::Input::new(glob);
+                            self.app.view.deadline = Some(Instant::now() + DEBOUNCE);
+                        }
+                    }
+                    KeyOutcome::Rerun => {
+                        if let Some(glob) = self.app.view.take_selected_glob() {
+                            self.app.pattern = tui_input::Input::new(glob);
+                            self.issue();
                         }
                     }
                     KeyOutcome::RunNow => {
@@ -538,10 +607,13 @@ impl<S: PageSource> Driver<S> {
         let QueryView {
             phase,
             rows,
-            log: _,
+            history: _,
+            history_scroll: _,
+            history_selected: _,
             deadline: _,
             size_stale: _,
             results_height,
+            history_height: _,
         } = &mut self.app.view;
         // Events come only from the handle inside `Running`.
         let Phase::Running(running) = phase else {
@@ -624,18 +696,6 @@ impl<S: PageSource> Driver<S> {
             }
             rows.listed_at = listed_at;
         }
-        let ended = match &outcome {
-            Outcome::Complete => EndKind::Complete,
-            Outcome::Incomplete { .. } => EndKind::Incomplete,
-            Outcome::Cancelled => EndKind::Cancelled,
-            Outcome::ParseError { .. } => EndKind::ParseError,
-        };
-        view.log.push(LogEntry {
-            id,
-            pattern: pattern.clone(),
-            matches,
-            ended,
-        });
         if current {
             view.phase = Phase::Ended(Ended {
                 id,

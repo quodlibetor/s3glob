@@ -30,16 +30,8 @@ use crate::listing::{
 };
 use crate::run_control::{ErrorPolicy, Lost, RunControl, RunEnd, StopCause};
 use crate::spawn::spawn_until_cancelled;
-pub(crate) use history::HistoryEntry;
 use history::{History, Recorder};
-#[cfg_attr(
-    not(test),
-    expect(
-        unused_imports,
-        reason = "the TUI's history pane reads them (task 013's next change)"
-    )
-)]
-pub(crate) use history::{Partial, RunState};
+pub(crate) use history::{HistoryEntry, Partial, RunState};
 
 /// Where `listed_at` times come from. Wall time, so a time still means
 /// something after a restart.
@@ -469,13 +461,6 @@ impl<C: SessionCache> Session<C> {
     }
 
     /// Every glob this session has run, newest run first.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the TUI's history pane reads it (task 013's next change)"
-        )
-    )]
     pub(crate) fn history(&self) -> Vec<HistoryEntry> {
         self.history.lock().snapshot()
     }

@@ -12,6 +12,7 @@ use super::state::Focus;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Pane {
     Results,
+    History,
 }
 
 /// What a key asks of the query state machine.
@@ -25,6 +26,10 @@ pub(crate) enum KeyOutcome {
     RunNow,
     /// Move a pane's selection.
     Move(Pane, Move),
+    /// Enter in the history: put the selected glob in the pattern box.
+    Recall,
+    /// `r` in the history: issue the selected glob now.
+    Rerun,
     Quit,
 }
 
@@ -65,8 +70,21 @@ pub(crate) fn handle_key(focus: &mut Focus, pattern: &mut Input, key: KeyEvent) 
                 _ => return type_into_pattern(focus, pattern, key),
             }
         }
-        (Focus::History, KeyCode::Left) => *focus = Focus::Results,
-        (Focus::History, _) => return type_into_pattern(focus, pattern, key),
+        (Focus::History, code) => {
+            if let Some(step) = selection_move(code) {
+                return KeyOutcome::Move(Pane::History, step);
+            }
+            match code {
+                KeyCode::Left => *focus = Focus::Results,
+                // Focus moves even with no entry to recall.
+                KeyCode::Enter => {
+                    *focus = Focus::Pattern;
+                    return KeyOutcome::Recall;
+                }
+                KeyCode::Char('r') => return KeyOutcome::Rerun,
+                _ => return type_into_pattern(focus, pattern, key),
+            }
+        }
     }
     KeyOutcome::Nothing
 }
