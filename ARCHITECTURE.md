@@ -3017,8 +3017,15 @@ Render it with `d2 docs/diagrams/daemon.d2 docs/diagrams/daemon.svg`.
 what matches, download the matched set.
 
 ```text
-s3glob tui --bucket <name> [global flags]
+s3glob tui <bucket>[/<glob>] [global flags]
 ```
+
+The argument takes the forms `ls` and `dl` take (`bucket/glob`,
+`s3://bucket/glob`) and also a bare bucket (`bucket`, `bucket/`,
+`s3://bucket`, `s3://bucket/`). `main`'s `split_pattern` is the one
+function that splits it, for all three commands; `ls` and `dl` refuse
+a bare bucket without a `/` after it. A non-empty glob is the pattern
+box's first text and is issued at once (row 38).
 
 The global flags set the queries' `GlobOptions` and `ErrorPolicy`, as
 they do for the daemon. `main` connects the bucket (so a missing bucket
@@ -3575,6 +3582,7 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 35 | any | `Pick(Run)` | the results hold rows | `LineBox::replace` sets the pattern's text to `pattern_for_match` of the selected row (the rows' `Scroll::selected`, clamped as `follow` clamps it) and the TUI's delimiter, cursor at the end; issue, as for Enter (row 10) | `Running` | `tab_in_the_results_runs_the_match_and_drills_down` |
 | 36 | any | `Pick(Edit)` | the results hold rows | `LineBox::replace` sets the pattern's text to the same, cursor at the end; clears the deadline; issues nothing | unchanged | `enter_in_the_results_puts_the_match_in_the_pattern_to_edit` |
 | 37 | any | `Pick(Run)`, `Pick(Edit)` | no rows, or rows with no items | nothing (for Enter, `handle_key` has already moved focus to the pattern) | unchanged | `picking_from_empty_results_does_nothing` |
+| 38 | startup | `Config::glob` | non-empty | `Driver::new` sets the pattern with `LineBox::replace` (cursor at the end, focus in the pattern box) and issues it, as for Enter (row 10): there is no input to apply, so the one row that needs no key is here; the history snapshot is refreshed so the first frame shows the entry. An invalid glob ends row 19's way, with its text in the box | `Running` | `a_startup_glob_is_issued_at_once`, `an_invalid_startup_glob_shows_its_parse_error` |
 
 "The results hold rows" means `Rows` exist with at least one item,
 whoever owns them: the dim rows of an earlier query, shown while a new

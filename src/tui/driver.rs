@@ -329,6 +329,8 @@ impl QueryView {
 /// What the TUI's queries are run with.
 pub(crate) struct Config {
     pub(crate) bucket: String,
+    /// The pattern box's first text, issued at once when non-empty.
+    pub(crate) glob: String,
     pub(crate) glob_options: GlobOptions,
     pub(crate) error_policy: ErrorPolicy,
 }
@@ -398,6 +400,7 @@ impl<S: PageSource> Driver<S> {
     pub(crate) fn new(cache: Arc<Cache<S>>, config: Config, size: Size) -> Self {
         let Config {
             bucket,
+            glob,
             glob_options,
             error_policy,
         } = config;
@@ -413,7 +416,7 @@ impl<S: PageSource> Driver<S> {
         app.view.set_size(size);
         let mut tick = tokio::time::interval_at(Instant::now() + TICK, TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        Driver {
+        let mut driver = Driver {
             app,
             session,
             cache,
@@ -421,7 +424,15 @@ impl<S: PageSource> Driver<S> {
             next_id: 0,
             finishing: FuturesUnordered::new(),
             tick,
+        };
+        // Row 38: the startup glob is issued as Enter would, cursor at its end.
+        if !glob.is_empty() {
+            driver.app.pattern.replace(glob);
+            driver.issue();
+            let history = driver.session.history();
+            driver.app.view.refresh_history(history);
         }
+        driver
     }
 
     pub(crate) fn app(&self) -> &App {

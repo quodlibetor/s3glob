@@ -371,12 +371,23 @@ async fn in_phase(kind: PhaseKind) -> (Harness<Parked>, CancellationToken) {
 
 impl<S: PageSource> Harness<S> {
     fn over(source: S, glob_options: GlobOptions, error_policy: ErrorPolicy) -> Self {
+        Self::starting_with(source, "", glob_options, error_policy)
+    }
+
+    /// A harness whose pattern box starts as `glob`.
+    fn starting_with(
+        source: S,
+        glob: &str,
+        glob_options: GlobOptions,
+        error_policy: ErrorPolicy,
+    ) -> Self {
         let clock = Arc::new(TestClock(AtomicU64::new(1000)));
         let cache = Arc::new(Cache::new(source, Arc::clone(&clock) as Arc<dyn Clock>));
         let driver = Driver::new(
             Arc::clone(&cache),
             Config {
                 bucket: "bkt".to_owned(),
+                glob: glob.to_owned(),
                 glob_options,
                 error_policy,
             },
@@ -635,6 +646,39 @@ async fn a_parse_error_shows_in_the_status_line_and_keeps_the_results() {
     // The error stays while the person keeps typing.
     h.type_text("x").await;
     assert!(h.status().starts_with("│parse error: "), "{}", h.status());
+}
+
+/// Row 38: a glob the TUI starts with is in the box, cursor at its end,
+/// and is issued before any key or the debounce.
+#[tokio::test(start_paused = true)]
+async fn a_startup_glob_is_issued_at_once() {
+    let fake = FakeKeyspace::new(KEYS.iter().map(|k| (*k).to_owned()), 10);
+    let mut h = Harness::starting_with(fake, "foo/?", glob_options(10_000), ErrorPolicy::KeepGoing);
+    assert_eq!(h.app().pattern.value(), "foo/?");
+    assert_eq!(h.app().pattern.cursor(), "foo/?".len());
+    assert_eq!(h.app().focus, Focus::Pattern);
+    assert_eq!(phase(&h), "Running", "before any input");
+    assert!(!h.app().view.typing(), "no debounce is waiting");
+    assert_eq!(h.history(), [("foo/?", RunState::Listing)]);
+    let seen = h.step_until(|h| phase(h) == "Ended").await;
+    assert!(
+        !seen.contains(&"key") && !seen.contains(&"deadline"),
+        "{seen:?}"
+    );
+    assert_eq!(h.row_keys(), ["foo/a", "foo/b", "foo/c"]);
+    assert_eq!(h.history(), [("foo/?", RunState::Complete)]);
+}
+
+/// Row 38: a startup glob that does not parse is in the box with the
+/// parse error showing, as if it had been typed.
+#[tokio::test(start_paused = true)]
+async fn an_invalid_startup_glob_shows_its_parse_error() {
+    let fake = FakeKeyspace::new(KEYS.iter().map(|k| (*k).to_owned()), 10);
+    let mut h = Harness::starting_with(fake, "{", glob_options(10_000), ErrorPolicy::KeepGoing);
+    h.run_to_end().await;
+    assert_eq!(h.app().pattern.value(), "{");
+    assert!(h.status().starts_with("│parse error: "), "{}", h.status());
+    assert_eq!(h.history(), [], "a parse error never reaches the history");
 }
 
 /// Row 9: a refinement served from the cache shows the age of what it was

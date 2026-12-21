@@ -15,7 +15,6 @@ use glob_matcher::{
 use humansize::{DECIMAL, FormatSizeOptions, SizeFormatter};
 use messaging::{MESSAGE_LEVEL, MessageLevel};
 use num_format::{Locale, ToFormattedString};
-use regex::Regex;
 use run_control::{ErrorPolicy, FailureKind, Lost, ReportOutcome, RunControl, RunEnd, StopCause};
 use serde::Serialize;
 use tokio::runtime::Runtime;
@@ -226,9 +225,18 @@ enum Command {
 
     /// Explore a bucket interactively: type a glob, see what matches
     Tui {
-        /// The bucket every pattern is matched in
-        #[clap(long)]
-        bucket: String,
+        /// Bucket, or bucket and glob, to start from
+        ///
+        /// Takes the forms `ls` and `dl` take. A glob is put in the
+        /// pattern box and runs at once; a bare bucket opens with an
+        /// empty box.
+        ///
+        /// Example:
+        ///     s3://my-bucket/my_prefix/2024-12-*/
+        ///     my-bucket/my_prefix/2024-12-*/
+        ///     my-bucket
+        #[clap(verbatim_doc_comment)]
+        pattern: String,
     },
 }
 
@@ -796,17 +804,59 @@ async fn run_daemon(
     .await
 }
 
+const BAD_PATTERN: &str =
+    "pattern must have a <bucket>/<pattern> format, with an optional s3:// prefix";
+
+/// A bucket and glob argument, as `ls`, `dl` and `tui` take it.
+#[derive(Debug, PartialEq, Eq)]
+struct PatternArg {
+    bucket: String,
+    /// `None` when the argument named only the bucket, with no `/` after
+    /// it; `bucket/` has the empty glob. `ls` and `dl` need a glob, and
+    /// `tui` opens with an empty pattern box.
+    glob: Option<String>,
+}
+
+/// Split `[s3://]<bucket>[/<glob>]`; the one place that does, so the three
+/// commands agree on every form. An empty bucket is an error.
+fn split_pattern(arg: &str) -> Result<PatternArg> {
+    let rest = arg.strip_prefix("s3://").unwrap_or(arg);
+    let (bucket, glob) = match rest.split_once('/') {
+        Some((bucket, glob)) => (bucket, Some(glob)),
+        None => (rest, None),
+    };
+    if bucket.is_empty() {
+        bail!(BAD_PATTERN);
+    }
+    Ok(PatternArg {
+        bucket: bucket.to_owned(),
+        glob: glob.map(str::to_owned),
+    })
+}
+
+/// The bucket and glob `ls` and `dl` list, which refuse a bare bucket.
+fn split_for_listing(arg: &str) -> Result<(String, String)> {
+    let PatternArg { bucket, glob } = split_pattern(arg)?;
+    match glob {
+        Some(glob) => Ok((bucket, glob)),
+        None => bail!(BAD_PATTERN),
+    }
+}
+
 /// `s3glob tui`. The bucket is connected before the TUI opens, so a missing
 /// bucket or bad credentials are reported on the normal screen.
-async fn run_tui(opts: &Opts, bucket: &String, retrier: &mut Option<retry::Retrier>) -> Result<()> {
+async fn run_tui(opts: &Opts, pattern: &str, retrier: &mut Option<retry::Retrier>) -> Result<()> {
+    let PatternArg { bucket, glob } = split_pattern(pattern)?;
+    let glob = glob.unwrap_or_default();
     let retrier = retrier.insert(new_retrier(opts)?);
-    let s3_bucket = connect_bucket(opts, bucket, retrier).await?;
+    let s3_bucket = connect_bucket(opts, &bucket, retrier).await?;
     let clock: std::sync::Arc<dyn session::Clock> = std::sync::Arc::new(session::WallClock);
     let cache = std::sync::Arc::new(cache::Cache::new(s3_bucket, std::sync::Arc::clone(&clock)));
     tui::run(
         cache,
         tui::Config {
-            bucket: bucket.clone(),
+            bucket,
+            glob,
             glob_options: opts.glob_options(),
             error_policy: opts.error_policy(),
         },
@@ -838,18 +888,9 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
         Command::Daemon { socket, bucket } => {
             return run_daemon(&opts, socket, bucket, retrier).await;
         }
-        Command::Tui { bucket } => return run_tui(&opts, bucket, retrier).await,
+        Command::Tui { pattern } => return run_tui(&opts, pattern, retrier).await,
     };
-    let s3re = Regex::new(r"^(?:s3://)?([^/]+)/(.*)").expect("Static regex is valid");
-    let matches = s3re.captures(pat);
-    let (bucket, raw_pattern) = if let Some(m) = matches {
-        (
-            m.get(1).unwrap().as_str().to_owned(),
-            m.get(2).unwrap().as_str().to_owned(),
-        )
-    } else {
-        bail!("pattern must have a <bucket>/<pattern> format, with an optional s3:// prefix");
-    };
+    let (bucket, raw_pattern) = split_for_listing(pat)?;
 
     let retrier = retrier.insert(new_retrier(&opts)?);
     let s3_bucket = connect_bucket(&opts, &bucket, retrier).await?;
@@ -1766,6 +1807,43 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    /// Every form of the argument: what `tui` opens with (the split), and
+    /// what `ls` and `dl` do with it, which is to refuse a bare bucket with
+    /// `BAD_PATTERN`.
+    #[rstest]
+    #[case("bkt/a/*", Some(("bkt", Some("a/*"))))]
+    #[case("s3://bkt/a/*", Some(("bkt", Some("a/*"))))]
+    #[case("bkt/", Some(("bkt", Some(""))))]
+    #[case("s3://bkt/", Some(("bkt", Some(""))))]
+    #[case("bkt", Some(("bkt", None)))]
+    #[case("s3://bkt", Some(("bkt", None)))]
+    #[case("", None)]
+    #[case("s3://", None)]
+    #[case("/a", None)]
+    #[case("s3:///a", None)]
+    fn split_pattern_forms(#[case] arg: &str, #[case] want: Option<(&str, Option<&str>)>) {
+        let got = split_pattern(arg);
+        let listing = split_for_listing(arg);
+        match &want {
+            Some((bucket, Some(glob))) => {
+                assert_eq!(listing.unwrap(), (bucket.to_string(), glob.to_string()));
+            }
+            Some((_, None)) | None => {
+                assert_eq!(listing.unwrap_err().to_string(), BAD_PATTERN);
+            }
+        }
+        match want {
+            None => assert_eq!(got.unwrap_err().to_string(), BAD_PATTERN),
+            Some((bucket, glob)) => assert_eq!(
+                got.unwrap(),
+                PatternArg {
+                    bucket: bucket.to_owned(),
+                    glob: glob.map(str::to_owned),
+                }
+            ),
+        }
+    }
 
     #[rstest]
     #[case("Size: {size_bytes}, Name: {key}", "Size: 1234, Name: test/file.txt")]
