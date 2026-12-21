@@ -1,6 +1,6 @@
 # The TUI's focus moves (decided by input::handle_key, with Focus::next and
 # Focus::prev for the Tab order), and the latest run of a history entry (the session's
-# history recorder, rows H1-H8 of ARCHITECTURE.md § TUI § History).
+# history recorder, rows H1-H10 of ARCHITECTURE.md § TUI § History).
 
 vars: {d2-config: {layout-engine: elk}}
 
@@ -38,4 +38,7 @@ run: "A history entry's latest run (entry = glob; writes from an older run are d
   Listing -> Incomplete: "finish: RunState::of(Cancelled | Incomplete) (H5);\nhandle dropped unfinished: RunState::of(Cancelled) (H6)"
   Complete -> Listing: "re-issued: typing, Enter, Recall, r or a Tab pick (H2);\nthe cache Hits"
   Incomplete -> Listing: "re-issued: typing, Enter, Recall, r or a Tab pick (H2);\nthe cache Resumes"
+  removed: "removed: its id is never reused;\nits older runs' writes find no entry (H10)" {shape: oval}
+  Complete -> removed: "fold, at any run's end (H9):\n0 matches, and a run started after it has settled"
+  Incomplete -> removed: "fold (H9): 0 matches, Cancelled,\nthe entry never matched, and a run\nstarted after it has settled"
 }

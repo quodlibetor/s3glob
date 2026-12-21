@@ -4153,6 +4153,7 @@ process-global; its tests rely on nextest's one process per test.
 | Whether the terminal's keyboard protocol is pushed | `TerminalGuard::enter`, from `supports_keyboard_enhancement` | `restore_once` |
 | What any input does to the query state, rows, scrolls, history snapshot and deadline | `Driver::apply` | the event loop in `tui::run`, and the tests |
 | What the history holds, and which run an entry shows | `session::history`: `History::begin` and the `Recorder`'s `add`, `end` and `Drop` (H1–H8), read through `Session::history` | the TUI's history pane; task 009's `list_history` |
+| Which entries the history removes | `History::fold`, through the private `Entry::settled` and `Entry::empty` (H9) | `Recorder::end` and the `Recorder`'s `Drop`, after each run's end |
 | Whether a run is incomplete | `RunState::of(&RunOutcome)` | `Recorder::end` (H5) and the `Recorder`'s `Drop` (H6); the TUI's wording through `status::history_lines` |
 | An entry's words, and task 007's slot | `status::history_lines` | `render` |
 | The visible window of a list, and what "… N more" counts | `Scroll::follow`, read through `Scroll::window`; `Scroll::moved` for a move | `Driver::apply` (moves, resizes, history refreshes) and `render` (both panes) |
@@ -4298,7 +4299,7 @@ from a settable test `Clock` shared by the cache and the driver.
   driver's snapshot. So no assertion runs before rows 17–21 have been
   applied. A parse error's test asserts that the history did not change,
   after the same wait.
-- The history's own session tests (H1–H8, `run_state_of_every_outcome`,
+- The history's own session tests (H1–H10, `run_state_of_every_outcome`,
   `history_table_is_exhaustive`) sit beside the session's tests. Wording
   tests build entries with `HistoryEntry::for_test`.
 - 011's deferrals: `keys_that_leave_the_text_alone_change_no_query`

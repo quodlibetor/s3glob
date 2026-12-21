@@ -1519,6 +1519,33 @@ async fn the_history_lists_queries_newest_first_and_enter_recalls_one() {
     }
 }
 
+/// The selected entry is a non-match that the next settled query folds
+/// away: the selection falls to the newest entry (*History § Selection*).
+#[tokio::test(start_paused = true)]
+async fn a_selected_entry_that_folds_away_selects_the_newest() {
+    let (mut h, _fake) = Harness::fake(&KEYS, 10);
+    h.list("foo/?").await;
+    h.backspaces(5).await;
+    h.list("zz?").await;
+    assert_eq!(
+        h.history(),
+        [("zz?", RunState::Complete), ("foo/?", RunState::Complete)]
+    );
+    h.focus_history().await;
+    h.press(KeyCode::Home).await;
+    assert_eq!(h.selected_glob().as_deref(), Some("zz?"));
+
+    h.press(KeyCode::Tab).await;
+    assert_eq!(h.app().focus, Focus::Pattern);
+    h.backspaces(3).await;
+    h.list("bar/?").await;
+    assert_eq!(
+        h.history(),
+        [("bar/?", RunState::Complete), ("foo/?", RunState::Complete)]
+    );
+    assert_eq!(h.selected_glob().as_deref(), Some("bar/?"));
+}
+
 /// Rows 18 and 33: a listing that fails partway leaves an entry marked
 /// incomplete; `r` issues it again at once, in every phase, and the
 /// cache resumes it where it stopped.

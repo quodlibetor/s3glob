@@ -460,7 +460,8 @@ impl<C: SessionCache> Session<C> {
         )
     }
 
-    /// Every glob this session has run, newest run first.
+    /// Every glob this session has run, less the empty ones a later run
+    /// has settled past, newest run first.
     pub(crate) fn history(&self) -> Vec<HistoryEntry> {
         self.history.lock().snapshot()
     }
@@ -470,6 +471,13 @@ impl<C: SessionCache> Session<C> {
     #[cfg(test)]
     pub(crate) fn break_history_run_check(&self) {
         self.history.lock().skip_run_check();
+    }
+
+    /// Keep every empty entry the fold would remove: the session oracle's
+    /// negative control.
+    #[cfg(test)]
+    pub(crate) fn break_history_fold(&self) {
+        self.history.lock().skip_fold();
     }
 
     /// Start a parsed `matcher` over the cache. Must be called inside a
@@ -1537,7 +1545,7 @@ mod tests {
         check!(fake.requests().len() == 3, "{:?}", fake.requests());
     }
 
-    // --- the history (ARCHITECTURE.md § TUI § History, rows H1-H8) ---
+    // --- the history (ARCHITECTURE.md § TUI § History, rows H1-H10) ---
 
     fn shown(session: &Session<impl SessionCache>) -> Vec<(String, RunState, usize)> {
         session
@@ -1709,6 +1717,183 @@ mod tests {
             overwritten.is_empty(),
             "(older end, entry, newer run): {overwritten:?}"
         );
+    }
+
+    // --- folding empty entries (rows H9 and H10) ---
+
+    const CANCELLED: RunState = RunState::Incomplete(Partial::Cancelled);
+    const FAILED: RunState = RunState::Incomplete(Partial::Failed);
+
+    /// A session over `keys`, one per page, whose queries run side by side.
+    fn concurrent_session(
+        source: impl PageSource + 'static,
+    ) -> Session<PassThrough<impl PageSource + 'static>> {
+        session_over(
+            PassThrough::new(source, Arc::new(Epoch)),
+            Supersession::RunConcurrently,
+            ErrorPolicy::KeepGoing,
+        )
+    }
+
+    /// Run `glob` to its end; the number of matches it sent.
+    async fn list(session: &Session<impl SessionCache>, glob: &str) -> usize {
+        let (events, _) = run(session.query_glob(glob, &glob_options())).await;
+        keys(&events).len()
+    }
+
+    /// Run `glob` cancelled before its first page, so it ends
+    /// `Incomplete(Cancelled)` with 0 matches.
+    async fn cancel(session: &Session<impl SessionCache>, glob: &str) {
+        let handle = session.query_glob(glob, &glob_options());
+        handle.canceller().cancel();
+        check!(let TerminalStatus::Cancelled { .. } = handle.finish().await);
+    }
+
+    /// The typist's case: `logs/2025`, backspaced to `logs/202`, then
+    /// `logs/2024*`, leaves only the match.
+    #[tokio::test]
+    async fn typing_through_non_matches_leaves_only_the_match() {
+        let session = concurrent_session(FakeKeyspace::new(["logs/2024-01", "logs/2024-02"], 1));
+        for glob in ["logs/2025", "logs/202"] {
+            check!(list(&session, glob).await == 0, "{glob}");
+        }
+        check!(list(&session, "logs/2024*").await == 2);
+        check!(shown(&session) == [("logs/2024*".to_owned(), RunState::Complete, 2)]);
+    }
+
+    /// Two non-matches in a row: the newer one stays, being newer than
+    /// every settled entry, and the older one goes.
+    #[tokio::test]
+    async fn a_streak_of_non_matches_keeps_the_newest() {
+        let session = ab_session();
+        list(&session, "c/*").await;
+        check!(shown(&session) == [("c/*".to_owned(), RunState::Complete, 0)]);
+        list(&session, "d/*").await;
+        check!(shown(&session) == [("d/*".to_owned(), RunState::Complete, 0)]);
+    }
+
+    /// A non-match ends while a newer run still lists: no settled run is
+    /// newer than it, so it stays.
+    #[tokio::test]
+    async fn an_unsettled_newer_run_keeps_the_non_match() {
+        let fake = FakeKeyspace::new(["a/1", "a/2", "b/1"], 1);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (gate, reached) = Gate::new(&fake, 1, Hold::Await(Arc::clone(&release)));
+        let session = concurrent_session(gate);
+        let mut empty = session.query_glob("c/*", &glob_options());
+        while empty.next().await.is_some() {}
+        let newer = session.query_glob("a/?", &glob_options());
+        reached.notified().await;
+        check!(let TerminalStatus::Completed { .. } = empty.finish().await);
+        check!(
+            shown(&session)
+                == [
+                    ("a/?".to_owned(), RunState::Listing, 0),
+                    ("c/*".to_owned(), RunState::Complete, 0),
+                ]
+        );
+        release.notify_one();
+        run(newer).await;
+    }
+
+    /// H9 for the run that ends, and H10. `b/?`'s older run parks; a newer
+    /// one is cancelled, `a/?` settles, and only then does the cancelled
+    /// run end: empty, with a settled run newer than it, it removes its own
+    /// entry. The parked run then sends matches and completes, and its
+    /// writes find no entry.
+    #[tokio::test]
+    async fn an_empty_run_ending_after_a_newer_settled_run_removes_itself() {
+        let fake = FakeKeyspace::new(["a/1", "a/2", "b/1"], 1);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (gate, reached) = Gate::new(&fake, 0, Hold::Await(Arc::clone(&release)));
+        let session = concurrent_session(gate);
+        let parked = session.query_glob("b/?", &glob_options());
+        reached.notified().await;
+        let cancelled = session.query_glob("b/?", &glob_options());
+        cancelled.canceller().cancel();
+        check!(list(&session, "a/?").await == 2);
+        check!(
+            shown(&session)
+                == [
+                    ("a/?".to_owned(), RunState::Complete, 2),
+                    ("b/?".to_owned(), RunState::Listing, 0),
+                ]
+        );
+        check!(let TerminalStatus::Cancelled { .. } = cancelled.finish().await);
+        check!(shown(&session) == [("a/?".to_owned(), RunState::Complete, 2)]);
+        release.notify_one();
+        let (events, status) = run(parked).await;
+        check!(let TerminalStatus::Completed { .. } = status);
+        check!(
+            !keys(&events).is_empty(),
+            "the removed entry's run added matches"
+        );
+        check!(shown(&session) == [("a/?".to_owned(), RunState::Complete, 2)]);
+    }
+
+    /// A run cancelled before its first match, of a glob that never
+    /// matched, is typing noise: a later settled run folds it away.
+    #[tokio::test]
+    async fn a_cancelled_run_that_never_matched_folds_away() {
+        let session = ab_session();
+        cancel(&session, "b/?").await;
+        check!(shown(&session) == [("b/?".to_owned(), CANCELLED, 0)]);
+        list(&session, "a/?").await;
+        check!(shown(&session) == [("a/?".to_owned(), RunState::Complete, 2)]);
+    }
+
+    /// `b/?` matched once; its re-run, cancelled at 0 matches, keeps the
+    /// entry past a later settled run.
+    #[tokio::test]
+    async fn a_cancelled_rerun_of_an_entry_that_matched_stays() {
+        let session = ab_session();
+        check!(list(&session, "b/?").await == 1);
+        cancel(&session, "b/?").await;
+        list(&session, "a/?").await;
+        check!(
+            shown(&session)
+                == [
+                    ("a/?".to_owned(), RunState::Complete, 2),
+                    ("b/?".to_owned(), CANCELLED, 0),
+                ]
+        );
+    }
+
+    /// A run that fails with 0 matches settles, so it folds the non-match
+    /// before it, but is never empty itself: a later settled run keeps it.
+    #[tokio::test]
+    async fn a_failed_empty_run_folds_older_ones_and_stays() {
+        let fake = FakeKeyspace::new(["a/1", "a/2", "b/1"], 1);
+        fake.fail_page("a/", Some("/"), None, 0);
+        let session = concurrent_session(fake);
+        list(&session, "c/*").await;
+        list(&session, "a/?").await;
+        check!(shown(&session) == [("a/?".to_owned(), FAILED, 0)]);
+        list(&session, "b/?").await;
+        check!(
+            shown(&session)
+                == [
+                    ("b/?".to_owned(), RunState::Complete, 1),
+                    ("a/?".to_owned(), FAILED, 0),
+                ]
+        );
+    }
+
+    /// A glob folded away and issued again is a new entry with an id never
+    /// used before.
+    #[tokio::test]
+    async fn a_folded_glob_issued_again_gets_a_fresh_id() {
+        let session = ab_session();
+        list(&session, "c/*").await;
+        let first = session.history()[0].id();
+        list(&session, "a/?").await;
+        let a_id = session.history()[0].id();
+        list(&session, "c/*").await;
+        let history = session.history();
+        check!(history.len() == 2);
+        check!(history[0].glob() == "c/*");
+        check!(history[0].id() != first);
+        check!(history[0].id() != a_id);
     }
 
     #[test]

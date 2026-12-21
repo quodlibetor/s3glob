@@ -4,8 +4,10 @@
 //! An entry is a glob; each query of it is a run, and the entry shows its
 //! latest run. The only mutators are [`History::begin`], which starts a
 //! run, and the [`Recorder`] it returns, whose every write is dropped when
-//! the entry's latest run is another. [`HistoryEntry`] is the boundary
-//! type every surface reads: plain values, no shared handle.
+//! the entry's latest run is another or the entry is gone. Every run's end
+//! folds away the empty entries a later run has settled past
+//! ([`History::fold`]). [`HistoryEntry`] is the boundary type every surface
+//! reads: plain values, no shared handle.
 
 use std::cmp::Reverse;
 use std::sync::Arc;
@@ -123,17 +125,45 @@ impl HistoryEntry {
 struct Entry {
     shown: HistoryEntry,
     run: RunId,
+    /// Some run of this entry has added a match. Every re-run resets
+    /// `matches` to 0 (`begin`), so this is what keeps an entry that has shown results from
+    /// counting as empty when its re-run is cancelled.
+    ever_matched: bool,
 }
 
-/// Every glob the session has run. Unbounded, like the cache it describes.
+impl Entry {
+    /// The latest run has ended.
+    fn settled(&self) -> bool {
+        self.shown.state != RunState::Listing
+    }
+
+    /// Settled with nothing to show for it: typing noise the fold removes.
+    fn empty(&self) -> bool {
+        self.shown.matches == 0
+            && match self.shown.state {
+                RunState::Listing => false,
+                RunState::Complete => true,
+                RunState::Incomplete(Partial::Cancelled) => !self.ever_matched,
+                // An error the user may want to re-issue with `r`.
+                RunState::Incomplete(Partial::Failed) => false,
+            }
+    }
+}
+
+/// Every glob the session has run, less the empty ones folded away. Not
+/// bounded by size, like the cache it describes.
 #[derive(Default)]
 pub(crate) struct History {
+    /// Private, so `fold`'s `retain` is the one removal.
     entries: Vec<Entry>,
     next_entry: u64,
     next_run: u64,
     /// Turns off the `RunId` check, for the oracle's negative control.
     #[cfg(test)]
     skip_run_check: bool,
+    /// Turns off `fold`, for the oracle's negative control.
+    #[cfg(test)]
+    skip_fold: bool,
 }
 
 impl History {
@@ -169,6 +199,7 @@ impl History {
                         annotation: None,
                     },
                     run,
+                    ever_matched: false,
                 });
                 id
             }
@@ -194,10 +225,16 @@ impl History {
         self.skip_run_check = true;
     }
 
+    #[cfg(test)]
+    pub(super) fn skip_fold(&mut self) {
+        self.skip_fold = true;
+    }
+
     /// The entry `run` may write: its entry, when `run` is still the
     /// entry's latest. The one `RunId` check every recorder write goes
-    /// through.
-    fn latest(&mut self, entry: EntryId, run: RunId) -> Option<&mut HistoryEntry> {
+    /// through. An entry `fold` removed is not found, so its older runs'
+    /// writes are dropped too.
+    fn latest(&mut self, entry: EntryId, run: RunId) -> Option<&mut Entry> {
         #[cfg(test)]
         let skip = self.skip_run_check;
         #[cfg(not(test))]
@@ -206,7 +243,32 @@ impl History {
             .iter_mut()
             .find(|e| e.shown.id == entry)
             .filter(|e| skip || e.run == run)
-            .map(|e| &mut e.shown)
+    }
+
+    /// Remove every empty entry whose run is older than the newest settled
+    /// run (invariant F, ARCHITECTURE.md § TUI § History, *Folding empty
+    /// entries*). The one decider and the only removal; idempotent.
+    ///
+    /// Measured against the newest settled run of any entry, the entry that
+    /// just ended included, not against the run that just ended: an older
+    /// empty run can end after a newer one settled, and must then remove
+    /// itself.
+    fn fold(&mut self) {
+        #[cfg(test)]
+        if self.skip_fold {
+            return;
+        }
+        let Some(newest_settled) = self
+            .entries
+            .iter()
+            .filter(|e| e.settled())
+            .map(|e| e.run)
+            .max()
+        else {
+            return;
+        };
+        self.entries
+            .retain(|e| !(e.empty() && e.run < newest_settled));
     }
 }
 
@@ -225,7 +287,8 @@ impl Recorder {
     /// The run's `next()` returned `n` matches.
     pub(super) fn add(&self, n: usize) {
         if let Some(entry) = self.history.lock().latest(self.entry, self.run) {
-            entry.matches += n;
+            entry.shown.matches += n;
+            entry.ever_matched |= n > 0;
         }
     }
 
@@ -235,12 +298,17 @@ impl Recorder {
         self.ended = true;
     }
 
+    /// Write the run's end, then fold under the same lock, so no
+    /// `history()` snapshot sees an entry the fold should have removed.
+    /// The fold runs even when the write is dropped: it is idempotent.
     fn record_end(&self, state: RunState) {
         let listed_at = self.report.oldest_listed_at();
-        if let Some(entry) = self.history.lock().latest(self.entry, self.run) {
-            entry.state = state;
-            entry.listed_at = listed_at;
+        let mut history = self.history.lock();
+        if let Some(entry) = history.latest(self.entry, self.run) {
+            entry.shown.state = state;
+            entry.shown.listed_at = listed_at;
         }
+        history.fold();
     }
 }
 

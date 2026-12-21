@@ -27,8 +27,10 @@
 //!
 //! After every step it also compares the session's history with a model
 //! it keeps from scratch: per glob, the latest run started, that run's
-//! state, match count and listing age. An `Overlap` step ends an older run
-//! of a glob after a newer one, the write the history must drop.
+//! state, match count and listing age, less the empty globs the model folds
+//! away at each run's end. An `Overlap` step ends an older run after a
+//! newer one: of the same glob, the write the history must drop; of
+//! another, an empty run that must fold itself away.
 //!
 //! The clock is a counter advanced once per step, so the whole run is
 //! deterministic. ARCHITECTURE.md § *Derived state and oracles* has the
@@ -176,10 +178,11 @@ enum Step {
     Fault { glob: usize, request: usize },
     /// Cancel the query when it makes its `after_requests`th request.
     Cancel { glob: usize, after_requests: usize },
-    /// Start a run of the glob and cancel it, run the glob again as a
-    /// query step, and only then finish the first run: its late end is the
-    /// write the history must drop.
-    Overlap { glob: usize },
+    /// Start a run of `older` and cancel it, run `newer` as a query step,
+    /// and only then finish the first run. With `older == newer` its late
+    /// end is the write the history must drop; otherwise an empty run
+    /// ending after a newer one settled.
+    Overlap { older: usize, newer: usize },
     /// Change the fake's keys: add `insert`, then remove the keys at these
     /// indexes (modulo the key count).
     Mutate {
@@ -250,8 +253,12 @@ fn matcher(case: &Case, glob: &str) -> Result<S3GlobMatcher, String> {
 struct HistoryModel {
     next_seq: u64,
     entries: BTreeMap<String, ModelEntry>,
-    /// The id each glob's entry first had; it must never change.
+    /// The id each listed glob's entry first had; it must not change while
+    /// the glob stays listed.
     ids: BTreeMap<String, EntryId>,
+    /// Every id ever shown: a glob folded away and issued again must get
+    /// a new one.
+    seen: BTreeSet<EntryId>,
 }
 
 struct ModelEntry {
@@ -260,6 +267,24 @@ struct ModelEntry {
     state: RunState,
     matches: usize,
     listed_at: Option<ListedAt>,
+    /// Some run of the glob, since it was last folded away, sent a match.
+    /// Set at a run's end from its own matches; the session sets it at
+    /// each `add` instead. They agree because no step supersedes a run
+    /// of a glob by a run of the same glob after it has emitted matches.
+    ever_matched: bool,
+}
+
+impl ModelEntry {
+    /// The fold's predicate, written here from the states the oracle saw.
+    fn empty(&self) -> bool {
+        use crate::session::Partial::{Cancelled, Failed};
+        self.matches == 0
+            && match self.state {
+                RunState::Listing | RunState::Incomplete(Failed) => false,
+                RunState::Complete => true,
+                RunState::Incomplete(Cancelled) => !self.ever_matched,
+            }
+    }
 }
 
 impl HistoryModel {
@@ -267,6 +292,7 @@ impl HistoryModel {
     fn start(&mut self, glob: &str) -> u64 {
         let seq = self.next_seq;
         self.next_seq += 1;
+        let ever_matched = self.entries.get(glob).is_some_and(|e| e.ever_matched);
         self.entries.insert(
             glob.to_owned(),
             ModelEntry {
@@ -274,14 +300,17 @@ impl HistoryModel {
                 state: RunState::Listing,
                 matches: 0,
                 listed_at: None,
+                ever_matched,
             },
         );
         seq
     }
 
     /// Run `seq` of `glob` finished with `status`, having sent `matches`.
-    /// Only the latest run counts. The mapping is written here, not taken
-    /// from `RunState::of`, so a wrong decider shows.
+    /// Only the latest run counts, and a glob folded away has none. The
+    /// mapping is written here, not taken from `RunState::of`, so a wrong
+    /// decider shows. Then fold: drop every empty glob some settled glob
+    /// started after.
     fn end(
         &mut self,
         glob: &str,
@@ -309,6 +338,23 @@ impl HistoryModel {
             entry.state = state;
             entry.matches = matches;
             entry.listed_at = report.oldest_listed_at();
+            entry.ever_matched |= matches > 0;
+        }
+        let newest_settled = self
+            .entries
+            .values()
+            .filter(|e| e.state != RunState::Listing)
+            .map(|e| e.seq)
+            .max();
+        if let Some(newest) = newest_settled {
+            let ids = &mut self.ids;
+            self.entries.retain(|glob, e| {
+                let keep = !(e.empty() && e.seq < newest);
+                if !keep {
+                    ids.remove(glob);
+                }
+                keep
+            });
         }
         Ok(())
     }
@@ -328,17 +374,18 @@ impl HistoryModel {
         if shown != want {
             return Err(format!("got {shown:?}, model {want:?}"));
         }
-        let mut distinct = BTreeSet::new();
         for entry in got {
-            let first = *self
-                .ids
-                .entry(entry.glob().to_owned())
-                .or_insert(entry.id());
-            if first != entry.id() {
-                return Err(format!("{:?} changed its id", entry.glob()));
-            }
-            if !distinct.insert(entry.id()) {
-                return Err(format!("{:?} reuses an id", entry.glob()));
+            match self.ids.get(entry.glob()) {
+                Some(first) if *first != entry.id() => {
+                    return Err(format!("{:?} changed its id", entry.glob()));
+                }
+                Some(_) => {}
+                None => {
+                    if !self.seen.insert(entry.id()) {
+                        return Err(format!("{:?} reuses an id", entry.glob()));
+                    }
+                    self.ids.insert(entry.glob().to_owned(), entry.id());
+                }
             }
         }
         Ok(())
@@ -423,6 +470,8 @@ enum SessionBreak {
     IgnoreCancel,
     /// Let a superseded run write over its entry's newer run.
     StaleRunWrites,
+    /// Never fold empty entries away.
+    NoFold,
 }
 
 /// Run `case` against one long-lived session over the cache `make` builds,
@@ -450,8 +499,10 @@ async fn run_case_with<C: SessionCache>(
             error_policy: case.policy,
         },
     );
-    if session_break == SessionBreak::StaleRunWrites {
-        session.break_history_run_check();
+    match session_break {
+        SessionBreak::StaleRunWrites => session.break_history_run_check(),
+        SessionBreak::NoFold => session.break_history_fold(),
+        SessionBreak::None | SessionBreak::IgnoreCancel => {}
     }
     let options = glob_options(case);
     let mut history = HistoryModel::default();
@@ -475,7 +526,7 @@ async fn run_case_with<C: SessionCache>(
             Step::Query { glob }
             | Step::Fault { glob, .. }
             | Step::Cancel { glob, .. }
-            | Step::Overlap { glob } => &case.globs[glob % case.globs.len()],
+            | Step::Overlap { newer: glob, .. } => &case.globs[glob % case.globs.len()],
         };
         let matcher = matcher(case, glob)?;
         let (expected, requests, limit) = uncached(&matcher, &fake).await?;
@@ -512,10 +563,12 @@ async fn run_case_with<C: SessionCache>(
         };
         // The older run of an `Overlap`, cancelled before it lists.
         let older = match step {
-            Step::Overlap { .. } => {
-                let older = session.query_glob(glob, &options);
+            Step::Overlap { older, .. } => {
+                let older_glob = &case.globs[older % case.globs.len()];
+                self::matcher(case, older_glob)?;
+                let older = session.query_glob(older_glob, &options);
                 older.canceller().cancel();
-                Some((older, history.start(glob)))
+                Some((older, older_glob, history.start(older_glob)))
             }
             Step::Query { .. } | Step::Fault { .. } | Step::Cancel { .. } | Step::Mutate { .. } => {
                 None
@@ -547,7 +600,7 @@ async fn run_case_with<C: SessionCache>(
         history
             .end(glob, seq, &raw, matched)
             .map_err(|e| format!("step {i}: {e}"))?;
-        if let Some((older, older_seq)) = older {
+        if let Some((older, older_glob, older_seq)) = older {
             let status = older.finish().await;
             if !matches!(status, TerminalStatus::Cancelled { .. }) {
                 return Err(format!(
@@ -555,7 +608,7 @@ async fn run_case_with<C: SessionCache>(
                 ));
             }
             history
-                .end(glob, older_seq, &status, 0)
+                .end(older_glob, older_seq, &status, 0)
                 .map_err(|e| format!("step {i}: {e}"))?;
         }
         let status = match (raw, session_break) {
@@ -566,7 +619,10 @@ async fn run_case_with<C: SessionCache>(
             }
             (
                 status,
-                SessionBreak::None | SessionBreak::IgnoreCancel | SessionBreak::StaleRunWrites,
+                SessionBreak::None
+                | SessionBreak::IgnoreCancel
+                | SessionBreak::StaleRunWrites
+                | SessionBreak::NoFold,
             ) => status,
         };
         let fault_fired = fault.is_some() && fake.clear_faults() == 0;
@@ -755,6 +811,9 @@ fn glob_strategy() -> impl Strategy<Value = String> {
 #[derive(Debug, Clone)]
 enum GlobSpec {
     Random(String),
+    /// A glob under a segment no key has, so it matches nothing: its runs
+    /// are the empty entries the history folds away.
+    Missing(String),
     /// Key `key % len`, with segment `i` kept or replaced by
     /// `[keep, "*", "?", "**"][masks[i % len]]` (mask 0 keeps the segment).
     FromKey {
@@ -766,7 +825,7 @@ enum GlobSpec {
 impl GlobSpec {
     fn render(self, keys: &[String]) -> String {
         match self {
-            Self::Random(glob) => glob,
+            Self::Random(glob) | Self::Missing(glob) => glob,
             Self::FromKey { key, masks } => keys[key % keys.len()]
                 .split(DELIMITER)
                 .enumerate()
@@ -786,6 +845,7 @@ impl GlobSpec {
 fn glob_spec_strategy() -> impl Strategy<Value = GlobSpec> {
     prop_oneof![
         glob_strategy().prop_map(GlobSpec::Random),
+        glob_strategy().prop_map(|glob| GlobSpec::Missing(format!("c/{glob}"))),
         (any::<usize>(), prop::collection::vec(0usize..4, 1..=4))
             .prop_map(|(key, masks)| GlobSpec::FromKey { key, masks }),
     ]
@@ -798,7 +858,8 @@ fn step_strategy() -> impl Strategy<Value = Step> {
             .prop_map(|(glob, request)| Step::Fault { glob, request }),
         2 => (any::<usize>(), 0usize..6)
             .prop_map(|(glob, after_requests)| Step::Cancel { glob, after_requests }),
-        1 => any::<usize>().prop_map(|glob| Step::Overlap { glob }),
+        1 => (any::<usize>(), any::<usize>())
+            .prop_map(|(older, newer)| Step::Overlap { older, newer }),
         1 => (
             prop::collection::vec(key_strategy(), 0..=2),
             prop::collection::vec(any::<usize>(), 0..=2),
@@ -1455,13 +1516,27 @@ async fn oracle_catches_a_stale_run_overwriting_the_newer_one() {
         &["a/1", "a/2"],
         1,
         &["a/*"],
-        vec![Step::Overlap { glob: 0 }],
+        vec![Step::Overlap { older: 0, newer: 0 }],
     );
     run_case(&overlap, pass_through).await.unwrap();
     run_case(&overlap, real_cache).await.unwrap();
     let err = run_case_with(&overlap, pass_through, SessionBreak::StaleRunWrites)
         .await
         .expect_err("the oracle should catch a stale run's write");
+    assert!(err.contains("the history differs from its model"), "{err}");
+}
+
+/// Typing through two non-matches to a match: with `History::fold` off,
+/// the non-matches stay listed below it.
+#[tokio::test]
+async fn oracle_catches_a_fold_that_never_runs() {
+    messaging::silence_for_tests();
+    let typed = queries(&["a/1", "a/2"], &["a/x", "a/y", "a/*"]);
+    run_case(&typed, pass_through).await.unwrap();
+    run_case(&typed, real_cache).await.unwrap();
+    let err = run_case_with(&typed, pass_through, SessionBreak::NoFold)
+        .await
+        .expect_err("the oracle should catch a fold that never runs");
     assert!(err.contains("the history differs from its model"), "{err}");
 }
 
