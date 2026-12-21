@@ -7,6 +7,7 @@
 
 mod driver;
 mod input;
+mod line_edit;
 mod render;
 mod scroll;
 mod state;

@@ -1,9 +1,8 @@
 //! What the TUI shows and where focus is. Rendering reads it; input and
 //! the driver change it.
 
-use tui_input::Input;
-
 use super::driver::QueryView;
+use super::line_edit::LineBox;
 
 /// The control that keys go to. Tab, Shift-Tab and some arrow keys move
 /// it (`input::handle_key`, its only writer); the focused control draws a
@@ -56,7 +55,7 @@ pub(crate) struct App {
     pub(crate) bucket: String,
     pub(crate) focus: Focus,
     /// The glob, relative to the bucket.
-    pub(crate) pattern: Input,
+    pub(crate) pattern: LineBox,
     /// `CacheStats::stored_bytes`, as of the last read.
     pub(crate) cache_bytes: usize,
     /// The queries' state: written only by `Driver::apply`.
@@ -68,7 +67,7 @@ impl App {
         App {
             bucket,
             focus: Focus::Pattern,
-            pattern: Input::default(),
+            pattern: LineBox::default(),
             cache_bytes: 0,
             view: QueryView::default(),
         }

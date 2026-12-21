@@ -1,9 +1,9 @@
 //! Keys to state changes. The one decider for what a key does, and the
 //! only writer of focus.
 
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use tui_input::Input;
-use tui_input::backend::crossterm::EventHandler as _;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use super::line_edit::{Applied, LineBox};
 
 use super::scroll::Move;
 use super::state::Focus;
@@ -41,7 +41,7 @@ pub(crate) enum KeyOutcome {
 /// focus. Arrows cross controls only where they have no other use. A key
 /// that changes the text is `Edited`; one that only moves the cursor is
 /// `Nothing`.
-pub(crate) fn handle_key(focus: &mut Focus, pattern: &mut Input, key: KeyEvent) -> KeyOutcome {
+pub(crate) fn handle_key(focus: &mut Focus, pattern: &mut LineBox, key: KeyEvent) -> KeyOutcome {
     // Some terminals (Windows) also report releases; a key acts once.
     if key.kind != KeyEventKind::Press {
         return KeyOutcome::Nothing;
@@ -105,7 +105,7 @@ fn selection_move(code: KeyCode) -> Option<Move> {
 /// A printable character with no command in a pane moves focus to the
 /// pattern box and is typed there, so typing starts a new ls. Any other
 /// key does nothing.
-fn type_into_pattern(focus: &mut Focus, pattern: &mut Input, key: KeyEvent) -> KeyOutcome {
+fn type_into_pattern(focus: &mut Focus, pattern: &mut LineBox, key: KeyEvent) -> KeyOutcome {
     let printable =
         matches!(key.code, KeyCode::Char(_)) && (key.modifiers - KeyModifiers::SHIFT).is_empty();
     if !printable {
@@ -113,19 +113,17 @@ fn type_into_pattern(focus: &mut Focus, pattern: &mut Input, key: KeyEvent) -> K
     }
     *focus = Focus::Pattern;
     // The cursor goes to the end first, so the key extends the glob.
-    pattern.handle(tui_input::InputRequest::GoToEnd);
+    pattern.go_to_end();
     edit(pattern, key)
 }
 
-fn edit(pattern: &mut Input, key: KeyEvent) -> KeyOutcome {
-    let changed = pattern.handle_event(&Event::Key(key));
-    if changed.is_some_and(|c| c.value) {
-        KeyOutcome::Edited
-    } else {
-        KeyOutcome::Nothing
+fn edit(pattern: &mut LineBox, key: KeyEvent) -> KeyOutcome {
+    match pattern.apply(&key) {
+        Applied::Changed => KeyOutcome::Edited,
+        Applied::Unchanged | Applied::Unbound => KeyOutcome::Nothing,
     }
 }
 
-fn at_end(pattern: &Input) -> bool {
+fn at_end(pattern: &LineBox) -> bool {
     pattern.cursor() == pattern.value().chars().count()
 }

@@ -494,13 +494,13 @@ impl<S: PageSource> Driver<S> {
                     // it is the last issued pattern (row 7).
                     KeyOutcome::Recall => {
                         if let Some(glob) = self.app.view.take_selected_glob() {
-                            self.app.pattern = tui_input::Input::new(glob);
+                            self.app.pattern.replace(glob);
                             self.app.view.deadline = Some(Instant::now() + DEBOUNCE);
                         }
                     }
                     KeyOutcome::Rerun => {
                         if let Some(glob) = self.app.view.take_selected_glob() {
-                            self.app.pattern = tui_input::Input::new(glob);
+                            self.app.pattern.replace(glob);
                             self.issue();
                         }
                     }

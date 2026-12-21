@@ -2,6 +2,14 @@
 # feature, which this crate doesn't enable, so its entries are
 # `allow-invalid`: they take effect if the feature is ever turned on.
 disallowed-methods = [
+  { path = "tui_input::backend::crossterm::EventHandler::handle_event", reason = "every text box is a tui::line_edit::LineBox; change it through LineBox::apply, replace or go_to_end (ARCHITECTURE.md § TUI § Line editing)" },
+  { path = "tui_input::backend::crossterm::to_input_request", reason = "every text box is a tui::line_edit::LineBox; change it through LineBox::apply, replace or go_to_end (ARCHITECTURE.md § TUI § Line editing)" },
+  { path = "tui_input::Input::handle", reason = "every text box is a tui::line_edit::LineBox; change it through LineBox::apply, replace or go_to_end (ARCHITECTURE.md § TUI § Line editing)" },
+  { path = "tui_input::Input::new", reason = "every text box is a tui::line_edit::LineBox; change it through LineBox::apply, replace or go_to_end (ARCHITECTURE.md § TUI § Line editing)" },
+  { path = "tui_input::Input::with_value", reason = "every text box is a tui::line_edit::LineBox; change it through LineBox::apply, replace or go_to_end (ARCHITECTURE.md § TUI § Line editing)" },
+  { path = "tui_input::Input::with_cursor", reason = "every text box is a tui::line_edit::LineBox; change it through LineBox::apply, replace or go_to_end (ARCHITECTURE.md § TUI § Line editing)" },
+  { path = "tui_input::Input::reset", reason = "every text box is a tui::line_edit::LineBox; change it through LineBox::apply, replace or go_to_end (ARCHITECTURE.md § TUI § Line editing)" },
+  { path = "tui_input::Input::value_and_reset", reason = "every text box is a tui::line_edit::LineBox; change it through LineBox::apply, replace or go_to_end (ARCHITECTURE.md § TUI § Line editing)" },
   { path = "tokio::task::spawn", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token" },
   { path = "tokio::task::spawn_blocking", reason = "a blocking task can't be cancelled by its run's token; add a sanctioned helper in crate::spawn if one is needed" },
   { path = "tokio::task::spawn_local", reason = "spawn through crate::spawn::spawn_until_cancelled, which ties the task to its run's token" },

@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::driver::{Config, DEBOUNCE, Driver, Finished, Flow, Input, Phase, PhaseView};
 use super::input::{KeyOutcome, Pane, handle_key};
+use super::line_edit::LineBox;
 use super::render::draw;
 use super::scroll::{Move, Scroll};
 use super::state::{App, Focus};
@@ -1768,7 +1769,7 @@ fn key_table_is_exhaustive() {
         for &class in KEY_CLASSES {
             let at_end = focus == Focus::Pattern && !matches!(class, KeyClass::RightNotAtEnd);
             let cursor = if at_end { 2 } else { 0 };
-            let mut pattern = tui_input::Input::new("ab".to_owned()).with_cursor(cursor);
+            let mut pattern = LineBox::with_cursor("ab", cursor);
             let mut got_focus = focus;
             let outcome = handle_key(&mut got_focus, &mut pattern, class_key(class));
             assert_eq!(
