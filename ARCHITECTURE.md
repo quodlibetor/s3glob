@@ -2271,6 +2271,7 @@ review:
 | The `**` expansion cap loses nothing | `full_pipeline_equals_oracle` with `min_prefixes` above an injected limit: the cap sends no error, so the output must equal the oracle. `prefix_limit_populations` guards that cases reach the cap, and replacing the cap's frontier retention with `frontier.clear()` turns the oracle red |
 | A limit error is never worded as a failed request | type: `ListingError` is a closed enum, and `Failures::finish` words the summary from one exhaustive `match` |
 | A stopped run reports no missing prefixes | `missing_prefixes_message_only_while_running`: a cancelled check finds nothing, which says nothing about the bucket |
+| No key is written outside the destination directory (*Downloads*) | `download::local_path` decides from the path's components, before the request and before any directory is created; checked by `local_path_stays_inside_the_destination` over the path forms, path modes and `--flatten`, and by `test_dl_refuses_keys_outside_the_destination` through the CLI |
 | Once the root has fired, the download pools refuse work instead of panicking | `DlPools::download_object` returns `Queued::RunStopped`; checked by `stopped_pools_refuse_work` |
 | Every task in a run is tied to its token (the listing token for the matcher, the root for downloads), and counted in its run's task tracker | one spawn helper, and clippy `disallowed-methods` on `tokio::spawn` and every other task or thread spawn everywhere else |
 | The CLI's error behaviour is unchanged: keep-going delivers every sibling, `--fail-fast` shows the matches found before the first error, `dl` downloads the matches found before a listing error, and `dl --fail-fast` stops at the first failed download, also after a listing stop | characterization integration tests of the CLI, each with default and `--fail-fast` cases: `test_ls_discovery_fail_fast_keeps_earlier_matches`, `test_dl_listing_failure_exits_nonzero`, `test_dl_download_failure` (including `fail_fast_after_listing_fault`). The table cells are checked by the unit tests above. |
@@ -2323,6 +2324,7 @@ review:
 | Whether a frontier may grow (more than `max_prefixes` prefixes is a stop) | `Frontier::checked` and `Frontier::checked_extend`, the only growing operations (module privacy in `src/glob_matcher/frontier.rs`) | every growing step in `find_prefixes`, which passes an `Err` to `stop_discovery` |
 | What held state becomes output (unsent objects, directory matches, a stopped step's matching common prefixes, no directories for a recursive pattern) | `held_output`, which returns `HeldOutput` and sends nothing | two ways out: the normal end of `find_prefixes` (objects into `PrefixSearchResult::objects`, directories unioned into the candidate set, both sent by the engine) and `stop_discovery` (sent through `MatchSender`) |
 | How an incomplete run is worded (failed requests, limit hit, fail-fast, reader gone, losses), and how a limit error is printed | `Failures::finish` and `Failures::record`, each one exhaustive `match`; `PrefixLimit`'s `Display` names no flag | `ls` and `dl` in `main` |
+| Where a key is downloaded to, or why it is refused | `download::local_path`; wording is `KeyRefusal`'s `Display` | `Downloader::try_download_object` |
 | Why a run stopped (`StopCause`) | `RunControl` (first stop wins), through `report` and `cancel` | `session::terminal_status` and `Failures::finish`, through `RunControl::end()` |
 | What a run lost to panics (`Lost`) | the spawn helper, the only catch, through `RunToken::record_panic` into `RunControl`'s `panicked` cells; wording is `Lost`'s `Display` | `session::terminal_status` and `Failures::finish`, through `RunControl::end()` |
 | A query's terminal status | `session::terminal_status` returns the `RunOutcome`, from `RunControl`'s `RunEnd` and the forwarded errors; a rejected glob's `InvalidGlob` comes from the handle's `RejectedAtStart` | `QueryHandle::finish` |
@@ -2520,6 +2522,36 @@ Render it with `d2 docs/diagrams/session-cache.d2 docs/diagrams/session-cache.sv
 
 Source: [`docs/diagrams/session-lifecycle.d2`](docs/diagrams/session-lifecycle.d2).
 Render it with `d2 docs/diagrams/session-lifecycle.d2 docs/diagrams/session-lifecycle.svg`.
+
+## Downloads
+
+`main` queues each matched object on a `DlPools` pool chosen by its size,
+and a `Downloader` (`src/download.rs`) writes it to a temporary file beside
+its local path, then renames it into place.
+
+**A key never chooses a path outside the destination.** Keys are untrusted:
+whoever can write to the bucket names them. `download::local_path` is the
+only function that turns a key into a local path. It strips the path mode's
+prefix, flattens if asked, and then reads the result's
+`std::path::Component`s. The check comes last because stripping can expose
+a leading `/`: `a//etc/x` without `a/` is `/etc/x`, and joining an absolute
+path replaces the destination.
+
+| The path after stripping and flattening | Result |
+| --- | --- |
+| only ordinary names and `.`, at least one ordinary name (`b/c`, `b//c`, `b..c`, `...`) | the destination joined with it |
+| has a `..` component, wherever it is | `KeyRefusal::ParentDir` |
+| starts at the root | `KeyRefusal::Absolute` |
+| starts with a Windows drive or UNC share | `KeyRefusal::DriveOrShare` |
+| has no ordinary name (empty, `.`): it is the destination itself, whose temporary file would be beside it | `KeyRefusal::NoFileName` |
+| the key does not start with the prefix to strip | `KeyRefusal::OutsidePrefix` |
+
+A refused key is a failed download like any other: it is printed with the
+key and the reason, counted, and stops the run only under `--fail-fast`. It
+is refused before its request is sent and before any directory is created.
+
+The check reads names only. A symlink already inside the destination is
+followed.
 
 ## Daemon
 

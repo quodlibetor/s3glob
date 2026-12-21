@@ -24,7 +24,7 @@ const ACCESS_KEY: &str = "test-access-key";
 const SECRET_KEY: &str = "test-secret-key";
 
 mod common;
-use common::{Fault, FaultProxy};
+use common::{Fault, FaultProxy, KeyAlias};
 
 #[cfg(unix)]
 #[path = "integration/daemon.rs"]
@@ -1882,6 +1882,76 @@ async fn test_dl_download_failure(
             downloaded <= 1,
             "{downloaded} downloads finished after the failed one; stderr:\n{stderr}"
         );
+    }
+    Ok(())
+}
+
+/// A key whose local path would leave the destination is a failed
+/// download: nothing is requested or created for it, and the ordinary key
+/// is still downloaded.
+// The proxy runs in this process, so the test's blocking wait on s3glob
+// must not starve it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_dl_refuses_keys_outside_the_destination() -> anyhow::Result<()> {
+    let (_node, port, client) = s3_server_and_client().await;
+    let bucket = "dl-hostile-keys";
+    client.create_bucket().bucket(bucket).send().await?;
+    for key in ["a/ok.txt", "a/stored-parent", "a/stored-absolute"] {
+        create_object(&client, bucket, key).await?;
+    }
+
+    // Everything a hostile key could reach is inside `tempdir`.
+    let tempdir = TempDir::new()?;
+    let dest = tempdir.child("dest");
+    let absolute_target = tempdir.child("absolute/x");
+    let parent_key = "a/../parent/x".to_owned();
+    let absolute_key = format!("a/{}", absolute_target.path().display());
+    assert!(absolute_key.starts_with("a//"), "{absolute_key}");
+    let proxy = FaultProxy::start_with_aliases(
+        port,
+        Vec::new(),
+        vec![
+            KeyAlias {
+                stored: "a/stored-parent".to_owned(),
+                shown: parent_key.clone(),
+            },
+            KeyAlias {
+                stored: "a/stored-absolute".to_owned(),
+                shown: absolute_key.clone(),
+            },
+        ],
+    )
+    .await;
+
+    let output = run_s3glob(
+        proxy.port,
+        &[
+            "dl",
+            &format!("s3://{bucket}/a/**"),
+            dest.path().to_str().unwrap(),
+        ],
+    )?
+    .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let entries = |dir: &std::path::Path| -> anyhow::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            names.push(entry?.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        Ok(names)
+    };
+    assert_eq!(entries(tempdir.path())?, ["dest"], "stderr:\n{stderr}");
+    assert_eq!(entries(dest.path())?, ["ok.txt"], "stderr:\n{stderr}");
+    assert_eq!(proxy.alias_gets(), Vec::<String>::new());
+    assert!(!output.status.success(), "stderr:\n{stderr}");
+    for (key, reason) in [
+        (&parent_key, "its local path contains `..`"),
+        (&absolute_key, "its local path is absolute"),
+    ] {
+        let message = format!("downloading s3://{bucket}/{key}: refused: {reason}");
+        assert!(stderr.contains(&message), "no {message:?} in:\n{stderr}");
     }
     Ok(())
 }

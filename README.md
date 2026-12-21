@@ -37,6 +37,8 @@ s3glob dl "s3://my-bucket/a*/something/1*/other/*" my-local-dir
 
 Local files will always be unique (two objects with the same filename won't stomp on each other).
 See `s3glob dl --help` to configure exactly how local paths are created.
+A key whose local path contains `..` or is absolute, so that it could land outside the directory, is not
+downloaded: it is reported as an error, and the other downloads go on.
 
 To explore a bucket interactively, give `s3glob tui` the same argument. A glob
 is put in the pattern box and runs at once; a bare bucket opens with an empty box:

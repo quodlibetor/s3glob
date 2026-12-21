@@ -6,7 +6,8 @@ use super::add_atomic;
 use crate::bucket::Bucket;
 use crate::run_control::{Lost, RunToken};
 use anyhow::{Context as _, Result};
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use tokio::io::AsyncWriteExt as _;
@@ -181,15 +182,13 @@ impl Downloader {
     }
 
     async fn try_download_object(self, obj: S3Object) -> Result<(S3Object, PathBuf)> {
-        let mut key_suffix = obj
-            .key
-            .strip_prefix(&self.prefix_to_strip)
-            .expect("all found objects will include the prefix")
-            .to_string();
-        if self.flatten {
-            key_suffix = key_suffix.replace(std::path::MAIN_SEPARATOR_STR, "-");
-        }
-        let path = self.base_path.join(key_suffix);
+        // Decided before anything is created or requested.
+        let path = local_path(
+            &self.base_path,
+            &obj.key,
+            &self.prefix_to_strip,
+            self.flatten,
+        )?;
         let dir = path.parent().unwrap();
         std::fs::create_dir_all(dir)
             .with_context(|| format!("creating directory {}", dir.display()))?;
@@ -229,6 +228,74 @@ impl Downloader {
         written?;
         Ok((obj, path))
     }
+}
+
+/// Why a key has no local path inside the destination directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyRefusal {
+    /// A `..` component, which could climb out of the destination.
+    ParentDir,
+    /// The path starts at the filesystem's root, so joining it would
+    /// replace the destination.
+    Absolute,
+    /// The path starts with a Windows drive or UNC share, so joining it
+    /// would replace the destination.
+    DriveOrShare,
+    /// Nothing is left to name a file, so the path is the destination
+    /// itself, whose temporary file would be created beside it.
+    NoFileName,
+    /// The key does not start with the prefix to strip.
+    OutsidePrefix,
+}
+
+impl fmt::Display for KeyRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ParentDir => "refused: its local path contains `..`",
+            Self::Absolute => "refused: its local path is absolute",
+            Self::DriveOrShare => "refused: its local path starts with a drive or network share",
+            Self::NoFileName => "refused: its local path has no file name",
+            Self::OutsidePrefix => "refused: it does not start with the prefix to strip",
+        })
+    }
+}
+
+impl std::error::Error for KeyRefusal {}
+
+/// The path under `base` that `key` is downloaded to, or why it has none.
+///
+/// Keys are untrusted: whoever can write to the bucket chooses them. The
+/// check reads the path's components after stripping and flattening,
+/// because stripping can expose a leading `/` (`a//etc/x` without `a/`).
+/// It looks only at the names, so it does not notice a symlink already
+/// inside `base`.
+pub(crate) fn local_path(
+    base: &Path,
+    key: &str,
+    prefix_to_strip: &str,
+    flatten: bool,
+) -> Result<PathBuf, KeyRefusal> {
+    let mut suffix = key
+        .strip_prefix(prefix_to_strip)
+        .ok_or(KeyRefusal::OutsidePrefix)?
+        .to_string();
+    if flatten {
+        suffix = suffix.replace(std::path::MAIN_SEPARATOR_STR, "-");
+    }
+    let mut names_a_file = false;
+    for component in Path::new(&suffix).components() {
+        match component {
+            Component::Normal(_) => names_a_file = true,
+            Component::CurDir => {}
+            Component::ParentDir => return Err(KeyRefusal::ParentDir),
+            Component::RootDir => return Err(KeyRefusal::Absolute),
+            Component::Prefix(_) => return Err(KeyRefusal::DriveOrShare),
+        }
+    }
+    if !names_a_file {
+        return Err(KeyRefusal::NoFileName);
+    }
+    Ok(base.join(suffix))
 }
 
 pub(crate) fn extract_prefix_to_strip(
@@ -337,6 +404,86 @@ mod tests {
                 keys,
             );
         };
+    }
+
+    /// Where each key goes under `dest`, or why it is refused, with the
+    /// prefix each path mode strips. For `shortest` the key is the only
+    /// match, so everything up to its last `/` is stripped.
+    #[test]
+    fn local_path_stays_inside_the_destination() {
+        use KeyRefusal::*;
+        use PathMode::{Absolute as Abs, FromFirstGlob as Glob, Shortest};
+
+        type Case = (
+            PathMode,
+            bool,
+            &'static str,
+            &'static str,
+            Result<&'static str, KeyRefusal>,
+        );
+        let cases: &[Case] = &[
+            // Written where the key says.
+            (Glob, false, "a/**", "a/b/c", Ok("dest/b/c")),
+            (Glob, false, "a/**", "a/b//c", Ok("dest/b//c")),
+            (Glob, false, "a/**", "a/b/./c", Ok("dest/b/./c")),
+            (Glob, false, "a/**", "a/b..c/...", Ok("dest/b..c/...")),
+            (Abs, false, "a/**", "a//b", Ok("dest/a//b")),
+            (Shortest, false, "a/**", "a/../b", Ok("dest/b")),
+            (Shortest, false, "a/**", "a//b", Ok("dest/b")),
+            // `..`, at every position.
+            (Glob, false, "a/**", "a/../b", Err(ParentDir)),
+            (Glob, false, "a/**", "a/b/../c", Err(ParentDir)),
+            (Glob, false, "a/**", "a/b/..", Err(ParentDir)),
+            (Abs, false, "**", "../b", Err(ParentDir)),
+            (Abs, false, "a/**", "a/../../b", Err(ParentDir)),
+            (Shortest, false, "a/**", "a/..", Err(ParentDir)),
+            (Glob, true, "a/**", "a/..", Err(ParentDir)),
+            // Absolute, from the key itself or from stripping.
+            (Glob, false, "a/**", "a//b/c", Err(Absolute)),
+            (Glob, false, "**", "/b/c", Err(Absolute)),
+            (Abs, false, "**", "/b/c", Err(Absolute)),
+            // The destination itself.
+            (Glob, false, "a/**", "a/", Err(NoFileName)),
+            (Glob, false, "a/**", "a/.", Err(NoFileName)),
+            (Shortest, false, "a/**", "a/b/", Err(NoFileName)),
+        ];
+        // Flattening replaces the platform's separator, `/` only on Unix.
+        #[cfg(unix)]
+        let platform: &[Case] = &[
+            (Glob, true, "a/**", "a/../b", Ok("dest/..-b")),
+            (Glob, true, "a/**", "a//b/c", Ok("dest/-b-c")),
+            (Abs, true, "a/**", "a/../b", Ok("dest/a-..-b")),
+            (Shortest, true, "a/**", "a/b", Ok("dest/b")),
+        ];
+        #[cfg(windows)]
+        let platform: &[Case] = &[
+            (Glob, false, "a/**", "a/C:/b", Err(DriveOrShare)),
+            (Glob, false, "a/**", "a/C:b", Err(DriveOrShare)),
+            (Glob, false, "a/**", r"a/\\host\share\b", Err(DriveOrShare)),
+            (Glob, false, "a/**", r"a/b\..\c", Err(ParentDir)),
+            (Glob, true, "a/**", "a/../b", Err(ParentDir)),
+        ];
+        for (mode, flatten, pattern, key, expected) in cases.iter().chain(platform) {
+            let object = S3Object {
+                key: key.to_string(),
+                size: 0,
+                last_modified: DateTime::from_millis(0),
+                etag: None,
+                storage_class: None,
+                checksum_algorithms: None,
+                restore_status: None,
+            };
+            let prefix = extract_prefix_to_strip(pattern, *mode, &[object]);
+            let actual = local_path(Path::new("dest"), key, &prefix, *flatten);
+            // As strings: `Path` equality ignores `//` and `/./`. Windows
+            // joins with a backslash.
+            let actual = actual.map(|p| p.to_str().unwrap().replace('\\', "/"));
+            assert2::check!(
+                actual.as_deref() == expected.as_ref().copied(),
+                "{pattern} over {key:?}, {mode:?}, flatten: {flatten}"
+            );
+        }
+        assert2::check!(local_path(Path::new("dest"), "b/c", "a/", false) == Err(OutsidePrefix));
     }
 
     #[test]
