@@ -1,12 +1,12 @@
-# The TUI's focus cycle (decided by input::handle_key with Focus::next and
-# Focus::prev), and the latest run of a history entry (the session's
+# The TUI's focus moves (decided by input::handle_key, with Focus::next and
+# Focus::prev for the Tab order), and the latest run of a history entry (the session's
 # history recorder, rows H1-H8 of ARCHITECTURE.md § TUI § History).
 
 vars: {d2-config: {layout-engine: elk}}
 
 direction: right
 
-focus: "Focus: Tab is next, Shift-Tab is prev" {
+focus: "Focus: Shift-Tab is prev everywhere; Tab is next except in Results, where it picks" {
   direction: right
   Pattern
   Download
@@ -14,9 +14,11 @@ focus: "Focus: Tab is next, Shift-Tab is prev" {
   History
 
   Pattern -> Download: "Tab; → at the end of the text"
+  Pattern -> Results: "↓ (first row selected)"
   Download -> Results: "Tab"
-  Results -> History: "Tab; →"
-  Results -> Pattern: "any other printable key, typed there"
+  Results -> Results: "Tab: pick the match and run it"
+  Results -> History: "→"
+  Results -> Pattern: "Enter: pick the match to edit;\n↑ on the first row;\nany other printable key, typed there"
   History -> Pattern: "Tab; Enter (recall);\nany other printable key, typed there"
   Download -> Pattern: "Shift-Tab; ←" {style.stroke-dash: 3}
   Results -> Download: "Shift-Tab" {style.stroke-dash: 3}
@@ -34,6 +36,6 @@ run: "A history entry's latest run (entry = glob; writes from an older run are d
   start -> Listing
   Listing -> Complete: "finish: RunState::of(Completed) (H5)"
   Listing -> Incomplete: "finish: RunState::of(Cancelled | Incomplete) (H5);\nhandle dropped unfinished: RunState::of(Cancelled) (H6)"
-  Complete -> Listing: "re-issued: typing, Enter, Recall or r (H2);\nthe cache Hits"
-  Incomplete -> Listing: "re-issued: typing, Enter, Recall or r (H2);\nthe cache Resumes"
+  Complete -> Listing: "re-issued: typing, Enter, Recall, r or a Tab pick (H2);\nthe cache Hits"
+  Incomplete -> Listing: "re-issued: typing, Enter, Recall, r or a Tab pick (H2);\nthe cache Resumes"
 }

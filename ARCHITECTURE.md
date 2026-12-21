@@ -3045,66 +3045,395 @@ colour, focus is still visible. There are four controls, `Focus`'s
 variants: the pattern box, the Download button, the results and the
 history.
 
-**The focus cycle.** Tab moves `Focus::next()`, Shift-Tab (crossterm's
-`BackTab`) moves `Focus::prev()`, each an exhaustive `match` with no `_`
-arm:
+**The focus order.** `Focus::next()` and `Focus::prev()` are the Tab
+order, each an exhaustive `match` with no `_` arm:
 
-| Focus | `next()` (Tab) | `prev()` (Shift-Tab) |
+| Focus | `next()` | `prev()` (Shift-Tab) |
 | --- | --- | --- |
 | `Pattern` | `Download` | `History` |
 | `Download` | `Results` | `Pattern` |
 | `Results` | `History` | `Download` |
 | `History` | `Pattern` | `Results` |
 
-So Tab reads the screen left to right, top to bottom, and `prev` undoes
-`next`. The arrow keys also cross controls, but only where they have no
-other use: Right at the end of the pattern's text and Left on the
-Download button (inside the text the arrows move the cursor), and
-Right in the results and Left in the history, which sit side by side
-(up and down move the selection there). Every control is focusable
-whatever it shows: an empty results or history pane takes focus, and its
-moves do nothing.
+So the order reads the screen left to right, top to bottom, and `prev`
+undoes `next`. **Shift-Tab moves `prev()` from every control, so it
+visits all four.** Tab moves `next()` from the pattern box, the Download
+button and the history. In the results Tab picks the selected match
+(*Picking a match*), because drilling into a tree with Down and Tab is
+the results' main use, and Tab is the key a shell user expects to
+complete with. So Tab alone never leaves the results; Shift-Tab, Right
+(to the history), Up on the first row and Enter (both to the pattern box)
+do.
 
-**Keys.** `input::handle_key` is the one decider for what a key does.
-It is the only writer of `App::focus`, and returns a `KeyOutcome` for
-what the key asks of the driver:
+The arrow keys also cross controls, but only where they have no other
+use. Down in the pattern box moves to the results with the first row
+selected; Up on the first row of the results moves back, and the pattern
+box keeps the cursor where it was, since leaving it changes nothing in
+it. Right at the end of the pattern's text moves to the Download button
+and Left there moves back (inside the text the arrows move the cursor).
+Right in the results and Left in the history cross between those two,
+which sit side by side (up and down move the selection there). Every
+control is focusable whatever it shows: an empty results or history pane
+takes focus, and its moves do nothing; Up in an empty results pane
+returns to the pattern box, since its selection is the first row.
+
+**The history is reached** by Shift-Tab from the pattern box (one
+step, as before) or Right from the results. Tab alone no longer reaches
+it, since the results come before it in the order and keep Tab; Tab,
+Tab from the pattern box lands in the results, and Right finishes the
+trip.
+
+**Keys.** `input::handle_key(focus, pattern, results_at, key)` is the
+one decider for what a key does. It is the only writer of `App::focus`,
+and returns a `KeyOutcome` for what the key asks of the driver.
+`pattern` is the pattern box's `LineBox` (*Line editing*). `results_at`
+is a `ResultsAt`, `FirstRow` or `Below`: `FirstRow` when the results'
+selection is on the first row or there are no rows. The driver computes
+it from `Rows`' scroll on each call, since Up's row depends on it and
+`handle_key` holds no query state; a two-variant enum rather than a
+`bool`, so a call site cannot pass it the wrong way round unseen.
 
 | Key | Focus | Focus becomes | `KeyOutcome` |
 | --- | --- | --- | --- |
 | any key whose kind is not `Press` | any | unchanged | `Nothing` (some terminals also report releases; a key acts once) |
 | Ctrl-C | any | unchanged | `Quit` |
-| Tab | any | `next()` | `Nothing` |
+| Tab | `Results` | unchanged | `Pick(Then::Run)` |
+| Tab | `Pattern`, `Download`, `History` | `next()` | `Nothing` |
 | Shift-Tab (`BackTab`) | any | `prev()` | `Nothing` |
-| Right, cursor at the end of the text | `Pattern` | `Download` | `Nothing` |
+| Down, with any modifiers | `Pattern` | `Results` | `Move(Pane::Results, Home)`: the first row is selected |
+| Right, with any modifiers, cursor at the end of the text | `Pattern` | `Download` | `Nothing` |
 | Enter | `Pattern` | unchanged | `RunNow` |
-| any other key that changes the text | `Pattern` | unchanged | `Edited` |
-| any other key (cursor moves, a key the input ignores) | `Pattern` | unchanged | `Nothing` |
+| a key the line-editing keymap binds (*Line editing*) | `Pattern` | unchanged | `Edited` when the text changed, `Nothing` when only the cursor moved or the edit had nothing to act on |
+| any other key (Up, PgUp, PgDn, a function key, an unbound Ctrl or Alt chord) | `Pattern` | unchanged | `Nothing` |
 | Left | `Download` | `Pattern` | `Nothing` |
 | `q` | `Download`, `Results`, `History` | unchanged | `Quit` |
 | any other key | `Download` | unchanged | `Nothing` (the button is disabled) |
-| Up or `k`, Down or `j`, PgUp, PgDn, Home, End | `Results` | unchanged | `Move(Pane::Results, m)` |
+| Up or `k`, `results_at` is `FirstRow` | `Results` | `Pattern` | `Nothing` |
+| Up or `k` with `results_at` `Below`, Down or `j`, PgUp, PgDn, Home, End | `Results` | unchanged | `Move(Pane::Results, m)` |
+| Enter | `Results` | `Pattern` | `Pick(Then::Edit)` |
 | Right | `Results` | `History` | `Nothing` |
-| any other printable character, with no modifier but Shift | `Results` | `Pattern` | the key is applied to the pattern box as there, so `Edited` |
-| any other key, Enter included | `Results` | unchanged | `Nothing` |
+| any other printable character, with no modifier but Shift | `Results` | `Pattern` | the cursor goes to the end and the character is inserted there, so `Edited` |
+| any other key | `Results` | unchanged | `Nothing` |
 | Up or `k`, Down or `j`, PgUp, PgDn, Home, End | `History` | unchanged | `Move(Pane::History, m)` |
 | Left | `History` | `Results` | `Nothing` |
 | Enter | `History` | `Pattern` | `Recall` |
 | `r` | `History` | unchanged | `Rerun` |
-| any other printable character, with no modifier but Shift | `History` | `Pattern` | the key is applied to the pattern box as there, so `Edited` |
+| any other printable character, with no modifier but Shift | `History` | `Pattern` | as in the results, so `Edited` |
 | any other key | `History` | unchanged | `Nothing` |
 
 `m` is a `Move`: `Up`, `Down`, `PageUp`, `PageDown`, `Home` or `End`
-(*Results and history scrolling*). Enter in the history moves focus to
-the pattern even when the history is empty; the recall itself is the
-driver's (rows 31 and 32 of the query table).
+(*Results and history scrolling*). `Then` is `Run` or `Edit`. Enter in
+the history moves focus to the pattern even when the history is empty,
+and Enter in the results does so even when there is nothing to pick; the
+recall and the pick themselves are the driver's (rows 31, 32 and 35–37
+of the query table). Down from the pattern box always selects the first
+row, wherever an earlier visit left the selection.
 
-`Edited` comes from `tui-input`'s `StateChanged::value`, so a key that
-only moves the cursor never arms the debounce. In the pattern box `q`,
-`j`, `k` and `r` are part of a glob. In the results and the history they
-are commands, and any other printable character moves focus to the
-pattern box and is typed there: typing starts a new ls. A glob that
-begins with a command letter needs Tab or Shift-Tab first. On the
-Download button a printable key other than `q` does nothing.
+**Modifiers.** The pattern box's crossing keys, Down and Right at the
+end of the text, match whatever modifiers come with them, as `handle_key`
+already matched Right before 028: no line edit binds Down with any modifier, and a
+modified Right at the end of the text has nothing left to move over
+(Ctrl-, Alt- and Super-Right at the end all cross to the button). The
+line-editing keys match their modifiers exactly (*Line editing*).
+
+`Edited` means the pattern's text differs after the key from before it:
+`LineBox::apply` compares the two, so a key that only moves the cursor,
+or a delete with nothing to delete, never arms the debounce. In the
+pattern box `q`, `j`, `k` and `r` are part of a glob. In the results and
+the history they are commands, and any other printable character moves
+focus to the pattern box and is typed there: typing starts a new ls. A
+glob that begins with a command letter needs Shift-Tab or Up first. On
+the Download button a printable key other than `q` does nothing. Ctrl
+and Alt chords in the results and the history do nothing: they are line
+edits only where there is a line.
+
+**Key hints.** The status block's second line is declared per focus as
+data: `input::hints(Focus) -> &'static [(&'static [KeyClass], &'static
+str)]`, each entry the key classes it names and its words, joined with
+" · " by `render`. `KeyClass` moves from the tests into `tui::input`
+(still declared with its list by one macro), with
+`KeyClass::example(self) -> KeyEvent`, a representative key. So a hint
+names keys, and `key_table_is_exhaustive` asserts that every class a
+focus's hints name *does something* there: through `handle_key`, under
+both `ResultsAt` values, its example key moves focus or returns an outcome other than `Nothing`. A
+hint for a key the table drops, or one shown in the wrong focus, fails.
+The words:
+
+| Focus | Hints |
+| --- | --- |
+| `Pattern` | "type a glob" (`Char`) · "Enter: list now" · "↓: matches" · "Tab or → at the end: Download" · "Ctrl-C quit" |
+| `Download` | "Tab or ←: pattern" · "q quit" · "Ctrl-C quit" |
+| `Results` | "↑↓ j k PgUp PgDn Home End: move" · "Tab: use and run" · "Enter: use and edit" · "→: history" · "type: new glob" · "q quit" |
+| `History` | "↑↓ j k PgUp PgDn Home End: move" · "Enter: recall" · "r: run again" · "←: results" · "q quit" |
+
+"↑" leaving the results at the first row is not hinted: Up also moves
+the selection, so the hint would read as a move.
+
+#### Picking a match
+
+In the results, Tab and Enter put the selected match into the pattern
+box: `KeyOutcome::Pick(Then::Run)` and `Pick(Then::Edit)`, rows 35–37 of
+the query table.
+
+- **Tab** replaces the pattern with the match's text, cursor at the end,
+  and issues it at once, as Enter in the pattern box does (row 10).
+  Focus stays in the results. The new query's rows replace the old ones
+  at its first match and start with the first row selected (row 12), so
+  Down, Tab, Down, Tab drills into a tree one level at a time. Until
+  that first match the previous rows stay on screen, dimmed (*Rows*), and
+  Tab picks from them as from any rows shown.
+- **Enter** replaces the pattern the same way and moves focus to the
+  pattern box (`handle_key`'s row), and issues nothing: it clears the
+  debounce deadline, so a deadline armed by typing just before cannot
+  issue the picked text either. The query runs when the person edits it
+  (row 1) or presses Enter there (row 10). Until then the results title
+  still names the rows' own pattern, so the status line's state and the
+  rows are of the earlier query, as they are for a recalled glob before
+  its deadline.
+
+**`glob_matcher::pattern_for_match(result: &PrefixResult, delimiter:
+char) -> String` is the one function from a match to pattern text.** It
+lives with the glob parser, since what it writes is glob syntax:
+
+1. The text is the match's key (`S3Object::key` for an object, the
+   prefix string for a common prefix) with every glob character escaped
+   by `glob_matcher::escape_literal`.
+2. A key that ends with the delimiter gets `*` appended. A common prefix
+   `foo/bar/` becomes `foo/bar/*`, its children one level down. An
+   object whose key ends with the delimiter (a "folder" marker) goes in
+   the same way: the glob language has no pattern for exactly such a key,
+   since a pattern ending in the delimiter parses with a `SyntheticAny`
+   after it and means the level below, and drilling in is what a picked
+   folder asks for.
+3. Any other key goes in as is, escaped. Its pattern matches that key,
+   and, by the matcher's own rule that a literal pattern also accepts the
+   key plus a trailing delimiter (`S3GlobMatcher::build_full_regex`
+   appends `delimiter?$`), the common prefix of the same name, which an
+   `ls` of that key shows today too.
+
+**The escape.** The parser has no escape character: it splits a pattern
+at the first of `GLOB_CHARS` (`*`, `?`, `[`, `{`), and everything else,
+`]`, `}`, `,`, `!` and `-` included, is literal outside a bracket or a
+brace. A one-character class is the escape the parser already accepts:
+`escape_literal` writes each character of `GLOB_CHARS` as `[c]`, so `*`
+becomes `[*]`, `?` becomes `[?]`, `{` becomes `[{]` and `[` becomes
+`[[]`, each of which parses to a `Choice` whose one alternative is that
+character (`[[]` parses because `[` in a class's first position is an
+ordinary member, and the `]` that follows closes it). The parser does
+not change. `escape_literal` iterates `GLOB_CHARS` itself, so a glob
+character added there is escaped too, and the property test below fails
+if `[c]` is not a literal for it (a `!`, `]` or `-` would not be).
+Its contract: the delimiter is not one of `GLOB_CHARS`.
+
+`pattern_for_match_matches_exactly_its_key` proves it, beside the
+parser's property tests. Over generated keys drawn from an alphabet of
+letters, the delimiter and every character the parser treats specially
+anywhere (`* ? [ ] { } , ! -`), each key holding at least one of
+`GLOB_CHARS` (the generator inserts one and the test asserts it, so the
+population is never only plain keys), and for both values of
+`cross_delim`, the pattern parses through `GlobOptions::matcher`, and
+`S3GlobMatcher::matches_key` is checked against a set of near keys: the
+key itself, the key with each glob character replaced by a letter, the
+key one character shorter and one longer, and the key followed by the
+delimiter, the delimiter and a letter, and the delimiter, a letter, the
+delimiter and a letter. For a key not ending in the delimiter, a near
+key matches exactly when it is the key or the key plus the delimiter.
+For a key ending in it, a near key matches exactly when it is the key
+followed by no further delimiter except an optional final one.
+The same test asserts the parsed parts (`S3GlobMatcher`'s `parts`, which
+the test can read beside the parser): exactly one literal part,
+`Choice { allowed: [key] }`, followed by one `Any` (`*`) when `*` was
+appended, and nothing else. Those two shapes are the engine's simplest
+plans: list the one literal prefix, or list it one level down for the
+`*`. So every generated key, whatever glob characters it holds, reaches
+the engine as the same plan the TUI test runs through the real engine,
+and the escaped characters can no longer change the plan, only the
+literal text.
+`matches_key` is the regex oracle that `prop_session_matches_uncached`
+holds the listing engine to, and the TUI test of the pick runs the real
+engine over a fake keyspace holding `a*b.txt` beside `aXb.txt`.
+
+Two consumers of patterns do not yet know the escape, and task 029 owns
+both: `download::extract_prefix_to_strip` treats `[*]` as glob syntax, so
+under `FromFirstGlob` a picked escaped pattern strips a shorter prefix
+than the key's literal one; and `--delimiter` accepts a glob character,
+which breaks `escape_literal`'s contract.
+
+#### Line editing
+
+**Every text box edits through `tui-input`, with one small table of
+additions.** The library is chosen, not written: `tui-input` owns the
+buffer, the cursor, the edit operations, the kill buffer and its default
+key map; the TUI adds only the keys that map misses, through the
+library's own extension point, `Input::handle(InputRequest)`.
+
+**Why `tui-input`.** The candidates, compared on the 028 bindings
+(emacs keys, Home/End, Ctrl/Alt word moves and deletes, Cmd as `SUPER`),
+on fit for a one-line box, on ratatui 0.30, on licence (all are
+permissive) and on what the TUI would still add. Each was checked at the
+version the table names, the latest on crates.io when it was compared.
+
+| Crate | Fit | What its default map already does | What we would add |
+| --- | --- | --- | --- |
+| `tui-input` 0.15.6 (MIT; already a dependency) | one-line input by design; `Input` holds no widget, so the pattern box keeps its own render (*The pattern box*) | characters (none, Shift, Ctrl+Alt for AltGr), Backspace, `C-h`, Delete, Left/`C-b`, Right/`C-f`, Ctrl-Left/Right, Home/`C-a`, End/`C-e`, `C-w`, Alt-Backspace, Ctrl-Delete, `C-k`, `C-y` (`backend::crossterm::to_input_request`) | `C-d`; `M-b`/`M-f`/`M-d` as crossterm reports them; Alt-Left/Right; Ctrl-Backspace; Alt-Delete; Super-Left/Right/Backspace; `C-u` to the start |
+| `ratatui-textarea` 0.9.5 (MIT; the ratatui org's fork of `tui-textarea`, on `ratatui-core` 0.1) | a multi-line editor: Enter inserts a newline, Up/Down/`C-n`/`C-p`/PgUp/PgDn/`M-<`/`M->` move between lines, Tab inserts a tab, and its widget does the rendering | the emacs set including `M-b`/`M-f`/`M-d` on Alt, `C-d`, Home/End, Ctrl-Left/Right, Alt-Backspace and Alt-Delete, plus undo/redo and Shift selection | Super keys are impossible through its map, since its `Input` keeps only ctrl, alt and shift; Alt-Left/Right; Ctrl-Backspace; Ctrl-Delete; `C-u`, which it binds to undo; blocking every multi-line key above; a new pattern-box render |
+| `rat-text` 4.0.1 (MIT/Apache-2.0; part of the rat-salsa framework) | a one-line `TextInput`, but inside rat-salsa's focus and event model, with `ropey` and several `rat-*` crates | CUA keys: `C-a` selects all, `C-c`/`C-x`/`C-v` copy, cut and paste, `C-z` undoes; Home/End, Ctrl-Left/Right, Alt-Left/Right, Ctrl/Alt-Backspace, Ctrl-Delete | the whole emacs set, overriding its CUA meanings of `C-a`, `C-d` and others |
+| `edtui` 0.11 (MIT) | a vim-modal editor | vim modes | out: the boxes are not modal |
+
+`tui-input` needs the fewest additions, every one of them a single
+`InputRequest` the library already implements, and it costs no new
+dependency and no render change. `ratatui-textarea` covers more emacs
+keys but would need as many overrides, plus suppressing a multi-line
+editor's keys, and still could not see Cmd.
+
+**The map and the box.** `tui::line_edit` holds both:
+
+```text
+line_edit::ADDED: &[(KeyCode, KeyModifiers, InputRequest)]    the additions, consulted first
+line_edit::request(&KeyEvent) -> Option<InputRequest>         ADDED, else tui-input's to_input_request
+
+LineBox                                                       a text box's text; owns a tui_input::Input, private
+  LineBox::apply(&mut self, &KeyEvent) -> Applied             Changed | Unchanged | Unbound
+  LineBox::replace(&mut self, text: String)                   the whole text; cursor at the end; kill buffer kept
+  LineBox::go_to_end(&mut self)                               cursor to the end; text unchanged
+  LineBox::value(&self) -> &str, cursor(&self) -> usize, visual_scroll(&self, width) -> usize
+```
+
+**Every text box is a `LineBox`**: `App::pattern` is one, and so is task
+026's destination box. Its `Input` is private to `line_edit`, so outside
+that module there are exactly three ways to change a box's text or
+cursor: a key through `apply`, a whole new text through `replace`, and
+`go_to_end`.
+
+- `apply` runs `request(key)` with `Input::handle`, and decides
+  `Applied`: `Changed` when the text differs after the edit, `Unchanged`
+  when the key is bound but the text is the same (a cursor move, or a
+  delete with nothing to delete), and `Unbound` when neither source maps
+  the key. It compares the text before and after rather than trust
+  `StateChanged::value`, which `DeleteTillEnd` reports as true with the
+  cursor already at the end (`tui-input` 0.15's `Input::handle`).
+  `handle_key` turns `Changed` into `Edited` and the other two into
+  `Nothing`.
+- `replace` is **the one writer of a whole new text**: query rows 31
+  (Recall), 33 (Rerun), 35 and 36 (the picks) call it, and nothing else
+  sets a box's text. It takes the `Input` out, sets the text with
+  `Input::with_value`, which puts the cursor at the end and keeps the
+  kill buffer (`Input::new` would empty it, so a `C-y` after a recall
+  could not bring back what `C-k` took), then runs `GoToEnd` through
+  `Input::handle`, which ends any run of kills, so the next kill starts
+  the buffer afresh instead of joining text that no longer sits beside
+  it.
+- `go_to_end` is `type_into_pattern`'s first step, so a key typed from
+  the results or the history extends the glob.
+
+`request` is the one decider for which key is which edit: a key in
+`ADDED` (modifiers matched exactly) takes that row's request; any other
+key goes to `tui_input::backend::crossterm::to_input_request`, the
+library's own map.
+
+**The mechanical check.** clippy's `disallowed-methods` lists every way
+to feed keys to `tui-input` or change an `Input` directly:
+`tui_input::backend::crossterm::EventHandler::handle_event`,
+`tui_input::backend::crossterm::to_input_request`,
+`tui_input::Input::handle`, `Input::new`, `Input::with_value`,
+`Input::with_cursor`, `Input::reset` and `Input::value_and_reset`. Each
+use inside `line_edit` carries an `#[expect(clippy::disallowed_methods,
+reason = ...)]`, and there are no others: a box that matched keys
+itself and called `Input::handle`, or rebuilt its `Input` to set a text
+(dropping the kill buffer, as `Input::new` does), fails the lint. Tests
+build a box through a `#[cfg(test)] LineBox::with_cursor(text, cursor)`
+inside `line_edit`, for the same reason.
+
+**`ADDED`.** Each row is a gap in, or one override of, the library's
+map:
+
+| Key | `InputRequest` | Why the library's map is not enough |
+| --- | --- | --- |
+| `C-d` | `DeleteNextChar` | unbound |
+| `M-b` (`ALT`) | `GoToPrevWord` | bound only on `META`, but crossterm reports an Esc-prefixed key as `ALT` (`crossterm` 0.29 `event/sys/unix/parse.rs`, whose `ESC` arm adds `KeyModifiers::ALT`) and reports `META` only under the kitty protocol, for a terminal with a real Meta key |
+| `M-f` (`ALT`) | `GoToNextWord` | as `M-b` |
+| `M-d` (`ALT` or `META`) | `DeleteNextWord` | unbound on `ALT`; on `META` the library deletes the previous word, the opposite of emacs |
+| Alt-Left, Alt-Right | `GoToPrevWord`, `GoToNextWord` | unbound; macOS Option-arrows arrive so from terminals that send xterm modifiers (`CSI 1;3D`) |
+| Ctrl-Backspace | `DeletePrevWord` | unbound; Windows and Linux's word delete |
+| Alt-Delete | `DeleteNextWord` | unbound |
+| Super-Left, Super-Right | `GoToStart`, `GoToEnd` | unbound; Cmd-arrows under the kitty protocol |
+| Super-Backspace | `DeleteFromStart` | unbound; Cmd-Backspace under the kitty protocol |
+| `C-u` | `DeleteFromStart` | an override: the library deletes the whole line, where readline and macOS (Cmd-Backspace arrives as `C-u` from terminals that translate it) delete to the start |
+
+Everything else is the library's. Modifiers match exactly, in `ADDED` as
+in the library, so Shift with an arrow or Home does nothing (there is no
+selection). In the pattern box `handle_key`'s own rows come first: Tab,
+Shift-Tab, Enter, Down, Ctrl-C, and Right at the end of the text keep
+their table meaning, and `C-f` at the end of the text does nothing (only
+the arrow crosses to the button). `C-d` deletes, as in readline
+with text on the line; an empty pattern does not quit on it.
+
+A *word* is the library's: a Unicode word segment (UAX #29) holding a
+character other than whitespace or ASCII punctuation. So in a glob `/`,
+`*`, `?`, brackets, braces and `,` separate words, and `logs/2026-*/`
+has the words `logs` and `2026`. `C-w` is the library's
+`DeletePrevWord`, the same rule as Alt-Backspace; readline's `C-w`
+deletes back to whitespace, which in a glob would usually be the whole
+pattern.
+
+**Known library behaviour, accepted.** The kill buffer is `tui-input`'s.
+A kill joins the buffer (appended for a kill forward, prepended for a
+kill back) when the request before it was `DeleteLine`,
+`DeletePrevWord`, `DeleteNextWord` or `DeleteTillEnd`, and otherwise
+replaces it. Two consequences differ from readline. `DeleteFromStart`
+(`C-u`) joins onto a kill before it but does not count as one itself, so
+`C-k` then `C-u` yanks back the whole text, while `C-u` then `C-k` keeps
+only the second kill. And `C-k` with the cursor at the end kills the
+empty text: after a kill that joins and changes nothing, but after any
+other request it replaces the buffer with the empty text, so a following
+`C-y` inserts nothing. Neither loses text from the box, only from the
+buffer, and an override would have to track kill state outside the
+library, so the TUI keeps the library's behaviour, and
+`the_kill_buffer_is_the_librarys_and_replace_keeps_it` pins it (and that
+`C-k` at the end leaves the text alone, so `apply` says `Unchanged`).
+
+**What terminals send.** Bindings are for what arrives, not for the
+physical key, so each native gesture is bound in every form a common
+terminal delivers it:
+
+| Gesture | What arrives | Source |
+| --- | --- | --- |
+| Ctrl-Left/Right, Ctrl-Delete (Windows, Linux) | `CSI 1;5D` / `CSI 1;5C` / `CSI 3;5~` from xterm-style terminals, parsed as the key with `CONTROL`; on Windows crossterm reads console key records and reports the modifiers directly | crossterm 0.29 `event/sys/unix/parse.rs` (`parse_csi_modifier_key_code` for the arrows, `parse_csi_special_key_code` for Delete), `event/sys/windows/parse.rs` (`parse_key_event_record`) |
+| Ctrl-Backspace (Linux) | most Linux terminals send `0x08`, which crossterm parses as `C-h` (the `0x01..=0x1A` arm), so it deletes one character unless the kitty protocol is on, when it is Backspace with `CONTROL`. Windows reports Backspace with `CONTROL` | crossterm 0.29 `event/sys/unix/parse.rs` |
+| Option-Left/Right (macOS) | `ESC b` / `ESC f` (Ghostty's macOS defaults; iTerm2's "Natural Text Editing" key preset) or `CSI 1;3D` / `CSI 1;3C` (xterm modifiers), both bound | [Ghostty commit "config: revert cmd/alt+left/right to legacy encoding on macOS by default"](https://github.com/ghostty-org/ghostty/commit/5bb2c62fbab8aeeb1c0648ead1da8123adcffbdd) |
+| Option-b, -f, -d, -Backspace (macOS) | `ESC` + the key only when Option is set to send Esc (iTerm2 "Esc+", Terminal.app "Use Option as Meta key", Ghostty `macos-option-as-alt`); otherwise macOS types a character (`∫`, `ƒ`, `∂`), which is inserted | [iTerm2 profile keys](https://iterm2.com/documentation-preferences-profiles-keys.html) |
+| Cmd-Left/Right (macOS) | Ghostty sends `0x01` / `0x05` (`C-a` / `C-e`) by default; iTerm2 does with the "Natural Text Editing" preset; Cmd-Backspace is commonly mapped to `0x15` (`C-u`). Terminals that pass Cmd through report it only under the kitty protocol, as `SUPER`. Elsewhere (Terminal.app, iTerm2's default profile) Cmd-arrows never reach the app, and Home/End and `C-a`/`C-e` remain | Ghostty commit above; [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/): modifier bit 8 is super, and "`SUPER`, `HYPER`, and `META` can only be read if `DISAMBIGUATE_ESCAPE_CODES` has been enabled" (crossterm's `KeyModifiers` doc) |
+| Home/End | `CSI H` / `CSI F`, `ESC O H`, or `CSI 1~` / `CSI 4~`, all parsed as Home and End | crossterm 0.29 `event/sys/unix/parse.rs` |
+
+**The kitty keyboard protocol is turned on where the terminal has it.**
+`TerminalGuard::enter`, after entering the alternate screen and before
+`EventStream` exists (the stream's reader would take the reply), asks
+`crossterm::terminal::supports_keyboard_enhancement()`. That sends the
+protocol's query, `CSI ? u`, and a primary device attributes query, and
+reads until the device attributes reply, so a terminal without the
+protocol answers at once. When it says yes, the guard pushes
+`KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES` and nothing else,
+and records that it did; `restore_once` pops it before leaving the
+alternate screen, on every way out, the panic hook's included. The
+protocol keeps a separate flag stack for each screen, so leaving the
+alternate screen drops the flags even if the pop were lost. What the
+flag changes: Alt, Ctrl and Super chords arrive as `CSI u` sequences with
+every modifier, so Super-Left and Ctrl-Backspace become distinct keys
+(Alt-Backspace already is, as `ESC DEL`); unmodified Enter, Tab and
+Backspace keep their legacy bytes (the spec's exception), and Ctrl-C
+still arrives as a key, as it does in raw mode without the protocol. `REPORT_EVENT_TYPES` and the other flags stay off:
+`handle_key` acts only on presses, and plain characters should arrive as
+text.
+
+Without the protocol, or when the query fails or times out (crossterm
+waits up to 2 s for a terminal that answers neither query), nothing is
+pushed and the TUI runs on legacy bytes: every binding above still works
+in the form the terminal sends, Super keys never arrive, and on Linux
+Ctrl-Backspace deletes one character. On Windows crossterm's
+`supports_keyboard_enhancement` is always false and the console reports
+modifiers itself, so Windows needs nothing. The query is not
+unit-tested (it needs a real terminal); the bindings it makes reachable
+are, through synthetic `KeyEvent`s.
 
 ### Queries
 
@@ -3218,10 +3547,18 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 28 | any | the terminal's event stream ends | — | returns, as Quit | — | `the_input_ending_quits` |
 | 29 | any | the terminal's event stream errors | — | returns the error; the guard restores the terminal | — | `an_input_error_ends_the_loop_with_it` |
 | 30 | any | `Move(pane, m)` | — | moves that pane's scroll by `m` (*Results and history scrolling*); no query effect | unchanged | results: `the_results_scroll_and_the_more_line_counts_only_rows_below`; history: `the_history_lists_queries_newest_first_and_enter_recalls_one` |
-| 31 | any | `Recall` | the history is non-empty | stores the selected entry's id as the history's selection; the pattern's text becomes its glob, cursor at the end; deadline = now + `DEBOUNCE`, as for an edit, so row 7 issues nothing when it equals the last issued pattern | unchanged | `the_history_lists_queries_newest_first_and_enter_recalls_one` |
+| 31 | any | `Recall` | the history is non-empty | stores the selected entry's id as the history's selection; `LineBox::replace` sets the pattern's text to its glob, cursor at the end; deadline = now + `DEBOUNCE`, as for an edit, so row 7 issues nothing when it equals the last issued pattern | unchanged | `the_history_lists_queries_newest_first_and_enter_recalls_one` |
 | 32 | any | `Recall` | the history is empty | nothing (`handle_key` has already moved focus to the pattern) | unchanged | `recall_and_rerun_on_an_empty_history_do_nothing` |
-| 33 | any | `Rerun` | the history is non-empty | the pattern's text becomes the selected entry's glob, cursor at the end; issue, as for Enter (row 10). It stores the entry's id as the history's selection. The session moves that entry to the top as its new run starts, and the selection follows it by id | `Running` | `an_incomplete_entry_is_marked_and_r_resumes_it_from_the_cache` |
+| 33 | any | `Rerun` | the history is non-empty | `LineBox::replace` sets the pattern's text to the selected entry's glob, cursor at the end; issue, as for Enter (row 10). It stores the entry's id as the history's selection. The session moves that entry to the top as its new run starts, and the selection follows it by id | `Running` | `an_incomplete_entry_is_marked_and_r_resumes_it_from_the_cache` |
 | 34 | any | `Rerun` | the history is empty | nothing | unchanged | `recall_and_rerun_on_an_empty_history_do_nothing` |
+| 35 | any | `Pick(Run)` | the results hold rows | `LineBox::replace` sets the pattern's text to `pattern_for_match` of the selected row (the rows' `Scroll::selected`, clamped as `follow` clamps it) and the TUI's delimiter, cursor at the end; issue, as for Enter (row 10) | `Running` | `tab_in_the_results_runs_the_match_and_drills_down` |
+| 36 | any | `Pick(Edit)` | the results hold rows | `LineBox::replace` sets the pattern's text to the same, cursor at the end; clears the deadline; issues nothing | unchanged | `enter_in_the_results_puts_the_match_in_the_pattern_to_edit` |
+| 37 | any | `Pick(Run)`, `Pick(Edit)` | no rows, or rows with no items | nothing (for Enter, `handle_key` has already moved focus to the pattern) | unchanged | `picking_from_empty_results_does_nothing` |
+
+"The results hold rows" means `Rows` exist with at least one item,
+whoever owns them: the dim rows of an earlier query, shown while a new
+one has sent nothing, can be picked from like any others. The delimiter
+is the session's `GlobOptions::delimiter`, which the driver holds.
 
 Quit does not wait for the queries' drains: a cancelled task holds
 nothing that outlives the process, and waiting would delay the exit.
@@ -3618,8 +3955,10 @@ pattern sits inside the box, not on its border.
 
 ### The terminal
 
-`tui::run` enters raw mode and the alternate screen and restores both on
-every way out: on return, on error (the guard's drop) and on a panic.
+`tui::run` enters raw mode and the alternate screen, pushes the kitty
+keyboard protocol's disambiguation flag where the terminal has it
+(*Focus and keys § Line editing*), and restores all three on every way
+out: on return, on error (the guard's drop) and on a panic.
 The panic hook it installs chains onto `main`'s, so `PANICKED` is still
 set, and it restores the terminal before the panic message prints. It
 restores only for a panic on the TUI's own thread: a task's panic on a
@@ -3681,7 +4020,11 @@ process-global; its tests rely on nextest's one process per test.
 | A `RunState` other than `Listing` comes only from `RunState::of` | H5 and H6 both call it; `RunState`'s variants are built nowhere else in non-test code (by review: an enum's variants can't be made private; the test-only `HistoryEntry::for_test` takes one; `run_state_of_every_outcome` pins the mapping) |
 | An invalid glob never reaches the history | type: `RunState::of` takes `RunOutcome`, which has no invalid-glob variant, and a query rejected at the start carries no recorder; `an_invalid_glob_leaves_the_history_alone` |
 | `EntryId`s are never reused, and an entry's id is stable across its runs | the history's counter, taken under its lock; H2 keeps the id. `the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top` |
-| Tab and Shift-Tab visit every control, and `prev` undoes `next` | exhaustive `match`es in `next` and `prev`; `focus_cycle_visits_every_control_and_shift_tab_reverses_it` over `Focus::ALL`, whose completeness its own exhaustive `match` checks |
+| Shift-Tab visits every control, and `prev` undoes `next`; Tab follows `next` everywhere but the results, where it picks | exhaustive `match`es in `next` and `prev`; `focus_cycle_visits_every_control_and_shift_tab_reverses_it` over `Focus::ALL`, whose completeness its own exhaustive `match` checks; `key_table_is_exhaustive` pins Tab's row per focus |
+| A picked match's pattern matches exactly that key (a key ending in the delimiter: exactly its children one level down) | `glob_matcher::pattern_for_match` is the only producer of picked text, and `escape_literal` escapes every member of `GLOB_CHARS`; `pattern_for_match_matches_exactly_its_key` over generated keys that each hold a glob character, against near keys, for both `cross_delim` values; `tab_in_the_results_runs_the_match_and_drills_down` through the real engine |
+| Every text box is a `LineBox`: keys change it only through `LineBox::apply`, so every box has the same keys, and a whole new text only through `LineBox::replace`, which keeps the kill buffer | `LineBox`'s `Input` is private to `line_edit`; clippy `disallowed-methods` on `tui-input`'s `EventHandler::handle_event`, `to_input_request`, `Input::handle`, `Input::new`, `Input::with_value`, `Input::with_cursor`, `Input::reset` and `Input::value_and_reset`, with `expect`s only inside `line_edit`; `line_editing_keys_do_what_they_say` |
+| A line-editing key changes the pattern's text only if `apply` says `Changed`, and only `Changed` arms the debounce; Tab and Enter in the results and Enter and `r` in the history change it through `replace` (rows 31, 33, 35, 36) | `LineBox::apply` compares the text before and after; `the_kill_buffer_is_the_librarys_and_replace_keeps_it` includes `C-k` at the end of the text, which `tui-input` reports as a change |
+| The keyboard protocol the TUI pushes is popped on every way out | `TerminalGuard` records the push and `restore_once` pops it, on return, on drop and in the panic hook; the protocol's per-screen stack drops it with the alternate screen anyway |
 | The selection is always inside the window, and "… N more" counts only items below it | `Scroll::follow` is the only writer of an offset; `scroll_follow_matches_the_brute_force_window`, a property test against an oracle that tries every offset |
 | Arriving rows keep the selected row visible, and on its line, except once: when the count line first appears under a view that showed the last row, the window moves down one so the selection stays above it | `Rows::items` is private and only appended to while its owner is unchanged; row 13 follows the scroll after the append and stores it, so a move starts from the drawn window. `arriving_rows_keep_the_selected_row_in_place` checks both: a mid-list selection keeps its line exactly, and the bottom case shifts by exactly one with the selection still visible, then Up moves the highlight one line with the content unchanged |
 | A new query's rows start at the top | the results' `Scroll` lives in `Rows`, and new `Rows` start at `Scroll::TOP`; `a_new_query_resets_the_selection_to_the_top` |
@@ -3694,7 +4037,12 @@ process-global; its tests rely on nextest's one process per test.
 
 | Rule | Decider | Consumers |
 | --- | --- | --- |
-| What a key does, and where focus goes | `input::handle_key`, returning `KeyOutcome`; `Focus::next` and `Focus::prev` for the cycle | `Driver::apply` |
+| What a key does, and where focus goes | `input::handle_key`, returning `KeyOutcome`; `Focus::next` and `Focus::prev` for the order | `Driver::apply` |
+| Which key is which line edit, and whether it changed the text | `line_edit::request` (`ADDED`, then `tui-input`'s map), run by `LineBox::apply` | `handle_key` for the pattern box; task 026's destination box |
+| A text box's whole new text | `LineBox::replace` | `Driver::apply` (rows 31, 33, 35, 36) |
+| Which keys a focus's hints name | `input::hints` | `render`; checked by `key_table_is_exhaustive` |
+| The pattern text a match is picked as | `glob_matcher::pattern_for_match`, escaping through `glob_matcher::escape_literal` | `Driver::apply` (rows 35 and 36) |
+| Whether the terminal's keyboard protocol is pushed | `TerminalGuard::enter`, from `supports_keyboard_enhancement` | `restore_once` |
 | What any input does to the query state, rows, scrolls, history snapshot and deadline | `Driver::apply` | the event loop in `tui::run`, and the tests |
 | What the history holds, and which run an entry shows | `session::history`: `History::begin` and the `Recorder`'s `add`, `end` and `Drop` (H1–H8), read through `Session::history` | the TUI's history pane; task 009's `list_history` |
 | Whether a run is incomplete | `RunState::of(&RunOutcome)` | `Recorder::end` (H5) and the `Recorder`'s `Drop` (H6); the TUI's wording through `status::history_lines` |
@@ -3734,9 +4082,11 @@ from a settable test `Clock` shared by the cache and the driver.
   (edit, Enter), whether it equals the last issued (deadline), who owns
   the rows (`Matches`), and the terminal status of the current `Finished`
   (`TerminalStatus` × `Failure`: `Completed`, `Cancelled`, `Incomplete`,
-  `InvalidGlob`), whether the history is empty (`Recall`, `Rerun`), and
+  `InvalidGlob`), whether the history is empty (`Recall`, `Rerun`), whether the results
+  hold rows (`Pick(Run)`, `Pick(Edit)`, through an exhaustive `match`
+  over `Then`), and
   the `KeyOutcome` a key maps to, through its own exhaustive `match` (so
-  `Move`, `Recall` and `Rerun` each land on their rows). A new phase,
+  `Move`, `Recall`, `Rerun` and `Pick` each land on their rows). A new phase,
   input, outcome or status fails to compile there. It asserts that each
   triple is classified in the test's table, as a named test or as
   unreachable (rows 20, 22 and 23), so a split row such as 17–20 or 7/8
@@ -3745,8 +4095,42 @@ from a settable test `Clock` shared by the cache and the driver.
   enumerates every `Focus` (through `Focus::ALL`) against a key class per
   table row (`KeyClass` and its list come from one macro, so the list
   holds every class; the classes include a Ctrl- and an Alt-modified
-  character and Right before the end of the text), and asserts the focus each key leaves and the `KeyOutcome`
-  it returns, so a new control or key row fails until it is classified.
+  character, Right before the end of the text, a line-editing key that
+  changes the text and one that only moves the cursor, and Up and `k`
+  with the results' selection on the first row and below it, so
+  `ResultsAt` is a dimension of the guard, through an exhaustive `match`
+  over it), and asserts the focus each key leaves and the `KeyOutcome` it
+  returns, so a new control or key row fails until it is classified. It
+  covers the rows 028 adds: Tab in the results, Down in the pattern box
+  (plain and modified), Up at the top, and Enter in the results. It also
+  checks the hints: every class `input::hints(focus)` names does
+  something in that focus (*Focus and keys § Key hints*).
+- `line_editing_keys_do_what_they_say`: the table test of the line-editing
+  keymap, in `tui::line_edit`'s unit tests, at the lowest layer that sees
+  it (a `LineBox`, no driver). Its rows are one plain list, `rows()`;
+  the product guard below, not a macro, keeps it complete. A row is a key pattern (one
+  key and one modifier set, or "any letter" with a modifier set, for the
+  insert rows) and what it does: each sends its keys through
+  `LineBox::apply` to a box holding `logs/2026-*/a.gz` with the cursor
+  inside a word, and asserts the text, the cursor and the `Applied`
+  after it. **The guard is a product, so it covers the library's half as
+  well as `ADDED`.** Over a finite key set (every letter `a`–`z`, the
+  digit `1` and the punctuation `/` and `*`; Backspace, Delete, Enter,
+  Tab, Esc, Home, End, PgUp, PgDn, Insert and F1; the four arrows) ×
+  every modifier set the bindings use or a terminal sends alone (none,
+  Ctrl, Alt, Meta, Super, Shift, and Ctrl+Alt, which `tui-input` inserts
+  as AltGr), it calls `line_edit::request` on each combination and
+  asserts that every combination where it returns `Some` is covered by
+  exactly one row, and that every row's keys all return `Some`. So a
+  library upgrade that adds, drops or moves a binding fails until a row
+  says what it does, an `ADDED` entry without a row fails, and a row for
+  a key no source binds fails.
+- `the_kill_buffer_is_the_librarys_and_replace_keeps_it`, beside it: `C-k`
+  with the cursor at the end of the text, which the library reports as a
+  change and `apply` must not (`Unchanged`), the library's kill-buffer
+  rules (*Line editing*, *Known library behaviour*), and `replace`
+  keeping the kill buffer (`C-k`, `replace`, `C-y` brings the killed
+  text back) while ending the run of kills.
 - `history_table_is_exhaustive`, beside the session's tests: every
   H-row × (the entry's run is this run, or newer) × `RunOutcome` variant
   is classified as a named test or as unreachable.
@@ -3772,6 +4156,28 @@ from a settable test `Clock` shared by the cache and the driver.
   down exactly one, the selection stays visible, and Up then moves the
   highlight one line over unchanged content), and
   `a_new_query_resets_the_selection_to_the_top`.
+- Task 028's, through the driver over the fake keyspace:
+  `down_from_the_pattern_selects_the_first_row_and_up_returns_with_the_cursor_kept`
+  (move the cursor mid-pattern, Down: results focused, first row
+  selected, even after an earlier visit left it lower; Up: pattern box
+  focused, cursor where it was),
+  `tab_in_the_results_runs_the_match_and_drills_down` (over keys
+  `logs/a*b.txt`, `logs/aXb.txt` and `logs/2026/01/x.gz`: Tab on the
+  prefix `logs/2026/` issues `logs/2026/*` at once, the fake's request
+  log shows the request, focus stays in the results, the new rows start
+  at the first row; Down, Tab drills to `logs/2026/01/*`; Tab on
+  `logs/a*b.txt` gives the pattern `logs/a[*]b.txt` and rows holding only
+  that key, so the real engine honours the escape),
+  `enter_in_the_results_puts_the_match_in_the_pattern_to_edit` (Enter
+  right after an edit armed the deadline: the pattern holds the pick,
+  cursor at the end, focus in the pattern box, and advancing past the old
+  deadline issues nothing; a typed key then arms it, and Enter there
+  issues), and `picking_from_empty_results_does_nothing` (Tab and Enter
+  with no rows and with a query that matched nothing).
+- `pattern_for_match_matches_exactly_its_key`, beside the parser's
+  property tests (*Focus and keys § Picking a match*), plus
+  `pattern_for_match_appends_a_star_to_a_prefix_only`, a unit test of
+  one object, one prefix and one folder-marker object.
 - 011's deferral to 013: `focus_cycle_visits_every_control_and_shift_tab_reverses_it`
   sends Shift-Tab through `handle_key`.
 - **Syncing on a finish replaces 012's `log().len() == N`.** That wait
@@ -3807,7 +4213,7 @@ from a settable test `Clock` shared by the cache and the driver.
 
 ### Modules
 
-- `tui::state`: `App`, what is shown: focus, pattern, the cache size,
+- `tui::state`: `App`, what is shown: focus, the pattern (a `LineBox`), the cache size,
   and the `QueryView`; `Focus` with `next`, `prev` and `ALL`.
 - `tui::scroll`: `Scroll`, `Window` and `Move`; `follow`, `window` and
   `moved`. Pure, with no ratatui types, so its property test needs no
@@ -3823,7 +4229,12 @@ from a settable test `Clock` shared by the cache and the driver.
   an `App` into a frame. It reads state only, so tests render it into a
   `TestBackend`.
 - `tui::input`: maps a key onto `App`'s focus and pattern and returns a
-  `KeyOutcome`, `Move` and `Pane` included.
+  `KeyOutcome`, `Move`, `Pane` and `Then` included.
+- `tui::line_edit`: `ADDED`, `request` and `LineBox` (`apply`, `replace`,
+  `go_to_end` and read accessors), the line-editing keymap and the text
+  box every box is, over a private `tui-input` `Input`.
+- `glob_matcher` (outside `tui`) gains `escape_literal` and
+  `pattern_for_match`, beside `GLOB_CHARS` and the parser.
 - `session::history` (outside `tui`): `History`, `HistoryEntry`,
   `EntryId`, `RunId`, `RunState`, `Partial`, `Annotation` and the
   `Recorder` a `RunningQuery` carries. Its fields are private to it, and
@@ -3838,7 +4249,7 @@ from a settable test `Clock` shared by the cache and the driver.
 
 ![TUI: the query phases](docs/diagrams/tui-query.svg)
 
-![TUI: the focus cycle, and a history entry's latest run](docs/diagrams/tui-history.svg)
+![TUI: focus moves, and a history entry's latest run](docs/diagrams/tui-history.svg)
 
 Sources: [`docs/diagrams/tui.d2`](docs/diagrams/tui.d2),
 [`docs/diagrams/tui-query.d2`](docs/diagrams/tui-query.d2) and
