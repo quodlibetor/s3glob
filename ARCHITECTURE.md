@@ -33,6 +33,219 @@ them to `ls` or `dl`.
 - The TUI (`src/tui.rs`): an interactive terminal app for one bucket.
   See *TUI*.
 
+## Glob semantics
+
+README.md § *Syntax* is the user's description of the glob language.
+This section covers what decides a match, and the one rule that a
+per-part regex cannot express by itself.
+
+### The full regex decides every match
+
+`S3GlobMatcher::parse` compiles the parts into one regex,
+`build_full_regex`: each part's regex in order, then `delimiter?$`,
+so a pattern that names `x` also accepts the common prefix `x/`. That
+regex is the only judge of what matches. Discovery may hold looser
+candidates while it walks the parts, but every output goes through it:
+`match_obj` for keys a scan returns, `scanned_dir_matches` for a
+directory that a scanning `Any` is about to list, the final filter of
+`find_prefixes`' candidates for a complete pattern, and `get_exact` and
+`get_all_children` for keys. `S3GlobMatcher::matches_key` exposes the
+same regex to the tests. The oracle of `full_pipeline_equals_oracle`
+is `logical_universe(keys)` (every key and every delimiter-ending proper
+prefix of one) filtered by `matches_key`. So any rule written into the
+regex reaches the pipeline and the oracle together, and needs no special
+case in either.
+
+### A `*` that is a whole component never matches an empty component
+
+**A `*` that is a whole path component matches one or more characters,
+never none.** `foo/*` matches what is inside `foo/`, as `ls foo/*` does in
+a shell. It does not match `foo/` itself: not the common prefix `foo/`
+of `foo/a`, and not a folder-marker key `foo/`. `a/*/b` does not match
+`a//b`.
+
+A `*` is a whole component when the pattern text on each side of it is a
+boundary. On the left, a boundary is the start of the pattern or a
+literal delimiter. On the right, it is the end of the pattern or a
+literal delimiter. Whether a `*` is whole is fixed by the pattern text,
+at parse time, and does not depend on the key. Which parts are literal
+is the parser's: a character class `[...]` parses to a `Choice`, and
+adjacent `Choice`s merge into one, so `foo[/]*` is `foo/*` and its `*` is
+whole. `?` and `[!x]` parse to `Any` parts, which are never boundaries.
+
+- **A `*` inside a component still matches empty.** In `a*`, `*.txt`,
+  `x*y` or `*{a,b}*`, a neighbour is a literal character or another
+  wildcard. So `a*` still matches the key `a`, and its common prefix
+  `a/`.
+- **A trailing delimiter is a whole `*`.** A pattern ending in the
+  delimiter parses with a `SyntheticAny` after it, which README.md
+  documents as `foo/` ≡ `foo/*`. The rule applies to it too, so that
+  equivalence holds: `foo/` lists what is inside `foo/`, not `foo/`
+  itself. `foo` (the literal and its optional trailing delimiter) is the
+  pattern that names the common prefix `foo/`, or a folder-marker key
+  `foo/`.
+- **Except after `**/`.** The `SyntheticAny` of a pattern ending in
+  `**/` (`a/**/`) is exempt and may match empty, so `a/**/` reads like
+  `a/**` and matches a folder-marker key `a/`, as bash's globstar does. A
+  `*` the user writes there (`foo/**/*`) follows the rule.
+- **Brace neighbours.** A `*`'s neighbour is one `Choice` or another
+  kind of part, since adjacent `Choice`s are merged. A `Choice` neighbour
+  is a boundary when **every** alternative is one. On the left, an
+  alternative is a boundary when it ends with the delimiter, or when it
+  is empty and the `Choice` starts the pattern. On the right, it is a
+  boundary when it starts with the delimiter, or when it is empty and the
+  `Choice` ends the pattern. When the alternatives are mixed
+  (`{a/,b}*`), the `*` is not whole and may match empty, so `{a/,b}*`
+  matches `a/`. Deciding per alternative would mean expanding each run of
+  `Choice * Choice * …` into the product of its alternatives' boundary
+  classes, because the regex crate has no lookaround that could ask about
+  the neighbouring characters. A brace whose alternatives disagree about
+  a delimiter, right beside a `*`, is rare enough in real patterns that
+  this cost buys nothing.
+- **`**` is unchanged.** `**` matches any number of characters including
+  none and the delimiter, so `foo/**` still matches a folder-marker key
+  `foo/`. That is the shell's meaning too: under globstar, `foo/**`
+  lists `foo/` itself and everything below it. A recursive pattern
+  outputs keys only, so `foo/**` never sends a `PRE foo/`. A `*` after
+  `**/` is whole (its left neighbour is the literal delimiter), and
+  because the delimiter right after `**` is optional, `**/*` still
+  matches a folder-marker key `a/`: the `*` takes `a`, and the trailing
+  `delimiter?` takes the `/`.
+- **`cross_delim` changes nothing here.** `*` compiles to "any
+  non-delimiter characters" in both modes, and whole-ness is read from
+  the pattern text. A `?` or `[!x]` that matches a delimiter with
+  `cross_delim` on is not a literal delimiter. So with `cross_delim` on,
+  `a?*` still matches `a/` (the `?` takes `/`, the `*` takes nothing).
+- **The empty prefix.** `*` alone over `[root.txt, dir/x]` gives
+  `root.txt` and `dir/`, and never the empty prefix `""`: that `*` is
+  whole, so the rule itself excludes `""`.
+
+### One rendering of each part
+
+**`glob_matcher::part_regexes(parts, delimiter, cross_delim) ->
+Vec<String>` renders each part's regex once, and everything else reads
+it.** It runs in `S3GlobMatcher::parse` over the full parts, never a
+truncated slice, because a `*`'s whole-ness depends on the part after
+it. The result is stored on the matcher as `part_res`. In it, a whole
+`*` (decided by `is_whole_component(parts, i, delimiter)`, written or
+synthetic) is `[^d]+`, the delimiter right after `**` is `d?`, and
+every other part is `Glob::re_string`.
+
+- `build_full_regex` is `^` + `part_res` joined + `d?$`.
+- `find_prefixes` reads `part_res[i]` wherever it needs part `i`'s
+  regex: the viability DFA of `split_reached`, the negated-class filter,
+  `ChoiceStep` (which decides what a `Choice` keeps and continues), and
+  `regex_so_far`. So discovery's partial regexes and the final decider
+  read one rendering of the rule.
+- `Glob::re_string` keeps its signature, since `step_cost` and
+  `can_match_the_delimiter` ask what a part can match alone, and the
+  rule doesn't change that.
+- `partial_regexes_are_prefixes_of_the_full_regex`, over generated
+  patterns in both modes, checks that `^` + `part_res[..=i]` joined is
+  a prefix of the full regex for every part `i` before the first `**`
+  (discovery stops at `**`).
+
+### What the rule changes
+
+These follow from the rule, and the tests below pin them:
+
+- `a/*` over `[a/, a/x]` gives `OBJ a/x` alone. The marker key `a/` and
+  the prefix `a/` are `a/` itself.
+- `*{a,b}*/` over `[ab/a]` gives `OBJ ab/a` alone. Its trailing
+  `SyntheticAny` is whole, so `ab/` does not match.
+- `foo/**/*` over `[foo/, foo/a]` gives `OBJ foo/a` alone: the written
+  `*` after `**/` is whole.
+- `*/*` and `*d/*`, stopped at their first `*` by `--max-prefixes`, hold
+  no output: the first-level directories they held (`a/`, `bd/`) match
+  `*/*` only through an empty last `*`.
+- `data/a/*` over `data/a/{x,y}.txt` gives the two keys and no
+  `PRE data/a/`.
+- `ls p/*/RUN0/*CLONE997/*` no longer sends the three `*CLONE997/`
+  directories. It sends one object and the two `results/` prefixes.
+- A picked folder's pattern, `pattern_for_match` of `foo/bar/` →
+  `foo/bar/*`, matches `foo/bar/`'s children and not `foo/bar/` itself.
+  So drilling into a folder in the TUI shows no row for the folder.
+
+The changed fixtures kept guards that the old expectations held. Each
+replacement keeps the mechanism running, and the mixed-brace ones depend
+on the every-alternative approximation above. If that approximation were
+replaced by per-alternative boundaries, these fixtures would need another
+way to make a `*` match empty:
+
+- `each_match_is_emitted_once`, the folder-marker case:
+  `a/{,b}*` over `[a/, a/x]` gives `OBJ a/`, `OBJ a/x`, `PRE a/`. The
+  mixed brace lets the `*` match empty, so the marker key `a/` and the
+  directory `a/` are both matches, and the directory comes from
+  `scanned_dir_matches` beside the scan that lists the key.
+- `each_match_is_emitted_once`, "a directory match is not scanned again
+  by a later `Any`": `*{a,b}*{/,}` over `[ab/a]` gives `OBJ ab/a`,
+  `PRE ab/`. The brace's empty alternative keeps the trailing
+  `SyntheticAny` from being whole, so `ab/` is a directory match of the
+  whole pattern, again through `scanned_dir_matches`.
+- `discovery_stopped_at_max_prefixes_reports_the_limit` keeps `*/*`
+  (limit 3) and `*d/*` (limit 1) with their empty output, and adds
+  `*{/,}*` (limit 3) and `*d{/,}*` (limit 1). In those, the stopped
+  step's common prefixes match the whole pattern, so they exercise
+  `held_output`'s path that sends a stopped scan's matching prefixes.
+
+### Tests
+
+The independent checks of the rule are the example table,
+`picked_should_match` and the CLI case. `full_pipeline_equals_oracle`
+and `find_prefixes_returns_every_oracle_match` check that the pipeline
+equals the regex, which keeps discovery honest under the stricter
+partial regexes. They do not check which `*`s are whole: a wrong
+classification is in both the pipeline and the oracle.
+
+- `glob_matcher::tests::a_star_component_never_matches_an_empty_component`:
+  one table, each row run in both `cross_delim` modes through the real
+  `S3Engine` over a `FakeKeyspace`, comparing the sorted `(kind, key)`
+  list against a per-mode expectation. The rows:
+  - `parent_prefix`: `foo/*` over `[foo/a, foo/b, foo/c]` gives the
+    three keys, and no `PRE foo/`.
+  - `folder_marker`: `foo/*` over `[foo/, foo/a]` gives `OBJ foo/a`
+    alone.
+  - `empty_middle`: `a/*/b` over `[a//b, a/x/b]` gives `OBJ a/x/b`
+    alone.
+  - `trailing_delimiter`: `foo/` over `[foo/, foo/a]` gives `OBJ foo/a`
+    alone.
+  - `class_is_a_literal`: `foo[/]*` over `[foo/, foo/a]` gives
+    `OBJ foo/a` alone.
+  - `brace_left`: `{a/,b/}*` over `[a/, a/x, b/y]` gives `OBJ a/x` and
+    `OBJ b/y`.
+  - `brace_right`: `*{/a,/b}` over `[/a, x/a, x/c]` gives `OBJ x/a`.
+  - `empty_alternative_left`: `{,a/}*` over `[/, a//, b]` gives `OBJ b`
+    and `PRE a/`.
+  - `empty_alternative_right`: `*{/a,}` over `[/, /a, x, x/a]` gives
+    `OBJ x`, `OBJ x/a` and `PRE x/`. The same test checks
+    `matches_key` directly: `*{/a,}` matches neither `/a` nor `/`.
+  - `star_alone`: `*` over `[root.txt, dir/x]` gives `OBJ root.txt` and
+    `PRE dir/`.
+  - `star_after_recursive_delimiter`: `**/*` over `[a/]` gives `OBJ a/`.
+  - `star_after_recursive`: `foo/**/*` over `[foo/, foo/a]` gives
+    `OBJ foo/a` alone.
+  - `synthetic_after_recursive`: `a/**/` over `[a/, a/x]` gives both
+    keys.
+  - `question_takes_the_delimiter`: `a?*` over `[a/x]` gives nothing
+    with `cross_delim` off, and `OBJ a/x` and `PRE a/` with it on.
+  - The controls, which must keep matching empty: `inside_a_component`
+    (`a*` over `[a/x]` gives `PRE a/`), `recursive` (`foo/**` over
+    `[foo/, foo/a]` gives both keys), `literal` (`foo` over `[foo/a]`
+    gives `PRE foo/`), and `mixed_brace` (`{a/,b}*` over `[a/x]` gives
+    `OBJ a/x` and `PRE a/`).
+- `tests/integration.rs` `test_canonical_prefix_output` has
+  `star_component_skips_the_parent_prefix`. It runs `ls 'foo/*'` over
+  `[foo/a, foo/b, foo/c]`, the CLI path against the S3-compatible
+  server, and its output must hold no `PRE`.
+- `pattern_for_match_matches_exactly_its_key`: a near key matches a
+  folder's picked pattern when it is the folder followed by one or more
+  non-delimiter characters, then at most one delimiter.
+- The proptests' key generator (`key_strategy`) sometimes makes an
+  empty segment, so a key can hold two delimiters in a row or start with
+  one. `generators_produce_folder_markers_and_delimiter_alternatives`
+  counts such keys and fails if there are none, so the oracle properties
+  always see empty components.
+
 ## Session cache
 
 **Status: the seam, the fake keyspace, the run's cancellation and error
@@ -3265,7 +3478,9 @@ delimiter, the delimiter and a letter, and the delimiter, a letter, the
 delimiter and a letter. For a key not ending in the delimiter, a near
 key matches exactly when it is the key or the key plus the delimiter.
 For a key ending in it, a near key matches exactly when it is the key
-followed by no further delimiter except an optional final one.
+followed by one or more non-delimiter characters, then at most one
+delimiter (*Glob semantics*: the appended `*` is a whole component, so
+it matches neither the folder itself nor an empty component under it).
 The same test asserts the parsed parts (`S3GlobMatcher`'s `parts`, which
 the test can read beside the parser): exactly one literal part,
 `Choice { allowed: [key] }`, followed by one `Any` (`*`) when `*` was
