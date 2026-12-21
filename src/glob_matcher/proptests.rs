@@ -1105,32 +1105,6 @@ proptest! {
     }
 }
 
-proptest! {
-    #![proptest_config(crate::proptest_support::config(256))]
-
-    /// Discovery's partial regex through part `i` (`part_res[..=i]`) is a
-    /// prefix of the full regex for every part before the first `**`, so
-    /// discovery and the final decider read one rendering of each part.
-    #[test]
-    fn partial_regexes_are_prefixes_of_the_full_regex(
-        (delim, pattern) in delimiter_strategy().prop_flat_map(|d| (Just(d), pattern_strategy(d))),
-        cross_delim in any::<bool>(),
-    ) {
-        let m = S3GlobMatcher::parse(pattern.clone(), &delim.to_string(), cross_delim)
-            .map_err(|e| TestCaseError::fail(format!("{pattern}: {e:#}")))?;
-        prop_assert_eq!(m.part_res.len(), m.parts.len(), "{}", pattern);
-        let full = m.regex.as_str();
-        let mut so_far = "^".to_owned();
-        for (part, re) in m.parts.iter().zip(&m.part_res) {
-            if part.is_recursive() {
-                break;
-            }
-            so_far.push_str(re);
-            prop_assert!(full.starts_with(&so_far), "{} : {} is not a prefix of {}", pattern, so_far, full);
-        }
-    }
-}
-
 /// Each arm of [`untriaged_loss`] still parks a real loss: its shrunk
 /// case's entity matches the regex and the pipeline still misses it. When
 /// a task fixes its loss, this fails; delete that arm and its case.

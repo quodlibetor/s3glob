@@ -1428,8 +1428,8 @@ fn can_match_the_delimiter(part: &Glob, delimiter: char, cross_delim: bool) -> b
         "^(?:{})$",
         part.re_string(&delimiter.to_string(), cross_delim)
     );
-    // The full pattern regex is built from the same strings, so this
-    // builds. If it ever doesn't, the answer is "can match": that makes
+    // The full pattern regex is built from these strings, a whole `*`
+    // narrowed to `[^d]+`, so this builds. If it ever doesn't, the answer is "can match": that makes
     // the next `Choice` continue prefixes, which costs checks, where
     // "can't" would let a `Local` step drop matches.
     Regex::new(&re).map_or(true, |re| re.is_match(&delimiter.to_string()))

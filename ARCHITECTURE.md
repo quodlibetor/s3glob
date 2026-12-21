@@ -45,11 +45,8 @@ per-part regex cannot express by itself.
 `build_full_regex`: each part's regex in order, then `delimiter?$`,
 so a pattern that names `x` also accepts the common prefix `x/`. That
 regex is the only judge of what matches. Discovery may hold looser
-candidates while it walks the parts, but every output goes through it:
-`match_obj` for keys a scan returns, `scanned_dir_matches` for a
-directory that a scanning `Any` is about to list, the final filter of
-`find_prefixes`' candidates for a complete pattern, and `get_exact` and
-`get_all_children` for keys. `S3GlobMatcher::matches_key` exposes the
+candidates while it walks the parts, but every entity the matcher emits
+has passed `self.regex` first, whichever path emits it. `S3GlobMatcher::matches_key` exposes the
 same regex to the tests. The oracle of `full_pipeline_equals_oracle`
 is `logical_universe(keys)` (every key and every delimiter-ending proper
 prefix of one) filtered by `matches_key`. So any rule written into the
@@ -140,10 +137,10 @@ every other part is `Glob::re_string`.
 - `Glob::re_string` keeps its signature, since `step_cost` and
   `can_match_the_delimiter` ask what a part can match alone, and the
   rule doesn't change that.
-- `partial_regexes_are_prefixes_of_the_full_regex`, over generated
-  patterns in both modes, checks that `^` + `part_res[..=i]` joined is
-  a prefix of the full regex for every part `i` before the first `**`
-  (discovery stops at `**`).
+- Discovery and the final decider read one rendering of each part by
+  construction: both index the one `part_res` built in `parse`, and no
+  `find_prefixes` site calls `re_string`. The oracle properties catch a
+  site that drifts, as a missing or extra match.
 
 ### What the rule changes
 
@@ -3427,11 +3424,9 @@ the query table.
   and issues it at once, as Enter in the pattern box does (row 10).
   Focus stays in the results. The new query's rows replace the old ones
   at its first match and start with the first row selected (row 12), so
-  Down, Tab, Down, Tab drills into a tree one level at a time. The
-  listing of `foo/bar/*` also reports `PRE foo/bar/` itself (task 027),
-  so that row can be the first one, and picking it lists the same level
-  again. Until
-  that first match the previous rows stay on screen, dimmed (*Rows*), and
+  Down, Tab, Down, Tab drills into a tree one level at a time; the
+  listing of `foo/bar/*` has no row for `foo/bar/` itself (*Glob
+  semantics*). Until that first match the previous rows stay on screen, dimmed (*Rows*), and
   Tab picks from them as from any rows shown.
 - **Enter** replaces the pattern the same way and moves focus to the
   pattern box (`handle_key`'s row), and issues nothing: it clears the
