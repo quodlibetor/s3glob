@@ -915,7 +915,7 @@ reports and a concurrent cancel are ordered.
 | `AllStopped` | `report(_)` | either | none | `AllStopped` | `AlreadyStopped` | unchanged |
 | `AllStopped` | `cancel()` | either | none | `AllStopped` | (none) | unchanged |
 | `AllStopped` | `panicked(lost)` | either | none | `AllStopped` | (none); `lost` is recorded (a task whose poll began before the cancel) | unchanged |
-| `Ended` | `report(_)` | either | none (unreachable: `Ended` needs a cancel that found no task live, and after it only a live task reports. The one report from outside a task, `dl`'s notification loop in `main`, can't follow `Ended`, because `dl` never cancels; `transition` returns `already(Ended)`) | `Ended` | `AlreadyStopped` | unchanged |
+| `Ended` | `report(_)` | either | none. No task is live to report, so this is a report from outside the run's tasks that reads a failure late: a TUI download's last file fails, `x` finds every task finished, and the driver then drains the failure (*TUI § A download's lifecycle*). `dl` never cancels, so its loop can't get here | `Ended` | `AlreadyStopped` | unchanged |
 | `Ended` | `cancel()` | either | none | `Ended` | (none) | unchanged |
 | `Ended` | `panicked(lost)` | either | none (unreachable: a panic is recorded by a live tracked task, and `Ended` has none) | `Ended` | (none); `lost` is still recorded: `transition` returns `already(Ended)` with the record set, as every `panicked` cell does | unchanged |
 
@@ -954,6 +954,8 @@ Who seals, and when:
   `get_objects` returns, while the listing's tasks are still sending. In
   shortest-path mode it is once listing ends, and until then the run is
   unsealed.
+- **A TUI download** is a run of its own with no listing, sealed in the
+  same `download::begin` (*TUI § Downloading*).
 
 The CLI seals so that it can await `drained()` before it reads the
 run's losses (*A panicked task*). What sealing changes for it: a cancel
@@ -976,7 +978,7 @@ does. A fail-fast report that lands after a cancel answers
 `AlreadyStopped` and records nothing, so the CLI mentions `--fail-fast`
 only when fail-fast really stopped the run.
 
-Two places report:
+Three places report:
 
 - The matcher's producers (discovery, fan-out, engine tasks) send
   through the run's `MatchSender`, which reports each error as
@@ -993,6 +995,8 @@ Two places report:
   stop fires only the listing token: the matches already found still
   download, and the run waits for them. The report itself is
   `download::Tally::record`.
+- A TUI download reports through the same `Tally::record`, on its own
+  run, when the driver drains its notifications.
 
 Discovery sends each error through `MatchSender` when it happens, and
 stops because its token fired, not because it checked the policy.
@@ -2333,14 +2337,14 @@ review:
 | Whether a frontier may grow (more than `max_prefixes` prefixes is a stop) | `Frontier::checked` and `Frontier::checked_extend`, the only growing operations (module privacy in `src/glob_matcher/frontier.rs`) | every growing step in `find_prefixes`, which passes an `Err` to `stop_discovery` |
 | What held state becomes output (unsent objects, directory matches, a stopped step's matching common prefixes, no directories for a recursive pattern) | `held_output`, which returns `HeldOutput` and sends nothing | two ways out: the normal end of `find_prefixes` (objects into `PrefixSearchResult::objects`, directories unioned into the candidate set, both sent by the engine) and `stop_discovery` (sent through `MatchSender`) |
 | How an incomplete run is worded (failed requests, limit hit, fail-fast, reader gone, losses), and how a limit error is printed | `Failures::finish` and `Failures::record`, each one exhaustive `match`; `PrefixLimit`'s `Display` names no flag | `ls` and `dl` in `main` |
-| Where a key is downloaded to, or why it is refused | `download::local_path`; wording is `KeyRefusal`'s `Display` | `Downloader::try_download_object` |
-| What a path mode strips from the keys | `download::prefix_to_strip`, from the pattern and the `CommonDir` of the keys | `dl` in `main` |
+| Where a key is downloaded to, or why it is refused | `download::local_path`; wording is `KeyRefusal`'s `Display` | `Downloader::try_download_object`; the download sheet's preview |
+| What a path mode strips from the keys | `download::prefix_to_strip`, from the pattern and the `CommonDir` of the keys | `dl` in `main`; `sheet::plan` |
 | Which pool downloads an object | `DownloadQueue::push`, from the object's size | `dl` in `main` |
 | Why a run stopped (`StopCause`) | `RunControl` (first stop wins), through `report` and `cancel` | `session::terminal_status` and `Failures::finish`, through `RunControl::end()` |
 | What a run lost to panics (`Lost`) | the spawn helper, the only catch, through `RunToken::record_panic` into `RunControl`'s `panicked` cells; wording is `Lost`'s `Display` | `session::terminal_status` and `Failures::finish`, through `RunControl::end()` |
 | A query's terminal status | `session::terminal_status` returns the `RunOutcome`, from `RunControl`'s `RunEnd` and the forwarded errors; a rejected glob's `InvalidGlob` comes from the handle's `RejectedAtStart` | `QueryHandle::finish` |
 | Whether a cancel stops a run or finds it ended | `RunControl::cancel`, reading whether the run is sealed and its task tracker empty, under its lock | `Session::supersede`, `QueryCanceller`, the handle's drop |
-| When a run's set of untracked spawns is complete | `RunControl::seal()`, called by the session's start right after it spawns the root task, by `ls` once `get_objects` returns, and by `download::begin` for `dl` | `RunControl::cancel`, `RunControl::drained()` |
+| When a run's set of untracked spawns is complete | `RunControl::seal()`, called by the session's start right after it spawns the root task, by `ls` once `get_objects` returns, and by `download::begin` for `dl` and for a TUI download | `RunControl::cancel`, `RunControl::drained()` |
 | Which registered queries a new query cancels | `Session::supersede`, from the `Supersession` chosen at construction (whether that cancel stops anything is `RunControl::cancel`'s) | `query` and `query_glob`, through the one start; the daemon, MCP and TUI surfaces choose the policy |
 | Which earlier queries a new query waits for before it plans | `Session::drain_set`: listing token fired and a task still live | the new query's root task, bounded by `DRAIN_BOUND` |
 | Whether a run's tasks are all gone | `RunControl::drained()`, over the run's task tracker, which only the spawn helper adds to | `QueryHandle::finish`, the drain wait, registry pruning, and `main` before it reads a run's losses |
@@ -2546,6 +2550,7 @@ Render it with `d2 docs/diagrams/session-lifecycle.d2 docs/diagrams/session-life
 | `begin(Bucket, &RunControl, Settings) -> (DownloadQueue, Downloads)` | starts the pools on the run's root token and seals the run |
 | `DownloadQueue::push(object) -> Queued` | queues one object on the pool its size selects |
 | `Downloads::recv() -> Option<Notification>` | the next file finished, chunk written or failure |
+| `Downloads::drain(&mut self, &mut Tally, &RunControl) -> Option<RunEnd>` | for the TUI: records what has arrived without waiting, and gives the run's end once it is over (*TUI § One downloader*) |
 | `Tally::record(&mut self, &Notification, &RunControl) -> ReportOutcome` | counts it, and reports a failure to the run |
 
 - `Settings` is `{ strip, flatten, base, max_parallelism }`.
@@ -2560,8 +2565,10 @@ Render it with `d2 docs/diagrams/session-lifecycle.d2 docs/diagrams/session-life
   queued copy of its objects and nothing else that grows with it.
 - `CommonDir` compares bytes and cuts after the last shared `/`, which is
   never inside a character.
-- `Tally` is `{ files, received }`. `received` also counts the bytes of
-  files in flight and of files that then failed.
+- `Tally` is `{ files, bytes, received, failed, first_error }`. `bytes` is
+  the listed size of the completed files. `received` also counts the bytes
+  of files in flight and of files that then failed. `dl` prints failures
+  as they come and reads only `files` and `received`.
 
 **A partial file never has the final name, and is removed.** Each object
 is written to a temporary file in its final directory, made with
@@ -2574,7 +2581,8 @@ end cleans up: an error, a panic, and the drop that a cancel or
 `--fail-fast` makes. The file is created with a synchronous call, as the
 directories are, so a drop can't fall between creating it and owning it.
 The process ending before the future is dropped (a kill, a crash, `dl`
-interrupted with Ctrl-C, or `dl` exiting because it can't write its output)
+interrupted with Ctrl-C, `dl` exiting because it can't write its output,
+or a TUI quit that timed out)
 leaves `.s3glob-tmp-*` files behind; nothing scans for them later.
 
 Only the request is retried: a failure while the body streams fails that
@@ -3340,8 +3348,8 @@ change while the TUI runs, and only upwards (*The limit control*).
 reported on the normal screen, before the TUI opens), builds one `Cache`
 over it with the wall clock, and awaits `tui::run` inside its
 `block_on`. The TUI owns one `Session` over that cache with
-`Supersession::CancelPrevious`. Downloading (task 026) is a placeholder:
-the Download button is disabled.
+`Supersession::CancelPrevious`. It downloads what a query matched
+through the code `dl` runs on (*Downloading*).
 
 ### Layout
 
@@ -3362,8 +3370,9 @@ the Download button is disabled.
 ```
 
 - The Download button sits to the right of the pattern box at the same
-  height, so it adds no row. It is always a Download button; it is
-  disabled until downloads are wired.
+  height, so it adds no row. It is always a Download button, and
+  opens the download sheet, which takes the results pane's area while it
+  is open (*Downloading*).
 - When the current query stopped at the prefix limit, the limit control
   sits between the two at the same height, `LIMIT_WIDTH` (22) columns
   wide (*The limit control*). The pattern box gives up the width: on 80
@@ -3376,7 +3385,9 @@ the Download button is disabled.
   two lines per entry (*History § The pane*).
 - The status block is one status line (query state left, cache size and
   listing age right) and one line of key hints, or of what was copied
-  while copied text is highlighted (*The mouse § Copying*).
+  while copied text is highlighted (*The mouse § Copying*). A download's
+  progress and result, and the question `q` asks, are on the status line,
+  so they show beside either; on the second line the copy notice wins.
 - A key or glob too long for its pane ends in `…` (*The mouse § What is
   selectable*).
 
@@ -3404,9 +3415,9 @@ So the order reads the screen left to right, top to bottom, except that
 the limit control comes after the Download button it is drawn to the left
 of, and `prev` undoes `next`. The control appears by itself, when a
 stop's event arrives. **Tab from the pattern box therefore always reaches
-the Download button**: Tab, Enter there is the download gesture (task
-026), and a control slipping in between would turn it into a raise, which
-can't be taken back. **Shift-Tab moves `prev()` from every control, so it
+the Download button**: Tab, Enter there is the download gesture, and a
+control slipping in between would turn it into a raise, which can't be
+taken back. **Shift-Tab moves `prev()` from every control, so it
 visits every one shown.** Tab moves `next()` from the pattern box, the
 Download button, the limit control and the history. In the results Tab
 picks the selected match (*Picking a match*), because drilling into a
@@ -3440,9 +3451,11 @@ Tab from the pattern box lands in the results (one more Tab while the
 limit control shows), and Right finishes the trip.
 
 **Keys.** `input::handle_key(focus, pattern, limit, results_at, key)` is
-the one decider for what a key does. It moves the focus, as only it and
-`input::handle_click` (*The mouse*) can, and returns a `KeyOutcome` for
-what the key asks of the driver. `pattern` is the pattern box's
+the one decider for what a key does. It moves the focus and returns a
+`KeyOutcome` for what the key asks of the driver. While the download sheet
+is open, every key goes to `input::handle_sheet_key` instead
+(*Downloading § Keys in the sheet*). Those two and `input::handle_click`
+(*The mouse*) are all that can move the focus. `pattern` is the pattern box's
 `LineBox` (*Line editing*), and
 `limit` the limit control as an `Option<&mut LimitBox>`, `None` while
 hidden. `results_at` is a `ResultsAt`, `FirstRow` or `Below`: `FirstRow`
@@ -3455,7 +3468,7 @@ unseen. `focus` is the `StoredFocus` (*The limit control*).
 | Key | Focus | Focus becomes | `KeyOutcome` |
 | --- | --- | --- | --- |
 | any key whose kind is not `Press` | any | unchanged | `Nothing` (some terminals also report releases; a key acts once) |
-| Ctrl-C | any | unchanged | `Quit` |
+| Ctrl-C | any | unchanged | `Quit(Now)` |
 | Tab | `Results` | unchanged | `Pick(Then::Run)` |
 | Tab | `Pattern`, `Limit`, `Download`, `History` | `next()` | `Nothing` |
 | Shift-Tab (`BackTab`) | any | `prev()` | `Nothing` |
@@ -3464,7 +3477,7 @@ unseen. `focus` is the `StoredFocus` (*The limit control*).
 | Left, with any modifiers, cursor at the start of the text | `Limit` | `prev()`: `Download` | `Nothing` |
 | Enter, `LimitBox::raised` is `Ok(n)` | `Limit` | `Pattern` | `Raise(n)` |
 | Enter, `raised` is `Err` | `Limit` | unchanged | `Nothing`: the control already shows the reason |
-| `q` | `Limit` | unchanged | `Quit`: the box takes only digits |
+| `q` | `Limit` | unchanged | `Quit(Ask)`: the box takes only digits |
 | a digit, or another key the line-editing keymap binds that inserts no character | `Limit` | unchanged | `Nothing`: the box's text or cursor changes, and no debounce is armed, so a half-typed limit never runs |
 | any other key | `Limit` | unchanged | `Nothing` |
 | Enter | `Pattern` | unchanged | `RunNow` |
@@ -3472,18 +3485,25 @@ unseen. `focus` is the `StoredFocus` (*The limit control*).
 | any other key (Up, PgUp, PgDn, a function key, an unbound Ctrl or Alt chord) | `Pattern` | unchanged | `Nothing` |
 | Left | `Download` | `prev()`: `Pattern` | `Nothing` |
 | Right, the limit control shown | `Download` | `next()`: `Limit` | `Nothing` |
-| `q` | `Download`, `Results`, `History` | unchanged | `Quit` |
-| any other key | `Download` | unchanged | `Nothing` (the button is disabled) |
+| `q` | `Download`, `Results`, `History` | unchanged | `Quit(Ask)` |
+| Enter, the pattern non-empty | `Download` | unchanged | `OpenSheet`, from `handle_click(Click::Download)`, as a click gives (*The mouse*) |
+| Enter, the pattern empty | `Download` | `Pattern` | `Nothing`: a glob is what is missing |
+| any other printable character, with no modifier but Shift | `Download` | `Pattern` | as in the results, so `Edited` |
+| any other key | `Download` | unchanged | `Nothing` |
 | Up or `k`, `results_at` is `FirstRow` | `Results` | `Pattern` | `Nothing` |
 | Up or `k` with `results_at` `Below`, Down or `j`, PgUp, PgDn, Home, End | `Results` | unchanged | `Move(Pane::Results, m)` |
 | Enter | `Results` | `Pattern` | `Pick(Then::Edit)` |
 | Right | `Results` | `History` | `Nothing` |
+| `d`, the pattern non-empty | `Results` | unchanged | `OpenSheet` |
+| `d`, the pattern empty | `Results` | `Pattern` | `Nothing` |
 | any other printable character, with no modifier but Shift | `Results` | `Pattern` | the cursor goes to the end and the character is inserted there, so `Edited` |
 | any other key | `Results` | unchanged | `Nothing` |
 | Up or `k`, Down or `j`, PgUp, PgDn, Home, End | `History` | unchanged | `Move(Pane::History, m)` |
 | Left | `History` | `Results` | `Nothing` |
 | Enter | `History` | `Pattern` | `Recall` |
 | `r` | `History` | unchanged | `Rerun` |
+| `d` | `History` | unchanged | `OpenSheetForEntry` |
+| `x` | `History` | unchanged | `CancelDownloads` |
 | any other printable character, with no modifier but Shift | `History` | `Pattern` | as in the results, so `Edited` |
 | any other key | `History` | unchanged | `Nothing` |
 
@@ -3506,11 +3526,12 @@ match their modifiers exactly (*Line editing*).
 `Edited` means the pattern's text differs after the key from before it:
 `LineBox::apply` compares the two, so a key that only moves the cursor,
 or a delete with nothing to delete, never arms the debounce. In the
-pattern box `q`, `j`, `k` and `r` are part of a glob. In the results and
-the history they are commands, and any other printable character moves
-focus to the pattern box and is typed there: typing starts a new ls. A
-glob that begins with a command letter needs Shift-Tab or Up first. On
-the Download button a printable key other than `q` does nothing. Ctrl
+pattern box `q`, `j`, `k`, `r`, `d` and `x` are part of a glob. Outside
+it the letters that the focused control's table rows name are commands,
+and any other printable character moves focus to the pattern box and is
+typed there: typing starts a new ls. The limit control ignores it instead.
+On the Download button only `q` is a command. A glob that begins with a
+command letter needs Shift-Tab or Up first. Ctrl
 and Alt chords in the results and the history do nothing: they are line
 edits only where there is a line.
 
@@ -3539,17 +3560,28 @@ that names the wrong control for what is shown, fails. The words, with
 | --- | --- |
 | `Pattern` | "type a glob" (`Char`) · "Enter: list now" · "↓: matches" ⇒ `Results` · "Tab: Download" ⇒ `Download` · "Ctrl-C quit" |
 | `Limit` | "Enter: raise, rerun (more requests)" · "type: edit" (`Digit`) · "Tab: results" ⇒ `Results` · "q quit" |
-| `Download`, control hidden | "←: pattern" ⇒ `Pattern` · "Tab: results" ⇒ `Results` · "q quit" · "Ctrl-C quit" |
-| `Download`, control shown | "←: pattern" ⇒ `Pattern` · "Tab or →: raise the limit" ⇒ `Limit` · "q quit" · "Ctrl-C quit" |
-| `Results` | "↑↓ j k: move" · "Tab: run" · "Enter: edit" · "→: history" ⇒ `History` · "type: new glob" · "q quit" |
-| `History` | "↑↓ j k: move" · "Enter: recall" · "r: run again" · "←: results" ⇒ `Results` · "q quit" |
+| `Download`, control hidden | "Enter: download" · "←: pattern" ⇒ `Pattern` · "Tab: results" ⇒ `Results` · "type: new glob" · "q quit" |
+| `Download`, control shown | "Enter: download" · "←: pattern" ⇒ `Pattern` · "Tab or →: raise the limit" ⇒ `Limit` · "q quit" |
+| `Results` | "↑↓ j k: move" · "Tab: run" · "Enter: edit" · "d: download" · "type: new glob" · "q quit" |
+| `History`, no live download on the selected entry | "↑↓ j k: move" · "Enter: recall" · "r: rerun" · "d: download" · "←: results" ⇒ `Results` · "q quit" |
+| `History`, a live one | "↑↓ j k: move" · "Enter: recall" · "r: rerun" · "x: cancel download" · "q quit" |
+| the sheet, by field | "Enter: download", only when the plan is `Ok` · "↑↓: field" · "← →: change", except in To · "type: new glob", except in To · "Esc: back" |
+
+The history's words depend on whether the selected entry has a live
+download, so the function is `hints(Focus, LimitShown, LiveDownload)`,
+the last a two-variant enum. `sheet::hints` takes the field and whether
+the plan is `Ok`, and gives `Hint`s too. `KeyClass` gains `D`, `X`, `Esc`
+and `Space`.
 
 "↑" leaving the results at the first row is not hinted: Up also moves
 the selection, so the hint would read as a move. "→" from the pattern box
 to the Download button isn't either: it needs the cursor at the end. PgUp,
-PgDn, Home and End move in both panes and aren't hinted. Every control's
-hints fit an 80-column terminal, which `every_controls_hints_fit_80_columns`
-checks.
+PgDn, Home and End move in both panes and aren't hinted. Nor, for want of
+room, are "→: history" in the results, Ctrl-C on the button, and `d` and
+"←: results" beside a live download; the keys work all the same. Every
+control's hints fit an 80-column terminal, which
+`every_controls_hints_fit_80_columns` checks, over both `LiveDownload`
+values and every field of the sheet.
 
 #### Picking a match
 
@@ -3685,7 +3717,7 @@ LineBox                                                       a text box's text;
 ```
 
 **Every text box is a `LineBox`**: `App::pattern` is one, and so are the
-limit control's number and task 026's destination box. Its `Input` is
+limit control's number and the download sheet's To. Its `Input` is
 private to `line_edit`, so outside that module there are exactly three
 ways to change a box's text or cursor: a key through `apply`, a whole
 new text through `replace`, and `go_to_end`.
@@ -3700,7 +3732,9 @@ new text through `replace`, and `go_to_end`.
   `handle_key` turns `Changed` into `Edited` and the other two into
   `Nothing`.
 - `replace` is **the one writer of a whole new text**: query rows 31
-  (Recall), 33 (Rerun), 35 and 36 (the picks) call it, and nothing else
+  (Recall), 33 (Rerun), 35 and 36 (the picks) and 41 (`d` in the
+  history), and the sheet's To box when typing replaces the text it opened
+  with, call it, and nothing else
   sets a box's text. It takes the `Input` out, sets the text with
   `Input::with_value`, which puts the cursor at the end and keeps the
   kill buffer (`Input::new` would empty it, so a `C-y` after a recall
@@ -3933,22 +3967,32 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 23 | `Idle`, `Running`, `Ended` | the current `Finished` | — | unreachable: only `Ending` has a current finish; a finish that resolves after its query was replaced is another's | — | — |
 | 24 | any | tick | — | if the cache size is stale, reads `Cache::stats()` and clears the mark; redraw | unchanged | `a_tick_refreshes_a_stale_cache_size_and_nothing_else` |
 | 25 | any | terminal resize | — | records the size and re-follows both scrolls with its pane heights; when the size changed, drops the text selection (*The mouse § The selection's states*); redraw | unchanged | `a_resize_keeps_the_selection_in_view`, `a_selection_lasts_while_its_lines_stay_put` |
-| 26 | any | any other terminal event (`Paste`, `FocusGained`, `FocusLost`) | — | nothing; redraw | unchanged | `other_terminal_events_change_nothing` |
-| 26a | any | a mouse event | — | *The mouse*'s table decides; no query effect | unchanged | `mouse_table_is_exhaustive` and the tests it names |
-| 27 | any | Quit (Ctrl-C anywhere, `q` outside the pattern box) | — | returns; dropping the driver drops every unfinished handle, which cancels its query | — | `ctrl_c_quits_from_the_download_button`, `quitting_cancels_the_running_query`, and 011's `q_is_text_in_the_pattern_and_quits_elsewhere_and_ctrl_c_always_quits` |
+| 26 | any | any other terminal event (`Paste`, `FocusGained`, `FocusLost`), the sheet open or not | — | nothing; redraw | unchanged | `other_terminal_events_change_nothing` |
+| 26a | any | a mouse event | — | *The mouse*'s table decides. No query effect, but for a press on the Download button: its outcome `OpenSheet` is row 39 or 40 | unchanged, or as row 39 | `mouse_table_is_exhaustive` and the tests it names |
+| 27 | any | `Quit(Now)`, or `Quit(Ask)` | no download is live, or `Quit(Now)`, or the question is already asked | returns; `tui::run` stops the live downloads (D11); dropping the driver drops every unfinished handle, which cancels its query | — | `ctrl_c_quits_from_the_download_button`, `quitting_cancels_the_running_query`, and 011's `q_is_text_in_the_pattern_and_quits_elsewhere_and_ctrl_c_always_quits` |
 | 28 | any | the terminal's event stream ends | — | returns, as Quit | — | `the_input_ending_quits` |
-| 29 | any | the terminal's event stream errors | — | returns the error; the guard restores the terminal | — | `an_input_error_ends_the_loop_with_it` |
+| 29 | any | the terminal's event stream errors | — | ends the loop with the error; `tui::run` restores the terminal, stops the live downloads (D11), then returns it | — | `an_input_error_ends_the_loop_with_it`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file` |
 | 30 | any | `Move(pane, m)` | — | moves that pane's scroll by `m` (*Results and history scrolling*); no query effect | unchanged | results: `the_results_scroll_and_the_more_line_counts_only_rows_below`; history: `the_history_lists_queries_newest_first_and_enter_recalls_one` |
 | 31 | any | `Recall` | the history is non-empty | stores the selected entry's id as the history's selection; `LineBox::replace` sets the pattern's text to its glob, cursor at the end; deadline = now + `DEBOUNCE`, as for an edit, so row 7 issues nothing when it equals the last issued pattern | unchanged | `the_history_lists_queries_newest_first_and_enter_recalls_one` |
 | 32 | any | `Recall` | the history is empty | nothing (`handle_key` has already moved focus to the pattern) | unchanged | `recall_and_rerun_on_an_empty_history_do_nothing` |
 | 33 | any | `Rerun` | the history is non-empty | `LineBox::replace` sets the pattern's text to the selected entry's glob, cursor at the end; issue, as for Enter (row 10). It stores the entry's id as the history's selection. The session moves that entry to the top as its new run starts, and the selection follows it by id | `Running` | `an_incomplete_entry_is_marked_and_r_resumes_it_from_the_cache` |
-| 33a | `Running`, `Ending`, `Ended` | `Raise(n)` | (the control is shown, so the pattern box holds the current query's glob, and `n` is above its limit: `LimitBox::raised`) | sets the driver's `GlobOptions::max_prefixes` to `n`; issue, as for Enter (row 10) | `Running` | `raising_the_limit_reruns_the_glob_and_requests_only_the_rest` |
+| 33a | `Running`, `Ending`, `Ended` | `Raise(n)` | (the control is shown, so the pattern box holds the current query's glob, and `n` is above its limit: `LimitBox::raised`) | sets the driver's `GlobOptions::max_prefixes` to `n`; issue, as for Enter (row 10), which ends an "all, with later matches" set that is still growing (D15) | `Running` | `raising_the_limit_reruns_the_glob_and_requests_only_the_rest` |
 | 33b | `Idle` | `Raise(n)` | — | unreachable: `Idle` has no query, so the control is hidden | — | — |
 | 34 | any | `Rerun` | the history is empty | nothing | unchanged | `recall_and_rerun_on_an_empty_history_do_nothing` |
 | 35 | any | `Pick(Run)` | the results hold rows | `LineBox::replace` sets the pattern's text to `pattern_for_match` of the selected row (the rows' `Scroll::selected`, clamped as `follow` clamps it) and the TUI's delimiter, cursor at the end; issue, as for Enter (row 10) | `Running` | `tab_in_the_results_runs_the_match_and_drills_down` |
 | 36 | any | `Pick(Edit)` | the results hold rows | `LineBox::replace` sets the pattern's text to the same, cursor at the end; clears the deadline; issues nothing | unchanged | `enter_in_the_results_puts_the_match_in_the_pattern_to_edit` |
 | 37 | any | `Pick(Run)`, `Pick(Edit)` | no rows, or rows with no items | nothing (for Enter, `handle_key` has already moved focus to the pattern) | unchanged | `picking_from_empty_results_does_nothing` |
 | 38 | startup | `Config::glob` | non-empty | `Driver::new` sets the pattern with `LineBox::replace` (cursor at the end, focus in the pattern box) and issues it, as for Enter (row 10): there is no input to apply, so the one row that needs no key is here; the history snapshot is refreshed so the first frame shows the entry. An invalid glob ends row 19's way, with its text in the box | `Running` | `a_startup_glob_is_issued_at_once`, `an_invalid_startup_glob_shows_its_parse_error` |
+| 39 | any | `OpenSheet` | the pattern differs from the last issued, or `Idle` | issue, as for Enter (row 10); opens the sheet | `Running` | `opening_the_sheet_issues_the_pattern_in_the_box` |
+| 40 | `Running`, `Ending`, `Ended` | `OpenSheet` | the pattern equals the last issued | clears the deadline; opens the sheet | unchanged | `download_from_the_matches_writes_the_files_and_shows_them_on_the_entry` |
+| 41 | any | `OpenSheetForEntry` | the history is non-empty | `LineBox::replace` with the selected entry's glob, storing its id as the selection as in row 33; then row 39 or 40 | as there | `d_in_the_history_downloads_that_entry` |
+| 42 | any | `OpenSheetForEntry` | the history is empty | nothing | unchanged | `recall_and_rerun_on_an_empty_history_do_nothing` |
+| 43 | any | `StartDownload`, `CancelDownloads`, progress frame | — | D1, D6 or D8, and D3 to D7 (*Downloading § A download's lifecycle*); no query effect | unchanged | those rows' |
+| 44 | any | `Quit(Ask)` | a download is live and the question is not asked | asks it; the next key press of any other outcome, a press of the left button anywhere, or the last live download ending, withdraws it | unchanged | `q_asks_before_stopping_a_download_and_ctrl_c_does_not` |
+
+A growing download follows the current query: rows 12 and 13 also queue
+their objects (D13), rows 17 and 18 fix its set (D14), and every row that
+issues a query or empties the pattern fixes it first (D15).
 
 "The results hold rows" means `Rows` exist with at least one item,
 whoever owns them: the dim rows of an earlier query, shown while a new
@@ -4072,7 +4116,7 @@ the arrows take a `LimitShown` (`Yes` or `No`) and skip it when hidden.
 is private. `StoredFocus::get(LimitShown) -> Focus` is the only way to
 read it, and reads a stored `Limit` as `Pattern` when the control is
 hidden. `set` is the only way to write it and is private to `tui::input`,
-where `handle_key` and `handle_click` are its callers; `new` takes no
+where `handle_key`, `handle_sheet_key` and `handle_click` are its callers; `new` takes no
 argument and starts at the pattern box. `render` reads it through
 `App::focus()`, and `handle_key` with whether it was given a box, after
 the `Press` filter. `handle_key` stores the focus it read, so a control
@@ -4082,10 +4126,11 @@ driver must lend the focus to `handle_key` beside the pattern box and the
 limit box.
 
 Nothing hides the control under focus today: a successful Enter moves
-focus to the pattern box itself, and no other key there changes the
-pattern or issues. A later input that does (a sheet) leaves the
-person in the pattern box, not on a control that isn't there, where no
-key would act.
+focus to the pattern box itself, no other key there changes the
+pattern or issues, and the download sheet never opens over it (no key
+in the control opens the sheet, and a click on the Download button takes
+the focus first). A later input that does leaves the person in the pattern
+box, not on a control that isn't there, where no key would act.
 
 Enter leaves focus in the pattern box because no letter there is a
 command, and because a second Enter pressed by habit then only issues the
@@ -4158,7 +4203,9 @@ and nothing else words a query's state.
 
 ```text
 StatusLine = { state: QueryState, cache_bytes: usize, age: Age }
-QueryState = Prompt                                   empty pattern
+QueryState = QuitAsked  { downloads }                 q pressed with downloads live
+           | Download(EntryDownload)                  history focused, on an entry with one
+           | Prompt                                   empty pattern
            | Typing                                   the deadline is set
            | Listing    { matched, failures, limit }  Running or Ending
            | Complete   { matched }
@@ -4171,10 +4218,12 @@ Matched    = { objects, prefixes: usize, bytes: u64 }  the query's matches so fa
 
 The left side, decided in this order:
 
-1. `Ended` with `ParseError` gives `ParseError`, even while the deadline
+1. The quit question gives `QuitAsked`; then history focus on an entry
+   with a download gives `Download` (*Downloading § Progress*).
+2. `Ended` with `ParseError` gives `ParseError`, even while the deadline
    is set: the error stays until the next query replaces it.
-2. A set deadline gives `Typing`.
-3. Otherwise the phase: `Idle` gives `Prompt`, `Running` and `Ending`
+3. A set deadline gives `Typing`.
+4. Otherwise the phase: `Idle` gives `Prompt`, `Running` and `Ending`
    give `Listing`, `Ended` gives its outcome's state.
 
 `Incomplete`'s `why` is worded from the query: a limit
@@ -4245,15 +4294,17 @@ scrolling*).
 The history lists past queries, newest first. **Everything it shows comes
 from the session**: the session records each query as it runs and ends,
 and the TUI draws a snapshot of that record. The TUI computes no field of
-an entry; the one thing it derives is the age's words, from the entry's
-`listed_at` and the clock, as the status line does for the rows.
+an entry; it derives the age's words, from the entry's `listed_at` and
+the clock, as the status line does for the rows, and draws the entry's
+downloads, which the driver owns, beside it (*Downloading § Progress*).
 
 **The session's record.** The history is a submodule, `session::history`,
 and `Session` holds one `History` behind its own `parking_lot::Mutex`. The
 module's types have fields private to it. Its only mutators are
 `History::begin(glob, report) -> Recorder`, called by the session when a
-run starts, and the `Recorder`'s `add`, `end` and `Drop`, each of which
-does the `RunId` check below. Nothing else in `session` can write an
+run starts, `History::keep(glob)` (H11), and the
+`Recorder`'s `add`, `end` and `Drop`, each of which does the `RunId` check
+below. Nothing else in `session` can write an
 entry. There is one read:
 
 ```text
@@ -4351,16 +4402,18 @@ the same pattern, or `r`), from overwriting the newer run.
 | H8 | H6 | the entry's run is `r` and it has ended | nothing (`end` consumes the recorder's drop as it records the end) | `dropping_a_handle_marks_its_run_cancelled` |
 | H9 | any `record_end` (H5, H6, and the H7 and H10 writes it drops) | — | `History::fold` removes every empty entry that some entry started after it and settled; see below. `fold` is idempotent, so a dropped write's call changes nothing unless another run's end left work | `typing_through_non_matches_leaves_only_the_match`, `a_streak_of_non_matches_keeps_the_newest`, `an_unsettled_newer_run_keeps_the_non_match`, `an_empty_run_ending_after_a_newer_settled_run_removes_itself`, `a_cancelled_run_that_never_matched_folds_away`, `a_cancelled_rerun_of_an_entry_that_matched_stays`, `a_failed_empty_run_folds_older_ones_and_stays`, `a_folded_glob_issued_again_gets_a_fresh_id`, and the session oracle |
 | H10 | H4, H5 or H6 | run `r`'s entry was removed by `fold` | nothing: `latest` finds no entry | `an_empty_run_ending_after_a_newer_settled_run_removes_itself` |
+| H11 | `Session::keep_entry(g)` | — | an entry with glob `g` is *kept*, and its `EntryId` returned: no `fold` removes it, whatever its later runs do. It is never undone. With no such entry, `None` and nothing changes. It takes the `history` lock alone and does not fold: it settles nothing, and marking an entry can't make another removable | `a_kept_entry_never_folds` |
 
 **Folding empty entries** (task 030, the maintainer's rule). Two
 predicates on an entry, both private to `session::history`. The stored
-`Entry` gains `ever_matched: bool`, set by H4 when a write that passed
-the `RunId` check adds at least one match; it is not part of
-`HistoryEntry`.
+`Entry` has `ever_matched: bool`, set by H4 when a write that passed
+the `RunId` check adds at least one match, and `kept: bool`, set by H11;
+neither is part of `HistoryEntry`. An entry is kept because it has a
+download to show; the session only knows that it was asked to.
 
 ```text
 settled(e) = e.state != Listing                       the latest run has ended
-empty(e)   = settled(e) && e.matches == 0 && match e.state {
+empty(e)   = settled(e) && !e.kept && e.matches == 0 && match e.state {
                Complete               => true          it matches nothing now
                Incomplete(Cancelled)  => !e.ever_matched
                Incomplete(Failed)     => false
@@ -4426,8 +4479,9 @@ itself, from the model's own run order and states, never by calling
 in the order the session's runs end, and never filters at check time.
 F is necessary but not sufficient: once `y` settles and removes `x`,
 re-issuing `y` makes it `Listing` again, and a from-scratch evaluation
-of F would wrongly keep `x`. The model also tracks `ever_matched` per
-glob, reset when a glob is removed. The oracle already compares the
+of F would wrongly keep `x`. The model also tracks `ever_matched` and
+`kept` per glob, reset when a glob is removed; a `Keep` step marks
+one. The oracle already compares the
 whole snapshot after each step, so a fold that removes too much or too
 little fails it. To reach an older empty run ending after a newer one
 settled, the `Overlap` step becomes `Overlap { older, newer }` with
@@ -4468,7 +4522,8 @@ logs/2026-*/*.gz
   42 matches · 3m ago
 ```
 
-`status::history_state(&HistoryEntry, now) -> String` is the one decider
+`status::history_state(&HistoryEntry, Option<&EntryDownload>, now) ->
+String` is the one decider
 for the words of an entry's second line, and is an exhaustive `match` over
 `RunState`, `Partial` and `Annotation` with no `_` arm. Line 1 is the
 glob, from `render::shown` (*The mouse § What is selectable*). Line 2 is the match count (the status line's count words) then,
@@ -4501,17 +4556,621 @@ rule that it comes from data the cache holds stands.
 `Option<EntryId>`, not a position, so it stays on its entry as new
 entries arrive above it, and follows an entry that `r` moves to the top.
 The id is written only by a `Move` (row 30), a `Recall` (row 31), a
-`Rerun` (row 33), a click on its row or a wheel that moves the selection
+`Rerun` (row 33), a `d` in the history (row 41), a download's start (D1),
+a click on its row or a wheel that moves the selection
 (*The mouse*), each storing the entry it acted on. Until one of those
 happens it is `None`, and the selection is the newest entry, worked out
 again at every refresh: a new query's entry, arriving on top, becomes the
 selection. An id that is no longer listed, because `fold` removed its entry,
 also selects the newest entry. The selected entry is
 drawn reversed while the history has focus. Enter recalls the selected
-glob into the pattern box (row 31); `r` issues it at once (row 33). The
-selection is what task 026 moves focus to when a download starts.
+glob into the pattern box (row 31); `r` issues it at once (row 33). Starting a
+download selects its glob's entry and moves focus there (D1).
 
 With no entries the pane says "No queries yet".
+
+### Downloading
+
+The Download button turns the matches on screen into files on disk. The
+whole path from the pattern box is Tab, Enter, Enter: the first Enter
+opens the *sheet*, already filled in, and the second starts the download
+and moves focus to the query's history entry. From the results or the
+history it is `d`, Enter.
+
+There is one downloader. The TUI chooses objects and settings, and
+`download` (the module `dl` runs on) maps keys to paths, fetches, writes
+and counts.
+
+#### The sheet
+
+On an 80-column terminal, while the query lists:
+
+```text
+┏ Download ━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ What    ‹ matches so far ›           ┃
+┃ To      .                            ┃
+┃ Paths   from first glob              ┃
+┃ Flatten no                           ┃
+┃                                      ┃
+┃ 42 objects · 142.80 MB · still       ┃
+┃ listing · 3 prefixes left out        ┃
+┃ Overwrites files already there.      ┃
+┃ → 2026-01/a.gz                       ┃
+┃ → 2026-01/b.gz                       ┃
+┃ … and 40 more                        ┃
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+```
+
+The sheet is drawn in the results pane's area, so the history, where the
+download will appear, stays in view. It is `App::sheet: Option<Sheet>`,
+and while it is open every key goes to it and the mouse does nothing. It
+has the thick border, and the control it was opened from, which keeps the
+stored focus, is drawn plain.
+
+| Field | Values | First value |
+| --- | --- | --- |
+| What | while the query lists: matches so far; all, with later matches; the selected row. Once it has ended: all matches, or "matches found" when the listing was not whole; the selected row | the first |
+| To | a `LineBox`: a directory, relative to where `s3glob` was started | `.` |
+| Paths | from first glob, absolute, shortest: `dl`'s `--path-mode` | from first glob, `dl`'s default |
+| Flatten | no, yes: `dl`'s `--flatten` | no |
+
+What is stored as `Matched`, `WithLater` or `Row`. `WithLater` is offered
+only while the query lists, and once the listing has ended it reads as
+`Matched`, which is then the same set. So a listing that ends under an
+open sheet changes the words and never what the person asked for.
+
+The set line gives the count and size, then what they cover, then the
+prefixes left out. One exhaustive `match` over `PlannedSet` words the
+middle part, and names the `Matched` value to go with it:
+
+| `PlannedSet` | The set line says | What's value |
+| --- | --- | --- |
+| `Fixed(Whole)` | nothing more | "all matches" |
+| `Fixed(SoFar)` | "still listing" | "matches so far" |
+| `Fixed(Incomplete)` | "listing incomplete" | "matches found" |
+| `Fixed(ListingStopped)` | "listing stopped early" | "matches found" |
+| `Fixed(Row)` | nothing more | the row's key |
+| `Growing` | "later matches join until you run another glob" | "all, with later matches" |
+
+To, Paths and Flatten keep their values from the last download started in
+this TUI, so a second download to the same place is `d`, Enter again. What
+always starts at the matches: the set is what the button is for, and a
+kept "selected row" would silently download one file of many.
+
+**Typing in To replaces the text it opened with**, which is drawn reversed
+until then: with the cursor after `.`, typing `out` would otherwise name
+`.out`. The sheet keeps a mark, set when it opens; the first key that
+inserts a character clears the box through `LineBox::replace` and is then
+applied, and any line-editing key clears the mark and edits the text.
+To is drawn by `LineView` with no bucket, as the limit control's number
+is, so a long path is marked `…` where it is hidden, and the cursor shows
+while To has the keys.
+
+`sheet::destination(&str) -> Option<PathBuf>` reads the To box. It expands
+a leading `~` or `~/` with `std::env::home_dir`, which a shell does for
+`dl` and nothing else would do here, and is `None` for a blank box. The
+directory is created as files arrive, as `dl` creates it.
+
+**The sheet is about the pattern box's glob.** Opening it issues the
+pattern when that differs from the last issued one, or in `Idle`, by the
+comparison row 7 makes, and otherwise only clears the deadline. So
+pressing the button within the debounce, or after Enter picked a match to
+edit, downloads the glob in the box and never the earlier rows still on
+screen. In the history, `d` first puts the selected entry's glob in the
+box, so it downloads that entry's query, from the cache when it is held.
+Unless that is already the current query, `d` issues it, so the sheet
+opens on a query that is listing and What says "matches so far". A quick
+Enter then takes only those, even when the cache answers everything,
+since matches reach the rows a batch at a time.
+
+While the sheet is open nothing can issue a query: keys go to the sheet
+and the deadline is clear. So the current query is the sheet's query from
+opening to closing, and the sheet follows it live: the count, the size and
+the preview grow as matches arrive.
+
+**One value says what a start would do.**
+`sheet::plan<'a>(&Sheet, &'a QueryView) -> Result<Plan<'a>, StartRefusal>`
+is the one decider. Drawing the sheet calls it for the words and the preview.
+`Driver::apply` calls it before it hands a key to `sheet::handle_key`, and
+Enter turns that same plan into the `KeyOutcome`:
+
+```text
+Plan<'a>     = { glob, objects: Objects<'a>, strip, to: PathBuf, flatten,
+                 total: Matched, set: PlannedSet }
+Objects      = All(&'a [PrefixResult]) | One(&'a S3Object)       borrowed from the rows
+PlannedSet   = Fixed(SetOf) | Growing
+Plan::take(self) -> StartRequest                                 the same fields, objects cloned
+KeyOutcome::StartDownload(StartRequest)
+
+SetOf        = Whole            every match of a listing that completed
+             | SoFar            the matches there were when the listing was still running
+             | Incomplete       the listing failed in part, or stopped at the prefix limit
+             | ListingStopped   the listing was cancelled or replaced before it ended
+             | Row              the one selected row
+
+StartRefusal = NoMatchesYet                      the query has sent none and is still listing
+             | NoMatches                         it ended with none
+             | OnlyPrefixes { prefixes }         the matches so far hold no object
+             | RowIsPrefix                       the selected row is a common prefix
+             | ShortestNeedsAll                  all with later matches, and Paths is shortest
+             | BadGlob { message }
+             | NoDestination
+```
+
+`StartRequest`'s only constructor is `Plan::take`, so what starts is what
+the plan said: D1 reads the request and nothing else. A plan borrows the
+rows and reads running totals, so making one at each draw and key costs
+the same for ten matches and a million; only Enter clones the objects.
+
+The checks run in this order: the parse error, no rows of this query
+(listing or ended), `ShortestNeedsAll`, then what What selects, then the
+destination. So when the matches so far are all prefixes and the choice is
+all, with later matches and shortest, `ShortestNeedsAll` is the reason
+shown.
+`total` is the driver's running `Matched` for the matches (the count and
+size the status line shows) and `Matched::add` of the one row for the
+selected one. `sheet::refusal_words(&StartRefusal)` is the one wording
+map, an exhaustive `match`; each reason says what to do. `OnlyPrefixes`
+and `RowIsPrefix` read "prefixes hold no data: end the glob with `**` to
+match the objects under them", and `ShortestNeedsAll` "shortest is known
+only when the listing ends: wait, or take the matches so far". A sheet
+opened before the first match becomes startable by itself.
+
+`strip` is `download::prefix_to_strip` of the pattern and the objects the
+plan takes, as `dl` strips by the objects it downloads. With `shortest`
+that is the common directory of **the set**: of all the matched objects,
+from `Rows`' `CommonDir`, or of the one selected row, which then lands
+under its bare file name.
+
+**A common prefix is not downloaded**, as in `dl`, which skips prefixes.
+Downloading what lies under one needs another listing, whose size the
+sheet could not show. The sheet counts the prefixes it leaves out, so
+none is dropped silently.
+
+**The preview** is the first objects of the plan, as many as fit, each
+mapped by `download::local_path`, which the download uses. A key it
+refuses shows its `KeyRefusal`'s words in place of the path.
+
+**Overwriting is `dl`'s rule**: an existing file of the same name is
+replaced, whole, when its download completes. The sheet says so on a
+fixed line; it does not look at the disk.
+
+**Fitting.** Beside the history an 80-column terminal leaves the sheet 38
+inner columns, and every label, value name and fixed line is worded to
+fit them. The set line and a refusal wrap at " · " and at words. A path or
+a selected row's key too long for its line loses its start, marked `…`,
+since the file name is at the end: it is a `LineView` with the cursor at
+the end. So a control character or one that takes no column shows as `�`
+there, as in the results. To scrolls to its cursor.
+When the area is too short, preview lines go first, then "… and N more",
+then the blank line, then the overwrite line. The fields and the set line
+or refusal are never cut while the terminal has 24 rows.
+
+#### Matches that arrive later
+
+Starting never waits for the listing. `dl` doesn't either, and a long
+listing would hold back files that are already found.
+
+**Matches so far** takes the objects there are at Enter. The set is
+fixed: no later match, new query or re-run changes it.
+
+**All, with later matches** takes those too and stays *growing*: each
+batch the same query sends is queued as it reaches the rows, until that
+query's listing ends or the query stops being the current one. Then the
+set is fixed too, and how the listing ended names it:
+
+| What happens to the listing | The set becomes | The download |
+| --- | --- | --- |
+| it completes | `Whole` | runs to its end |
+| it ends with a failed request or a lost task | `Incomplete` | the matches found are saved |
+| it stops at the prefix limit | `Incomplete` | as above. Raising the limit runs a new query, which this download doesn't follow |
+| another query is issued (typing, a pick, a recall, `r`, Enter, a raised limit), or the pattern is emptied | `ListingStopped` | what was queued is saved |
+| `x` on the download | `SoFar` | stops; the listing goes on for the results |
+| `--fail-fast` stops the download | `SoFar` | stops; the listing goes on |
+| quit | — | both stop |
+
+**A new glob ends the listing, for the download too.** The TUI runs one
+listing at a time, and what it shows is the query in the box. Keeping an
+earlier one alive for its download would take a query outside supersession
+in the session, a second stream for the loop to read, and an entry that
+lists with no rows on screen; and it would hold the cache's leases, so an
+overlapping new glob would list the same pages again. So typing on costs
+an unfinished "all" its later matches, and nothing it has queued. The
+sheet says so before the start, on its set line, and the result says so
+after it. `d` on the entry, then all, with later matches, takes the whole
+set, listing only what the cache lacks.
+
+**"Saved all" is said for `Whole` alone.** `SetOf` is made in two places,
+each an exhaustive `match`: `SetOf::of_rows(RowsState)` when a plan is
+made, and `SetOf::of_outcome(&Outcome)` when a growing download's query
+ends. Only a listing that completed gives `Whole` in either.
+`of_outcome(ParseError)` is unreachable, since a growing download has
+matches and a glob that doesn't parse has none; it is mapped to
+`ListingStopped`. A set that
+stops growing for any other reason is given one of the others by the row
+that stops it. When a query is replaced after its stream has ended but
+before its outcome is known, the set is `ListingStopped`, though the
+listing may have been complete: the words may claim too little, never too
+much.
+
+#### Keys in the sheet
+
+`sheet::handle_key(&mut Sheet, Result<Plan, StartRefusal>, KeyEvent) ->
+SheetOutcome` is the decider. `input::handle_sheet_key` calls it, applies
+the focus change, and returns a `KeyOutcome`, so `tui::input` stays the
+only writer of focus. `StartRequest` owns the objects, so `KeyOutcome` can't
+be `Copy`.
+
+| Key | Field | Does | `KeyOutcome` |
+| --- | --- | --- | --- |
+| not a `Press` | any | nothing | `Nothing` |
+| Ctrl-C | any | | `Quit(Now)` |
+| Esc | any | closes the sheet; focus is the control it was opened from, which is the button after a click on it | `Nothing` |
+| Enter, the plan is `Ok` | any | closes the sheet; focus becomes `History` | `StartDownload(plan.take())` |
+| Enter, the plan is `Err` | any | nothing: the sheet already shows the reason | `Nothing` |
+| Tab, Down; Shift-Tab, Up | any | the next or previous field, wrapping | `Nothing` |
+| a line edit | To | `LineBox::apply`, replacing the text the box opened with (above) | `Nothing` |
+| Left, Right | What, Paths, Flatten | the previous or next value | `Nothing` |
+| `q` | What, Paths, Flatten | as Esc | `Nothing` |
+| any other printable character, Space included, with no modifier but Shift | What, Paths, Flatten | closes the sheet, moves focus to the pattern box and types it there | `Edited` |
+| any other key | any | nothing | `Nothing` |
+
+**What typed text can start.** `d` is a command and also a letter of
+globs, and files are overwritten without asking, so this is a safety rule:
+*a string of printable characters, then Enter, starts a download only
+when every character is a command where it lands and the last one is `d`.*
+
+- Any other character reaches the pattern box, from the button, the
+  results, the history and the sheet, and Enter there runs a query. So
+  the first field is What and not the text box: `data/*` and Enter from
+  the results opens the sheet with `d`, and the `a` closes it.
+- On the Download button only `q` is a command, so any glob typed there,
+  `d` and `prod` included, goes to the pattern box. Only Enter and a click
+  open the sheet from it.
+- `d`, Enter starts from the results and the history, and so do `jd`,
+  `kd` and, in the history, `rd` and `xd`: they are a move, a re-run or a
+  cancel, then the short path. A glob that is only such letters can't be
+  told from those commands, and is accepted: the alternative is a second
+  confirmation on every download.
+- **Pasted text arrives as keys**, since the TUI doesn't turn on
+  bracketed paste. So it follows the same rule: a pasted glob with a line
+  end starts nothing unless it is one of those strings. Two exceptions are
+  accepted, since each is the documented keys and can't be told from them:
+  a pasted tab and line ends are Tab and Enter, so a tab and two line ends
+  in the pattern box, or two line ends on the button, follow the short
+  path; and text pasted into To with a line end starts the download, as
+  typing it does.
+
+#### Focus, `d`, `x` and `q`
+
+This settles what task 013 left open. In the history `j`, `k`, `q`, `r`,
+`d` and `x` are commands, in the results `j`, `k`, `q` and `d` are, on
+the Download button and the limit control `q` is, and every other
+printable character starts a new glob in the pattern box (the limit
+control, a number box, ignores it). A glob beginning with a command letter
+needs Shift-Tab or Up first. A command letter is a command even when it
+has nothing to act on: `x` on an entry with no download does nothing,
+since a key that is text on some entries and a cancel on others would be
+worse than either.
+
+`x` cancels **every** download of the selected entry that is still
+running. Files already complete stay. It doesn't ask, although `q` does:
+`x` names one entry whose progress is in view, and `d`, Enter starts it
+again, while `q` also stops downloads the person may not be looking at.
+
+**`q` asks before it stops a download.** With a download running, `q`
+outside the pattern box shows "1 download running · q again: stop it and
+quit", and a second `q` quits. Any other key, a press of
+the mouse's left button, or the last download ending, withdraws the
+question. Ctrl-C always quits at once. With no
+download running `q` quits at once.
+
+**A click on the Download button does what Enter on it does**, from any
+focus (*The mouse*, M18).
+
+#### One downloader
+
+The TUI starts a download with the functions `dl` uses (*Downloads*):
+
+| Function | The TUI's caller |
+| --- | --- |
+| `CommonDir::add` | `Rows`' constructor and append, for each object; `sheet::plan`, for one row |
+| `prefix_to_strip` | `sheet::plan` |
+| `local_path` | the sheet's preview, and the downloader itself |
+| `begin` | `Driver`, in D1 |
+| `DownloadQueue::push` | `Driver`, in D1 and D13 |
+| `Downloads::drain`, and in it `Tally::record` | `Driver`, in D3 and D7 |
+
+The TUI adds no rule for paths: a refused key is a failed file. `Rows`
+adds object keys alone to its `CommonDir`, since prefixes are not
+downloaded, and a draw never walks the rows.
+
+**`Downloads::drain` is new here**, beside `recv`, which waits. It records
+what has arrived and gives the run's end once the run is over. It reads
+`RunControl::is_over` **before** it empties the channel: every task has
+sent its last notification by then, so when `drain` returns the end every
+one has been counted. `Tally` also gains `bytes`, `failed` and
+`first_error`, which `dl` doesn't read.
+
+**A large set costs the rows plus one queued copy of its objects.**
+`Plan::take` makes the copy, D1 moves it into the queue, and each object
+is freed as its file ends. Nothing else grows with the set.
+
+A TUI download uses its own `RunControl`, with the TUI's `ErrorPolicy`,
+and a clone of the bucket the cache lists through. So superseding or
+cancelling a query never cancels a download, and `x` never touches a
+query, while requests of both share one `Retrier`, and with it
+`--max-parallelism` and the throttling backoff. `tui::Config` gains that
+`Bucket` and the `max_parallelism` that `Settings` takes; its `bucket` is
+only the name.
+
+What `dl` does and the TUI therefore does too, beside what *Downloads*
+says: the SDK checks a checksum where S3 returns one; an object changed
+since it was listed is downloaded as it now is; a folder marker, a key
+that ends in `/`, is a failed file; and two keys that map to one path
+(possible with flatten) leave the one that finishes last.
+
+#### A download's lifecycle
+
+`QueryView` holds a `Vec<Download>`, in start order, which only
+`Driver::apply` writes and `render` reads. Entries are never removed: an
+ended one is a few words and numbers.
+
+```text
+Download = { glob, to: PathBuf, total: Matched, tally: Tally, state }
+state    = Live { run: RunControl, downloads: Downloads, feed: Feed }
+         | Ended(DownloadEnd)
+Feed     = Growing(DownloadQueue) | Fixed(SetOf)
+DownloadEnd = { outcome: DownloadOutcome, set: SetOf, lost: Vec<Lost> }
+DownloadOutcome = Saved | SomeFailed | StoppedAtFailure | Cancelled
+```
+
+`DownloadOutcome::of(&RunEnd, &Tally)` is the one decider for how it
+ended: a cause of `Cancelled` or `FailFast` gives `Cancelled` or
+`StoppedAtFailure`; with no cause it is `Saved` when nothing failed and
+nothing was lost, and `SomeFailed` otherwise. The cause comes first because
+the person or `--fail-fast` ended the download, but it never hides a lost
+task: `lost` is kept beside the outcome, and every outcome's words show it
+(*Progress*). A `Saved` never has one.
+
+Any number run at once. Each is independent; the `Retrier` bounds them
+together. Every growing one follows the current query, so the driver needs
+no id to match a batch to it: **`Driver::retire_current(&mut self, next:
+Phase)` is the one way the current query stops being current.** It fixes
+every growing feed (D15), puts `next` in place of the phase, and cancels
+and finishes the handle of a query that was `Running`. `Driver::issue` and
+`Driver::clear` call it instead of replacing the phase themselves; for
+`issue` the session has already cancelled the old query, so the cancel
+changes nothing. `Driver::on_stream_end` and
+`Driver::on_finished`, which also replace the phase, must not call it: the
+query stays current through `Ending`, and its feeds wait for the outcome
+(D14).
+
+| # | State | Event | Guard | Does | To | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| D1 | — | `StartDownload(request)` | — | `Session::keep_entry(glob)`, and selects the entry it returns; `begin`; queues every object; drops the queue unless the set is growing; keeps To, Paths and Flatten for the next sheet | `Live`, `Fixed` or `Growing` | `download_from_the_matches_writes_the_files_and_shows_them_on_the_entry` |
+| D2 | — | Enter in the sheet | the plan is `Err` | nothing | — | `the_sheet_says_why_it_cannot_start` |
+| D3 | `Live` | progress frame | the run is not over | `Downloads::drain` into the tally | `Live` | `progress_shows_on_the_entry_while_a_body_is_held` |
+| D4 | `Live` | a file fails, seen by a drain | `KeepGoing` | counted, first message kept; the rest go on | `Live` | `a_failed_file_is_counted_and_the_rest_are_saved` |
+| D5 | `Live` | a file fails, seen by a drain | `FailFast` | `Tally::record`'s report fires the run's root | `Live`, until D7 | `fail_fast_stops_the_download_at_the_first_failure` |
+| D6 | `Live` | `x` on its entry | — | `RunControl::cancel`: downloads in flight are dropped, and their temporary files with them. A growing one drops its queue and becomes `Fixed(SoFar)` | `Live`, until D7 | `x_cancels_the_download_keeps_whole_files_and_leaves_no_partial_one` |
+| D7 | `Live` | progress frame | the run is over | the last drain; `DownloadOutcome::of`. A feed still growing (its run was stopped by D5, or its pools panicked) ends as `SoFar` | `Ended` | each of D1, D4, D5 and D6's tests, by outcome |
+| D8 | `Ended` | `x` on its entry | — | nothing | `Ended` | `x_does_nothing_without_a_live_download` |
+| D9 | `Live`, `Fixed` | anything that happens to a query, its entry's re-run included | — | nothing | unchanged | `a_new_query_leaves_the_download_running`, `matches_so_far_are_the_matches_at_enter` |
+| D10 | `Live`, `Ended` | the entry's re-run ends with no matches, and a later run settles | — | nothing: a kept entry doesn't fold | unchanged | `an_entry_with_a_download_survives_a_rerun_that_matches_nothing` |
+| D11 | `Live` | the TUI ends: quit, the input stream ending or failing, or a draw failing | — | `Driver::stop_downloads` | — | `quitting_stops_downloads_and_leaves_no_partial_file`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file` |
+| D12 | `Live` | a download task panics | — | `crate::spawn` records its `Lost`; the rest go on | `Live`; then `SomeFailed` at D7 | `a_panicking_download_is_lost_and_the_rest_are_saved` |
+| D13 | `Live`, `Growing` | the current query's `Matches` | — | queues the batch's objects and adds the batch to `total` | unchanged | `all_with_later_matches_saves_what_the_listing_finds_after_the_start` |
+| D14 | `Live`, `Growing` | the current query's `Finished` | — | drops the queue; `SetOf::of_outcome` | `Live`, `Fixed` | the same test for `Whole`; `an_incomplete_listing_never_reports_all`, one case each for a failed request and the prefix limit |
+| D15 | `Live`, `Growing` | the current query is replaced (a raised limit included, row 33a), or the pattern is emptied | — | drops the queue; `ListingStopped`; what is queued goes on | `Live`, `Fixed` | `a_new_glob_ends_the_later_matches_and_the_result_says_so`, one case per way of replacing it |
+
+`Ended` × `Growing` can't be written, since only `Live` has a feed.
+
+**`push` can answer `RunStopped`**, when the pools' tasks are gone. In D1
+that needs a pool that panicked at once, since nothing can have cancelled
+a run this function has just made. In D13 it can also be a run that D5
+has stopped and D7 has not yet ended. Neither acts on the answer: the
+object is in `total` and not in the tally, so the count is short by it,
+and D7 words why from the run's end.
+
+**A cancel that finds every task finished changes nothing.** `RunControl`
+records no cause, so the outcome is what the files say: `Saved`, or
+`SomeFailed` when the drain that follows reads a failure the last task
+sent. That drain's report meets a run already `Ended`, which answers
+`AlreadyStopped` (*Errors and cancellation*, the `RunControl` table);
+`a_failure_read_after_a_late_cancel_is_some_failed` sends it through the
+driver, under both policies.
+
+**Ending the TUI.** `tui::run` keeps the loop's result, whether a quit or
+an error from the input or from drawing. It restores the terminal, awaits
+`Driver::stop_downloads`, and only then returns the first error or `Ok`, because on an
+error `main` exits the process without dropping its tasks. No `?` in the
+loop's caller comes before those two steps. A helper generic over the
+backend does all three, so the tests run it with a failing input and a
+failing backend. It takes the function that `Flow::Copy` hands its text
+to, which in `run` is `clipboard::copy`; a copy that fails doesn't end
+the loop.
+
+`stop_downloads` cancels every live run and waits for each to drain, for
+at most `STOP_WAIT` (2 s) in all, so that the dropped downloads remove
+their temporary files. The wait is normally one scheduler pass; the bound
+is for a disk that has stopped answering, and **a wait that times out may
+leave temporary files**. Complete files stay.
+`a_stop_that_cannot_drain_returns_after_the_bound` holds a tracked task on
+a paused clock. A panic of the TUI's thread, and a kill, skip the wait and
+may leave temporary files too.
+
+**Who owns the tasks.** The pools spawn through
+`crate::spawn::spawn_until_cancelled` on the download's own root token.
+`tui` itself still spawns nothing. Only `Driver` cancels a
+download's `RunControl`.
+
+#### Progress
+
+**The loop reads downloads on a clock, not on arrival.** A fast download
+sends a notification for every chunk, thousands a second, and each input
+costs a redraw. So `next_input` has an arm that fires every
+`PROGRESS_EVERY` (100 ms) while any download is `Live`, as
+`Input::Progress`, and `apply` drains every live download. The drawing
+rate is bounded however many run, no download can starve another, and
+because the arm is rate-limited it can sit above the query's events
+without starving them.
+
+**An entry's downloads are found by its glob**, since an entry is a glob
+(*History*). The TUI keeps the downloads, and the session keeps the
+entry: `Session::keep_entry(&glob) -> Option<EntryId>` marks it so that
+`fold` never removes it (H11). So a re-run, which reuses the entry and
+moves it to the top, takes the progress along, and nothing the entry's own
+runs do can lose it. Without the mark, a re-run that matches nothing would
+let the entry fold away, and the progress, the failures and the only place
+to press `x` would go with it. D1 always gets an id, because an entry
+whose query has matches is never empty; `None` would leave the selection
+where it is.
+
+`downloads::of_entry(&[Download], glob) -> Option<EntryDownload>` is the
+one summary of an entry's downloads: the sum over the live ones if any is
+live, else the newest ended one. `status::history_state` takes it beside
+the entry. An entry keeps its two lines, so scrolling is unchanged:
+
+| The entry's downloads | Line 2 |
+| --- | --- |
+| none | as in *History § The pane* |
+| live | "↓ 12 of 42 files · 44.10 of 142.80 MB"; "42+" while the set is growing |
+| newest is `Saved`, and the set `Whole` or `Row` | "✓ " then the run's own words, "42 matches · 3m ago" |
+| newest is `Saved` with any other set, `SomeFailed`, `StoppedAtFailure`, or `Cancelled` with a loss | "! " then the run's own words |
+| newest is `Cancelled`, with nothing lost | "✗ " then the run's own words |
+
+The mark takes the line's two-column indent, so nothing the entry said is
+lost or pushed off the edge. A live line too long for the pane loses its
+sizes first.
+
+**The details are on the status line** while the history has focus and
+the selected entry has a download, which is where a start puts the
+person. `status::line` gains two states, decided before the others:
+`QuitAsked { downloads }`, then `Download(EntryDownload)`. The words are
+the count, then the set, then the rest:
+
+| State | Words |
+| --- | --- |
+| live | "downloading 12 of 42 files · 44.10 of 142.80 MB · to out" |
+| live and growing | "downloading 12 of 42+ files · still listing · 44.10 of 142.80+ MB · to out" |
+| `Saved`, `Whole` | "saved all 42 files · 142.80 MB · to out"; "saved 1 file" for one |
+| `Saved`, any other set | "saved 42 files", the set's words, then as above |
+| `SomeFailed` | "saved 40 of 42 files", the set's words, "2 failed: <first message>" when files failed, the loss, "to out" |
+| `StoppedAtFailure` | "saved 12 of 42 files", the set's words, "--fail-fast: <message>", the loss, "to out" |
+| `Cancelled` | "saved 12 of 42 files", the set's words, "cancelled", the loss, "to out" |
+
+The set's words, one exhaustive `match` over `SetOf`: nothing for `Whole`
+and `Row`, "matches so far" for `SoFar`, "listing incomplete" for
+`Incomplete`, and "listing stopped early" for `ListingStopped`. After them, in every
+state but the row's own, comes "3 prefixes left out" when `total` holds
+any, as on the sheet. The loss is "1 lost: <the first `Lost`'s words>",
+and nothing when no task was lost.
+
+A file name in these words, a message's or `to`'s, is drawn through
+`line_view::graphemes`, as a key in the results is, and widths are counted
+by `line_view::columns`.
+
+In these two states the line takes the whole width: the cache size and age
+describe the rows, not the download, and are not drawn. When the words
+still don't fit, the destination goes first, then the sizes, then the ends of the
+messages, then the prefixes left out. The file counts, the set's words,
+how it ended and how many were lost are never cut at 80 columns.
+
+#### Tests for downloading
+
+Driver tests need objects to fetch, and the downloader takes a concrete
+`Bucket`. `download`'s tests have one: `FakeS3`, an in-memory
+`HttpConnector` under the real client, `Retrier` and body streaming. It
+moves to a `#[cfg(test)]` module that `tui::tests` can use too. It answers
+by the key's file name, a whole body, a 404, or a body that is held after
+its first chunk and then panics (D12), and gains one that is held and then
+completes. Destinations are
+`assert_fs` temporary directories. File writes use tokio's blocking pool,
+so these tests wait on a condition (the download has ended, a byte count)
+and never on elapsed time.
+
+- One test per row above. `download_table_is_exhaustive` enumerates
+  (`Live` with each `Feed`, `Ended`) × the events × `ErrorPolicy`, through
+  exhaustive `match`es, and fails until each is a named test or marked
+  unreachable.
+- `sheet_key_table_is_exhaustive`: every sheet field × `KeyClass` ×
+  whether the plan is `Ok`, as `key_table_is_exhaustive` does for the
+  controls. It also holds `sheet::hints` to keys that do something, and
+  `every_controls_hints_fit_80_columns` draws them.
+- `only_the_listed_strings_start_a_download`: from every focus, with
+  matches to take and no download live, every string of up to three
+  characters over `d`, `j`, `k`, `q`, `r`, `x`, `a` and Space, then Enter,
+  letting each query settle between keys. A string stops at a `q` that
+  quits. The permitted starts are written in the test as patterns, not
+  derived from the key tables: from the results `([jk]|dq)*d`, less those
+  whose `k` is pressed on the first row, which leaves for the pattern box;
+  from the history `([jkrx]|dq)*d`; from the pattern box, the limit
+  control and the button none. A start outside the list fails, and so
+  does a listed string that starts nothing.
+- `opening_the_sheet_issues_the_pattern_in_the_box`: within the debounce,
+  and after Enter picked a match; the sheet never counts the earlier rows.
+- `what_starts_is_what_the_sheet_showed`: for each What, path mode and
+  flatten, the paths drawn in the preview are the files written, a single
+  row with `shortest` included.
+- `typing_in_the_destination_replaces_the_default`, and an edit key keeps
+  it.
+- `a_listing_that_ends_under_the_sheet_keeps_the_choice`: each What, with
+  the listing completing while the sheet is open.
+- `the_sheet_and_the_result_fit_80_columns`: every refusal, every
+  `PlannedSet`'s set line and What value, and every set and outcome of a
+  result, on an 80 by 24 `TestBackend`, with a long key, destination and
+  message. It asserts the words, "all matches" for `Whole` alone
+  included.
+- `keys_in_the_sheet_and_the_words_are_marked`: a key with a newline and a
+  zero-width space, as the preview, as the selected row's value and in a
+  failure's message.
+- `a_copy_notice_leaves_the_download_on_the_status_line`: text copied
+  from the history while a download runs. Its progress stays on the first
+  line and the notice is on the second, and a `q` replaces both.
+- `q_asks_before_stopping_a_download_and_ctrl_c_does_not`.
+- In `download`: `drain_counts_everything_before_it_gives_the_end`, a
+  held file released and drained with no wait between, against the count
+  `recv` gives.
+- `every_download_has_words`, over `DownloadOutcome` × `SetOf` × whether a
+  task was lost × whether prefixes were left out (`Saved` with a loss is
+  marked unreachable). It also asserts that only `Saved` with `Whole` says
+  "all", and that every loss shows;
+  `every_refusal_has_words`; and in the session, H11's test and a `Keep`
+  step in the oracle.
+
+#### What lands
+
+One change: the button, the sheet, the lifecycle with its later matches,
+`Downloads::drain` and the new `Tally` fields, `keep_entry` and the oracle
+step, the progress, cancel and quit rules, the reclassified `RunControl`
+cell (its comment in `transition` still calls it unreachable), the shared
+`FakeS3`, and the demo. The driver's `QueryView::keep_entry`, which stores
+which entry is selected, becomes `store_selected_entry`, so that it can't
+be read as the session's.
+
+#### The demo
+
+`demo/tui.tape` downloads into a directory of its own. A hidden step runs
+`D=$(mktemp -d); cd "$D"` before the TUI starts, so the sheet's default
+`.` is the temporary directory and the recording types no path. The tape
+downloads at the step that has narrowed to one radar's 23:58 scan, a
+single file of a few megabytes, and not after the recall of all 27
+matches (142.80 MB). From the pattern box it goes Tab, Enter, a pause on
+the sheet, Enter, then `Wait+Screen /saved 1 file/`, which only the
+finished state shows. After `q` it runs `find . -type f`, so the file is
+seen on disk, and a hidden last step runs `cd / && rm -r "$D"`. `Output`
+is relative to where `vhs` runs, so the `cd` does not move the gif.
+
+#### Left out
+
+Marking several rows: all matches or the one selected row is enough for
+the first version, and marks are a later addition. Also: downloading a
+prefix's subtree; keeping a replaced query's listing alive for its
+download; pause, resume and retry of failed files only (start again);
+skipping existing files; speed and time left; clicks and text selection in the sheet;
+detecting two keys that map to one path; bracketed paste, which would let
+a paste be told from typing.
 
 ### Results and history scrolling
 
@@ -4705,13 +5364,15 @@ means inside a pane's border on a line of an item: the date and size
 columns and an entry's second line count, and so does a row too narrow to
 show any of its key, whose press has no run. "Elsewhere" is any cell not on
 a row and not on a text box: borders, the empty part of a pane, the
-"… more" line, the status block, the Download button.
+"… more" line, the status block. While the sheet is open every
+cell is "under the open sheet", whatever it holds.
 
 | Event | Where | `None` | `Pressed` | `Dragging` | `Copied` |
 | --- | --- | --- | --- | --- | --- |
 | press | on a row | `Pressed` there (M1) | as M1, replacing it (M2) | as M2 | as M2 |
 | press | elsewhere | nothing (M3) | `None` (M4) | as M4 | as M4 |
 | press | the pattern box, or the limit control while shown | focuses it (M16) | `None`, and focuses it (M16) | as M16 | as M16 |
+| press | the Download button | does what Enter on it does (M18) | `None`, and as M18 | as M18 | as M18 |
 | drag, same cell as the press | — | nothing (M5) | nothing (M6) | extends (M7) | nothing (M5) |
 | drag, in the pane or out of it | any | nothing (M5) | `Dragging`, extended to the nearest run (M7), or `None` when the press had no run (M17) | extends (M7) | nothing (M5) |
 | release, same cell as the press | — | nothing (M5) | **a click**: `None`, and the row is selected and its pane focused (M8) | as M9: a drag that came back is still a drag | nothing (M5) |
@@ -4720,15 +5381,17 @@ a row and not on a text box: borders, the empty part of a pane, the
 | wheel up or down | over a pane already at that end | nothing | unchanged (M13) | as M13 | as M13 |
 | wheel up or down | not over a pane | nothing (M14) | unchanged | unchanged | unchanged |
 | the right or middle button, pointer motion, a sideways wheel | any | nothing (M15) | unchanged | unchanged | unchanged |
+| any | any, under the open sheet | nothing (M19) | unreachable | unreachable | unreachable |
 
 Modifiers are ignored: a terminal that uses Shift for itself never sends
-the event. No cell has a query effect.
+the event. No cell has a query effect but M18, whose `OpenSheet` can issue
+the pattern (query rows 39 and 40).
 
 | Rows | Test |
 | --- | --- |
 | M1, M2, M8 | `a_click_selects_the_row_and_focuses_its_pane`: in the results and the history, from every focus, on the key, the date column and an entry's second line, and in a pane too narrow to show a key. The press moves nothing and drops an old text selection; the release selects. The offset is unchanged, no query is issued, nothing is recalled, and a clicked entry stays selected when a newer one arrives above it. A drag that came back to its first cell copies instead |
 | M8, M12 | `a_click_is_lost_when_its_row_moves`: between press and release, a new query's rows arrive, the count line's first appearance moves the window, or the wheel scrolls: no row is selected and the focus stays. Rows appended below, and a wheel at the end of the list, leave the click alone |
-| M3, M4 | `a_press_elsewhere_drops_the_text_selection`, and moves no focus: on the Download button, a border, the empty part of a pane, the count line and the status block |
+| M3, M4 | `a_press_elsewhere_drops_the_text_selection`, and moves no focus: on a border, the empty part of a pane, the count line and the status block |
 | M5, M6 | `a_drag_or_release_without_a_press_does_nothing`: from `None` and after a copy, and a drag inside the pressed cell |
 | M7, M9 | `a_drag_selects_and_the_release_copies_it`: forwards, backwards and over several rows, the highlight in the buffer and the text of `Flow::Copy`; and with no drag report between press and release. The focus and both panes' selected rows are unchanged |
 | M7, M9 outside | `a_drag_out_of_the_pane_stays_in_it`: past each edge, over the other pane, released there |
@@ -4736,6 +5399,8 @@ the event. No cell has a query effect.
 | M11, M14 | `the_wheel_scrolls_the_pane_under_the_pointer`: the focused pane and the other one, both directions and both ends, and over the pattern box, where nothing moves |
 | M12, M13 | `a_selection_lasts_while_its_lines_stay_put` |
 | M15 | `other_mouse_events_change_nothing`, from each state |
+| M18 | `a_click_on_the_button_opens_the_sheet`: from every focus and with text selected, at the button's corners and not one cell outside; with an empty pattern it focuses the pattern box; the release that follows does nothing; Esc leaves the focus on the button |
+| M19 | `the_open_sheet_ignores_the_mouse`: every event over the sheet, the history, the text boxes and the button, the wheel included. No focus, scroll, selected row, field or text selection changes, before or after Esc |
 | M16 | `a_press_on_a_text_box_focuses_it`: the pattern box and the shown limit control, from every focus; the cursors and a half-typed limit are unchanged. With the control hidden, a press on the cells it would take focuses the pattern box, which covers them |
 
 `mouse_table_is_exhaustive` enumerates `MouseEventKind` × where × state
@@ -4746,7 +5411,7 @@ tests, as `query_table_is_exhaustive` does.
 `r` then act on it. It acts on the release, since the press may start a
 drag, and a drag, which copies text, must leave the selected row and the
 focus alone. **A control that takes no drag acts on the press**: the
-pattern box and the limit control (M16), and task 026's Download button.
+pattern box and the limit control (M16), and the Download button (M18).
 Without M16 a click into the results could not be undone with the mouse.
 It moves only the focus: the cursor stays where it was, and so does a
 half-typed limit.
@@ -4757,8 +5422,14 @@ half-typed limit.
   also stores the entry's `EntryId`, as a `Move` does (row 30). It does not
   recall.
 - **The focus.** `input::handle_click(&mut StoredFocus, Click)` sets it.
-  `Click<'a>` is `Pattern`, `Limit(&'a LimitBox)` or `Row(Pane)`. The
-  driver gets the reference from `QueryView::limit_box`, which gives none
+  `Click<'a>` is `Pattern`, `Limit(&'a LimitBox)`, `Download(&'a LineBox)`
+  or `Row(Pane)`. It returns a `KeyOutcome`: `Nothing` for all but
+  `Download`, which holds the pattern box because an empty pattern has
+  nothing to download. That one focuses the button and gives `OpenSheet`,
+  or focuses the pattern box and gives `Nothing`. Enter on the button
+  calls it too, so the two can't differ. `Driver::apply_outcome` acts on
+  the outcome of a key and of a click alike.
+  `Limit`'s reference comes from `QueryView::limit_box`, which gives none
   while the control is hidden, so a hidden control can't be named.
 
 **When it is dropped.** A selection lasts exactly as long as its text is
@@ -4783,11 +5454,18 @@ drops the selection** itself (query row 25), whatever it shows.
 | a new query's rows replace the old ones; the pattern is emptied | dropped, unless the same keys are in the same places |
 | a history entry is added above it, moves to the top or folds away | dropped |
 | the terminal changes size | dropped |
+| the download sheet opens | dropped: it opens by a key press or a press on the button (M18) |
 
 A **key press** also drops it (`apply`, before `handle_key`, for a key of
 kind `Press`), whatever the key does, so the notice below goes and the key
 hints are back. Ctrl-C quits as ever: the text was copied at the release.
 `a_key_press_drops_the_selection` pins it.
+
+**The open download sheet takes no mouse event** (M19). It covers the
+results, so a click or a wheel there would act on rows that can't be seen,
+and a click elsewhere would move the focus from under it. Nothing is
+selected when it opens and nothing can be while it is open, so a button
+still down when it opens or closes ends as M5.
 
 The check costs one pass over the lines on screen, and only while the
 button is down or something is selected.
@@ -4968,8 +5646,10 @@ Copying*). `next_input` is one biased `tokio::select!` over:
 1. the terminal: crossterm's `EventStream`;
 2. the debounce deadline, `sleep_until`, only while it is set;
 3. `finishing.next()`, only while it is non-empty;
-4. the current query's `next()`, only in `Running`;
-5. a one-second tick, for the age's words and a stale cache size.
+4. the progress clock, every 100 ms, only while a download is live
+   (*Downloading § Progress*);
+5. the current query's `next()`, only in `Running`;
+6. a one-second tick, for the age's words and a stale cache size.
 
 Input comes first so typing stays responsive under a stream of matches;
 the deadline comes before query events so a long stream can't delay a
@@ -4980,10 +5660,10 @@ must be: `EventStream::next`, `FuturesUnordered::next` and
 `recv` returns (its doc comment says so, since the loop relies on it).
 
 **The TUI spawns nothing.** Every future it drives is polled by this one
-loop on `main`'s `block_on` thread; the queries' tasks are the session's,
-spawned through `crate::spawn`. Nothing on the loop waits, apart from
-starting the clipboard's program for a copy (*The mouse § Copying*):
-input comes
+loop on `main`'s `block_on` thread; the queries' tasks are the session's
+and the downloads' are `download`'s pools', all spawned through
+`crate::spawn`. Nothing on the loop waits, apart from starting the
+clipboard's program for a copy (*The mouse § Copying*): input comes
 from `EventStream`, which runs its own reader thread inside crossterm.
 That thread is crossterm's, outside the crate's spawn rule, which covers
 the crate's own tasks and threads; it ends when the stream is dropped.
@@ -5105,14 +5785,14 @@ process-global; its tests rely on nextest's one process per test.
 | An entry shows its latest run: a superseded run's matches, end or drop never change it | the `RunId` check in each of `Recorder::add`, `end` and `Drop`, the only mutators after `begin` (`session::history`'s privacy); `a_superseded_run_never_overwrites_the_newer_one` re-issues a parked glob, grows the keyspace, then lets the old run add and complete, fail, be cancelled or be dropped after the new one completes |
 | The history equals a from-scratch model of the runs the session was asked for | `prop_session_matches_uncached` compares `Session::history()` with its model after every step (*Tests*); `oracle_catches_a_stale_run_overwriting_the_newer_one` shows it red with the `RunId` check off |
 | For the current query, its entry's `matches` equals the driver's `Progress.matched.total()` | the two count the same `next()` returns; `the_history_lists_queries_newest_first_and_enter_recalls_one` asserts the equality after each step while a query runs |
-| Locks are taken `queries` before `history`, never the reverse | `History::begin`'s contract: it is called with the session's `queries` lock held, and takes `history` itself (its docblock says so). The recorder and `history()` take only `history`, and `session::history` cannot name `queries`, so nothing there can take the locks in the other order |
+| Locks are taken `queries` before `history`, never the reverse | `History::begin`'s contract: it is called with the session's `queries` lock held, and takes `history` itself (its docblock says so). The recorder, `keep_entry` and `history()` take only `history`, and `session::history` cannot name `queries`, so nothing there can take the locks in the other order |
 | A `RunState` other than `Listing` comes only from `RunState::of` | H5 and H6 both call it; `RunState`'s variants are built nowhere else in non-test code (by review: an enum's variants can't be made private; the test-only `HistoryEntry::for_test` takes one; `run_state_of_every_outcome` pins the mapping) |
 | An invalid glob never reaches the history | type: `RunState::of` takes `RunOutcome`, which has no invalid-glob variant, and a query rejected at the start carries no recorder; `an_invalid_glob_leaves_the_history_alone` |
 | `EntryId`s are never reused, and an entry's id is stable across its runs | the history's counter, taken under its lock; H2 keeps the id. `the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top` |
 | Shift-Tab visits every control, and `prev` undoes `next`; Tab follows `next` everywhere but the results, where it picks | exhaustive `match`es in `next` and `prev`; `focus_cycle_visits_every_control_and_shift_tab_reverses_it` over `Focus::ALL`, whose completeness its own exhaustive `match` checks; `key_table_is_exhaustive` pins Tab's row per focus |
 | A picked match's pattern matches exactly that key (a key ending in the delimiter: exactly its children one level down) | `glob_matcher::pattern_for_match` is the only producer of picked text, and `escape_literal` escapes every member of `GLOB_CHARS`; `pattern_for_match_matches_exactly_its_key` over generated keys that each hold a glob character, against near keys, for both `cross_delim` values; `tab_in_the_results_runs_the_match_and_drills_down` through the real engine |
 | Every text box is a `LineBox`: keys change it only through `LineBox::apply`, so every box has the same keys, and a whole new text only through `LineBox::replace`, which keeps the kill buffer | `LineBox`'s `Input` is private to `line_edit`; clippy `disallowed-methods` on `tui-input`'s `EventHandler::handle_event`, `to_input_request`, `Input::handle`, `Input::new`, `Input::with_value`, `Input::with_cursor`, `Input::reset` and `Input::value_and_reset`, with `expect`s only inside `line_edit`; `line_editing_keys_do_what_they_say` |
-| A line-editing key changes the pattern's text only if `apply` says `Changed`, and only `Changed` arms the debounce; Tab and Enter in the results and Enter and `r` in the history change it through `replace` (rows 31, 33, 35, 36) | `LineBox::apply` compares the text before and after; `the_kill_buffer_is_the_librarys_and_replace_keeps_it` includes `C-k` at the end of the text, which `tui-input` reports as a change |
+| A line-editing key changes the pattern's text only if `apply` says `Changed`, and only `Changed` arms the debounce; Tab and Enter in the results and Enter and `r` in the history change it through `replace` (rows 31, 33, 35, 36), as `d` in the history does (row 41) | `LineBox::apply` compares the text before and after; `the_kill_buffer_is_the_librarys_and_replace_keeps_it` includes `C-k` at the end of the text, which `tui-input` reports as a change |
 | The keyboard protocol the TUI pushes is popped on every way out | `TerminalGuard` records the push and `restore_once` pops it, on return, on drop and in the panic hook; the protocol's per-screen stack drops it with the alternate screen anyway |
 | The selection is always inside the window, and "… N more" counts only items below it | `Scroll::follow` and `Scroll::scrolled` are the only writers of an offset (`moved` and `select` go through `follow`), and `follow` leaves what `scrolled` returns alone; `scroll_follow_matches_the_brute_force_window`, a property test of all four against an oracle that tries every offset |
 | Arriving rows keep the selected row visible, and on its line, except once: when the count line first appears under a view that showed the last row, the window moves down one so the selection stays above it | `Rows::items` is private and only appended to while its owner is unchanged; row 13 follows the scroll after the append and stores it, so a move starts from the drawn window. `arriving_rows_keep_the_selected_row_in_place` checks both: a mid-list selection keeps its line exactly, and the bottom case shifts by exactly one with the selection still visible, then Up moves the highlight one line with the content unchanged |
@@ -5122,16 +5802,26 @@ process-global; its tests rely on nextest's one process per test.
 | The limit control's box is the current query's | type: it is inside `Phase`, so it goes when the phase is replaced |
 | The TUI's limit never goes down, and the control's limit in force is the driver's | type: `KeyOutcome::Raise`'s number comes only from `LimitBox::raised`, which is above the hit limit; row 33a is the only writer of `max_prefixes`, and it issues, which replaces the phase and the box in it. `a_raised_limit_holds_for_later_queries` |
 | A raised re-run requests no page the stopped run received, and its results equal a fresh uncached run's | the cache's questions carry no limit, so the re-run asks the same ones; `a_raised_limit_requests_only_what_the_stopped_run_did_not_receive`, one case per stop site |
-| Only `tui::input` moves focus | type: `StoredFocus::set` is private to it (assigning a new `StoredFocus` would get round it, and nothing does), and its callers are `handle_key` (with its helper `type_into_pattern`) and `handle_click`, whose `Click` can't name a hidden limit control; `Recall`'s move to the pattern is `handle_key`'s row, not the driver's |
+| Only `tui::input` moves focus | type: `StoredFocus::set` is private to it (assigning a new `StoredFocus` would get round it, and nothing does), and its callers are `handle_key` (with its helper `type_into_pattern`), `handle_sheet_key` and `handle_click`, whose `Click` can't name a hidden limit control; `Recall`'s move to the pattern is `handle_key`'s row, not the driver's |
 | A drag moves neither the focus nor a selected row, and a click lands only on the row that was pressed | only M8 selects a row, from `Pressed`, which `Selection::check` drops when its line changes; `a_drag_selects_and_the_release_copies_it`, `a_click_is_lost_when_its_row_moves` |
 | A text box marks everything it hides, and its cursor is inside it and on its character, unless the box is too narrow for that (*The pattern box*) | `LineView::new` decides both; `prop_a_line_view_marks_what_it_hides_and_holds_the_cursor`, over bucket names, texts, cursors and widths, drawn into a ratatui buffer |
+| No TUI download writes outside its destination | it runs on `dl`'s downloader, whose paths come only from `download::local_path` (*Downloads*) |
+| Ending the TUI removes the temporary files of the downloads it stops, unless their tasks outlast `STOP_WAIT` | dropping a download removes its own (*Downloads*), and `tui::run` waits for the drops on every return, errors included. `quitting_stops_downloads_and_leaves_no_partial_file`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file` |
+| What starts is what the sheet showed | type: `StartRequest` is built only by `Plan::take`, from the one decider the sheet draws; `what_starts_is_what_the_sheet_showed` |
+| "Saved all" is said only when the listing completed and every matched object was queued; the prefixes left out are counted beside it | only `SetOf::Whole` is worded so, and `of_rows` and `of_outcome` give it only for a completed listing; a growing set that stops for another reason gets another `SetOf` (D6, D7, D15). `every_download_has_words`, `an_incomplete_listing_never_reports_all`, `a_new_glob_ends_the_later_matches_and_the_result_says_so` |
+| Only a download asked for with later matches gets any, and only from the query it started on | type: only `Feed::Growing` holds a queue. Convention: `issue` and `clear` replace the phase only through `Driver::retire_current`, which fixes every growing feed; D15's test, with one case per way of replacing the query, catches a way that doesn't. `matches_so_far_are_the_matches_at_enter`, `a_new_glob_ends_the_later_matches_and_the_result_says_so` |
+| No query, re-run or fold cancels or hides a download; replacing the query only ends its later matches | it has its own `RunControl`; the TUI finds its entry by glob, and a kept entry never folds; `a_new_query_leaves_the_download_running`, `an_entry_with_a_download_survives_a_rerun_that_matches_nothing` |
+| A typed or pasted string of printable characters, then Enter, starts a download only when every character is a command where it lands and the last is `d` (text typed into To aside; a pasted tab or second line end acts as its key, *Downloading § Keys in the sheet*) | on the button and on every sheet field but To, a printable key that is not a command goes to the pattern box; `only_the_listed_strings_start_a_download` |
+| The sheet's count and preview are of the query it would download | keys go to the sheet and the deadline is clear while it is open, so nothing issues; `sheet::plan` reads the rows only when the current query owns them; `opening_the_sheet_issues_the_pattern_in_the_box` |
+| While the sheet is open no text is selected and no mouse event does anything | each way to open it is a key press or a press on the button, and both drop the selection; `Driver::on_mouse` returns before `Selection::on_mouse` while `App::sheet` is `Some`. `the_open_sheet_ignores_the_mouse` |
+| Text from a key, in the sheet or a download's words, shows every character | the sheet's boxes, keys and paths go through `LineView`, the words through `line_view::graphemes`; `keys_in_the_sheet_and_the_words_are_marked` |
 | A key acts once | the `Press` filter in `handle_key`; `keys_that_leave_the_text_alone_change_no_query` sends a release |
 | Mouse capture is undone on every way out | `TerminalGuard` records it before it asks, and `restore_once` undoes it, first; `the_terminal_is_restored_in_order_and_once` |
 | A selection's highlight is over the text it copies | `Selection::check` after every input drops one whose lines changed, and a new terminal size drops any; drawing and copying read the same `render::shown`; `a_selection_lasts_while_its_lines_stay_put` compares, after each step, the highlighted cells of the buffer with the panel's text |
 | Every copied grapheme is drawn, in at least one column | `render::shown` replaces the ones that would not be; `runs_cover_the_text_and_fit_the_width` |
 | A selection never splits a drawn character, and one that includes the `…` includes the rest of the key | `select::runs` is the only source of a selection's ends; `a_cut_key_is_copied_to_its_end`, `runs_cover_the_text_and_fit_the_width` |
 | Nothing but `tui::clipboard::copy` reaches the clipboard, and no test does | clippy `disallowed-methods` on the crate's functions that copy; `apply` returns the text; `ClipboardMode::None` under `cfg(test)` |
-| The TUI spawns no task or thread; a copy's program and the thread that waits for it are `tui-panel-select`'s | the spawn lint, with no exception in `tui` |
+| `tui` spawns no task or thread itself; a download's tasks are `download`'s, and a copy's program and the thread that waits for it are `tui-panel-select`'s | the spawn lint, with no exception in `tui` |
 | Nothing the crate writes to stderr reaches the terminal while the TUI is up: no log line, no panic message, no progress output | `stderr_capture`'s active flag, read by its writer and by `main`'s panic hook; `Progress::print` writes through it and `progress` is hidden for `tui`; clippy `disallowed-macros` on `std::eprintln`, `std::eprint`, `std::println` and `std::print`, with the untriaged `expect`s above. `held_output_is_written_after_the_capture_ends` writes a log line and reports a panic during a capture, and asserts nothing reached the sink until the capture ended, then both in order. `a_throttle_during_a_capture_writes_nothing_to_the_sink` drives `Retrier` through a throttled request (as `retry`'s own throttle tests do) with `progress` hidden and a capture active, and asserts the sink is empty until the capture ends, which then replays the notice |
 
 ### Deciders
@@ -5139,19 +5829,25 @@ process-global; its tests rely on nextest's one process per test.
 | Rule | Decider | Consumers |
 | --- | --- | --- |
 | What a key does, and where focus goes | `input::handle_key`, returning `KeyOutcome`; `Focus::next` and `Focus::prev` for the order | `Driver::apply` |
-| Which key is which line edit, and whether it changed the text | `line_edit::request` (`ADDED`, then `tui-input`'s map), run by `LineBox::apply` | `handle_key` for the pattern box; `LimitBox::apply`; task 026's destination box |
-| What a text box shows: prefix, markers, text and cursor column | `LineView::new` | `render`, for the pattern box and the limit control |
-| A text box's whole new text | `LineBox::replace` | `Driver::apply` (rows 31, 33, 35, 36) |
+| Which key is which line edit, and whether it changed the text | `line_edit::request` (`ADDED`, then `tui-input`'s map), run by `LineBox::apply` | `handle_key` for the pattern box; `LimitBox::apply`; `sheet::handle_key` for To |
+| What a text box shows: prefix, markers, text and cursor column | `LineView::new` | `render`, for the pattern box, the limit control and To |
+| A text box's whole new text | `LineBox::replace` | `Driver::apply` (rows 31, 33, 35, 36, 41); `LimitBox::new`; `sheet::handle_key`, for the text To opened with |
 | Whether the limit control is shown | `QueryView::issued_is` with the phase's box, asked through `limit_box` and `limit_box_mut` | `render` and its `layout` (through `App::limit_box`), `handle_key` |
-| Where a click moves the focus | `input::handle_click` | `Driver::apply` |
+| Where a click moves the focus, and what the Download button does | `input::handle_click` | `Driver::apply`; `handle_key`, for Enter on the button |
 | Which control has focus | `StoredFocus::get` | `handle_key`; `render`, through `App::focus()` |
 | Which text is a limit, and why not | `LimitBox::raised`, returning `NotALimit`; worded by `status::limit_words` | `handle_key`'s Enter, the control's border |
 | The limit the control offers | `limit::suggested` | `LimitBox::new` |
+| What a key does in the sheet | `sheet::handle_key`, called by `input::handle_sheet_key` | `Driver::apply` |
+| What a download would take, and why it can't start | `sheet::plan`, worded by `sheet::refusal_words` | the sheet's drawing, Enter in it (whose `StartRequest` D1 runs), and its hints |
+| Which part of the matches a download covers | `SetOf::of_rows` at the start, `SetOf::of_outcome` when a growing one's query ends, and D6, D7 and D15 | `status::history_state`, `status::line` |
+| Which directory the To box names | `sheet::destination` | `sheet::plan` |
+| How a download ended | `DownloadOutcome::of` | D7 |
+| What an entry shows of its downloads | `downloads::of_entry` | `status::history_state`, `status::line`, `input::hints`, `x` |
 | Which keys a focus's hints name | `input::hints` | `render`; checked by `key_table_is_exhaustive` |
 | The pattern text a match is picked as | `glob_matcher::pattern_for_match`, escaping through `glob_matcher::escape_literal` | `Driver::apply` (rows 35 and 36) |
 | Whether the terminal's keyboard protocol is pushed | `TerminalGuard::enter`, from `supports_keyboard_enhancement` | `restore_once` |
 | What any input does to the query state, rows, scrolls, history snapshot and deadline | `Driver::apply` | the event loop in `tui::run`, and the tests |
-| What the history holds, and which run an entry shows | `session::history`: `History::begin` and the `Recorder`'s `add`, `end` and `Drop` (H1–H8), read through `Session::history` | the TUI's history pane; task 009's `list_history` |
+| What the history holds, and which run an entry shows | `session::history`: `History::begin` and the `Recorder`'s `add`, `end` and `Drop` and `History::keep` (H1–H8, H11), read through `Session::history` | the TUI's history pane; task 009's `list_history` |
 | Which entries the history removes | `History::fold`, through the private `Entry::settled` and `Entry::empty` (H9) | `Recorder::end` and the `Recorder`'s `Drop`, after each run's end |
 | Whether a run is incomplete | `RunState::of(&RunOutcome)` | `Recorder::end` (H5) and the `Recorder`'s `Drop` (H6); the TUI's wording through `status::history_state` |
 | An entry's words, and task 007's slot | `status::history_state` | `render` |
@@ -5160,7 +5856,7 @@ process-global; its tests rely on nextest's one process per test.
 | The row a click selects | `Scroll::select`, for the line `Selection::on_mouse` returns | `Driver::apply` |
 | What a button event does to the text selection | `Selection::on_mouse` | `Driver::apply` |
 | Whether a selection still stands | `Selection::check` | `Driver::apply`, after every input |
-| How a character that would not be drawn is shown | `line_view::graphemes` | `render::shown`, `select::runs`, `LineView` |
+| How a character that would not be drawn is shown | `line_view::graphemes` | `render::shown`, `select::runs`, `LineView`; `render`, for a download's words |
 | Which text of a pane can be selected, and how it is drawn | `render::shown`, split by `select::runs` | `render::draw`, `Selection` |
 | How a copy reaches the clipboard, and whether it is sent at all | `clipboard::mode`; worded by `status::copy_words` | `Selection::on_mouse`; `tui::run` hands the mode to `clipboard::copy` |
 | The screen's geometry, the panes' heights and which pane a cell is in | `render::layout` | `render::draw`, and `Driver` for paging, following and the mouse |
@@ -5398,7 +6094,7 @@ from a settable test `Clock` shared by the cache and the driver.
   driver's snapshot. So no assertion runs before rows 17–21 have been
   applied. A parse error's test asserts that the history did not change,
   after the same wait.
-- The history's own session tests (H1–H10, `run_state_of_every_outcome`,
+- The history's own session tests (H1–H11, `run_state_of_every_outcome`,
   `history_table_is_exhaustive`) sit beside the session's tests. Wording
   tests build entries with `HistoryEntry::for_test`.
 - 011's deferrals: `keys_that_leave_the_text_alone_change_no_query`
@@ -5444,9 +6140,15 @@ from a settable test `Clock` shared by the cache and the driver.
   only, so tests render it into a `TestBackend`.
 - `tui::input`: `StoredFocus`; `handle_key`, which maps a key onto `App`'s
   focus and pattern and returns a `KeyOutcome`, `Move`, `Pane` and `Then`
-  included; and `handle_click`, which moves the focus to a `Click`.
+  included; `handle_sheet_key`, the same while the sheet is open; and
+  `handle_click`, which moves the focus to a `Click` and presses the
+  Download button.
 - `tui::limit`: `LimitBox`, `NotALimit` and `suggested`: the limit
   control's number, over a `LineBox`.
+- `tui::sheet`: `Sheet`, its fields and keys, `plan` with `Plan` and
+  `StartRequest`, `refusal_words`, `destination` and `hints`.
+- `tui::downloads`: `Download`, `Feed`, `SetOf`, `DownloadOutcome` and
+  `of_entry`.
 - `tui::line_edit`: `ADDED`, `request` and `LineBox` (`apply`, `replace`,
   `go_to_end` and read accessors), the line-editing keymap and the text
   box every box is, over a private `tui-input` `Input`.
@@ -5457,7 +6159,8 @@ from a settable test `Clock` shared by the cache and the driver.
 - `session::history` (outside `tui`): `History`, `HistoryEntry`,
   `EntryId`, `RunId`, `RunState`, `Partial`, `Annotation` and the
   `Recorder` a `RunningQuery` carries. Its fields are private to it, and
-  its only mutators are `History::begin` and the `Recorder`.
+  its only mutators are `History::begin`, `History::keep` and the
+  `Recorder`.
 - `tui`: owns the terminal, the panic hook and the event loop.
 - `stderr_capture` (crate level, since `main`'s hook, `setup_logging` and
   `progress` use it): the held-output buffer.
@@ -5472,8 +6175,11 @@ from a settable test `Clock` shared by the cache and the driver.
 
 ![TUI: the text selected with the mouse](docs/diagrams/tui-select.svg)
 
+![TUI: from the matches to files, and a download's lifecycle](docs/diagrams/tui-download.svg)
+
 Sources: [`docs/diagrams/tui.d2`](docs/diagrams/tui.d2),
 [`docs/diagrams/tui-select.d2`](docs/diagrams/tui-select.d2),
-[`docs/diagrams/tui-query.d2`](docs/diagrams/tui-query.d2) and
-[`docs/diagrams/tui-history.d2`](docs/diagrams/tui-history.d2). Render
+[`docs/diagrams/tui-query.d2`](docs/diagrams/tui-query.d2),
+[`docs/diagrams/tui-history.d2`](docs/diagrams/tui-history.d2) and
+[`docs/diagrams/tui-download.d2`](docs/diagrams/tui-download.d2). Render
 each with `d2 docs/diagrams/<name>.d2 docs/diagrams/<name>.svg`.

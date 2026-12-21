@@ -1,0 +1,47 @@
+# From the matches to files on disk, and one download's lifecycle (rows
+# D1-D15 of ARCHITECTURE.md § TUI § Downloading).
+
+vars: {d2-config: {layout-engine: elk}}
+
+direction: down
+
+path: "The path from the matches (the stored focus is unchanged under the sheet)" {
+  direction: right
+  Controls: "Pattern (non-empty) -> Tab ->\nDownload button; Results; History"
+  Sheet: "Sheet, on the What field\nsheet::plan:\nwhat it would take, or why not"
+  History: "History focus,\non the glob's entry"
+  Pattern: "Pattern focus"
+
+  Controls -> Sheet: "Enter or click on the button;\nd in the results or history\n(issues the box's glob if it is new)"
+  Controls -> Pattern: "a printable key that is\nno command there" {style.stroke-dash: 3}
+  Sheet -> Controls: "Esc; q outside To" {style.stroke-dash: 3}
+  Sheet -> Pattern: "a printable key outside To,\ntyped there" {style.stroke-dash: 3}
+  Sheet -> History: "Enter, plan Ok:\nStartRequest (D1)"
+  Sheet -> Sheet: "Enter, plan refused (D2)"
+}
+
+life: "A download (its own RunControl; no query, re-run or fold cancels it: D9, D10)" {
+  direction: right
+  start: "D1" {shape: oval}
+  Live: "Live: drained every 100 ms (D3); failures counted (D4)" {
+    direction: right
+    Growing: "Growing\nqueues each batch the\ncurrent query sends (D13)"
+    Fixed: "Fixed(SetOf)\nWhole, SoFar, Incomplete,\nListingStopped or Row"
+    Growing -> Fixed: "the query finished (D14):\nWhole or Incomplete"
+    Growing -> Fixed: "the query was replaced or\ncleared (D15): ListingStopped"
+    Growing -> Fixed: "x (D6), or the run\nstopped (D7): SoFar"
+  }
+  Saved: "Saved\n\"saved all\" only for Whole"
+  SomeFailed: "SomeFailed"
+  StoppedAtFailure: "StoppedAtFailure"
+  Cancelled: "Cancelled"
+  gone: "stopped, waited for up to 2 s;\npartial files removed" {shape: oval}
+
+  start -> Live.Growing: "all, with later matches"
+  start -> Live.Fixed: "matches so far, all\nmatches, or one row"
+  Live -> Saved: "run over; nothing failed or lost (D7)"
+  Live -> SomeFailed: "run over; a file failed\nor a task panicked (D4, D12)"
+  Live -> StoppedAtFailure: "--fail-fast fired the root (D5)"
+  Live -> Cancelled: "x while a task is live (D6)"
+  Live -> gone: "quit, or an input or\ndraw error (D11)"
+}

@@ -1,12 +1,12 @@
 # The TUI's focus moves (decided by input::handle_key, with Focus::next and
 # Focus::prev for the Tab order, and by input::handle_click), and the latest run of a history entry (the session's
-# history recorder, rows H1-H10 of ARCHITECTURE.md § TUI § History).
+# history recorder, rows H1-H11 of ARCHITECTURE.md § TUI § History).
 
 vars: {d2-config: {layout-engine: elk}}
 
 direction: right
 
-focus: "Focus: Shift-Tab is prev everywhere; Tab is next except in Results, where it picks;\na click on the pattern box, the limit control or a row focuses it or its pane" {
+focus: "Focus: Shift-Tab is prev everywhere; Tab is next except in Results, where it picks;\na click on the pattern box, the limit control, Download or a row focuses it or its pane" {
   direction: right
   Pattern
   Limit: "Limit\n(only while the current query\nstopped at the prefix limit)"
@@ -45,6 +45,6 @@ run: "A history entry's latest run (entry = glob; writes from an older run are d
   Complete -> Listing: "re-issued: typing, Enter, Recall, r or a Tab pick (H2);\nthe cache Hits"
   Incomplete -> Listing: "re-issued: typing, Enter, Recall, r,\na Tab pick or a raised limit (H2);\nthe cache Resumes"
   removed: "removed: its id is never reused;\nits older runs' writes find no entry (H10)" {shape: oval}
-  Complete -> removed: "fold, at any run's end (H9):\n0 matches, and a run started after it has settled"
-  Incomplete -> removed: "fold (H9): 0 matches, Cancelled,\nthe entry never matched, and a run\nstarted after it has settled"
+  Complete -> removed: "fold, at any run's end (H9):\nnot kept (H11), 0 matches, and a run started after it has settled"
+  Incomplete -> removed: "fold (H9): not kept, 0 matches, Cancelled,\nthe entry never matched, and a run\nstarted after it has settled"
 }
