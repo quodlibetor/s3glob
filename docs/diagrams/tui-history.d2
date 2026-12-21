@@ -9,19 +9,25 @@ direction: right
 focus: "Focus: Shift-Tab is prev everywhere; Tab is next except in Results, where it picks" {
   direction: right
   Pattern
+  Limit: "Limit\n(only while the current query\nstopped at the prefix limit)"
   Download
   Results
   History
 
   Pattern -> Download: "Tab; → at the end of the text"
+  Download -> Limit: "Limit shown: Tab; →"
+  Limit -> Results: "Tab; → at the end;\n↓ (first row selected)"
+  Limit -> Pattern: "Enter (raise, rerun)"
   Pattern -> Results: "↓ (first row selected)"
-  Download -> Results: "Tab"
+  Download -> Results: "Limit hidden: Tab"
   Results -> Results: "Tab: pick the match and run it"
   Results -> History: "→"
   Results -> Pattern: "Enter: pick the match to edit;\n↑ on the first row;\nany other printable key, typed there"
   History -> Pattern: "Tab; Enter (recall);\nany other printable key, typed there"
+  Limit -> Download: "Shift-Tab; ← at the start" {style.stroke-dash: 3}
   Download -> Pattern: "Shift-Tab; ←" {style.stroke-dash: 3}
-  Results -> Download: "Shift-Tab" {style.stroke-dash: 3}
+  Results -> Limit: "Limit shown: Shift-Tab" {style.stroke-dash: 3}
+  Results -> Download: "Limit hidden: Shift-Tab" {style.stroke-dash: 3}
   History -> Results: "Shift-Tab; ←" {style.stroke-dash: 3}
   Pattern -> History: "Shift-Tab" {style.stroke-dash: 3}
 }
@@ -37,7 +43,7 @@ run: "A history entry's latest run (entry = glob; writes from an older run are d
   Listing -> Complete: "finish: RunState::of(Completed) (H5)"
   Listing -> Incomplete: "finish: RunState::of(Cancelled | Incomplete) (H5);\nhandle dropped unfinished: RunState::of(Cancelled) (H6)"
   Complete -> Listing: "re-issued: typing, Enter, Recall, r or a Tab pick (H2);\nthe cache Hits"
-  Incomplete -> Listing: "re-issued: typing, Enter, Recall, r or a Tab pick (H2);\nthe cache Resumes"
+  Incomplete -> Listing: "re-issued: typing, Enter, Recall, r,\na Tab pick or a raised limit (H2);\nthe cache Resumes"
   removed: "removed: its id is never reused;\nits older runs' writes find no entry (H10)" {shape: oval}
   Complete -> removed: "fold, at any run's end (H9):\n0 matches, and a run started after it has settled"
   Incomplete -> removed: "fold (H9): 0 matches, Cancelled,\nthe entry never matched, and a run\nstarted after it has settled"

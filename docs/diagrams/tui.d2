@@ -20,8 +20,9 @@ loop: "tui::run\nthe event loop on main's block_on thread;\nTerminalGuard; panic
 }
 
 input: "tui::input::handle_key\nKeyOutcome; the only writer of focus"
-state: "tui::state::App\nfocus, pattern, cache size;\nQueryView (fields private to tui::driver):\nPhase, Rows + scroll, history snapshot + scroll,\npane heights, deadline"
-status: "tui::status\nline + words, results_title,\nhistory_lines, age"
+state: "tui::state::App\nfocus, pattern, cache size;\nQueryView (fields private to tui::driver):\nPhase (holds the limit control's box),\nRows + scroll, history snapshot + scroll,\npane heights, deadline"
+status: "tui::status\nline + words, results_title,\nhistory_lines, limit_words, age"
+limit: "tui::limit\nLimitBox: which text is a limit,\nand the one offered"
 scroll: "tui::scroll\nScroll::follow: the visible window"
 render: "tui::render::draw\nreads App only"
 
@@ -31,8 +32,9 @@ capture: "stderr_capture\nholds log lines, progress lines and\nother threads' pa
 
 terminal -> loop.select.i1: "events"
 loop.apply -> input: "key"
+input -> limit: "raised"
 loop.apply -> state: "writes"
-loop.apply -> session: "issue: query_glob;\nafter every input: history()"
+loop.apply -> session: "issue: query_glob, with the\nlimit now in force;\nafter every input: history()"
 session -> loop.select.i4: "QueryEvent"
 session -> loop.select.i3: "TerminalStatus"
 loop.apply -> cache: "stats() on the tick\nafter a Finished"

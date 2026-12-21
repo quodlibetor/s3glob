@@ -1648,8 +1648,9 @@ mutation proof.
 **The error is not a failed request.** The match stream carries
 `MatchBatch = Result<Vec<PrefixResult>, ListingError>`. `ListingError`
 is a closed enum: `Request(anyhow::Error)`, which is every error today,
-and `PrefixLimit(PrefixLimit)`. `PrefixLimit` holds the limit and the
-glob so far.
+and `PrefixLimit(PrefixLimit)`. `PrefixLimit` holds the limit, the
+glob so far and how many prefixes the refused set would have held
+(`found`, *TUI § The limit control*).
 
 - Its `Display` names no CLI flag: `discovery stopped: "logs/*" expanded
   to more than 100000 prefixes to search; the listing may be missing
@@ -1658,8 +1659,8 @@ glob so far.
   having built two candidates, yet the full run lists nothing. A stopped
   run can't vouch for completeness, so it still exits 1.
   Each surface says how to raise the limit in its own words. The CLI
-  names `--max-prefixes`, and MCP and the daemon name their own
-  parameter.
+  names `--max-prefixes`, MCP and the daemon name their own
+  parameter, and the TUI offers a control that raises it.
 - `RunControl` sees both variants as `FailureKind::Listing`, because
   `MatchSender::send_error` reports every error that way. So the
   `RunControl` table, keep-going and `--fail-fast` don't change.
@@ -1766,7 +1767,9 @@ through to `S3GlobMatcher::set_max_prefixes`. Help text:
 ```
 
 A session takes the limit per query: it rides on the `S3GlobMatcher`
-that `Session::query_glob` builds from the query's `GlobOptions`.
+that `Session::query_glob` builds from the query's `GlobOptions`. The
+cache never sees it, so a cache filled under one limit serves queries
+under any other.
 
 **What changes for the CLI.**
 
@@ -1822,7 +1825,9 @@ that `Session::query_glob` builds from the query's `GlobOptions`.
   whose uncached, unfaulted run reports `PrefixLimit` must meet three
   conditions:
   - It ends `Failed`.
-  - Its `limit` is a `PrefixLimit` naming the same glob and limit.
+  - Its `limit` is a `PrefixLimit` naming the same glob and limit. Its
+    `found` is not compared: at an `Any` with several roots it depends on
+    the order the scans arrive in.
   - Its results are a repeat-free sub-multiset of the unlimited oracle.
 
   They are not required to equal that run's results: the objects held at
@@ -3328,12 +3333,14 @@ a bare bucket without a `/` after it. A non-empty glob is the pattern
 box's first text and is issued at once (row 38).
 
 The global flags set the queries' `GlobOptions` and `ErrorPolicy`, as
-they do for the daemon. `main` connects the bucket (so a missing bucket
-or bad credentials are reported on the normal screen, before the TUI
-opens), builds one `Cache` over it with the wall clock, and awaits
-`tui::run` inside its `block_on`. The TUI owns one `Session` over that
-cache with `Supersession::CancelPrevious`. Downloading (task 026) is a
-placeholder: the Download button is disabled.
+they do for the daemon. The prefix limit is the one option that can
+change while the TUI runs, and only upwards (*The limit control*).
+`main` connects the bucket (so a missing bucket or bad credentials are
+reported on the normal screen, before the TUI opens), builds one `Cache`
+over it with the wall clock, and awaits `tui::run` inside its
+`block_on`. The TUI owns one `Session` over that cache with
+`Supersession::CancelPrevious`. Downloading (task 026) is a placeholder:
+the Download button is disabled.
 
 ### Layout
 
@@ -3356,6 +3363,14 @@ placeholder: the Download button is disabled.
 - The Download button sits to the right of the pattern box at the same
   height, so it adds no row. It is always a Download button; it is
   disabled until downloads are wired.
+- When the current query stopped at the prefix limit, the limit control
+  sits between the two at the same height, `LIMIT_WIDTH` (22) columns
+  wide (*The limit control*). The pattern box gives up the width: on 80
+  columns it keeps 46, and its text scrolls as in any narrow box. So the
+  control moves nothing but the pattern box's right edge: the button, the
+  rows and the panes' heights stay as they were. `render::layout` takes
+  the `LimitShown`; `LIMIT_WIDTH` fits both borders' words for a limit of
+  nine digits.
 - Results fill the middle; history is a fixed-width pane to their right,
   two lines per entry (*History § The pane*).
 - The status block is one status line (query state left, cache size and
@@ -3364,36 +3379,50 @@ placeholder: the Download button is disabled.
 ### Focus and keys
 
 Keys go to the focused control, which draws a thick border; without
-colour, focus is still visible. There are four controls, `Focus`'s
-variants: the pattern box, the Download button, the results and the
-history.
+colour, focus is still visible. There are five controls, `Focus`'s
+variants: the pattern box, the Download button, the limit control, the
+results and the history. The limit control is there only while
+`App::limit_box()` says so (*The limit control*).
 
-**The focus order.** `Focus::next()` and `Focus::prev()` are the Tab
-order, each an exhaustive `match` with no `_` arm:
+**The focus order.** `Focus::next(LimitShown)` and
+`Focus::prev(LimitShown)` are the Tab order, each an exhaustive `match`
+with no `_` arm:
 
 | Focus | `next()` | `prev()` (Shift-Tab) |
 | --- | --- | --- |
 | `Pattern` | `Download` | `History` |
-| `Download` | `Results` | `Pattern` |
-| `Results` | `History` | `Download` |
+| `Download` | `Limit` when shown, else `Results` | `Pattern` |
+| `Limit` | `Results` | `Download` |
+| `Results` | `History` | `Limit` when shown, else `Download` |
 | `History` | `Pattern` | `Results` |
 
-So the order reads the screen left to right, top to bottom, and `prev`
-undoes `next`. **Shift-Tab moves `prev()` from every control, so it
-visits all four.** Tab moves `next()` from the pattern box, the Download
-button and the history. In the results Tab picks the selected match
-(*Picking a match*), because drilling into a tree with Down and Tab is
-the results' main use, and Tab is the key a shell user expects to
-complete with. So Tab alone never leaves the results; Shift-Tab, Right
-(to the history), Up on the first row and Enter (both to the pattern box)
-do.
+So the order reads the screen left to right, top to bottom, except that
+the limit control comes after the Download button it is drawn to the left
+of, and `prev` undoes `next`. The control appears by itself, when a
+stop's event arrives. **Tab from the pattern box therefore always reaches
+the Download button**: Tab, Enter there is the download gesture (task
+026), and a control slipping in between would turn it into a raise, which
+can't be taken back. **Shift-Tab moves `prev()` from every control, so it
+visits every one shown.** Tab moves `next()` from the pattern box, the
+Download button, the limit control and the history. In the results Tab
+picks the selected match (*Picking a match*), because drilling into a
+tree with Down and Tab is the results' main use, and Tab is the key a
+shell user expects to complete with. So Tab alone never leaves the
+results; Shift-Tab, Right (to the history), Up on the first row and
+Enter (both to the pattern box) do.
 
 The arrow keys also cross controls, but only where they have no other
 use. Down in the pattern box moves to the results with the first row
 selected; Up on the first row of the results moves back, and the pattern
 box keeps the cursor where it was, since leaving it changes nothing in
-it. Right at the end of the pattern's text moves to the Download button
-and Left there moves back (inside the text the arrows move the cursor).
+it. Left and Right between the controls of the top row follow the Tab
+order, through the same `next()` and `prev()`: Right at the end of the
+pattern's text moves to the Download button, and Left there moves back
+(inside the text the arrows move the cursor). While the limit control
+shows, Right on the button moves to it, Left at the start of its text
+moves back to the button, and Right at the end moves on to the results.
+Down from the limit control goes to the results too, as from the pattern
+box.
 Right in the results and Left in the history cross between those two,
 which sit side by side (up and down move the selection there). Every
 control is focusable whatever it shows: an empty results or history pane
@@ -3403,32 +3432,41 @@ returns to the pattern box, since its selection is the first row.
 **The history is reached** by Shift-Tab from the pattern box (one
 step, as before) or Right from the results. Tab alone no longer reaches
 it, since the results come before it in the order and keep Tab; Tab,
-Tab from the pattern box lands in the results, and Right finishes the
-trip.
+Tab from the pattern box lands in the results (one more Tab while the
+limit control shows), and Right finishes the trip.
 
-**Keys.** `input::handle_key(focus, pattern, results_at, key)` is the
-one decider for what a key does. It is the only writer of `App::focus`,
-and returns a `KeyOutcome` for what the key asks of the driver.
-`pattern` is the pattern box's `LineBox` (*Line editing*). `results_at`
-is a `ResultsAt`, `FirstRow` or `Below`: `FirstRow` when the results'
-selection is on the first row or there are no rows. The driver computes
-it from `Rows`' scroll on each call, since Up's row depends on it and
-`handle_key` holds no query state; a two-variant enum rather than a
-`bool`, so a call site cannot pass it the wrong way round unseen.
+**Keys.** `input::handle_key(focus, pattern, limit, results_at, key)` is
+the one decider for what a key does. It is the only writer of
+`App::focus`, and returns a `KeyOutcome` for what the key asks of the
+driver. `pattern` is the pattern box's `LineBox` (*Line editing*), and
+`limit` the limit control as an `Option<&mut LimitBox>`, `None` while
+hidden. `results_at` is a `ResultsAt`, `FirstRow` or `Below`: `FirstRow`
+when the results' selection is on the first row or there are no rows.
+The driver computes it from `Rows`' scroll on each call, since Up's row
+depends on it and `handle_key` holds no query state; a two-variant enum
+rather than a `bool`, so a call site cannot pass it the wrong way round
+unseen. `focus` is the `StoredFocus` (*The limit control*).
 
 | Key | Focus | Focus becomes | `KeyOutcome` |
 | --- | --- | --- | --- |
 | any key whose kind is not `Press` | any | unchanged | `Nothing` (some terminals also report releases; a key acts once) |
 | Ctrl-C | any | unchanged | `Quit` |
 | Tab | `Results` | unchanged | `Pick(Then::Run)` |
-| Tab | `Pattern`, `Download`, `History` | `next()` | `Nothing` |
+| Tab | `Pattern`, `Limit`, `Download`, `History` | `next()` | `Nothing` |
 | Shift-Tab (`BackTab`) | any | `prev()` | `Nothing` |
-| Down, with any modifiers | `Pattern` | `Results` | `Move(Pane::Results, Home)`: the first row is selected |
-| Right, with any modifiers, cursor at the end of the text | `Pattern` | `Download` | `Nothing` |
+| Down, with any modifiers | `Pattern`, `Limit` | `Results` | `Move(Pane::Results, Home)`: the first row is selected |
+| Right, with any modifiers, cursor at the end of the text | `Pattern`, `Limit` | `next()`: `Download`, `Results` | `Nothing` |
+| Left, with any modifiers, cursor at the start of the text | `Limit` | `prev()`: `Download` | `Nothing` |
+| Enter, `LimitBox::raised` is `Ok(n)` | `Limit` | `Pattern` | `Raise(n)` |
+| Enter, `raised` is `Err` | `Limit` | unchanged | `Nothing`: the control already shows the reason |
+| `q` | `Limit` | unchanged | `Quit`: the box takes only digits |
+| a digit, or another key the line-editing keymap binds that inserts no character | `Limit` | unchanged | `Nothing`: the box's text or cursor changes, and no debounce is armed, so a half-typed limit never runs |
+| any other key | `Limit` | unchanged | `Nothing` |
 | Enter | `Pattern` | unchanged | `RunNow` |
 | a key the line-editing keymap binds (*Line editing*) | `Pattern` | unchanged | `Edited` when the text changed, `Nothing` when only the cursor moved or the edit had nothing to act on |
 | any other key (Up, PgUp, PgDn, a function key, an unbound Ctrl or Alt chord) | `Pattern` | unchanged | `Nothing` |
-| Left | `Download` | `Pattern` | `Nothing` |
+| Left | `Download` | `prev()`: `Pattern` | `Nothing` |
+| Right, the limit control shown | `Download` | `next()`: `Limit` | `Nothing` |
 | `q` | `Download`, `Results`, `History` | unchanged | `Quit` |
 | any other key | `Download` | unchanged | `Nothing` (the button is disabled) |
 | Up or `k`, `results_at` is `FirstRow` | `Results` | `Pattern` | `Nothing` |
@@ -3452,12 +3490,13 @@ recall and the pick themselves are the driver's (rows 31, 32 and 35–37
 of the query table). Down from the pattern box always selects the first
 row, wherever an earlier visit left the selection.
 
-**Modifiers.** The pattern box's crossing keys, Down and Right at the
-end of the text, match whatever modifiers come with them, as `handle_key`
-already matched Right before 028: no line edit binds Down with any modifier, and a
-modified Right at the end of the text has nothing left to move over
-(Ctrl-, Alt- and Super-Right at the end all cross to the button). The
-line-editing keys match their modifiers exactly (*Line editing*).
+**Modifiers.** The text boxes' crossing keys, Down, Right at the end of
+the text and, in the limit control, Left at the start, match whatever
+modifiers come with them, as `handle_key` already matched Right before
+028: no line edit binds Down with any modifier, and a modified Right at
+the end of the text has nothing left to move over (Ctrl-, Alt- and
+Super-Right at the end all cross to the next control). The line-editing keys
+match their modifiers exactly (*Line editing*).
 
 `Edited` means the pattern's text differs after the key from before it:
 `LineBox::apply` compares the two, so a key that only moves the cursor,
@@ -3471,23 +3510,33 @@ and Alt chords in the results and the history do nothing: they are line
 edits only where there is a line.
 
 **Key hints.** The status block's second line is declared per focus as
-data: `input::hints(Focus) -> &'static [(&'static [KeyClass], &'static
-str)]`, each entry the key classes it names and its words, joined with
-" · " by `render`. `KeyClass` moves from the tests into `tui::input`
-(still declared with its list by one macro), with
+data: `input::hints(Focus, LimitShown) -> &'static [Hint]`, joined with
+" · " by `render`. A `Hint` is `{ keys: &'static [KeyClass], words:
+&'static str, to: Option<Focus> }`: the key classes it names, its words
+and, when the words name a control as where the key goes, that control.
+`KeyClass` is in `tui::input`, declared with its list by one macro, with
 `KeyClass::example(self) -> KeyEvent`, a representative key. So a hint
-names keys, and `key_table_is_exhaustive` asserts that every class a
-focus's hints name *does something* there: through `handle_key`, under
-both `ResultsAt` values, its example key moves focus or returns an outcome other than `Nothing`. A
-hint for a key the table drops, or one shown in the wrong focus, fails.
-The words:
+names keys, and `key_table_is_exhaustive` checks every hint through
+`handle_key`, under both `LimitShown` values and both `ResultsAt` values:
+
+- with `to: Some(control)`, each example key leaves focus on that
+  control;
+- with `to: None`, each example key moves focus, returns an outcome other
+  than `Nothing`, or, in the limit control, changes the box's text (Enter
+  is tried with a text `raised` accepts).
+
+A hint for a key the table drops, one shown in the wrong focus, or one
+that names the wrong control for what is shown, fails. The words, with
+`to` after an arrow:
 
 | Focus | Hints |
 | --- | --- |
-| `Pattern` | "type a glob" (`Char`) · "Enter: list now" · "↓: matches" · "Tab or → at the end: Download" · "Ctrl-C quit" |
-| `Download` | "←: pattern" · "Tab: results" · "q quit" · "Ctrl-C quit" |
-| `Results` | "↑↓ j k PgUp PgDn Home End: move" · "Tab: use and run" · "Enter: use and edit" · "→: history" · "type: new glob" · "q quit" |
-| `History` | "↑↓ j k PgUp PgDn Home End: move" · "Enter: recall" · "r: run again" · "←: results" · "q quit" |
+| `Pattern` | "type a glob" (`Char`) · "Enter: list now" · "↓: matches" ⇒ `Results` · "Tab or → at the end: Download" ⇒ `Download` · "Ctrl-C quit" |
+| `Limit` | "Enter: raise, rerun" · "type: edit (≤1 request/prefix)" (`Digit`) · "Tab: results" ⇒ `Results` · "q quit" |
+| `Download`, control hidden | "←: pattern" ⇒ `Pattern` · "Tab: results" ⇒ `Results` · "q quit" · "Ctrl-C quit" |
+| `Download`, control shown | "←: pattern" ⇒ `Pattern` · "Tab or →: raise the limit" ⇒ `Limit` · "q quit" · "Ctrl-C quit" |
+| `Results` | "↑↓ j k PgUp PgDn Home End: move" · "Tab: use and run" · "Enter: use and edit" · "→: history" ⇒ `History` · "type: new glob" · "q quit" |
+| `History` | "↑↓ j k PgUp PgDn Home End: move" · "Enter: recall" · "r: run again" · "←: results" ⇒ `Results` · "q quit" |
 
 "↑" leaving the results at the first row is not hinted: Up also moves
 the selection, so the hint would read as a move.
@@ -3625,11 +3674,11 @@ LineBox                                                       a text box's text;
   LineBox::value(&self) -> &str, cursor(&self) -> usize, visual_scroll(&self, width) -> usize
 ```
 
-**Every text box is a `LineBox`**: `App::pattern` is one, and so is task
-026's destination box. Its `Input` is private to `line_edit`, so outside
-that module there are exactly three ways to change a box's text or
-cursor: a key through `apply`, a whole new text through `replace`, and
-`go_to_end`.
+**Every text box is a `LineBox`**: `App::pattern` is one, and so are the
+limit control's number and task 026's destination box. Its `Input` is
+private to `line_edit`, so outside that module there are exactly three
+ways to change a box's text or cursor: a key through `apply`, a whole
+new text through `replace`, and `go_to_end`.
 
 - `apply` runs `request(key)` with `Input::handle`, and decides
   `Applied`: `Changed` when the text differs after the edit, `Unchanged`
@@ -3787,7 +3836,8 @@ issue every keystroke, short enough to feel live; the choice would be
 the same at 150 or 300 ms, since a needless query costs a cancel and a
 cache-served replan, never a wrong answer.
 
-**Issuing** is `Session::query_glob(pattern, &glob_options)`. The
+**Issuing** is `Session::query_glob(pattern, &glob_options)`, with the
+driver's `GlobOptions`, whose prefix limit row 33a can raise. The
 session cancels the query in flight (`CancelPrevious`) and parses the
 glob; a glob that fails to parse still comes back as a handle, which
 ends `Failed(InvalidGlob)`. The TUI never parses a glob itself: the
@@ -3799,15 +3849,17 @@ gets a `QueryId` from a counter in `Driver`.
 | Phase | Holds | Meaning |
 | --- | --- | --- |
 | `Idle` | nothing | The pattern is empty, or nothing has been issued. |
-| `Running` | the current query's id, pattern, `QueryHandle`, match count, listing failures and limit | The current query's events are read. |
-| `Ending` | the id, pattern, counts | The current query's stream has ended; its `finish` is in the finishing set. |
-| `Ended` | the id, pattern, counts and its `Outcome` | The current query has its terminal status. |
+| `Running` | the current query's id, pattern, `QueryHandle` and `Progress`: match count, listing failures and, once it stopped at the limit, the limit control's `LimitBox` | The current query's events are read. |
+| `Ending` | the id, pattern, and the `Progress`, moved from `Running` | The current query's stream has ended; its `finish` is in the finishing set. |
+| `Ended` | the id, pattern, counts, its `Outcome`, and the `LimitBox` if it has one, moved from `Ending` | The current query has its terminal status. |
 
-`Outcome` is `Complete`, `Incomplete { messages, lost, limit }`,
-`Cancelled`, or `ParseError { message }`, mapped from `TerminalStatus`
-field by field. The debounce deadline is a second, independent part of
-the state: `Option<Instant>`, set by an edit and cleared by issuing, by
-Enter and by an edit that empties the pattern.
+`Outcome` is `Complete`, `Incomplete { messages, lost }`, `Cancelled`,
+or `ParseError { message }`, mapped from `TerminalStatus` field by
+field. The status's `limit` is not mapped: for the current query its
+`LimitReached` event has already put the `LimitBox` in its phase, the
+one place the view keeps it. The debounce deadline is a second,
+independent part of the state: `Option<Instant>`, set by an edit and
+cleared by issuing, by Enter and by an edit that empties the pattern.
 
 **Finishing.** Every handle is finished: a superseded or emptied query's
 handle moves, with its id, into `finishing`, a `FuturesUnordered` of
@@ -3849,7 +3901,7 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 2 | `Idle`, `Ended` | edit | pattern empty | clears the deadline and the rows | `Idle` | `an_edit_that_empties_the_pattern_clears_the_results` |
 | 3 | `Running` | edit | pattern empty | clears the deadline and the rows; cancels the query through its `QueryCanceller` and moves its handle to `finishing` | `Idle` | `an_edit_that_empties_the_pattern_clears_the_results` |
 | 4 | `Ending` | edit | pattern empty | clears the deadline and the rows; its finish becomes another's | `Idle` | `an_edit_that_empties_the_pattern_clears_the_results` |
-| 5 | any | a key whose outcome is `Nothing` | — | no query effect | unchanged | `keys_that_leave_the_text_alone_change_no_query` |
+| 5 | any | a key whose outcome is `Nothing`, an edit of the limit control and a refused Enter there included | — | no query effect | unchanged | `keys_that_leave_the_text_alone_change_no_query`, `a_refused_limit_runs_nothing_and_says_why` |
 | 6 | `Idle` | deadline | (the pattern is non-empty: row 2 cleared the deadline otherwise) | issue | `Running` | `typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys` |
 | 7 | `Running`, `Ending`, `Ended` | deadline | pattern equals the last issued | clears the deadline | unchanged | `a_deadline_on_the_issued_pattern_issues_nothing` |
 | 8 | `Running`, `Ending` | deadline | pattern differs | issue; the old handle (`Running`) moves to `finishing`, or the old finish (`Ending`) becomes another's | `Running` | `a_refining_key_cancels_the_running_query_and_issues_the_next` |
@@ -3859,7 +3911,7 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 12 | `Running` | `Matches` | another query owns the rows | the rows become this query's, `Live`, holding the batch, with the selection at the top; count += batch | `Running` | `the_first_matches_replace_the_rows_and_later_ones_append` |
 | 13 | `Running` | `Matches` | this query owns the rows | appends the batch, then follows the rows' scroll and stores it; count += batch | `Running` | `the_first_matches_replace_the_rows_and_later_ones_append` |
 | 14 | `Running` | `ListingFailed` | — | records the message | `Running` | `listing_failures_and_the_limit_show_while_listing` |
-| 15 | `Running` | `LimitReached` | — | records the limit | `Running` | `listing_failures_and_the_limit_show_while_listing` |
+| 15 | `Running` | `LimitReached` | — | sets `Progress::limit` to `LimitBox::new`, which shows the control (*The limit control*); focus stays | `Running` | `listing_failures_and_the_limit_show_while_listing`, `the_limit_control_shows_only_for_the_stopped_query_in_the_box` |
 | 16 | `Running` | stream end (`next()` is `None`) | — | moves the handle to `finishing` | `Ending` | `typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys` |
 | 17 | `Ending` | the current `Finished` | `Completed` | outcome `Complete`; if it sent no match, the rows become its, empty; marks the cache size stale | `Ended` | `typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys`, and `a_query_with_no_matches_empties_the_results` |
 | 18 | `Ending` | the current `Finished` | `Failed(Incomplete)` | as row 17, outcome `Incomplete` | `Ended` | `an_incomplete_query_says_why` |
@@ -3878,6 +3930,8 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 31 | any | `Recall` | the history is non-empty | stores the selected entry's id as the history's selection; `LineBox::replace` sets the pattern's text to its glob, cursor at the end; deadline = now + `DEBOUNCE`, as for an edit, so row 7 issues nothing when it equals the last issued pattern | unchanged | `the_history_lists_queries_newest_first_and_enter_recalls_one` |
 | 32 | any | `Recall` | the history is empty | nothing (`handle_key` has already moved focus to the pattern) | unchanged | `recall_and_rerun_on_an_empty_history_do_nothing` |
 | 33 | any | `Rerun` | the history is non-empty | `LineBox::replace` sets the pattern's text to the selected entry's glob, cursor at the end; issue, as for Enter (row 10). It stores the entry's id as the history's selection. The session moves that entry to the top as its new run starts, and the selection follows it by id | `Running` | `an_incomplete_entry_is_marked_and_r_resumes_it_from_the_cache` |
+| 33a | `Running`, `Ending`, `Ended` | `Raise(n)` | (the control is shown, so the pattern box holds the current query's glob, and `n` is above its limit: `LimitBox::raised`) | sets the driver's `GlobOptions::max_prefixes` to `n`; issue, as for Enter (row 10) | `Running` | `raising_the_limit_reruns_the_glob_and_requests_only_the_rest` |
+| 33b | `Idle` | `Raise(n)` | — | unreachable: `Idle` has no query, so the control is hidden | — | — |
 | 34 | any | `Rerun` | the history is empty | nothing | unchanged | `recall_and_rerun_on_an_empty_history_do_nothing` |
 | 35 | any | `Pick(Run)` | the results hold rows | `LineBox::replace` sets the pattern's text to `pattern_for_match` of the selected row (the rows' `Scroll::selected`, clamped as `follow` clamps it) and the TUI's delimiter, cursor at the end; issue, as for Enter (row 10) | `Running` | `tab_in_the_results_runs_the_match_and_drills_down` |
 | 36 | any | `Pick(Edit)` | the results hold rows | `LineBox::replace` sets the pattern's text to the same, cursor at the end; clears the deadline; issues nothing | unchanged | `enter_in_the_results_puts_the_match_in_the_pattern_to_edit` |
@@ -3891,6 +3945,190 @@ is the session's `GlobOptions::delimiter`, which the driver holds.
 
 Quit does not wait for the queries' drains: a cancelled task holds
 nothing that outlives the process, and waiting would delay the exit.
+
+### The limit control
+
+When discovery stops at the prefix limit (*Discovery limits*), a number
+box appears between the pattern box and the Download button. Enter in it
+raises the limit and runs the same glob again at once; the cache serves
+what the stopped run received.
+
+```text
+┏ Pattern ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌ Raise 100000 to ───┐┌──────────┐
+┃ s3://bucket/logs/*/x/*                     ┃│1000000             ││ Download │
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└ 100437+ found ─────┘└──────────┘
+```
+
+The top border names the limit in force and the bottom one how many
+prefixes the stopped step had. Going on costs up to about one request
+per prefix at the next step, fewer when the pattern filters them first:
+in `*foo/*` the `foo/` drops most of what the first `*` found before
+anything is requested, though the limit counts them all. The box starts
+out holding a limit that lets that step pass, so from the pattern box the
+whole raise is Tab, Tab, Enter.
+
+**The box.** `tui::limit` holds it:
+
+```text
+LimitBox { hit: PrefixLimit, text: LineBox }      fields private
+  LimitBox::new(hit) -> LimitBox                  text = suggested(&hit), cursor at the end
+  LimitBox::raised(&self) -> Result<NonZeroUsize, NotALimit>
+  LimitBox::apply(&mut self, &KeyEvent)           a line edit; a character other than a digit is ignored
+NotALimit = Empty | TooLarge | NotAbove(NonZeroUsize)
+```
+
+- `suggested` multiplies the limit in force by ten until it is at least
+  `PrefixLimit::found()`, saturating, and always at least once. A plain
+  "ten times" would stop at the same step again when that step found
+  more than that.
+- `raised` is the one decider for which text is a limit. It is the only
+  source of the number in `KeyOutcome::Raise`, so an unusable limit can't
+  reach the driver. The text is digits only (`LimitBox::apply` asks
+  `line_edit::request` whether the key inserts a character, and ignores
+  one that isn't an ASCII digit; paste is ignored everywhere, row 26), so
+  "not a number" can only be the empty text. `0` and anything up to the
+  limit in force are `NotAbove`: such a run would stop at the same place
+  or sooner. Text that doesn't fit a `usize` is `TooLarge`.
+- **There is no other maximum.** A very large limit is what
+  `--max-prefixes` accepts too. The box shows the cost it can know, and a
+  run that turns out too big is stopped like any other, by refining the
+  pattern.
+- `status::limit_words(&LimitBox) -> (String, String)` words both
+  borders, an exhaustive `match` over `NotALimit`: "Raise 100000 to", and
+  below it "100437+ found" or, while `raised` refuses the text, "type a
+  number", "too large" or "not over 100000". So the reason shows before
+  Enter, and Enter on a refused text does nothing.
+
+**`PrefixLimit::found()`** is how many prefixes the refused set would
+have held: `Frontier::checked_extend` has the count in hand when it
+refuses. It is a lower bound. At an `Any` whose other scans were aborted
+they might have added more, and a later step can expand further; hence
+the "+". It predicts the next step's cost only as an upper estimate: up
+to about one request per prefix, fewer when the pattern filters them
+first or the cache answers. **The number accepted in the box, not
+`found`, is what guards every later step.** `PrefixLimit`'s `Display` and the daemon's
+`Limit` don't carry it. At an `Any` with several roots it depends on the
+order the scans arrive in, so the session oracle compares a stop's glob
+and limit, not the whole `PrefixLimit`.
+
+**When it shows.** The current query stopped at the limit, and the
+pattern box still holds that query's glob. `QueryView` decides it, given
+the pattern box's text:
+
+```text
+QueryView::limit_box(&self, pattern: &str) -> Option<&LimitBox>
+QueryView::limit_box_mut(&mut self, pattern: &str) -> Option<&mut LimitBox>
+QueryView::issued_is(&self, pattern: &str) -> bool        private: the phase's glob is `pattern`
+```
+
+Both ask `issued_is`, the one place the condition is written, and return
+the phase's box when it holds. They take the text rather than sit on
+`App`, so that the driver can hold the box, the focus and the pattern box
+mutably at once: `limit_box_mut` borrows only `App::view`, and
+`handle_key` gets the three fields apart. `App::limit_box()` passes its
+own pattern, for `render`.
+
+| Situation | Shown |
+| --- | --- |
+| nothing issued; the query hasn't hit the limit; it completed, failed otherwise, or didn't parse | no |
+| the query's `LimitReached` has arrived, in `Running`, `Ending` or `Ended` | yes |
+| the pattern box is edited, or a pick or a recall put another glob in it | no; again if the text goes back to the query's glob |
+| the raised re-run is listing | no |
+| the re-run ends without hitting the limit | no |
+| the re-run hits the raised limit | yes, a new box: that limit in force, that step's count |
+
+The box lives in the current query's phase: `Progress::limit` in
+`Running` and `Ending`, moved into `Ended` with the outcome. So replacing
+the phase drops it, and neither issuing nor clearing the pattern has to
+remember to. `Progress` is moved, never cloned (a `LineBox` can't be):
+the stream's end moves it into `Ending` and gives the finishing future a
+copy of the counts alone. It is the one place the current query's limit
+is kept, and the status line reads it through `QueryView::limit_hit()`,
+which ignores what the pattern box holds. Tying the control to the glob
+in the pattern box means Enter in it always runs what the box shows, and
+that typing a new glob gives the pattern its width back at once.
+
+**A hidden control can't have focus or act.** `Focus::next`, `prev` and
+the arrows take a `LimitShown` (`Yes` or `No`) and skip it when hidden.
+`handle_key` takes the box as `Option<&mut LimitBox>`, `Some` only from
+`limit_box_mut`, so `Raise` needs a shown box.
+
+`App::focus` is a `StoredFocus`, a newtype in `tui::state` whose `Focus`
+is private. `StoredFocus::get(LimitShown) -> Focus` is the only way to
+read it, and reads a stored `Limit` as `Pattern` when the control is
+hidden; `StoredFocus::set` is the only way to write it. `render` reads it
+through `App::focus()`, and `handle_key` with whether it was given a box,
+after the `Press` filter. The newtype, not a private field of `App`,
+holds the rule, because the driver must lend the focus to `handle_key`
+beside the pattern box and the limit box.
+
+Nothing hides the control under focus today: a successful Enter moves
+focus to the pattern box itself, and no other key there changes the
+pattern or issues. A later input that does (a click, a sheet) leaves the
+person in the pattern box, not on a control that isn't there, where no
+key would act.
+
+Enter leaves focus in the pattern box because no letter there is a
+command, and because a second Enter pressed by habit then only issues the
+same glob at the same limit. Kept in the control, it would raise the
+limit again whenever the re-run had already stopped a second time.
+Appearing never moves focus either.
+
+**Whose limit it is: the TUI's.** `Raise(n)` sets
+`Driver::glob_options.max_prefixes`, which starts as `--max-prefixes` and
+is what every later query is issued with: a refined or new glob, a
+recall, `r`, a pick. It is what restarting with a higher `--max-prefixes`
+gives, without losing the cache and the history. Row 33a is its only
+writer and `raised` only returns a higher number, so **within one TUI the
+limit never goes down**. The next stop shows the limit in force.
+
+The alternative was a limit per glob. Refining `logs/*/x/*` to
+`logs/*/x/*.gz` would then stop again at the old limit, the main path
+through the TUI, and a history entry would need to store its limit and
+show it for `r` to make sense. What the chosen rule gives up is the old,
+lower guard for an unrelated broad glob typed later; that listing is
+stopped by typing on, as any is.
+
+**What the re-run requests.** A limit is not part of any cached answer:
+the cache is asked about listings, first pages, existence checks and
+heads, none of which carries one. So the re-run is an ordinary re-issue
+(*History*, *What re-issuing does*). It plans the glob from the start,
+asks the same questions in the same steps, and the cache answers what the
+stopped run received. By stop site (*Discovery limits*):
+
+| Where discovery stopped | What the stopped run left | The re-run |
+| --- | --- | --- |
+| An `Any` whose output is spent: a finished scan took the set over the limit | every scan that finished, the one that went over included, is `Exhausted`: a scan is never cut at the limit. The scans aborted then are `Open` at their last received page, or Absent if none had arrived. | Hits the finished ones, Resumes the `Open` ones, lists the Absent ones; then the next step's requests |
+| A simple append | nothing: it stops before its first request | makes every check |
+| Appends, after an `Any` | the `Any`'s scans `Exhausted`; no candidate checked | Hits the scans; checks the candidates |
+| A scanning `Any` or a `**`, before its first request (an unchecked set, or carried prefixes, over the limit) | the earlier scans `Exhausted`, and the checks made | Hits those; then this step's requests |
+
+So what the limit cut short is mostly listings that never started, and
+the re-run starts them. **No page the stopped run received is requested
+again.** Exceptions, all of them the cache's own rules and the same for
+`r`:
+
+- a page still in flight when its scan was aborted was never received, so
+  it is asked for again: at most one for each scan in flight, which
+  `--max-parallelism` bounds;
+- an `Open` delimited listing whose token S3 has expired fails its
+  resume, which the run reports, and starts over on the run after (rows
+  16 and 5 of *How a listing ends*);
+- a directory bucket, and a cache that saw an order violation, store
+  nothing, so everything is requested again.
+
+These are accepted: each is rare or small, and none gives a wrong answer.
+Listings that failed in the stopped run are tried again too.
+The re-run sends every match again, from the cache or not. The old rows
+stay, dimmed, until its first match (row 12), and its history entry is
+the same entry with a new run (H2). As with any cache hit, cached parts
+have their listing's age, which the status line shows.
+
+A raise while the stopped query is still `Running` or `Ending`
+supersedes it, and the new query waits for its tasks to drop before it
+plans (*Draining a stopped query*), so it meets no held lease in normal
+running. `**` expansion's cap is not a stop and loses nothing, so it
+never brings up the control.
 
 ### The status line
 
@@ -3920,9 +4158,13 @@ The left side, decided in this order:
 3. Otherwise the phase: `Idle` gives `Prompt`, `Running` and `Ending`
    give `Listing`, `Ended` gives its outcome's state.
 
-`Incomplete`'s `why` is worded from the outcome: a limit names the flag
-that raises it (`--max-prefixes`, per *A discovery limit is reported,
-never silent*); listing failures give their count and the first message;
+`Incomplete`'s `why` is worded from the query: a limit
+(`QueryView::limit_hit`) reads "incomplete · prefix limit", and
+`Listing`'s adds "prefix limit" the same way. The status line names no
+flag: the control beside the pattern box says what the limit is and
+raises it. The words are short because the line's right side takes about
+30 columns; "2 matches · 1.50 MB · incomplete · prefix limit" fits an
+80-column terminal. Listing failures give their count and the first message;
 losses give `Lost`'s `Display`. A message is cut to the line's width,
 first line only.
 
@@ -4023,10 +4265,17 @@ task 009's `list_history` will. It holds plain values, and no
   entry starts a new *run* of that entry and moves it to the top; the
   entry shows its latest run. So "an entry whose last run was partial"
   is an entry whose `state` is `Incomplete`, and re-issuing it updates the
-  same entry. The key is the glob text alone. Each session has one fixed
-  set of `GlobOptions`: the TUI's come from its config, and the daemon's
-  from its flags, one session per connection. So within a session the
-  same glob always means the same query.
+  same entry. The key is the glob text alone. Within a session every
+  option that decides what a glob matches (the delimiter, `cross_delim`)
+  is fixed: the TUI's come from its config, and the daemon's from its
+  flags, one session per connection. The one option that can change is
+  the TUI's prefix limit (row 33a), and it decides how far a run may go,
+  not what the glob means: runs that complete under different limits
+  match the same things. So within a session the same glob always means
+  the same query, and an entry stores no limit. An entry that an earlier
+  limit cut short reads "incomplete", and `r` or a recall runs it with the
+  limit now in force. Because the limit only goes up, no re-run stops
+  where an earlier run of the glob got past.
 - **Newest first** means by the start of the latest run, ordered by a
   sequence number `History::begin` takes, not by wall time.
 - **`matches`** counts the matches the run's `QueryHandle::next` returned,
@@ -4454,7 +4703,12 @@ process-global; its tests rely on nextest's one process per test.
 | The selection is always inside the window, and "… N more" counts only items below it | `Scroll::follow` is the only writer of an offset; `scroll_follow_matches_the_brute_force_window`, a property test against an oracle that tries every offset |
 | Arriving rows keep the selected row visible, and on its line, except once: when the count line first appears under a view that showed the last row, the window moves down one so the selection stays above it | `Rows::items` is private and only appended to while its owner is unchanged; row 13 follows the scroll after the append and stores it, so a move starts from the drawn window. `arriving_rows_keep_the_selected_row_in_place` checks both: a mid-list selection keeps its line exactly, and the bottom case shifts by exactly one with the selection still visible, then Up moves the highlight one line with the content unchanged |
 | A new query's rows start at the top | the results' `Scroll` lives in `Rows`, and new `Rows` start at `Scroll::TOP`; `a_new_query_resets_the_selection_to_the_top` |
-| Only `handle_key` moves focus | `App::focus` is written in `handle_key` alone; `Recall`'s move to the pattern is its row, not the driver's |
+| A hidden limit control never has focus and can't raise anything | `Focus::next` and `prev` skip it by `LimitShown`; type: a `StoredFocus` can be read only through `get(LimitShown)`, which reads `Limit` as `Pattern` when hidden, and `handle_key`'s `Raise` needs the `&mut LimitBox` that only `QueryView::limit_box_mut` gives. `focus_cycle_visits_every_control_and_shift_tab_reverses_it` runs both ways; `a_stored_limit_focus_without_its_box_is_the_pattern_box`; `the_limit_control_shows_only_for_the_stopped_query_in_the_box` |
+| Tab, Enter from the pattern box never raises the limit, whenever the control appears | `Focus::next(Pattern)` is `Download` for both `LimitShown` values, and appearing never moves focus; `tab_enter_from_the_pattern_never_raises` |
+| The limit control's box is the current query's | type: it is inside `Phase`, so it goes when the phase is replaced |
+| The TUI's limit never goes down, and the control's limit in force is the driver's | type: `KeyOutcome::Raise`'s number comes only from `LimitBox::raised`, which is above the hit limit; row 33a is the only writer of `max_prefixes`, and it issues, which replaces the phase and the box in it. `a_raised_limit_holds_for_later_queries` |
+| A raised re-run requests no page the stopped run received, and its results equal a fresh uncached run's | the cache's questions carry no limit, so the re-run asks the same ones; `a_raised_limit_requests_only_what_the_stopped_run_did_not_receive`, one case per stop site |
+| Only `handle_key` moves focus | `StoredFocus::set` is called in `handle_key` alone; `Recall`'s move to the pattern is its row, not the driver's |
 | A key acts once | the `Press` filter in `handle_key`; `keys_that_leave_the_text_alone_change_no_query` sends a release |
 | The TUI spawns no task or thread | the spawn lint, with no exception in `tui` |
 | Nothing the crate writes to stderr reaches the terminal while the TUI is up: no log line, no panic message, no progress output | `stderr_capture`'s active flag, read by its writer and by `main`'s panic hook; `Progress::print` writes through it and `progress` is hidden for `tui`; clippy `disallowed-macros` on `std::eprintln`, `std::eprint`, `std::println` and `std::print`, with the untriaged `expect`s above. `held_output_is_written_after_the_capture_ends` writes a log line and reports a panic during a capture, and asserts nothing reached the sink until the capture ended, then both in order. `a_throttle_during_a_capture_writes_nothing_to_the_sink` drives `Retrier` through a throttled request (as `retry`'s own throttle tests do) with `progress` hidden and a capture active, and asserts the sink is empty until the capture ends, which then replays the notice |
@@ -4464,8 +4718,12 @@ process-global; its tests rely on nextest's one process per test.
 | Rule | Decider | Consumers |
 | --- | --- | --- |
 | What a key does, and where focus goes | `input::handle_key`, returning `KeyOutcome`; `Focus::next` and `Focus::prev` for the order | `Driver::apply` |
-| Which key is which line edit, and whether it changed the text | `line_edit::request` (`ADDED`, then `tui-input`'s map), run by `LineBox::apply` | `handle_key` for the pattern box; task 026's destination box |
+| Which key is which line edit, and whether it changed the text | `line_edit::request` (`ADDED`, then `tui-input`'s map), run by `LineBox::apply` | `handle_key` for the pattern box; `LimitBox::apply`; task 026's destination box |
 | A text box's whole new text | `LineBox::replace` | `Driver::apply` (rows 31, 33, 35, 36) |
+| Whether the limit control is shown | `QueryView::issued_is` with the phase's box, asked through `limit_box` and `limit_box_mut` | `render` and its `layout` (through `App::limit_box`), `handle_key` |
+| Which control has focus | `StoredFocus::get` | `handle_key`; `render`, through `App::focus()` |
+| Which text is a limit, and why not | `LimitBox::raised`, returning `NotALimit`; worded by `status::limit_words` | `handle_key`'s Enter, the control's border |
+| The limit the control offers | `limit::suggested` | `LimitBox::new` |
 | Which keys a focus's hints name | `input::hints` | `render`; checked by `key_table_is_exhaustive` |
 | The pattern text a match is picked as | `glob_matcher::pattern_for_match`, escaping through `glob_matcher::escape_literal` | `Driver::apply` (rows 35 and 36) |
 | Whether the terminal's keyboard protocol is pushed | `TerminalGuard::enter`, from `supports_keyboard_enhancement` | `restore_once` |
@@ -4526,12 +4784,15 @@ from a settable test `Clock` shared by the cache and the driver.
   changes the text and one that only moves the cursor, and Up and `k`
   with the results' selection on the first row and below it, so
   `ResultsAt` is a dimension of the guard, through an exhaustive `match`
-  over it), and asserts the focus each key leaves and the `KeyOutcome` it
+  over it; `LimitShown` is another, and with it shown the box's text is
+  accepted or refused, and the cursor at its start, inside it or at its
+  end), and asserts the focus each key leaves and the `KeyOutcome` it
   returns, so a new control or key row fails until it is classified. It
   covers the rows 028 adds: Tab in the results, Down in the pattern box
   (plain and modified), Up at the top, and Enter in the results. It also
-  checks the hints: every class `input::hints(focus)` names does
-  something in that focus (*Focus and keys § Key hints*).
+  checks the hints: every class `input::hints(focus, shown)` names does
+  something in that focus, and lands on the control the hint names
+  (*Focus and keys § Key hints*).
 - `line_editing_keys_do_what_they_say`: the table test of the line-editing
   keymap, in `tui::line_edit`'s unit tests, at the lowest layer that sees
   it (a `LineBox`, no driver). Its rows are one plain list, `rows()`;
@@ -4601,6 +4862,60 @@ from a settable test `Clock` shared by the cache and the driver.
   deadline issues nothing; a typed key then arms it, and Enter there
   issues), and `picking_from_empty_results_does_nothing` (Tab and Enter
   with no rows and with a query that matched nothing).
+- The limit control's:
+  - `a_raised_limit_requests_only_what_the_stopped_run_did_not_receive`,
+    beside the session's tests, since the cache and the engine decide it.
+    One case per stop site: `{a,b}/*/*` with a `Parked` source holding
+    `b/`'s second page, so that scan is aborted with one page received;
+    `a/*/**`; `*/x`; `{d0,d1,d2,d3}/*`; and `*{q,b/x}*`. Each runs under
+    a limit of 2, then under 20 over the same cache. The second run
+    completes with the matches of an uncached (`PassThrough`) run under
+    20. The requests of the two runs together, as a multiset, are exactly
+    those of one run under 20 over an empty `Cache`, so nothing received
+    is requested again and nothing needed is skipped. That count is
+    compared with a cold cache, not with the uncached run, because one
+    cached run already answers some of its own questions, so it makes
+    fewer requests than an uncached one. The first case also asserts a
+    Resume, and that the stopped runs of the cases with a scan made
+    requests, so the comparison isn't empty.
+    Mutation: run the second query over a new cache; the multisets differ.
+    The case-wide limit in `prop_session_matches_uncached` stays: a step
+    that raised it would change the strategy's shape, and the committed
+    regression seeds would stop replaying their cases.
+  - `raising_the_limit_reruns_the_glob_and_requests_only_the_rest`,
+    through the driver: `*/x` stops at 2 of 5 directories; Tab, Tab, Enter;
+    the fake's log grows by the checks and never repeats the root's
+    listing; the rows are all five matches, the state is complete, the
+    history has one entry, complete, and the control is gone.
+  - `the_limit_control_shows_only_for_the_stopped_query_in_the_box`: not
+    drawn or reachable by Tab, Right or Shift-Tab before the stop; drawn
+    after it, with the focus unmoved; hidden by an edit, and back when
+    the edit is undone; hidden while a raised re-run is held mid-listing
+    and once it completes; back, naming the raised limit, when the re-run
+    stops at a later part of the pattern.
+  - `tab_enter_from_the_pattern_never_raises`: with the control hidden,
+    shown before the Tab, and arriving between the Tab and the Enter,
+    focus is on the Download button at the Enter, the outcome is not a
+    `Raise`, and no query is issued under a higher limit. Mutation:
+    `next(Pattern)` gives `Limit` when shown.
+  - `a_stored_limit_focus_without_its_box_is_the_pattern_box`, a unit
+    test: `handle_key` with a stored `Limit` and no box takes a character
+    as the pattern box does (`Edited`, and the stored focus is then
+    `Pattern`), and Enter gives `RunNow`; `StoredFocus::get` reads
+    `Limit` only when shown.
+  - `a_refused_limit_runs_nothing_and_says_why`: empty, `0`, the limit in
+    force and a number past `usize`: Enter issues nothing, keeps focus and
+    the border says why; a letter leaves the text alone.
+  - `a_raised_limit_holds_for_later_queries`: after a raise, a new glob
+    that needs it completes, and so does `r` on an entry stopped earlier.
+  - `the_limit_control_fits_80_columns`: on an 80-column `TestBackend`,
+    both borders' words for a nine-digit limit and count, every
+    `NotALimit`'s words, the "· incomplete · prefix limit" state beside
+    the cache size and age, and the control's hints are drawn whole, and
+    the Download button is where it was.
+  - `suggested_passes_the_step_that_stopped`, a unit table: ten times,
+    a hundred times when more were found, and saturation.
+  - `a_frontier_holds_at_most_its_limit` also checks `found`.
 - `pattern_for_match_matches_exactly_its_key`, beside the parser's
   property tests (*Focus and keys § Picking a match*), plus
   `pattern_for_match_appends_a_star_to_a_prefix_only`, a unit test of
@@ -4641,14 +4956,16 @@ from a settable test `Clock` shared by the cache and the driver.
 ### Modules
 
 - `tui::state`: `App`, what is shown: focus, the pattern (a `LineBox`), the cache size,
-  and the `QueryView`; `Focus` with `next`, `prev` and `ALL`.
+  and the `QueryView`; `Focus` with `next`, `prev` and `ALL`;
+  `StoredFocus` and `LimitShown`.
 - `tui::scroll`: `Scroll`, `Window` and `Move`; `follow`, `window` and
   `moved`. Pure, with no ratatui types, so its property test needs no
   terminal.
 - `tui::driver`: `Driver`, the session, the current and finishing
   queries; `next_input` and `apply`; and `QueryView` (`Phase`, `Rows` with
-  their scroll, the history snapshot with its scroll and selected id, the
-  pane heights, the deadline, the stale-size mark), with fields private to
+  their scroll, the history snapshot with its
+  scroll and selected id, the pane heights, the deadline, the stale-size
+  mark), with fields private to
   this module and read-only accessors.
 - `tui::status`: the deciders and wording of the status line, the
   results title and the history's entries, and `status::age`.
@@ -4657,6 +4974,8 @@ from a settable test `Clock` shared by the cache and the driver.
   `TestBackend`.
 - `tui::input`: maps a key onto `App`'s focus and pattern and returns a
   `KeyOutcome`, `Move`, `Pane` and `Then` included.
+- `tui::limit`: `LimitBox`, `NotALimit` and `suggested`: the limit
+  control's number, over a `LineBox`.
 - `tui::line_edit`: `ADDED`, `request` and `LineBox` (`apply`, `replace`,
   `go_to_end` and read accessors), the line-editing keymap and the text
   box every box is, over a private `tui-input` `Input`.
