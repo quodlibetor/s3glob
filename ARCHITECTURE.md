@@ -245,6 +245,18 @@ classification is in both the pipeline and the oracle.
   one. `generators_produce_folder_markers_and_delimiter_alternatives`
   counts such keys and fails if there are none, so the oracle properties
   always see empty components.
+- Two older losses on empty *edge* components are parked in the
+  oracle properties by an untriaged allowlist,
+  `proptests::untriaged_loss(entity, delimiter, cross_delim) ->
+  Option<&'static str>`, which names the owning task. Each property
+  skips only a missing entity that this function excuses. With
+  `cross_delim` on, an entity ending in two delimiters (`[!a]` over
+  `::`) is task 034. An entity starting with the delimiter, reached
+  through an empty candidate that `get_exact` skips (`{bac,}` over `/b`),
+  is task 035. Each property asserts that no entity with an empty
+  *middle* component is excused, and that the cases needing an excuse
+  stay a small share. `untriaged_losses_stay_parked` fails once either
+  task fixes its loss, so the allowlist only shrinks.
 
 ## Session cache
 
