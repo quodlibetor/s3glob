@@ -2166,8 +2166,8 @@ demand through a mise task.
     included). The uncached side builds its matcher through the same
     `GlobOptions::matcher`, so both parse the glob the same way. Steps
     draw their glob from the case's small pool, so globs recur and H2
-    is exercised. An `Overlap { glob }` step starts run A of a glob,
-    starts run B of the same glob (the session is `RunConcurrently`, so
+    is exercised. An `Overlap { older, newer }` step with `older ==
+    newer` starts run A of a glob, starts run B of the same glob (the session is `RunConcurrently`, so
     A keeps running), cancels A, finishes B, and only then finishes A.
     B is checked as a query step and A as a cancelled one, and A's late
     end is the write the `RunId` check must drop. After every step the
@@ -2182,9 +2182,21 @@ demand through a mise task.
     `RunState::of`, because a model that calls the decider cannot catch a
     wrong decider. The match count is the sum of the `Matches` batches the
     oracle read; `listed_at` is the terminal report's `oldest_listed_at`.
+    The model then folds (*TUI § History*, *Folding empty entries*)
+    from its own sequence numbers and states, at each run's end in end
+    order, never at check time: it drops each glob that is empty by the
+    model's own predicates (with its own `ever_matched`) and has a
+    settled glob with a later sequence number. A dropped glob issued
+    again starts afresh in the model. `Overlap { older, newer }` takes
+    two independent glob indexes, so an older run can end after a newer
+    one settled. The pool includes globs that match nothing in
+    the keyspace, so empty `Complete` runs occur as well as cancelled
+    ones.
     It compares the entries in newest-first order and every field, ids
-    excepted, which are checked only to be distinct and stable for a
-    glob. This comparison runs after the step's existing checks, so a
+    excepted, which are checked only to be distinct, and stable for a
+    glob while it stays listed; a glob dropped and issued again must get
+    an id never seen before, so the check keeps a set of every id seen,
+    not only a map from glob to id. This comparison runs after the step's existing checks, so a
     case that breaks an earlier rule still fails with that rule's message.
   - The regression cases named in *Invariants* sit beside it, and
     `oracle_catches_*` cases run it against a broken `SessionCache` for
@@ -2193,7 +2205,11 @@ demand through a mise task.
     with one `Overlap` step under a `SessionBreak::StaleRunWrites`. That
     break turns off the recorder's `RunId` check through a `#[cfg(test)]`
     switch on `History`, and the test asserts the error names the history
-    step. The single-query regression helper beside the property keeps
+    step.
+    `oracle_catches_a_fold_that_never_runs` runs a case that types
+    through non-matches under a `SessionBreak::NoFold`, which turns off
+    `History::fold` through a second `#[cfg(test)]` switch, and asserts
+    the error names the history step. The single-query regression helper beside the property keeps
     `Session::query(matcher)`: it reads no history.
 - **`prop_cached_source_matches_direct`** (task 005) is the seam oracle.
   - It runs random sequences of `ListingSource` calls against a
@@ -3714,13 +3730,13 @@ task 009's `list_history` will. It holds plain values, and no
   `Session::query(matcher)` has no glob text and records nothing. Only
   tests call it, and the session oracle's step loop uses `query_glob`
   (*Tests*).
-- **No bound, no eviction.** An entry is a glob and a few values; the
+- **No bound, no eviction for size.** An entry is a glob and a few values; the
   cache it describes is itself unbounded until task 015.
-- **Every debounced query is recorded**, including the prefixes a typist
-  paused on: the session cannot tell a pause from a choice. They end
-  `Incomplete(Cancelled)` when superseded mid-listing. Whether the pane
-  should hide or fold them is for the maintainer to judge once the pane
-  is in use (task 007's review of the pane).
+- **Every debounced query is recorded, and empty ones are folded
+  away.** The session cannot tell a pause from a choice, so each
+  debounced pattern starts a run and an entry, and the history then
+  removes the empty ones a later run has settled past (*Folding empty
+  entries*, below). A pattern typed through is therefore not left behind.
 - **Lock order: `queries`, then `history`.** `History::begin` (H1, H2)
   runs inside `Session::launch`, which holds the `queries` lock. No code
   takes `queries` while holding `history`: the recorder's writes take
@@ -3745,6 +3761,93 @@ the same pattern, or `r`), from overwriting the newer run.
 | H6 | run `r`'s handle is dropped before its `finish` returns: the `Recorder`'s `Drop` | the entry's run is `r` and it is `Listing` | `state = RunState::of(&RunOutcome::Cancelled)`, since the drop cancelled it; `listed_at` as H5 | `dropping_a_handle_marks_its_run_cancelled` |
 | H7 | H4, H5 or H6 | the entry's run is newer than `r` | nothing | `a_superseded_run_never_overwrites_the_newer_one`, and the session oracle's `Overlap` step |
 | H8 | H6 | the entry's run is `r` and it has ended | nothing (`end` consumes the recorder's drop as it records the end) | `dropping_a_handle_marks_its_run_cancelled` |
+| H9 | any `record_end` (H5, H6, and the H7 and H10 writes it drops) | — | `History::fold` removes every empty entry that some entry started after it and settled; see below. `fold` is idempotent, so a dropped write's call changes nothing unless another run's end left work | `typing_through_non_matches_leaves_only_the_match`, `a_streak_of_non_matches_keeps_the_newest`, `an_unsettled_newer_run_keeps_the_non_match`, `an_empty_run_ending_after_a_newer_settled_run_removes_itself`, `a_cancelled_run_that_never_matched_folds_away`, `a_cancelled_rerun_of_an_entry_that_matched_stays`, `a_failed_empty_run_folds_older_ones_and_stays`, `a_folded_glob_issued_again_gets_a_fresh_id`, and the session oracle |
+| H10 | H4, H5 or H6 | run `r`'s entry was removed by `fold` | nothing: `latest` finds no entry | `an_empty_run_ending_after_a_newer_settled_run_removes_itself` |
+
+**Folding empty entries** (task 030, the maintainer's rule). Two
+predicates on an entry, both private to `session::history`. The stored
+`Entry` gains `ever_matched: bool`, set by H4 when a write that passed
+the `RunId` check adds at least one match; it is not part of
+`HistoryEntry`.
+
+```text
+settled(e) = e.state != Listing                       the latest run has ended
+empty(e)   = settled(e) && e.matches == 0 && match e.state {
+               Complete               => true          it matches nothing now
+               Incomplete(Cancelled)  => !e.ever_matched
+               Incomplete(Failed)     => false
+               Listing                => unreachable by settled(e)
+             }
+```
+
+The `match` is exhaustive with no `_` arm, so a new `RunState` or
+`Partial` fails to compile until it is classified.
+
+**Invariant F: no empty entry has a settled entry whose latest run
+started after its own** (by `RunId`, the history's order). So a streak
+of non-matches shows only its newest, and a run that settles, matching
+or not, removes every empty entry before it back to the previous
+non-empty settled entry, whatever their text: typing `logs/2025`,
+backspacing to `logs/202`, then `logs/2024*` leaves only `logs/2024*`.
+An empty entry newer than every settled one stays, so the last thing
+you ran shows even when it matched nothing.
+
+- **Why cancelled counts as empty, once.** A pattern superseded while
+  still listing ends `Incomplete(Cancelled)` (H6, or `finish` on a
+  dropped stream), and with 0 matches it is as much typing noise as a
+  `Complete` non-match. A run cancelled after matching has
+  `matches > 0` and is never empty. An entry that has ever matched is
+  never empty by a cancel either: `r` or a recall resets it to 0
+  matches (H2), and typing over it before its first page must not
+  delete an entry that has shown results. A deliberate broad glob
+  cancelled before its first match and then refined away from does fold
+  away; one cancelled after its first batch has matches and stays.
+- **Why failed does not.** `Incomplete(Failed)` with 0 matches is an
+  error the user may want to re-issue with `r`; it is settled (it folds
+  older empties) but never removed.
+- **`History::fold(&mut self)` is the one decider and the only remover.**
+  It is called at the end of every `record_end` under the same `history`
+  lock that wrote the state, so the invariant holds at every lock
+  release and `history()` never sees a violating snapshot. It computes
+  the newest settled `RunId` over all entries and keeps an entry unless
+  it is empty and its run is older than that. **The entry that just
+  ended is folded like any other**: superseded handles finish
+  concurrently (the driver's `finishing` set), so an older empty run can
+  end after a newer run has settled from a cache hit, and must then
+  remove itself. "Remove empties older than the run that ended" is the
+  wrong rule this names. `begin` never needs to fold: it makes one entry
+  unsettled and settles nothing. Enforcement: `entries` is a private
+  field of `History`, so only `session::history` can touch it, and in
+  that module `fold`'s `retain` is the one removal; the oracle catches a
+  removal anywhere else as a missing entry.
+- **Every session folds.** `fold` is in the session, so the daemon and
+  task 009's `list_history` see folded history too. An agent has already
+  read a superseded 0-match answer when the next query settles; task 009
+  may add a session option if `list_history` needs every run.
+- **A removed entry is gone, its id with it.** `EntryId`s are never
+  reused, so a re-issued glob of a removed entry gets a fresh entry (H1).
+  An older run of a removed entry still finishing finds no entry in
+  `latest`, and its writes are dropped, as in H7.
+- **The selection.** An `Option<EntryId>` that names a removed entry is
+  unlisted, so the selection falls to the newest entry (*Selection*);
+  pinned by the TUI test `a_selected_entry_that_folds_away_selects_the_newest`.
+
+**Testing it.** The session oracle's `HistoryModel` applies the fold
+itself, from the model's own run order and states, never by calling
+`fold`. **The model is stateful**: it removes globs at each run's end,
+in the order the session's runs end, and never filters at check time.
+F is necessary but not sufficient: once `y` settles and removes `x`,
+re-issuing `y` makes it `Listing` again, and a from-scratch evaluation
+of F would wrongly keep `x`. The model also tracks `ever_matched` per
+glob, reset when a glob is removed. The oracle already compares the
+whole snapshot after each step, so a fold that removes too much or too
+little fails it. To reach an older empty run ending after a newer one
+settled, the `Overlap` step becomes `Overlap { older, newer }` with
+independent glob indexes: run A of `older` starts, run B of `newer`
+starts, A is cancelled, B finishes, then A finishes. `older == newer`
+is the old step and still covers H7. The negative control is
+`oracle_catches_a_fold_that_never_runs` (*Tests*), as `skip_run_check`
+is for H7.
 
 **`RunState::of(&RunOutcome)` is the one decider for "incomplete", and
 the only producer of a `RunState`** other than `begin`'s `Listing`. It
@@ -3813,8 +3916,8 @@ The id is written only by a `Move` (row 30), a `Recall` (row 31) or a
 `Rerun` (row 33), each storing the entry it acted on. Until one of those
 happens it is `None`, and the selection is the newest entry, worked out
 again at every refresh: a new query's entry, arriving on top, becomes the
-selection. An id that is no longer listed also selects the newest entry;
-nothing removes entries, so this cannot happen yet. The selected entry is
+selection. An id that is no longer listed, because `fold` removed its entry,
+also selects the newest entry. The selected entry is
 drawn reversed while the history has focus. Enter recalls the selected
 glob into the pattern box (row 31); `r` issues it at once (row 33). The
 selection is what task 026 moves focus to when a download starts.
