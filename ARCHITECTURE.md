@@ -3416,7 +3416,9 @@ protocol's query, `CSI ? u`, and a primary device attributes query, and
 reads until the device attributes reply, so a terminal without the
 protocol answers at once. When it says yes, the guard pushes
 `KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES` and nothing else,
-and records that it did; `restore_once` pops it before leaving the
+marking the push in the state it shares with the panic hook just before
+writing it, so a push that fails partway is still popped (popping an
+empty stack does nothing); `restore_once` pops it before leaving the
 alternate screen, on every way out, the panic hook's included. The
 protocol keeps a separate flag stack for each screen, so leaving the
 alternate screen drops the flags even if the pop were lost. What the

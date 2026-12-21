@@ -23,10 +23,14 @@ use std::thread::{self, ThreadId};
 use anyhow::Result;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::event::EventStream;
+use ratatui::crossterm::event::{
+    EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    supports_keyboard_enhancement,
 };
 
 pub(crate) use driver::Config;
@@ -62,7 +66,8 @@ pub(crate) async fn run<S: PageSource>(
     Ok(())
 }
 
-/// Raw mode and the alternate screen, held while the TUI runs.
+/// Raw mode, the alternate screen and, where the terminal has it, the
+/// kitty keyboard protocol's disambiguation flag, held while the TUI runs.
 ///
 /// The panic hook restores the terminal before the panic message prints, so
 /// the message lands on the normal screen; dropping the guard restores it
@@ -70,24 +75,51 @@ pub(crate) async fn run<S: PageSource>(
 /// own thread: a task's panic elsewhere is caught and recorded by
 /// `crate::spawn`, and the TUI keeps running.
 struct TerminalGuard {
-    active: Arc<AtomicBool>,
+    held: Arc<Held>,
+}
+
+/// What the guard has done to the terminal, shared with the panic hook.
+struct Held {
+    /// Raw mode and the alternate screen are on, and not yet restored.
+    active: AtomicBool,
+    /// The keyboard enhancement flags were pushed, so the restore pops them.
+    pushed: AtomicBool,
 }
 
 impl TerminalGuard {
+    /// Must run before the `EventStream` exists: the keyboard protocol's
+    /// query reads its reply from the terminal's input.
     fn enter() -> io::Result<Self> {
-        let active = Arc::new(AtomicBool::new(true));
-        install_restore_hook(Arc::clone(&active), thread::current().id());
-        let guard = TerminalGuard { active };
+        let held = Arc::new(Held {
+            active: AtomicBool::new(true),
+            pushed: AtomicBool::new(false),
+        });
+        install_restore_hook(Arc::clone(&held), thread::current().id());
+        let guard = TerminalGuard { held };
         // Held until the restore, so another thread's log line or panic
         // message can't draw over the TUI.
         crate::stderr_capture::begin();
         enable_raw_mode()?;
         execute!(stdout(), EnterAlternateScreen)?;
+        // Super (Cmd) and Ctrl-Backspace reach the line editor as distinct
+        // keys only under the protocol: legacy bytes carry no Super, and
+        // send Ctrl-Backspace as Backspace or C-h (Alt-Backspace, ESC DEL,
+        // is distinct either way). Without it, or when the query fails or
+        // times out, the TUI runs on legacy bytes.
+        if matches!(supports_keyboard_enhancement(), Ok(true)) {
+            // Marked first, so a failed push is still popped: popping an
+            // empty stack is harmless.
+            guard.held.pushed.store(true, Ordering::SeqCst);
+            execute!(
+                stdout(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+        }
         Ok(guard)
     }
 
     fn restore(&self) -> io::Result<()> {
-        restore_once(&self.active)
+        restore_once(&self.held)
     }
 }
 
@@ -100,28 +132,36 @@ impl Drop for TerminalGuard {
 }
 
 /// Chains onto the current hook, so `main`'s hook still sees every panic.
-fn install_restore_hook(active: Arc<AtomicBool>, tui_thread: ThreadId) {
+fn install_restore_hook(held: Arc<Held>, tui_thread: ThreadId) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if thread::current().id() == tui_thread {
             // The panic message that follows matters more than this error.
-            let _ = restore_once(&active);
+            let _ = restore_once(&held);
         }
         previous(info);
     }));
 }
 
-/// Restores the terminal the first time it is called while `active`; the
+/// Restores the terminal the first time it is called while active; the
 /// hook and the guard's drop both run on a panic.
-fn restore_once(active: &AtomicBool) -> io::Result<()> {
-    if active.swap(false, Ordering::SeqCst) {
-        // Both are attempted, raw mode first, so one failing still undoes
-        // the other; the first error is the one reported.
+fn restore_once(held: &Held) -> io::Result<()> {
+    if held.active.swap(false, Ordering::SeqCst) {
+        // Each step is attempted, raw mode first, so one failing still
+        // undoes the others; the first error is the one reported. The flags
+        // are popped before leaving the alternate screen, whose stack they
+        // were pushed on.
         let raw = disable_raw_mode();
+        let flags = if held.pushed.load(Ordering::SeqCst) {
+            execute!(stdout(), PopKeyboardEnhancementFlags)
+        } else {
+            Ok(())
+        };
         let screen = execute!(stdout(), LeaveAlternateScreen);
         // On the normal screen now: what was held is written there.
         crate::stderr_capture::end();
         raw?;
+        flags?;
         screen?;
     }
     Ok(())
