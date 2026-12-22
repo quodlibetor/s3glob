@@ -1,0 +1,332 @@
+//! How `s3glob tui` ends when nobody quits it, on a real pseudo-terminal:
+//! what a signal, a closed terminal and an input that ends leave behind.
+//! Nothing is listed: the one request, the bucket's check at startup, is
+//! answered here, on a loopback port of its own.
+#![cfg(unix)]
+
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
+use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use assert_fs::TempDir;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::process::{Pid, Signal, ioctl_tiocsctty, kill_process, setsid};
+use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+use rustix::termios::{Action, Termios, Winsize, tcflow, tcgetattr, tcsetwinsize};
+
+/// No wait in these tests is longer.
+const DEADLINE: Duration = Duration::from_secs(10);
+
+/// What the terminal answers to crossterm's keyboard query: it has the kitty
+/// protocol, with no flag on, and it is a VT220.
+const KEYBOARD_REPLY: &[u8] = b"\x1b[?0u\x1b[?62c";
+/// The query it answers.
+const KEYBOARD_QUERY: &str = "\x1b[?u\x1b[c";
+/// The last of what the TUI turns on.
+const CAPTURED: &str = "\x1b[?1006h";
+/// The mouse modes, the keyboard flags and the alternate screen, turned off.
+const UNDONE: [&str; 5] = [
+    "\x1b[?1000l",
+    "\x1b[?1002l",
+    "\x1b[?1006l",
+    "\x1b[<1u",
+    "\x1b[?1049l",
+];
+
+/// A pseudo-terminal. The slave stays open here, so its settings and output
+/// outlast the TUI.
+struct Pty {
+    master: File,
+    slave: OwnedFd,
+}
+
+impl Pty {
+    fn open() -> Self {
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let name = ptsname(&master, Vec::new()).unwrap();
+        // Or the TUI would hold its own terminal's other end open.
+        rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC).unwrap();
+        let slave = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(OpenptFlags::NOCTTY.bits().cast_signed())
+            .open(OsStr::from_bytes(name.as_bytes()))
+            .unwrap();
+        let size = Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        tcsetwinsize(&slave, size).unwrap();
+        Pty {
+            master: master.into(),
+            slave: slave.into(),
+        }
+    }
+
+    fn stdio(&self) -> Stdio {
+        self.slave.try_clone().unwrap().into()
+    }
+
+    /// Read what has been written, waiting for up to `wait` for the first of it.
+    fn read(&mut self, wait: Duration) -> Vec<u8> {
+        let mut fds = [PollFd::new(&self.master, PollFlags::IN)];
+        let wait = Timespec::try_from(wait).unwrap();
+        if poll(&mut fds, Some(&wait)).unwrap() == 0 {
+            return Vec::new();
+        }
+        let mut buffer = vec![0; 65536];
+        let n = self.master.read(&mut buffer).unwrap();
+        buffer.truncate(n);
+        buffer
+    }
+}
+
+/// Answer the first request `listener` gets with an empty 200.
+fn answer_one_request(listener: &TcpListener) {
+    let wait = Timespec::try_from(DEADLINE).unwrap();
+    let mut fds = [PollFd::new(listener, PollFlags::IN)];
+    assert_eq!(poll(&mut fds, Some(&wait)).unwrap(), 1, "no request came");
+    let (mut stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        stream.read_exact(&mut byte).unwrap();
+        request.extend(byte);
+    }
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+        .unwrap();
+}
+
+/// The settings a shell would find changed.
+fn settings(termios: &Termios) -> impl PartialEq + std::fmt::Debug + use<> {
+    (
+        termios.input_modes,
+        termios.output_modes,
+        termios.control_modes,
+        termios.local_modes,
+    )
+}
+
+/// The TUI, killed if a test ends without it having ended.
+struct Tui {
+    child: Child,
+    /// Everything it has written.
+    output: String,
+    _home: TempDir,
+}
+
+impl Drop for Tui {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Tui {
+    /// Start it as its own session's leader, with `terminal` as its
+    /// controlling terminal and output, reading `stdin`; and wait until it
+    /// asks about the keyboard, which nothing has answered.
+    fn start_unanswered(terminal: &mut Pty, stdin: Stdio) -> Self {
+        let home = TempDir::new().unwrap();
+        let s3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", s3.local_addr().unwrap());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_s3glob"));
+        command
+            .args(["tui", "bucket"])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("TERM", "xterm-256color")
+            .env("AWS_ENDPOINT_URL", endpoint)
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env("AWS_ACCESS_KEY_ID", "test")
+            .env("AWS_SECRET_ACCESS_KEY", "test")
+            .env("AWS_REGION", "us-east-1")
+            .env("TUI_PANEL_SELECT_CLIPBOARD", "none")
+            .stdin(stdin)
+            .stdout(terminal.stdio())
+            .stderr(terminal.stdio());
+        // Without it an instrumented binary writes its coverage to the
+        // working directory.
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
+        // SAFETY: both are single system calls, which allocate nothing.
+        unsafe {
+            command.pre_exec(|| {
+                setsid()?;
+                ioctl_tiocsctty(std::io::stdout().as_fd())?;
+                Ok(())
+            });
+        }
+        let mut tui = Tui {
+            child: command.spawn().unwrap(),
+            output: String::new(),
+            _home: home,
+        };
+        answer_one_request(&s3);
+        tui.read_until(terminal, KEYBOARD_QUERY);
+        tui
+    }
+
+    /// Start it, reading `input` or else `terminal`, and wait until it holds
+    /// the terminal and has drawn.
+    fn start(terminal: &mut Pty, input: Option<&mut Pty>) -> Self {
+        let stdin = input
+            .as_ref()
+            .map_or_else(|| terminal.stdio(), |i| i.stdio());
+        let mut tui = Self::start_unanswered(terminal, stdin);
+        let keys = input.unwrap_or(terminal);
+        keys.master.write_all(KEYBOARD_REPLY).unwrap();
+        tui.read_until(terminal, CAPTURED);
+        tui.read_until(terminal, "Pattern");
+        assert!(tui.output.contains("\x1b[>1u"), "{:?}", tui.output);
+        tui
+    }
+
+    fn read_until(&mut self, terminal: &mut Pty, text: &str) {
+        let deadline = Instant::now() + DEADLINE;
+        while !self.output.contains(text) {
+            assert!(Instant::now() < deadline, "no {text:?}: {:?}", self.output);
+            let read = terminal.read(Duration::from_millis(100));
+            self.output.push_str(&String::from_utf8_lossy(&read));
+        }
+    }
+
+    fn signal(&self, signal: Signal) {
+        kill_process(Pid::from_child(&self.child), signal).unwrap();
+    }
+
+    /// Wait for it to end within `limit`, reading what it writes to
+    /// `terminal`, if that is still open.
+    fn end(&mut self, mut terminal: Option<&mut Pty>, limit: Duration) -> ExitStatus {
+        let deadline = Instant::now() + limit;
+        loop {
+            let status = self.child.try_wait().unwrap();
+            // After the status, so nothing written before the end is missed.
+            if let Some(terminal) = &mut terminal {
+                loop {
+                    let read = terminal.read(Duration::ZERO);
+                    if read.is_empty() {
+                        break;
+                    }
+                    self.output.push_str(&String::from_utf8_lossy(&read));
+                }
+            }
+            if let Some(status) = status {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "it never ended");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// It ended with an error that says `why`, on the normal screen, and
+    /// undid what it had turned on.
+    fn assert_restored(&self, status: ExitStatus, why: &str) {
+        assert_eq!(status.code(), Some(1), "{status:?}: {:?}", self.output);
+        for sequence in UNDONE {
+            let count = self.output.matches(sequence).count();
+            assert_eq!(count, 1, "{sequence:?} in {:?}", self.output);
+        }
+        let normal_screen = self.output.rsplit("\x1b[?1049l").next().unwrap();
+        let says = format!("Error: {why}\r\n");
+        assert!(normal_screen.contains(&says), "{normal_screen:?}");
+    }
+}
+
+#[test]
+fn a_signal_ends_the_tui_and_restores_the_terminal() {
+    for (signal, why) in [
+        (Signal::TERM, "stopped by SIGTERM"),
+        (Signal::HUP, "stopped by SIGHUP"),
+        (Signal::INT, "stopped by SIGINT"),
+    ] {
+        let mut terminal = Pty::open();
+        let before = settings(&tcgetattr(&terminal.slave).unwrap());
+        let mut tui = Tui::start(&mut terminal, None);
+        assert_ne!(settings(&tcgetattr(&terminal.slave).unwrap()), before);
+        tui.signal(signal);
+        let status = tui.end(Some(&mut terminal), DEADLINE);
+        tui.assert_restored(status, why);
+        assert_eq!(settings(&tcgetattr(&terminal.slave).unwrap()), before);
+    }
+}
+
+/// crossterm never reports the end of its input; it reads it again and
+/// again, on a whole core.
+#[test]
+fn input_that_ends_ends_the_tui_while_its_terminal_lives() {
+    let mut terminal = Pty::open();
+    let mut input = Pty::open();
+    let mut tui = Tui::start(&mut terminal, Some(&mut input));
+    // Until crossterm waits for a key, and the loop for its clock.
+    thread::sleep(Duration::from_millis(200));
+    drop(input);
+    let status = tui.end(Some(&mut terminal), Duration::from_secs(3));
+    tui.assert_restored(status, "the terminal's input ended");
+}
+
+/// Every write fails then, ratatui's complaint about the hidden cursor
+/// included.
+#[test]
+fn a_terminal_that_closes_ends_the_tui_without_a_panic() {
+    let mut terminal = Pty::open();
+    let mut tui = Tui::start(&mut terminal, None);
+    // To the Download button, where the cursor is hidden.
+    let seen = tui.output.len();
+    terminal.master.write_all(b"\t").unwrap();
+    let deadline = Instant::now() + DEADLINE;
+    while !tui.output[seen..].contains("\x1b[?25l") {
+        assert!(Instant::now() < deadline, "{:?}", &tui.output[seen..]);
+        let read = terminal.read(Duration::from_millis(100));
+        tui.output.push_str(&String::from_utf8_lossy(&read));
+    }
+    drop(terminal);
+    let status = tui.end(None, DEADLINE);
+    assert_eq!(status.code(), Some(1), "{status:?}");
+}
+
+/// crossterm reads the ended input for ever there too, on the TUI's own
+/// thread, so nothing could act on a SIGHUP that was caught.
+#[test]
+fn a_terminal_that_closes_under_the_keyboard_query_ends_the_tui() {
+    let mut terminal = Pty::open();
+    let stdin = terminal.stdio();
+    let mut tui = Tui::start_unanswered(&mut terminal, stdin);
+    drop(terminal);
+    let status = tui.end(None, DEADLINE);
+    assert_eq!(status.signal(), Some(Signal::HUP.as_raw()), "{status:?}");
+}
+
+/// The first signal's restore waits for a terminal that takes no output. A
+/// second SIGHUP doesn't count: a terminal that closes sends two.
+#[test]
+fn a_second_signal_ends_a_tui_that_is_blocked() {
+    for caught in [&[Signal::TERM][..], &[Signal::HUP, Signal::HUP]] {
+        let mut terminal = Pty::open();
+        let mut tui = Tui::start(&mut terminal, None);
+        tcflow(&terminal.slave, Action::OOff).unwrap();
+        for signal in caught {
+            tui.signal(*signal);
+            thread::sleep(Duration::from_millis(200));
+            assert_eq!(tui.child.try_wait().unwrap(), None, "{signal:?}");
+        }
+        tui.signal(Signal::TERM);
+        let status = tui.end(None, DEADLINE);
+        assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status:?}");
+    }
+}

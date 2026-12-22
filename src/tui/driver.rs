@@ -29,6 +29,7 @@ use super::scroll::{Move, Scroll, Wheel};
 use super::select::{Act, Button, PaneText, Selection};
 use super::sheet::{self, Listing, Sheet, SheetSettings, StartRequest};
 use super::state::{App, Focus, LimitShown};
+use super::stop::Stop;
 use crate::bucket::Bucket;
 use crate::cache::Cache;
 use crate::download::CommonDir;
@@ -635,6 +636,8 @@ impl Finished {
 
 /// One thing the loop woke for.
 pub(crate) enum Input {
+    /// The TUI must end, whatever it is doing.
+    Stop(Stop),
     Terminal(Event),
     /// The terminal's event stream ended.
     TerminalEnded,
@@ -763,14 +766,17 @@ impl<S: PageSource> Driver<S> {
         self.clipboard = env;
     }
 
-    /// Wait for the next input. Input comes first, so typing stays
+    /// Wait for the next input. A stop comes first: it must not wait behind
+    /// a stream of keys, and `stops` must see that the input has ended
+    /// before `events` reads it. The terminal comes next, so typing stays
     /// responsive under a stream of matches; the deadline comes before
     /// query events, so a long stream can't delay a refinement, and so do
     /// the downloads, whose clock can't starve what is below it. Every arm
     /// is cancel-safe.
-    pub(crate) async fn next_input<E>(&mut self, events: &mut E) -> Input
+    pub(crate) async fn next_input<E, T>(&mut self, events: &mut E, stops: &mut T) -> Input
     where
         E: Stream<Item = io::Result<Event>> + Unpin,
+        T: Stream<Item = Stop> + Unpin,
     {
         let Driver {
             app,
@@ -796,6 +802,7 @@ impl<S: PageSource> Driver<S> {
         let reading = running.is_some();
         tokio::select! {
             biased;
+            Some(stop) = stops.next() => Input::Stop(stop),
             event = events.next() => match event {
                 Some(Ok(event)) => Input::Terminal(event),
                 Some(Err(e)) => Input::TerminalError(e),
@@ -858,6 +865,7 @@ impl<S: PageSource> Driver<S> {
             }
             Input::Terminal(Event::Mouse(event)) => return Ok(self.on_mouse(event)),
             Input::Terminal(Event::FocusGained | Event::FocusLost | Event::Paste(_)) => {}
+            Input::Stop(stop) => return Err(io::Error::other(stop)),
             Input::TerminalEnded => return Ok(Flow::Quit),
             Input::TerminalError(e) => return Err(e),
             Input::Deadline => {

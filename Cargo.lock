@@ -3569,6 +3569,7 @@ dependencies = [
  "scopeguard",
  "serde",
  "serde_json",
+ "signal-hook",
  "tempfile",
  "testcontainers",
  "tokio",

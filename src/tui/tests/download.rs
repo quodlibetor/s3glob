@@ -723,7 +723,10 @@ async fn run_from<S: PageSource>(
         Ok(())
     };
     let copy = |_: &str, _| {};
-    let ended = crate::tui::run_on(terminal, restore, h.driver, h.events, &*h.clock, copy).await;
+    let ended = crate::tui::run_on(
+        terminal, restore, h.driver, h.events, h.stops, &*h.clock, copy,
+    )
+    .await;
     assert_eq!(on_disk_at_restore, on_disk, "restored first");
     assert_eq!(names(dir.path()), complete, "no partial file is left");
     ended
@@ -795,6 +798,19 @@ async fn an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file() {
     assert_eq!(input.unwrap_err().to_string(), "no more input");
     let draw = run_until_end(Vec::new(), true).await;
     assert_eq!(draw.unwrap_err().to_string(), "the terminal is gone");
+}
+
+/// D11, and row 29a, with the sheet open.
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_a_download_leaves_no_partial_file() {
+    let dir = TempDir::new().unwrap();
+    let mut h = held(&dir).await;
+    h.press(KeyCode::Char('d')).await;
+    assert!(h.app().sheet.is_some());
+    let stop = Stop::Signal(StopSignal::Terminate);
+    h.stop.unbounded_send(stop).unwrap();
+    let ended = run_from(h, &dir, &["whole-1"], Vec::new(), false).await;
+    assert_eq!(ended.unwrap_err().to_string(), "stopped by SIGTERM");
 }
 
 /// D11's bound, over all the downloads together.

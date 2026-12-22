@@ -6,8 +6,9 @@
 //! holds the text selected with the mouse and [`clipboard`] sends it,
 //! [`limit`] is the limit control's number, [`sheet`] what a download will
 //! take and [`downloads`] the ones started, [`driver`] runs the queries and
-//! [`status`] words their state; this module owns the terminal and the
-//! event loop.
+//! [`status`] words their state, [`stop`] says when a signal or the end of
+//! the input must end the TUI; this module owns the terminal and the event
+//! loop.
 
 mod clipboard;
 mod downloads;
@@ -22,6 +23,7 @@ mod select;
 mod sheet;
 mod state;
 mod status;
+mod stop;
 #[cfg(test)]
 mod tests;
 
@@ -51,13 +53,15 @@ use tui_panel_select::ClipboardMode;
 pub(crate) use clipboard::Env as ClipboardEnv;
 pub(crate) use driver::Config;
 use driver::{Driver, Flow};
+use stop::{Stop, Stops};
 
 use crate::cache::Cache;
 use crate::listing::PageSource;
 use crate::session::Clock;
 
-/// Run the TUI until the user quits. The terminal is restored on return,
-/// on error and on a panic of this thread. Nothing here spawns: every
+/// Run the TUI until the user quits, a signal stops it or its input ends;
+/// the last two are errors. The terminal is restored on return, on error
+/// and on a panic of this thread. Nothing here spawns: every
 /// future is polled by this loop; the queries' tasks are the session's, and
 /// the downloads' are `crate::download`'s.
 pub(crate) async fn run<S: PageSource>(
@@ -65,7 +69,11 @@ pub(crate) async fn run<S: PageSource>(
     config: Config,
     clock: Arc<dyn Clock>,
 ) -> Result<()> {
+    // Before the terminal is changed: a signal's default action would leave
+    // it so.
+    let stops = Stops::install()?;
     let guard = TerminalGuard::enter()?;
+    stops.entered();
     let terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     let size = terminal.size()?;
     let driver = Driver::new(cache, config, size);
@@ -75,6 +83,7 @@ pub(crate) async fn run<S: PageSource>(
         restore,
         driver,
         EventStream::new(),
+        stops,
         &*clock,
         clipboard::copy,
     )
@@ -84,11 +93,12 @@ pub(crate) async fn run<S: PageSource>(
 /// Run the loop on `terminal`, then, however the loop ended, restore the
 /// terminal and stop the downloads. An error returned before that would end
 /// the process with temporary files left behind.
-async fn run_on<B, S, E>(
+async fn run_on<B, S, E, T>(
     mut terminal: Terminal<B>,
     restore: impl FnOnce() -> io::Result<()>,
     mut driver: Driver<S>,
     mut events: E,
+    mut stops: T,
     clock: &dyn Clock,
     copy: impl FnMut(&str, ClipboardMode),
 ) -> Result<()>
@@ -96,9 +106,22 @@ where
     B: Backend<Error: Send + Sync + 'static>,
     S: PageSource,
     E: Stream<Item = io::Result<Event>> + Unpin,
+    T: Stream<Item = Stop> + Unpin,
 {
-    let ended = event_loop(&mut terminal, &mut driver, &mut events, clock, copy).await;
-    drop(terminal);
+    let ended = event_loop(
+        &mut terminal,
+        &mut driver,
+        &mut events,
+        &mut stops,
+        clock,
+        copy,
+    )
+    .await;
+    // Dropping it would show the cursor too, but reports a failure with
+    // `eprintln!`, which panics when stderr is the terminal that closed.
+    if terminal.show_cursor().is_err() {
+        std::mem::forget(terminal);
+    }
     let restored = restore();
     driver.stop_downloads().await;
     ended?;
@@ -106,10 +129,11 @@ where
     Ok(())
 }
 
-async fn event_loop<B, S, E>(
+async fn event_loop<B, S, E, T>(
     terminal: &mut Terminal<B>,
     driver: &mut Driver<S>,
     events: &mut E,
+    stops: &mut T,
     clock: &dyn Clock,
     mut copy: impl FnMut(&str, ClipboardMode),
 ) -> Result<()>
@@ -117,10 +141,11 @@ where
     B: Backend<Error: Send + Sync + 'static>,
     S: PageSource,
     E: Stream<Item = io::Result<Event>> + Unpin,
+    T: Stream<Item = Stop> + Unpin,
 {
     loop {
         terminal.draw(|frame| render::draw(frame, driver.app(), clock.now()))?;
-        let input = driver.next_input(events).await;
+        let input = driver.next_input(events, stops).await;
         match driver.apply(input)? {
             Flow::Continue => {}
             // Between frames: the sequence it may write to stdout can't land

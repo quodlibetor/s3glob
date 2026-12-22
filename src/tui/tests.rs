@@ -39,6 +39,7 @@ use super::render::draw;
 use super::scroll::{Move, Scroll};
 use super::sheet::StartRequest;
 use super::state::{App, Focus, LimitShown};
+use super::stop::{Stop, StopSignal};
 use crate::S3Object;
 use crate::cache::Cache;
 use crate::download::fake::FakeS3;
@@ -259,6 +260,8 @@ struct Harness<S: PageSource> {
     driver: Driver<S>,
     keys: UnboundedSender<io::Result<Event>>,
     events: UnboundedReceiver<io::Result<Event>>,
+    stop: UnboundedSender<Stop>,
+    stops: UnboundedReceiver<Stop>,
     clock: Arc<TestClock>,
     cache: Arc<Cache<S>>,
     /// What downloads come from.
@@ -274,6 +277,7 @@ struct Step {
 
 fn input_name(input: &Input) -> &'static str {
     match input {
+        Input::Stop(_) => "stop",
         Input::Terminal(Event::Key(_)) => "key",
         Input::Terminal(Event::Mouse(_)) => "mouse",
         Input::Terminal(_) => "terminal",
@@ -437,10 +441,13 @@ impl<S: PageSource> Harness<S> {
             ratatui::layout::Size::new(WIDTH, HEIGHT),
         );
         let (keys, events) = unbounded();
+        let (stop, stops) = unbounded();
         Harness {
             driver,
             keys,
             events,
+            stop,
+            stops,
             clock,
             cache,
             s3,
@@ -460,7 +467,10 @@ impl<S: PageSource> Harness<S> {
     }
 
     async fn step(&mut self) -> Step {
-        let input = self.driver.next_input(&mut self.events).await;
+        let input = self
+            .driver
+            .next_input(&mut self.events, &mut self.stops)
+            .await;
         let name = input_name(&input);
         let flow = self.driver.apply(input).unwrap();
         Step { input: name, flow }
@@ -484,7 +494,7 @@ impl<S: PageSource> Harness<S> {
     /// Whether a step is ready now, without letting time pass.
     fn nothing_ready(&mut self) -> bool {
         self.driver
-            .next_input(&mut self.events)
+            .next_input(&mut self.events, &mut self.stops)
             .now_or_never()
             .is_none()
     }
@@ -1169,9 +1179,31 @@ async fn an_input_error_ends_the_loop_with_it() {
         h.keys
             .unbounded_send(Err(io::Error::other("tty gone")))
             .unwrap();
-        let input = h.driver.next_input(&mut h.events).await;
+        let input = h.driver.next_input(&mut h.events, &mut h.stops).await;
         let err = h.driver.apply(input).unwrap_err();
         assert_eq!(err.to_string(), "tty gone", "{kind:?}");
+    }
+}
+
+/// Row 29a, in every phase: a stop is an error that says why, and is read
+/// before a key already waiting.
+#[tokio::test(start_paused = true)]
+async fn a_stop_ends_the_loop_with_its_reason() {
+    let stops = [
+        (Stop::Signal(StopSignal::Hangup), "stopped by SIGHUP"),
+        (Stop::Signal(StopSignal::Interrupt), "stopped by SIGINT"),
+        (Stop::Signal(StopSignal::Terminate), "stopped by SIGTERM"),
+        (Stop::InputEnded, "the terminal's input ended"),
+    ];
+    for (stop, says) in stops {
+        for kind in PHASES {
+            let (mut h, _release) = in_phase(kind).await;
+            h.key(KeyCode::Char('x'));
+            h.stop.unbounded_send(stop).unwrap();
+            let input = h.driver.next_input(&mut h.events, &mut h.stops).await;
+            let err = h.driver.apply(input).unwrap_err();
+            assert_eq!(err.to_string(), says, "{kind:?}");
+        }
     }
 }
 
@@ -2266,6 +2298,7 @@ enum Case {
     Resize,
     OtherTerminalEvent,
     Mouse,
+    Stop,
     TerminalEnded,
     TerminalError,
     DeadlineSamePattern,
@@ -2353,6 +2386,7 @@ fn input_cases(input: &Input) -> Vec<Case> {
                 vec![Case::OtherTerminalEvent]
             }
         },
+        Input::Stop(_) => vec![Case::Stop],
         Input::TerminalEnded => vec![Case::TerminalEnded],
         Input::TerminalError(_) => vec![Case::TerminalError],
         Input::Deadline => vec![Case::DeadlineSamePattern, Case::DeadlineOtherPattern],
@@ -2387,6 +2421,7 @@ fn sample_inputs() -> Vec<Input> {
         Input::Terminal(Event::FocusLost),
         Input::Terminal(Event::Mouse(mouse)),
         Input::Terminal(Event::Paste(String::new())),
+        Input::Stop(Stop::InputEnded),
         Input::TerminalEnded,
         Input::TerminalError(io::Error::other("x")),
         Input::Deadline,
@@ -2684,6 +2719,7 @@ fn classified() -> Vec<(PhaseKind, Case, &'static str)> {
         "q_asks_before_stopping_a_download_and_ctrl_c_does_not",
     );
     each(&all, C::Quit, "ctrl_c_quits_from_the_download_button");
+    each(&all, C::Stop, "a_stop_ends_the_loop_with_its_reason");
     each(&all, C::TerminalEnded, "the_input_ending_quits");
     each(
         &all,

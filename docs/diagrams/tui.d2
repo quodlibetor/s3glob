@@ -9,12 +9,13 @@ terminal: "terminal\n(raw mode, alternate screen)" {shape: rectangle}
 
 loop: "tui::run\nthe event loop on main's block_on thread;\nTerminalGuard; panic hook (TUI thread only)" {
   select: "Driver::next_input\none biased select!" {
-    i1: "1. EventStream (keys, mouse, resize)"
-    i2: "2. debounce deadline"
-    i3: "3. finishing: finish() of\nsuperseded and ended queries"
-    i4: "4. progress clock, 100 ms,\nwhile a download is live"
-    i5: "5. current query's next()"
-    i6: "6. one-second tick"
+    i1: "1. Stops: a stop signal, or the\nterminal's input ended"
+    i2: "2. EventStream (keys, mouse, resize)"
+    i3: "3. debounce deadline"
+    i4: "4. finishing: finish() of\nsuperseded and ended queries"
+    i5: "5. progress clock, 100 ms,\nwhile a download is live"
+    i6: "6. current query's next()"
+    i7: "7. one-second tick"
   }
   apply: "Driver::apply\nthe one decider for the query state"
   select -> apply: "Input"
@@ -35,15 +36,16 @@ session: "Session (CancelPrevious)\nquery_glob; history()" {shape: rectangle}
 cache: "Cache\nstats(): stored_bytes" {shape: cylinder}
 capture: "stderr_capture\nholds log lines, progress lines and\nother threads' panic messages\nwhile the TUI is up"
 
-terminal -> loop.select.i1: "events"
+terminal -> loop.select.i1: "hung up?"
+terminal -> loop.select.i2: "events"
 loop.apply -> input: "key, click"
 input -> limit: "raised"
 input -> sheet: "keys while it is open"
 loop.apply -> download: "start; queue later matches;\ndrain on the progress clock; cancel"
 loop.apply -> state: "writes"
 loop.apply -> session: "issue: query_glob, with the\nlimit now in force;\nafter every input: history()"
-session -> loop.select.i5: "QueryEvent"
-session -> loop.select.i3: "TerminalStatus"
+session -> loop.select.i6: "QueryEvent"
+session -> loop.select.i4: "TerminalStatus"
 loop.apply -> cache: "stats() on the tick\nafter a Finished"
 session -> cache
 render -> state: "reads"

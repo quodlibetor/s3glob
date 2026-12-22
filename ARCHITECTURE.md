@@ -4019,6 +4019,7 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 27 | any | `Quit(Now)`, or `Quit(Ask)` | no download is live, or `Quit(Now)`, or the question is already asked | returns; `tui::run` stops the live downloads (D11); dropping the driver drops every unfinished handle, which cancels its query | — | `ctrl_c_quits_from_the_download_button`, `quitting_cancels_the_running_query`, and 011's `q_is_text_in_the_pattern_and_quits_elsewhere_and_ctrl_c_always_quits` |
 | 28 | any | the terminal's event stream ends | — | returns, as Quit | — | `the_input_ending_quits` |
 | 29 | any | the terminal's event stream errors | — | ends the loop with the error; `tui::run` restores the terminal, stops the live downloads (D11), then returns it | — | `an_input_error_ends_the_loop_with_it`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file` |
+| 29a | any | a `Stop`: SIGHUP, SIGINT, SIGTERM, or the terminal's input ended (*The terminal § Ending without a key*), the sheet open or not | — | ends the loop with an error that names it; then as row 29 | — | `a_stop_ends_the_loop_with_its_reason`, `a_stop_during_a_download_leaves_no_partial_file` |
 | 30 | any | `Move(pane, m)` | — | moves that pane's scroll by `m` (*Results and history scrolling*); no query effect | unchanged | results: `the_results_scroll_and_the_more_line_counts_only_rows_below`; history: `the_history_lists_queries_newest_first_and_enter_recalls_one` |
 | 31 | any | `Recall` | the history is non-empty | stores the selected entry's id as the history's selection; `LineBox::replace` sets the pattern's text to its glob, cursor at the end; deadline = now + `DEBOUNCE`, as for an edit, so row 7 issues nothing when it equals the last issued pattern | unchanged | `the_history_lists_queries_newest_first_and_enter_recalls_one` |
 | 32 | any | `Recall` | the history is empty | nothing (`handle_key` has already moved focus to the pattern) | unchanged | `recall_and_rerun_on_an_empty_history_do_nothing` |
@@ -5010,7 +5011,7 @@ query stays current through `Ending`, and its feeds wait for the outcome
 | D8 | `Ended` | `x` on its entry | — | nothing | `Ended` | `x_does_nothing_without_a_live_download` |
 | D9 | `Live`, `Fixed` | anything that happens to a query, its entry's re-run included | — | nothing | unchanged | `a_new_query_leaves_the_download_running`, `matches_so_far_are_the_matches_at_enter` |
 | D10 | `Live`, `Ended` | the entry's re-run ends with no matches, and a later run settles | — | nothing: a kept entry doesn't fold | unchanged | `an_entry_with_a_download_survives_a_rerun_that_matches_nothing` |
-| D11 | `Live` | the TUI ends: quit, the input stream ending or failing, or a draw failing | — | `Driver::stop_downloads` | — | `quitting_stops_downloads_and_leaves_no_partial_file`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file` |
+| D11 | `Live` | the TUI ends: quit, a stop signal, the terminal's input ending, the input stream ending or failing, or a draw failing | — | `Driver::stop_downloads` | — | `quitting_stops_downloads_and_leaves_no_partial_file`, `a_stop_during_a_download_leaves_no_partial_file`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file` |
 | D12 | `Live` | a download task panics | — | `crate::spawn` records its `Lost`; the rest go on | `Live`; then `SomeFailed` at D7 | `a_panicking_download_is_lost_and_the_rest_are_saved` |
 | D13 | `Live`, `Growing` | the current query's `Matches` | — | queues the batch's objects and adds the batch to `total` | unchanged | `all_with_later_matches_saves_what_the_listing_finds_after_the_start` |
 | D14 | `Live`, `Growing` | the current query's `Finished` | — | drops the queue; `SetOf::of_outcome` | `Live`, `Fixed` | the same test for `Whole`; `an_incomplete_listing_never_reports_all`, one case each for a failed request and the prefix limit |
@@ -5033,13 +5034,13 @@ sent. That drain's report meets a run already `Ended`, which answers
 `a_failure_read_after_a_late_cancel_is_some_failed` sends it through the
 driver, under both policies.
 
-**Ending the TUI.** `tui::run` keeps the loop's result, whether a quit or
-an error from the input or from drawing. It restores the terminal, awaits
+**Ending the TUI.** `tui::run` keeps the loop's result, whether a quit, a
+stop or an error from the input or from drawing. It restores the terminal, awaits
 `Driver::stop_downloads`, and only then returns the first error or `Ok`, because on an
 error `main` exits the process without dropping its tasks. No `?` in the
 loop's caller comes before those two steps. A helper generic over the
-backend does all three, so the tests run it with a failing input and a
-failing backend. It takes the function that `Flow::Copy` hands its text
+backend does all three, so the tests run it with a failing input, a stop
+and a failing backend. It takes the function that `Flow::Copy` hands its text
 to, which in `run` is `clipboard::copy`; a copy that fails doesn't end
 the loop.
 
@@ -5054,7 +5055,8 @@ Complete files stay. `a_stop_that_cannot_drain_returns_after_the_bound`
 holds a tracked task on a paused clock, and
 `a_disk_that_hangs_blocks_neither_the_timers_nor_the_stop` holds real
 filesystem calls on a runtime with one worker. A panic of the TUI's
-thread, and a kill, skip the wait and may leave temporary files too.
+thread, SIGKILL, and a second SIGINT or SIGTERM skip the wait and may
+leave temporary files too.
 
 **Who owns the tasks.** The pools spawn through
 `crate::spawn::spawn_until_cancelled` on the download's own root token,
@@ -5643,9 +5645,10 @@ is. `restore_once` undoes it with crossterm's `DisableMouseCapture`, which
 turns off every mouse mode on both, and does it **first, before raw mode**:
 on Windows it restores the console mode saved when capture began, which is
 the raw one, so in the other order the shell would be left in raw mode.
-Quit, an error and a panic on the TUI's thread all go through
-`restore_once`. A signal that kills the process does not, as with raw mode
-and the keyboard protocol.
+Quit, a stop signal, an error and a panic on the TUI's thread all go
+through `restore_once`. A signal that kills the process at once does not
+(*The terminal § Ending without a key*), as with raw mode and the keyboard
+protocol.
 
 `restore_once` writes to an `impl Write` it is given, stdout in
 production, so `the_terminal_is_restored_in_order_and_once` can assert
@@ -5696,18 +5699,23 @@ dates the status line's ages. It enters the terminal, builds the
 sends the text to the clipboard before the next draw (*The mouse §
 Copying*). `next_input` is one biased `tokio::select!` over:
 
-1. the terminal: crossterm's `EventStream`;
-2. the debounce deadline, `sleep_until`, only while it is set;
-3. `finishing.next()`, only while it is non-empty;
-4. the progress clock, every 100 ms, only while a download is live
+1. `Stops`: a stop signal, or the terminal's input having ended (*The
+   terminal § Ending without a key*);
+2. the terminal: crossterm's `EventStream`;
+3. the debounce deadline, `sleep_until`, only while it is set;
+4. `finishing.next()`, only while it is non-empty;
+5. the progress clock, every 100 ms, only while a download is live
    (*Downloading § Progress*);
-5. the current query's `next()`, only in `Running`;
-6. a one-second tick, for the age's words and a stale cache size.
+6. the current query's `next()`, only in `Running`;
+7. a one-second tick, for the age's words and a stale cache size.
 
-Input comes first so typing stays responsive under a stream of matches;
+A stop comes first: it must not wait behind a stream of keys, and `Stops`
+must see that the input has ended before crossterm's stream reads it. The
+terminal comes next so typing stays responsive under a stream of matches;
 the deadline comes before query events so a long stream can't delay a
 refinement. Every arm is cancel-safe, which a losing arm in a `select!`
-must be: `EventStream::next`, `FuturesUnordered::next` and
+must be: `Stops` keeps what it has not yielded in tokio's signal streams
+and in the terminal; `EventStream::next`, `FuturesUnordered::next` and
 `Interval::tick` are documented so, the sleep is rebuilt each pass, and
 `QueryHandle::next` changes the handle's state only after its channel's
 `recv` returns (its doc comment says so, since the loop relies on it).
@@ -5736,7 +5744,8 @@ moves to another crossterm version, the feature lands on a crate the code
 doesn't use and `ratatui::crossterm::event::EventStream` stops compiling.
 
 Tests drive the same `Driver` with the event stream replaced by a
-channel of `Event`s and the terminal by `TestBackend`.
+channel of `Event`s, `Stops` by a channel of `Stop`s and the terminal by
+`TestBackend`.
 
 ### The pattern box
 
@@ -5779,12 +5788,62 @@ draws it.
 keyboard protocol's disambiguation flag where the terminal has it
 (*Focus and keys § Line editing*), captures the mouse (*The mouse §
 Capturing the mouse*), and restores all four on every way
-out: on return, on error (the guard's drop) and on a panic.
+out: on return, on a stop signal, on error (the guard's drop) and on a
+panic.
 The panic hook it installs chains onto `main`'s, so `PANICKED` is still
 set, and it restores the terminal before the panic message prints. It
 restores only for a panic on the TUI's own thread: a task's panic on a
 runtime worker is caught and recorded by `crate::spawn`, and the TUI
 keeps running.
+
+#### Ending without a key
+
+`tui::stop::Stops` is a stream of `Stop`s, the first input of the event
+loop. Any of them ends the loop with an error that names it (row 29a), so
+the terminal is restored, the downloads are stopped, and `main` exits 1. On
+Windows it never yields.
+
+| What happens | When | Does |
+| --- | --- | --- |
+| the first SIGINT, SIGTERM or SIGHUP | the TUI holds the terminal | `Stop::Signal` |
+| a SIGINT or SIGTERM, after any stop signal | any time | the default action: the process ends at once, and nothing is restored |
+| a SIGHUP, after any stop signal | the TUI holds the terminal | nothing more |
+| SIGINT or SIGTERM, the first | `TerminalGuard::enter` runs | kept, and yielded once the loop starts |
+| SIGHUP | `TerminalGuard::enter` runs | the default action |
+| the terminal's input ended | the loop runs | `Stop::InputEnded`, within a second |
+| the first stop signal | the loop has ended, and `stop_downloads` waits | nothing: the process ends by itself within `STOP_WAIT` |
+
+- **A second signal is for a TUI that is blocked**: on a stopped terminal,
+  or a clipboard program that never reads. Without it, only SIGKILL would
+  end that one. `signal-hook`'s `register_conditional_default` decides it in
+  the signal handler, so no thread of the TUI has to run. It is registered
+  before the flag it reads is, because a signal's actions run in that order.
+- **A second SIGHUP doesn't count.** When a terminal closes, the shell and
+  the kernel each send one, so counting it would cut short the removal of
+  the temporary files each time. A closed terminal blocks no write.
+- **SIGHUP keeps its default while the terminal is entered.** crossterm's
+  keyboard query never returns once its terminal has closed, so a SIGHUP
+  that was kept would leave a process that uses a whole core. A closed
+  terminal needs no restoring; one that lives, sent a SIGHUP by hand in
+  that moment, is left as it is.
+- **The end of the input is polled for**, since crossterm 0.29 never
+  reports it: it reads the ended input again and again, on a whole core.
+  `Stops` asks `poll(2)` whether the descriptor crossterm reads (stdin if it
+  is a terminal, else `/dev/tty`) has hung up, asking for `POLLHUP` by
+  name because macOS reports it only then, each time the loop polls it
+  and at least once a second. It reads nothing, which would take keys. The
+  check before each read of crossterm's stream matters because that stream
+  also reads on the TUI's own thread, which would then never return. An
+  input that ends between the check and that read, or during `enter`, still
+  gets there; the second signal ends that process.
+- **After a terminal closes every write fails**, so `run_on` shows the
+  cursor itself and forgets a ratatui `Terminal` that couldn't: its drop
+  reports the failure with `eprintln!`, which panics when stderr is that
+  terminal.
+- Nothing on the way out takes crossterm's reader lock, which its reading
+  thread holds.
+
+#### Output from other threads
 
 **Other threads' output is held while the TUI is up.** `crate::stderr_capture`
 holds a bounded buffer of the last `CAPTURE_LINES` lines:
@@ -5846,7 +5905,9 @@ process-global; its tests rely on nextest's one process per test.
 | A picked match's pattern matches exactly that key (a key ending in the delimiter: exactly its children one level down) | `glob_matcher::pattern_for_match` is the only producer of picked text, and `escape_literal` escapes every member of `GLOB_CHARS`; `pattern_for_match_matches_exactly_its_key` over generated keys that each hold a glob character, against near keys, for both `cross_delim` values; `tab_in_the_results_runs_the_match_and_drills_down` through the real engine |
 | Every text box is a `LineBox`: keys change it only through `LineBox::apply`, so every box has the same keys, and a whole new text only through `LineBox::replace`, which keeps the kill buffer | `LineBox`'s `Input` is private to `line_edit`; clippy `disallowed-methods` on `tui-input`'s `EventHandler::handle_event`, `to_input_request`, `Input::handle`, `Input::new`, `Input::with_value`, `Input::with_cursor`, `Input::reset` and `Input::value_and_reset`, with `expect`s only inside `line_edit`; `line_editing_keys_do_what_they_say` |
 | A line-editing key changes the pattern's text only if `apply` says `Changed`, and only `Changed` arms the debounce; Tab and Enter in the results and Enter and `r` in the history change it through `replace` (rows 31, 33, 35, 36), as `d` in the history does (row 41) | `LineBox::apply` compares the text before and after; `the_kill_buffer_is_the_librarys_and_replace_keeps_it` includes `C-k` at the end of the text, which `tui-input` reports as a change |
-| The keyboard protocol the TUI pushes is popped on every way out | `TerminalGuard` records the push and `restore_once` pops it, on return, on drop and in the panic hook; the protocol's per-screen stack drops it with the alternate screen anyway |
+| The keyboard protocol the TUI pushes is popped on every way out | `TerminalGuard` records the push and `restore_once` pops it, on return, on drop and in the panic hook; the protocol's per-screen stack drops it with the alternate screen anyway. `a_signal_ends_the_tui_and_restores_the_terminal` |
+| Once the TUI holds the terminal, the first stop signal, and the end of the terminal's input, end it as an error does: the terminal restored, the downloads stopped, exit 1 | `Stops`, first in `next_input`'s select, and row 29a; the tests in `tests/tui_pty.rs`, `a_stop_during_a_download_leaves_no_partial_file` |
+| A TUI whose thread is blocked can be ended without SIGKILL | the default action on a SIGINT or SIGTERM after a stop signal, taken in the signal handler; `a_second_signal_ends_a_tui_that_is_blocked` |
 | The selection is always inside the window, and "… N more" counts only items below it | `Scroll::follow` and `Scroll::scrolled` are the only writers of an offset (`moved` and `select` go through `follow`), and `follow` leaves what `scrolled` returns alone; `scroll_follow_matches_the_brute_force_window`, a property test of all four against an oracle that tries every offset |
 | Arriving rows keep the selected row visible, and on its line, except once: when the count line first appears under a view that showed the last row, the window moves down one so the selection stays above it | `Rows::items` is private and only appended to while its owner is unchanged; row 13 follows the scroll after the append and stores it, so a move starts from the drawn window. `arriving_rows_keep_the_selected_row_in_place` checks both: a mid-list selection keeps its line exactly, and the bottom case shifts by exactly one with the selection still visible, then Up moves the highlight one line with the content unchanged |
 | A new query's rows start at the top | the results' `Scroll` lives in `Rows`, and new `Rows` start at `Scroll::TOP`; `a_new_query_resets_the_selection_to_the_top` |
@@ -5859,7 +5920,7 @@ process-global; its tests rely on nextest's one process per test.
 | A drag moves neither the focus nor a selected row, and a click lands only on the row that was pressed | only M8 selects a row, from `Pressed`, which `Selection::check` drops when its line changes; `a_drag_selects_and_the_release_copies_it`, `a_click_is_lost_when_its_row_moves` |
 | A text box marks everything it hides, and its cursor is inside it and on its character, unless the box is too narrow for that (*The pattern box*) | `LineView::new` decides both; `prop_a_line_view_marks_what_it_hides_and_holds_the_cursor`, over bucket names, texts, cursors and widths, drawn into a ratatui buffer |
 | No TUI download writes outside its destination | it runs on `dl`'s downloader, whose paths come only from `download::local_path` (*Downloads*) |
-| Ending the TUI removes the temporary files of the downloads it stops, unless their tasks outlast `STOP_WAIT` | dropping a download removes its own (*Downloads*), and `tui::run` waits for the drops on every return, errors included. `quitting_stops_downloads_and_leaves_no_partial_file`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file`, `a_disk_that_hangs_blocks_neither_the_timers_nor_the_stop` |
+| Ending the TUI removes the temporary files of the downloads it stops, unless their tasks outlast `STOP_WAIT` | dropping a download removes its own (*Downloads*), and `tui::run` waits for the drops on every return, errors and stops included; a second SIGINT or SIGTERM skips the wait. `quitting_stops_downloads_and_leaves_no_partial_file`, `a_stop_during_a_download_leaves_no_partial_file`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file`, `a_disk_that_hangs_blocks_neither_the_timers_nor_the_stop` |
 | What starts is what the sheet showed | type: `StartRequest` is built only by `Plan::take`, from the one decider the sheet draws; `what_starts_is_what_the_sheet_showed` |
 | "Saved all" is said only when the listing completed and every matched object was queued; the prefixes left out are counted beside it | only `SetOf::Whole` is worded so, and `of_rows` and `of_outcome` give it only for a completed listing; a growing set that stops for another reason gets another `SetOf` (D6, D7, D15). `every_download_has_words`, `an_incomplete_listing_never_reports_all`, `a_new_glob_ends_the_later_matches_and_the_result_says_so` |
 | Only a download asked for with later matches gets any, and only from the query it started on | type: only `Feed::Growing` holds a queue. Convention: `issue` and `clear` replace the phase only through `Driver::retire_current`, which fixes every growing feed; D15's test, with one case per way of replacing the query, catches a way that doesn't. `matches_so_far_are_the_matches_at_enter`, `a_new_glob_ends_the_later_matches_and_the_result_says_so` |
@@ -5869,7 +5930,7 @@ process-global; its tests rely on nextest's one process per test.
 | While the sheet is open no text is selected and no mouse event does anything | each way to open it is a key press or a press on the button, and both drop the selection; `Driver::on_mouse` returns before `Selection::on_mouse` while `App::sheet` is `Some`. `the_open_sheet_ignores_the_mouse` |
 | Text from a key, in the sheet or a download's words, shows every character | the sheet's boxes, keys and paths go through `LineView`, the words through `line_view::graphemes`; `keys_in_the_sheet_and_the_words_are_marked` |
 | A key acts once | the `Press` filter in `handle_key`; `keys_that_leave_the_text_alone_change_no_query` sends a release |
-| Mouse capture is undone on every way out | `TerminalGuard` records it before it asks, and `restore_once` undoes it, first; `the_terminal_is_restored_in_order_and_once` |
+| Mouse capture is undone on every way out | `TerminalGuard` records it before it asks, and `restore_once` undoes it, first; `the_terminal_is_restored_in_order_and_once`, `a_signal_ends_the_tui_and_restores_the_terminal` |
 | A selection's highlight is over the text it copies | `Selection::check` after every input drops one whose lines changed, and a new terminal size drops any; drawing and copying read the same `render::shown`; `a_selection_lasts_while_its_lines_stay_put` compares, after each step, the highlighted cells of the buffer with the panel's text |
 | Every copied grapheme is drawn, in at least one column | `render::shown` replaces the ones that would not be; `runs_cover_the_text_and_fit_the_width` |
 | A selection never splits a drawn character, and one that includes the `…` includes the rest of the key | `select::runs` is the only source of a selection's ends; `a_cut_key_is_copied_to_its_end`, `runs_cover_the_text_and_fit_the_width` |
@@ -5899,6 +5960,7 @@ process-global; its tests rely on nextest's one process per test.
 | Which keys a focus's hints name | `input::hints` | `render`; checked by `key_table_is_exhaustive` |
 | The pattern text a match is picked as | `glob_matcher::pattern_for_match`, escaping through `glob_matcher::escape_literal` | `Driver::apply` (rows 35 and 36) |
 | Whether the terminal's keyboard protocol is pushed | `TerminalGuard::enter`, from `supports_keyboard_enhancement` | `restore_once` |
+| Whether the TUI must end without a key saying so, and why | `Stops`, worded by `Stop`'s `Display` | `Driver::next_input` |
 | What any input does to the query state, rows, scrolls, history snapshot and deadline | `Driver::apply` | the event loop in `tui::run`, and the tests |
 | What the history holds, and which run an entry shows | `session::history`: `History::begin` and the `Recorder`'s `add`, `end` and `Drop` and `History::keep` (H1–H8, H11), read through `Session::history` | the TUI's history pane; task 009's `list_history` |
 | Which entries the history removes | `History::fold`, through the private `Entry::settled` and `Entry::empty` (H9) | `Recorder::end` and the `Recorder`'s `Drop`, after each run's end |
@@ -5924,8 +5986,9 @@ process-global; its tests rely on nextest's one process per test.
 
 ### Tests
 
-All in `src/tui/tests.rs`, the mouse's in `src/tui/tests/mouse.rs` and
-the downloads' in `src/tui/tests/download.rs`, on
+All but `tests/tui_pty.rs` are in `src/tui/tests.rs`, the mouse's in
+`src/tui/tests/mouse.rs` and the downloads' in
+`src/tui/tests/download.rs`, on
 `#[tokio::test(start_paused = true)]` (current-thread, paused tokio
 clock; one download test needs a real one, *Tests for downloading*),
 each driving a `Driver` through its real `next_input` and `apply` over a
@@ -5938,6 +6001,19 @@ mid-listing uses the daemon tests' `Parked` source, which is in a
 shared test module beside the fake. Listing ages come from a settable
 test `Clock` shared by the cache and the driver.
 
+- `tests/tui_pty.rs` runs the built program on a real pseudo-terminal, for
+  what only that shows (*The terminal § Ending without a key*):
+  - `a_signal_ends_the_tui_and_restores_the_terminal`: SIGTERM, SIGHUP and
+    SIGINT each give exit 1, the mouse modes, the keyboard flags and the
+    alternate screen turned off once, the error on the normal screen, and
+    the terminal's settings as before.
+  - `input_that_ends_ends_the_tui_while_its_terminal_lives`: stdin is
+    another pseudo-terminal, which closes.
+  - `a_terminal_that_closes_ends_the_tui_without_a_panic`, with the cursor
+    hidden, and
+    `a_terminal_that_closes_under_the_keyboard_query_ends_the_tui`.
+  - `a_second_signal_ends_a_tui_that_is_blocked`, on a stopped terminal,
+    and a second SIGHUP doesn't.
 - One named test per transition row, as listed in the table; it runs
   its input in the phases its test names. A test that covers a row in
   several phases loops over them, bringing a harness to each phase
@@ -6191,6 +6267,8 @@ test `Clock` shared by the cache and the driver.
   this module and read-only accessors.
 - `tui::status`: the deciders and wording of the status line, the
   results title and the history's entries, and `status::age`.
+- `tui::stop`: `Stop`, `StopSignal` and `Stops`: the signals and the ended
+  input that end the TUI.
 - `tui::render`: `layout`, the screen's geometry, `shown`, the panes'
   lines, and `draw`, which draws an `App` into a frame. It reads state
   only, so tests render it into a `TestBackend`.
