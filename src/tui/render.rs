@@ -25,13 +25,13 @@ use ratatui::widgets::{Block, BorderType, Paragraph};
 
 use super::downloads;
 use super::driver::{HistoryItem, QueryView, ResultsRow};
-use super::input::{self, HasMarks, LiveDownload, Pane, ResultsShow};
+use super::input::Pane;
 use super::limit::LimitBox;
 use super::line_edit::LineBox;
-use super::line_view::{LineView, columns, graphemes};
+use super::line_view::{Columns, LineView, columns, graphemes};
 use super::scroll::Window;
-use super::select::{Selection, runs};
-use super::sheet::{self, Field, PlannedSet, Sheet, What};
+use super::select::{Selection, copy_words, runs};
+use super::sheet::{self, Field, Sheet};
 use super::state::{App, Focus, LimitShown};
 use super::status;
 use crate::session::ListedAt;
@@ -317,16 +317,7 @@ fn draw_results(frame: &mut Frame, app: &App, text: TextSelection, area: Rect) {
     let (title, dim) = status::results_title(app);
     let focused = has_focus(app, Focus::Results);
     let block = results_block(app, focused).title(title);
-    let instead = match app.view.results_show() {
-        ResultsShow::MarkedList if app.view.results_len() == 0 => {
-            Some("no marked files".to_owned())
-        }
-        ResultsShow::Search if app.view.rows().is_none() => {
-            Some(format!("Type a glob to list s3://{}/", app.bucket))
-        }
-        ResultsShow::MarkedList | ResultsShow::Search => None,
-    };
-    if let Some(words) = instead {
+    if let Some(words) = status::instead_of_rows(app) {
         frame.render_widget(Paragraph::new(words.dark_gray()).block(block), area);
         return;
     }
@@ -360,7 +351,7 @@ fn draw_history(frame: &mut Frame, app: &App, text: TextSelection, now: ListedAt
     let block = control_block(focused).title(" History ");
     if app.view.history_len() == 0 {
         frame.render_widget(
-            Paragraph::new("No queries yet".dark_gray()).block(block),
+            Paragraph::new(status::NO_QUERIES.dark_gray()).block(block),
             area,
         );
         return;
@@ -380,9 +371,9 @@ fn draw_history(frame: &mut Frame, app: &App, text: TextSelection, now: ListedAt
         let download = download.as_ref();
         let width_of_words = usize::from(width);
         let words = match entry {
-            HistoryItem::Marked => status::marked_state(download, width_of_words),
+            HistoryItem::Marked => status::marked_state(download, &Columns, width_of_words),
             HistoryItem::Query(entry) => {
-                status::history_state(entry, download, now, width_of_words)
+                status::history_state(entry, download, now, &Columns, width_of_words)
             }
         };
         let state = Line::from(words).dark_gray();
@@ -503,7 +494,7 @@ fn draw_sheet(frame: &mut Frame, app: &App, sheet: &Sheet, area: Rect) {
     }
     lines.extend(said.into_iter().map(Line::from));
     if overwrites {
-        lines.push(Line::from("Overwrites files already there."));
+        lines.push(Line::from(sheet::OVERWRITES));
     }
     if let Ok(plan) = &plan {
         let objects = plan.total().objects;
@@ -587,14 +578,7 @@ fn field_line(app: &App, sheet: &Sheet, field: Field, width: usize) -> Line<'sta
             return Line::from(spans);
         }
         Field::What => {
-            let set = PlannedSet::of(sheet, &app.view);
-            let (_, name) = sheet::set_words(set);
-            let name = match sheet.what(choices) {
-                What::Row => sheet::row_key(&app.view).map(str::to_owned),
-                What::Marked => Some(format!("{} marked", app.view.marks().total().objects)),
-                What::Matched | What::WithLater => name.map(str::to_owned),
-            };
-            let name = name.unwrap_or_else(|| "the selected row".to_owned());
+            let name = sheet::what_words(sheet, &app.view);
             cut(&name, name.chars().count(), room)
         }
         Field::Paths => Line::from(sheet.paths_words()),
@@ -651,7 +635,7 @@ fn draw_status(frame: &mut Frame, app: &App, text: TextSelection, now: ListedAt,
     frame.render_widget(block, area);
     let [status, hints] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
-    let (left, right) = status::words(&status::line(app, now), usize::from(inner.width));
+    let (left, right) = status::words(&status::line(app, now), &Columns, usize::from(inner.width));
     let [left_area, right_area] = Layout::horizontal([
         Constraint::Fill(1),
         Constraint::Length(u16::try_from(right.chars().count()).unwrap_or(u16::MAX)),
@@ -660,39 +644,17 @@ fn draw_status(frame: &mut Frame, app: &App, text: TextSelection, now: ListedAt,
     frame.render_widget(Paragraph::new(left), left_area);
     frame.render_widget(Paragraph::new(right).right_aligned(), right_area);
     if let Some(notice) = text.selection.and_then(Selection::notice) {
-        frame.render_widget(Paragraph::new(status::copy_words(notice)), hints);
+        frame.render_widget(Paragraph::new(copy_words(notice)), hints);
         return;
     }
     if let Some(refusal) = app.view.mark_refused() {
         frame.render_widget(Paragraph::new(status::mark_refusal_words(refusal)), hints);
         return;
     }
-    let hint = current_hints(app)
+    let hint = status::current_hints(app)
         .iter()
         .map(|hint| hint.words)
         .collect::<Vec<_>>()
         .join(" · ");
     frame.render_widget(Paragraph::new(hint.dark_gray()), hints);
-}
-
-/// The hints for where the keys go.
-pub(crate) fn current_hints(app: &App) -> &'static [input::Hint] {
-    match &app.sheet {
-        Some(sheet) => sheet::hints(
-            sheet.field(),
-            sheet::plan(sheet, &app.view).is_ok(),
-            sheet.choices(&app.view),
-        ),
-        None => input::hints(
-            app.focus(),
-            LimitShown::of(app.limit_box()),
-            app.view.panes(),
-            LiveDownload::of(app.view.selected_download().as_ref()),
-            if app.view.marks().is_empty() {
-                HasMarks::No
-            } else {
-                HasMarks::Yes
-            },
-        ),
-    }
 }

@@ -6,6 +6,8 @@ use ratatui::buffer::CellWidth as _;
 use ratatui::style::{Style, Stylize as _};
 use ratatui::text::{Line, Span};
 
+use super::status::{Fit, HIDDEN};
+
 /// The columns the glob keeps beside a long bucket name, cursor and markers
 /// included. A date path and a file glob fit.
 const MIN_TEXT: usize = 24;
@@ -13,8 +15,6 @@ const MIN_TEXT: usize = 24;
 /// cursor on it, between two markers.
 const LEAST_TEXT: usize = 5;
 
-/// Stands for what is hidden on its side.
-pub(super) const HIDDEN: &str = "…";
 /// A bucket prefix with its end hidden.
 const SHORT_END: &str = "…/";
 
@@ -77,6 +77,20 @@ impl LineView {
 /// for a halfwidth kana with a voiced mark.
 pub(super) fn columns(text: &str) -> usize {
     usize::from(text.cell_width())
+}
+
+/// The measure of a line of cells: columns, and each grapheme as
+/// [`graphemes`] draws it.
+pub(crate) struct Columns;
+
+impl Fit for Columns {
+    fn width(&self, text: &str) -> usize {
+        columns(text)
+    }
+
+    fn symbols(&self, text: &str) -> Vec<String> {
+        graphemes(text).into_iter().map(|g| g.symbol).collect()
+    }
 }
 
 /// Stands for a character that ratatui would leave out of the drawing.

@@ -23,7 +23,7 @@ use crate::tui::downloads::{
     Download, DownloadEnd, DownloadOf, DownloadOutcome, EntryDownload, SetOf,
 };
 use crate::tui::driver::STOP_WAIT;
-use crate::tui::line_view::columns;
+use crate::tui::line_view::{Columns, columns};
 use crate::tui::render;
 use crate::tui::sheet::{
     self, About, Field, Offer, PlannedSet, Sheet, SheetOutcome, SheetSettings, StartRefusal, What,
@@ -1514,7 +1514,7 @@ fn said(download: &EntryDownload, width: usize) -> String {
         cache_bytes: 0,
         age: Age::NotListed,
     };
-    let (left, right) = status::words(&line, width);
+    let (left, right) = status::words(&line, &Columns, width);
     assert_eq!(right, "", "the download takes the whole line");
     left
 }
@@ -1607,14 +1607,14 @@ fn every_download_has_words() {
                         _ => "! ",
                     };
                     let query = HistoryEntry::for_test("d/*", RunState::Complete, 42, None);
-                    let line = status::history_state(&query, Some(&entry), at(0), 38);
+                    let line = status::history_state(&query, Some(&entry), at(0), &Columns, 38);
                     assert_eq!(line, format!("{sign}42 matches · not listed yet"), "{case}");
                     let saved = if outcome == DownloadOutcome::Saved {
                         "saved 42 files"
                     } else {
                         "saved 40 of 42 files"
                     };
-                    let line = status::marked_state(Some(&entry), 38);
+                    let line = status::marked_state(Some(&entry), &Columns, 38);
                     assert_eq!(line, format!("{sign}{saved}"), "{case}");
                     if lost {
                         let words = Lost::Download("d/x".to_owned()).to_string();

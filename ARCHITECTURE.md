@@ -3814,21 +3814,23 @@ Which thing is said is the core's, as closed enums: `StatusLine`,
 `QueryState`, `Why`, `Age`, `NotALimit`, `StartRefusal`, `MarkRefusal`,
 `SetOf`, `DownloadOutcome`, `RunState`, `Question`, `Hint` and `MatchColumns`.
 So is its wording, since both apps say the same: the maps from those enums to
-text move to `app::status` and `app::sheet`, with the few phrases that are in
-`render` now ("Type a glob to list …", "No queries yet").
+text are in `status` and `sheet`, and `status::current_hints` says which hints
+there are.
 
 **Fitting stays one rule over the app's measure.** What a line gives up
 first when it is too long (`Part`, `fitted`, `joined`) is a rule, so it is
 the core's. It takes the room and a `Fit`:
 
 ```text
-trait Fit { fn width(&self, text: &str) -> usize; fn drawn(&self, text: &str) -> Cow<str>; }
+trait Fit { fn width(&self, text: &str) -> usize; fn symbols(&self, text: &str) -> Vec<String>; }
 ```
 
-The TUI's `Fit` is `line_view`: columns, and `�` for a character no cell
-would show. `drawn` carries a safety rule, that text from a key shows every
-character, so a `Fit` must show a control and a zero-width character as
-something visible.
+`symbols` is a text as the app draws it, in the units a cut keeps or drops
+whole: `fitted` cuts a message between two of them, and only the app's drawing
+knows where a grapheme ends. The TUI's `Fit` is `line_view::Columns`: columns,
+and `�` for a character no cell would show. `symbols` carries a safety rule,
+that text from a key shows every character, so a `Fit` must show a control and
+a zero-width character as something visible, at least 1 wide.
 
 `copy_words`, `LineView`, `select::runs` and the "… and N more" line are the
 TUI's.
@@ -5087,7 +5089,7 @@ never brings up the control.
 ### The status line
 
 `status::line(&App, now: ListedAt) -> StatusLine` is **the one decider**
-for what the status line says; `status::words(&StatusLine, width)` is the one
+for what the status line says; `status::words(&StatusLine, &dyn Fit, width)` is the one
 wording map, an exhaustive `match` with no `_` arm. Render calls both
 and nothing else words a query's state.
 
@@ -5416,8 +5418,8 @@ logs/2026-*/*.gz
   42 matches · 3m ago
 ```
 
-`status::history_state(&HistoryEntry, Option<&EntryDownload>, now, width) ->
-String` is the one decider
+`status::history_state(&HistoryEntry, Option<&EntryDownload>, now, &dyn Fit,
+width) -> String` is the one decider
 for the words of an entry's second line, and is an exhaustive `match` over
 `RunState`, `Partial` and `Annotation` with no `_` arm. Line 1 is the
 glob, from `render::shown` (*The mouse § What is selectable*). Line 2 is the match count (the status line's count words) then,
@@ -6429,9 +6431,11 @@ state but the row's own, comes "3 prefixes left out" when `total` holds
 any, as on the sheet. The loss is "1 lost: <the first `Lost`'s words>",
 and nothing when no task was lost.
 
-A file name in these words, a message's or `to`'s, is drawn through
-`line_view::graphemes`, as a key in the results is, and widths are counted
-by `line_view::columns`.
+`status` measures and draws through a `Fit`, which the TUI's is
+`line_view::Columns`: a file name in these words, a message's or `to`'s, goes
+through `line_view::graphemes`, as a key in the results does, and widths are
+counted by `line_view::columns`. `a_line_fits_by_the_apps_measure` holds the
+same words to another measure.
 
 In these two states the line takes the whole width: the cache size and age
 describe the rows, not the download, and are not drawn. When the words
@@ -7007,7 +7011,7 @@ With the mode `None`, which only the variable can set, nothing is sent:
 not copied: TUI_PANEL_SELECT_CLIPBOARD turns copying off
 ```
 
-`status::copy_words(Notice)` words both, and they fit 80 columns. The
+`select::copy_words(Notice)` words both, and they fit 80 columns. The
 notice is part of the selection, so it goes with the highlight, by the
 rules above, and needs no timer.
 
@@ -7332,7 +7336,7 @@ process-global; its tests rely on nextest's one process per test.
 | A typed or pasted string of printable characters, then Enter, starts a download only when every character is a command where it lands and the last is `d` (text typed into To aside; a pasted tab or second line end acts as its key, *Downloading § Keys in the sheet*) | on the button and on every sheet field but To, a printable key that is not a command goes to the pattern box; `only_the_listed_strings_start_a_download` |
 | The sheet's count and preview are of what it would download: the current query's, or the marks | keys go to the sheet and the deadline is clear while it is open, so nothing issues; `sheet::plan` reads the rows only when the current query owns them; `opening_the_sheet_issues_the_pattern_in_the_box` |
 | While the sheet is open no text is selected and no mouse event does anything | each way to open it is a key press or a press on the button, and both drop the selection; `App::takes_mouse` is asked by `Screen::on_mouse` before `Selection::on_mouse`, and by `Driver::apply` for `Press`, `Click` and `Wheel`. `the_open_sheet_ignores_the_mouse`, `a_click_on_a_row_that_is_gone_does_nothing` |
-| Text from a key, in the sheet or a download's words, shows every character | the sheet's boxes, keys and paths go through `LineView`, the words through `line_view::graphemes`; `keys_in_the_sheet_and_the_words_are_marked` |
+| Text from a key, in the sheet or a download's words, shows every character | the sheet's boxes, keys and paths go through `LineView`, the words through `Fit::symbols`, which is `line_view::graphemes`; `keys_in_the_sheet_and_the_words_are_marked` |
 | A key acts once | `keys::key` makes no `Key` of a release or a repeat; `a_press_is_its_key_and_a_release_or_a_repeat_is_none`; `keys_that_leave_the_text_alone_change_no_query` sends a release |
 | Mouse capture is undone on every way out | `TerminalGuard` records it before it asks, and `restore_once` undoes it, first; `the_terminal_is_restored_in_order_and_once`, `a_signal_ends_the_tui_and_restores_the_terminal` |
 | A selection's highlight is over the text it copies | `Selection::check` after every input drops one whose lines changed, and a new terminal size drops any; drawing and copying read the same `render::shown`; `a_selection_lasts_while_its_lines_stay_put` compares, after each step, the highlighted cells of the buffer with the panel's text |
@@ -7387,9 +7391,10 @@ process-global; its tests rely on nextest's one process per test.
 | The row a click selects | `Scroll::select`, for the row its `RowRef` names | `Driver::apply` |
 | What a button event does to the text selection | `Selection::on_mouse` | `Screen::on_button` |
 | Whether a selection still stands | `Selection::check` | `Screen::apply`, after every input |
-| How a character that would not be drawn is shown | `line_view::graphemes` | `render::shown`, `select::runs`, `LineView`; `render`, for a download's words |
+| How a character that would not be drawn is shown | `line_view::graphemes` | `render::shown`, `select::runs`, `LineView`; `line_view::Columns`, for a download's words |
+| What a line gives up to fit | `status::fitted`, and `live_words` for an entry's, over the app's `Fit` | `status::words`, `history_state` and `marked_state` |
 | Which text of a pane can be selected, and how it is drawn | `render::shown`, split by `select::runs` | `render::draw`, `Selection` |
-| How a copy reaches the clipboard, and whether it is sent at all | `clipboard::mode`; worded by `status::copy_words` | `Selection::on_mouse`; `tui::run` hands the mode to `clipboard::copy` |
+| How a copy reaches the clipboard, and whether it is sent at all | `clipboard::mode`; worded by `select::copy_words` | `Selection::on_mouse`; `tui::run` hands the mode to `clipboard::copy` |
 | The screen's geometry, the panes' heights and which pane a cell is in | `render::layout` | `render::draw`, and `Screen` for the mouse and the `Viewport` it sends |
 | A listing's `Age` at a given time | `status::age` | `status::line` (the rows) and `status::history_state` (each entry) |
 | Whether a glob is valid | the session (`Session::query_glob`, through `GlobOptions::matcher`) | the TUI, which renders its `InvalidGlob` |
@@ -7717,7 +7722,7 @@ test `Clock` shared by the cache and the driver.
   `ALL`; and `LimitShown`.
 - `tui::select`: `Selection`, `Notice`, `Run` and `runs`, and what
   `on_mouse` takes and returns, `PaneText`, `Button` and `Act`: the text
-  selected with the mouse, over the crate's `SelectablePanel`.
+  selected with the mouse, over the crate's `SelectablePanel`; and `copy_words`.
 - `tui::marks`: `Marks`, `Mark`, `Source`, `MarkedList`, `Marking` and
   `MarkRefusal`: the marked files, and what is worked out from them.
 - `tui::clipboard`: `Env`, `mode` and `copy`, the one way to the clipboard.
@@ -7736,7 +7741,8 @@ test `Clock` shared by the cache and the driver.
   selection and the clipboard's `Env`; its `Input`, a terminal event, a stop or
   the driver's own; and its `Flow`, the driver's with `Copy`.
 - `tui::status`: the deciders and wording of the status line, the
-  results title and the history's entries, and `status::age`.
+  results title and the history's entries, `status::age`, `current_hints`, and
+  `Fit`, the app's measure of a line.
 - `tui::stop`: `Stop`, `StopSignal` and `Stops`: the signals and the ended
   input that end the TUI.
 - `tui::render`: `layout`, the screen's geometry, `shown`, the panes'
@@ -7751,7 +7757,7 @@ test `Clock` shared by the cache and the driver.
 - `tui::limit`: `LimitBox`, `NotALimit` and `suggested`: the limit
   control's number, over a `LineBox`.
 - `tui::sheet`: `Sheet`, its fields and keys, `plan` with `Plan` and
-  `StartRequest`, `refusal_words`, `destination` and `hints`.
+  `StartRequest`, `refusal_words`, `what_words`, `destination` and `hints`.
 - `tui::downloads`: `Download`, `Feed`, `SetOf`, `DownloadOutcome` and
   `of_entry`.
 - `tui::key`: `Key`, `KeyCode` and `Modifiers`, a key press in the app's own
@@ -7760,8 +7766,8 @@ test `Clock` shared by the cache and the driver.
 - `tui::line_edit`: `EDITS`, `request` and `LineBox` (`apply`, `replace`,
   `go_to_end` and read accessors), the line-editing keymap and the text
   box every box is, over a private `tui-input` `Input`.
-- `tui::line_view`: `LineView`, what a text box shows of its line, and
-  `graphemes`, how any text is drawn.
+- `tui::line_view`: `LineView`, what a text box shows of its line;
+  `graphemes`, how any text is drawn; and `Columns`, the TUI's `Fit`.
 - `glob_matcher` (outside `tui`) gains `escape_literal` and
   `pattern_for_match`, beside `GLOB_CHARS` and the parser.
 - `session::history` (outside `tui`): `History`, `HistoryEntry`,

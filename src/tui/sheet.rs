@@ -633,6 +633,20 @@ pub(crate) fn plan<'a>(sheet: &Sheet, view: &'a QueryView) -> Result<Plan<'a>, S
     finish(of, objects, strip, total, 0)
 }
 
+/// The sheet's line about files that are there already.
+pub(crate) const OVERWRITES: &str = "Overwrites files already there.";
+
+/// The name of what What is on.
+pub(crate) fn what_words(sheet: &Sheet, view: &QueryView) -> String {
+    let (_, name) = set_words(PlannedSet::of(sheet, view));
+    let name = match sheet.what(sheet.choices(view)) {
+        What::Row => row_key(view).map(str::to_owned),
+        What::Marked => Some(format!("{} marked", view.marks().total().objects)),
+        What::Matched | What::WithLater => name.map(str::to_owned),
+    };
+    name.unwrap_or_else(|| "the selected row".to_owned())
+}
+
 /// The key of the row that What can select.
 pub(crate) fn row_key(view: &QueryView) -> Option<&str> {
     match current_rows(view)?.selected()? {

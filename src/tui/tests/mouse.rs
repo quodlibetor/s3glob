@@ -979,7 +979,7 @@ async fn the_copy_notice_fits_80_columns_and_goes_with_the_selection() {
     h.press(KeyCode::F(5)).await;
     assert_eq!(hint_line(&h), hints);
     // As many lines as any screen has.
-    let words = crate::tui::status::copy_words(Notice::Sent { lines: 999 });
+    let words = crate::tui::select::copy_words(Notice::Sent { lines: 999 });
     assert!(words.chars().count() <= 78, "{words}");
 
     // With copying turned off, the line says so, and nothing is sent.

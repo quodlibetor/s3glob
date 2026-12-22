@@ -13,8 +13,9 @@ use tui_panel_select::{ClipboardMode, SelectablePanel, WrapMode};
 
 use super::clipboard::{self, Env};
 use super::input::Pane;
-use super::line_view::{Drawn, HIDDEN, columns, graphemes};
+use super::line_view::{Drawn, columns, graphemes};
 use super::render::Shown;
+use super::status::HIDDEN;
 
 /// One unit of a line as drawn: a grapheme, or the `…` that ends a cut line
 /// with everything it hides. It is selected whole or not at all.
@@ -134,6 +135,21 @@ pub(crate) enum Notice {
     Sent { lines: usize },
     /// The environment turns copying off.
     Off,
+}
+
+/// What the person is told after a copy, in place of the key hints. Whether
+/// the text arrived can't be known: no reply says so.
+pub(crate) fn copy_words(notice: Notice) -> String {
+    match notice {
+        Notice::Sent { lines } => {
+            let s = if lines == 1 { "" } else { "s" };
+            format!(
+                "sent {lines} line{s} to the clipboard · not there? \
+                 Shift+drag (iTerm2: Option+drag)"
+            )
+        }
+        Notice::Off => "not copied: TUI_PANEL_SELECT_CLIPBOARD turns copying off".to_owned(),
+    }
 }
 
 /// The mouse's hold on a pane's text. "Nothing selected" is its absence.

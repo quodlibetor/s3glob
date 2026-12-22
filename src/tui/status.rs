@@ -4,9 +4,10 @@
 //! [`line`] is the one decider for the status line and [`words`] its one
 //! wording map; [`results_title`] shares the state words. [`history_state`]
 //! words a query's entry and [`marked_state`] the marked files' one,
-//! [`limit_words`] the limit control, [`copy_words`] a copy and
-//! [`mark_refusal_words`] a row that can't be marked, and [`age`] is the one
-//! rule from a listing's time to an [`Age`].
+//! [`limit_words`] the limit control, [`mark_refusal_words`] a row that can't
+//! be marked and [`instead_of_rows`] a results pane with none, and [`age`] is
+//! the one rule from a listing's time to an [`Age`]. A line that must fit is
+//! measured by the app's [`Fit`].
 
 use std::time::Duration;
 
@@ -14,14 +15,29 @@ use humansize::{DECIMAL, FixedAt, SizeFormatter};
 
 use super::downloads::{DownloadEnd, DownloadOutcome, EntryDownload, SetOf};
 use super::driver::{Matched, Outcome, PhaseView, Question, RowsState};
-use super::input::ResultsShow;
+use super::input::{self, HasMarks, LiveDownload, ResultsShow};
 use super::limit::{LimitBox, NotALimit};
-use super::line_view::{HIDDEN, columns, graphemes};
 use super::marks::MarkRefusal;
-use super::select::Notice;
-use super::sheet::{PlannedSet, set_words};
-use super::state::{App, Focus};
+use super::sheet::{self, PlannedSet, set_words};
+use super::state::{App, Focus, LimitShown};
 use crate::session::{HistoryEntry, ListedAt, Partial, RunState};
+
+/// How an app measures and draws text.
+pub(crate) trait Fit {
+    /// How much of a line `text` takes.
+    fn width(&self, text: &str) -> usize;
+
+    /// `text` as it is drawn, in the units that a cut keeps or drops whole.
+    /// Each is seen, and at least 1 wide: an app draws a mark for a control
+    /// character and for one that has no width, so that a key can't hide one.
+    fn symbols(&self, text: &str) -> Vec<String>;
+}
+
+/// Stands for text that is cut off or hidden.
+pub(crate) const HIDDEN: &str = "…";
+
+/// What the history says while it has no entry.
+pub(crate) const NO_QUERIES: &str = "No queries yet";
 
 /// What the status line says.
 #[derive(Debug, Clone, PartialEq)]
@@ -175,7 +191,7 @@ pub(crate) fn age(live: bool, listed_at: Option<ListedAt>, now: ListedAt) -> Age
     }
 }
 
-/// An entry's second line, under its glob, `width` columns wide: a running
+/// An entry's second line, under its glob, `width` wide: a running
 /// download's progress, else its match count and state, after a mark for how
 /// its newest download ended. Words for every `RunState` and `Annotation`;
 /// the age in the status line's words, without "listed" before a time (the
@@ -184,6 +200,7 @@ pub(crate) fn history_state(
     entry: &HistoryEntry,
     download: Option<&EntryDownload>,
     now: ListedAt,
+    fit: &dyn Fit,
     width: usize,
 ) -> String {
     let mark = match download {
@@ -194,7 +211,7 @@ pub(crate) fn history_state(
             total,
             growing,
             to: _,
-        }) => return live_words(*files, *received, *total, *growing, width),
+        }) => return live_words(*files, *received, *total, *growing, fit, width),
         Some(EntryDownload::Ended { end, .. }) => end_mark(end),
     };
     let state = entry.state();
@@ -214,9 +231,13 @@ pub(crate) fn history_state(
     words
 }
 
-/// The second line of the marked files' entry, `width` columns wide: how its
+/// The second line of the marked files' entry, `width` wide: how its
 /// newest download is doing, else what Enter does there.
-pub(crate) fn marked_state(download: Option<&EntryDownload>, width: usize) -> String {
+pub(crate) fn marked_state(
+    download: Option<&EntryDownload>,
+    fit: &dyn Fit,
+    width: usize,
+) -> String {
     match download {
         None => "  Enter: show them".to_owned(),
         Some(EntryDownload::Live {
@@ -225,7 +246,7 @@ pub(crate) fn marked_state(download: Option<&EntryDownload>, width: usize) -> St
             total,
             growing,
             to: _,
-        }) => live_words(*files, *received, *total, *growing, width),
+        }) => live_words(*files, *received, *total, *growing, fit, width),
         Some(EntryDownload::Ended {
             files, total, end, ..
         }) => {
@@ -273,10 +294,17 @@ fn plural(count: usize, noun: &str) -> String {
 
 /// A live download's progress in an entry's second line. The sizes go when
 /// they don't fit.
-fn live_words(files: usize, received: u64, total: Matched, growing: bool, width: usize) -> String {
+fn live_words(
+    files: usize,
+    received: u64,
+    total: Matched,
+    growing: bool,
+    fit: &dyn Fit,
+    width: usize,
+) -> String {
     let short = format!("↓ {}", files_of(files, total, growing, ""));
     let whole = format!("{short} · {}", bytes_of(received, total, growing));
-    if columns(&whole) <= width {
+    if fit.width(&whole) <= width {
         whole
     } else {
         short
@@ -348,13 +376,9 @@ enum Part {
     To(String),
 }
 
-/// `text` as it is drawn, one symbol a grapheme.
-fn symbols(text: &str) -> Vec<String> {
-    graphemes(text).into_iter().map(|g| g.symbol).collect()
-}
-
-fn to_part(to: &std::path::Path) -> Part {
-    Part::To(format!("to {}", symbols(&to.to_string_lossy()).concat()))
+fn to_part(to: &std::path::Path, fit: &dyn Fit) -> Part {
+    let to = fit.symbols(&to.to_string_lossy()).concat();
+    Part::To(format!("to {to}"))
 }
 
 fn prefixes_left_out(total: Matched) -> Option<String> {
@@ -397,8 +421,8 @@ fn set_part(set: SetOf) -> Option<&'static str> {
     }
 }
 
-/// A download's words, in at most `width` columns if they can be.
-fn download_words(download: &EntryDownload, width: usize) -> String {
+/// A download's words, at most `width` wide if they can be.
+fn download_words(download: &EntryDownload, fit: &dyn Fit, width: usize) -> String {
     let mut parts = Vec::new();
     match download {
         EntryDownload::Live {
@@ -415,7 +439,7 @@ fn download_words(download: &EntryDownload, width: usize) -> String {
             }
             parts.extend(prefixes_left_out(*total).map(Part::Prefixes));
             parts.push(Part::Sizes(bytes_of(*received, *total, *growing)));
-            parts.extend(to.as_deref().map(to_part));
+            parts.extend(to.as_deref().map(|to| to_part(to, fit)));
         }
         EntryDownload::Ended {
             files,
@@ -451,7 +475,7 @@ fn download_words(download: &EntryDownload, width: usize) -> String {
             parts.push(Part::Fixed(count));
             parts.extend(set_part(*set).map(|set| Part::Fixed(set.to_owned())));
             parts.extend(prefixes_left_out(*total).map(Part::Prefixes));
-            let error = || symbols(first_error.as_deref().unwrap_or_default());
+            let error = || fit.symbols(first_error.as_deref().unwrap_or_default());
             match outcome {
                 DownloadOutcome::Saved => {
                     parts.push(Part::Sizes(SizeFormatter::new(*bytes, DECIMAL).to_string()));
@@ -468,19 +492,19 @@ fn download_words(download: &EntryDownload, width: usize) -> String {
             }
             if let Some(first) = lost.first() {
                 let heading = format!("{} lost", lost.len());
-                parts.push(Part::Message(heading, symbols(&first.to_string())));
+                parts.push(Part::Message(heading, fit.symbols(&first.to_string())));
             }
-            parts.push(to_part(to));
+            parts.push(to_part(to, fit));
         }
     }
-    fitted(parts, width)
+    fitted(parts, fit, width)
 }
 
-/// The parts joined, in at most `width` columns if they can be. The
+/// The parts joined, at most `width` wide if they can be. The
 /// destination goes first, then the sizes, then the ends of the messages,
 /// then the prefixes left out.
-fn fitted(mut parts: Vec<Part>, width: usize) -> String {
-    let too_wide = |parts: &[Part]| columns(&joined(parts, None)) > width;
+fn fitted(mut parts: Vec<Part>, fit: &dyn Fit, width: usize) -> String {
+    let too_wide = |parts: &[Part]| fit.width(&joined(parts, None)) > width;
     if too_wide(&parts) {
         parts.retain(|part| !matches!(part, Part::To(_)));
     }
@@ -490,14 +514,14 @@ fn fitted(mut parts: Vec<Part>, width: usize) -> String {
     if !too_wide(&parts) {
         return joined(&parts, None);
     }
-    if columns(&joined(&parts, Some(0))) > width {
+    if fit.width(&joined(&parts, Some(0))) > width {
         parts.retain(|part| !matches!(part, Part::Prefixes(_)));
     }
     // The most of each message that fits, all cut at the same length.
     (0..width)
         .rev()
         .map(|kept| joined(&parts, Some(kept)))
-        .find(|words| columns(words) <= width)
+        .find(|words| fit.width(words) <= width)
         .unwrap_or_else(|| joined(&parts, Some(0)))
 }
 
@@ -522,10 +546,10 @@ fn joined(parts: &[Part], kept: Option<usize>) -> String {
     words.join(" · ")
 }
 
-/// The status line's words: (left, right), in a line `width` columns wide.
+/// The status line's words: (left, right), in a line `width` wide.
 /// The one wording map. A download and a question take the whole line: the
 /// right side describes the rows.
-pub(crate) fn words(line: &StatusLine, width: usize) -> (String, String) {
+pub(crate) fn words(line: &StatusLine, fit: &dyn Fit, width: usize) -> (String, String) {
     let StatusLine {
         state,
         cache_bytes,
@@ -545,7 +569,7 @@ pub(crate) fn words(line: &StatusLine, width: usize) -> (String, String) {
             return (words, String::new());
         }
         QueryState::Download(download) => {
-            return (download_words(download, width), String::new());
+            return (download_words(download, fit, width), String::new());
         }
         QueryState::Prompt => "type a glob".to_owned(),
         QueryState::Typing => "…".to_owned(),
@@ -612,21 +636,6 @@ pub(crate) fn limit_words(limit: &LimitBox) -> (String, String) {
     (format!("Raise {} to", hit.limit()), below)
 }
 
-/// What the person is told after a copy, in place of the key hints. Whether
-/// the text arrived can't be known: no reply says so.
-pub(crate) fn copy_words(notice: Notice) -> String {
-    match notice {
-        Notice::Sent { lines } => {
-            let s = if lines == 1 { "" } else { "s" };
-            format!(
-                "sent {lines} line{s} to the clipboard · not there? \
-                 Shift+drag (iTerm2: Option+drag)"
-            )
-        }
-        Notice::Off => "not copied: TUI_PANEL_SELECT_CLIPBOARD turns copying off".to_owned(),
-    }
-}
-
 /// The results pane's title, and whether it, and its rows, are dim: the
 /// rows belong to an earlier query than the current one.
 pub(crate) fn results_title(app: &App) -> (String, bool) {
@@ -649,6 +658,42 @@ pub(crate) fn results_title(app: &App) -> (String, bool) {
             (title, false)
         }
         Some(rows) => (format!(" previous results: {} ", rows.pattern()), true),
+    }
+}
+
+/// What the results say in place of rows, when they show none for want of a
+/// search or of marks.
+pub(crate) fn instead_of_rows(app: &App) -> Option<String> {
+    match app.view.results_show() {
+        ResultsShow::MarkedList if app.view.results_len() == 0 => {
+            Some("no marked files".to_owned())
+        }
+        ResultsShow::Search if app.view.rows().is_none() => {
+            Some(format!("Type a glob to list s3://{}/", app.bucket))
+        }
+        ResultsShow::MarkedList | ResultsShow::Search => None,
+    }
+}
+
+/// The hints for where the keys go.
+pub(crate) fn current_hints(app: &App) -> &'static [input::Hint] {
+    match &app.sheet {
+        Some(sheet) => sheet::hints(
+            sheet.field(),
+            sheet::plan(sheet, &app.view).is_ok(),
+            sheet.choices(&app.view),
+        ),
+        None => input::hints(
+            app.focus(),
+            LimitShown::of(app.limit_box()),
+            app.view.panes(),
+            LiveDownload::of(app.view.selected_download().as_ref()),
+            if app.view.marks().is_empty() {
+                HasMarks::No
+            } else {
+                HasMarks::Yes
+            },
+        ),
     }
 }
 
@@ -713,6 +758,56 @@ fn ago(age: Duration) -> String {
 mod tests {
     use super::*;
 
+    /// A measure in which each character is this wide.
+    struct Chars(usize);
+
+    impl Fit for Chars {
+        fn width(&self, text: &str) -> usize {
+            self.0 * text.chars().count()
+        }
+
+        fn symbols(&self, text: &str) -> Vec<String> {
+            text.chars().map(String::from).collect()
+        }
+    }
+
+    /// Every width a line is held to is in the app's measure, which needn't
+    /// be a character's.
+    #[test]
+    fn a_line_fits_by_the_apps_measure() {
+        let live = EntryDownload::Live {
+            files: 1,
+            received: 1,
+            total: matched(3, 2),
+            growing: true,
+            to: Some("a/directory".into()),
+        };
+        let ended = EntryDownload::Ended {
+            files: 1,
+            bytes: 1,
+            failed: 2,
+            first_error: Some("the disk is full".to_owned()),
+            total: matched(3, 2),
+            end: DownloadEnd {
+                outcome: DownloadOutcome::SomeFailed,
+                set: SetOf::Whole,
+                lost: Vec::new(),
+            },
+            to: "a/directory".into(),
+        };
+        let mut lengths = std::collections::BTreeSet::new();
+        for download in [&live, &ended] {
+            for width in 0..120 {
+                let narrow = download_words(download, &Chars(1), width);
+                assert_eq!(download_words(download, &Chars(9), 9 * width), narrow);
+                let entry = marked_state(Some(download), &Chars(1), width);
+                assert_eq!(marked_state(Some(download), &Chars(9), 9 * width), entry);
+                lengths.insert(narrow.len());
+            }
+        }
+        assert!(lengths.len() > 10, "{lengths:?}");
+    }
+
     fn said(state: QueryState, age: Age) -> (String, String) {
         words(
             &StatusLine {
@@ -720,6 +815,7 @@ mod tests {
                 cache_bytes: 1_200_000,
                 age,
             },
+            &Chars(1),
             78,
         )
     }
@@ -865,7 +961,11 @@ mod tests {
         ];
         for (state, matches, listed_at, want) in entries {
             let entry = HistoryEntry::for_test("a/*", state, matches, listed_at);
-            assert_eq!(history_state(&entry, None, at(42), 38), want, "{state:?}");
+            assert_eq!(
+                history_state(&entry, None, at(42), &Chars(1), 38),
+                want,
+                "{state:?}"
+            );
         }
     }
 }
