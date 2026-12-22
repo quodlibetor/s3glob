@@ -3715,7 +3715,7 @@ Input = Key { key: Key, selected: Selected }       a key press
       | Wheel { pane, wheel }                      the window moves by items, the selection stays
       | Viewport { results, history }              how many rows the panes hold
       | Other                                      an app event with no meaning here
-      | Deadline | Finished | Progress | Query | StreamEnded | Tick
+      | Deadline | Finished | Past | Progress | Query | StreamEnded | Tick
 Selected = Nothing | InPane
 Target   = Pattern | Limit | Download | Row(RowRef) | Mark(RowRef)
 Flow     = Continue | Quit
@@ -3838,7 +3838,7 @@ TUI's.
 ### The driver's loop
 
 **`Driver::poll_input(&mut self, cx) -> Poll<Input>` is the one place that
-orders the core's own events**: deadline, finishing, progress, query, tick,
+orders the core's own events**: deadline, finishing, past queries, progress, query, tick,
 as *The event loop* gives them. `next_input` is `poll_fn` over it.
 
 The TUI's loop is a biased `select!` over `Stops`, the terminal, then
@@ -3868,7 +3868,8 @@ Four things follow from polling and not awaiting:
 runs it under `block_on`, gpui on its main thread. The core has no lock and
 no second thread for app state.
 
-**Ending.** `stop_downloads` cancels the downloads at once and returns a future
+**Ending.** `stop_downloads` cancels the downloads and closes the query log at
+once, and returns a future
 that owns what it waits for, up to `STOP_WAIT`, so it borrows no `Driver`. It has
 a tokio timer in it, so it is polled with a runtime entered. Stop signals, the
 `Stops` stream and restoring the terminal are the TUI's.
@@ -4046,7 +4047,8 @@ a million matches at once. So:
 **Ending.** The close button is refused, the downloads stop, and the app quits
 when `stop_downloads`' future ends. Every other way out (Cmd-Q, the session
 ending) reaches only gpui's quit hook, whose future is cut off after 200 ms. So
-the hook blocks on `stop_downloads` instead. It is instant when nothing runs.
+the hook blocks on `stop_downloads` instead. With no download it takes as
+long as the query log's last line, and `LOG_WAIT` at most.
 
 #### What shows that the apps agree
 
@@ -4803,10 +4805,10 @@ report set their state and `listed_at`. Rows that change hands start
 with their selection at the top (*Results and history scrolling*); rows
 that keep their owner only grow at the end.
 
-**History.** The TUI keeps no record of past queries: the session does
-(*History*). After every input, whatever it was, `apply` replaces the
-history snapshot with `Session::history()` and re-follows the history's
-scroll; render draws that snapshot and nothing else.
+**History.** The driver keeps no record of past queries: the session does
+(*History*), and the query log between runs. After every input, whatever it
+was, `apply` replaces the history snapshot with `Session::history()` and
+re-follows the history's scroll; render draws that snapshot and nothing else.
 
 Transitions. "Issue" is the issuing step above; "deadline" is the
 debounce deadline passing; "edit" is a key whose outcome is `Edited`.
@@ -4867,6 +4869,7 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 46 | any | `ShowMarked` | (the Marked entry is selected) | shows the marked list; no query effect | unchanged | `the_marked_list_shows_unmarked_files_until_it_is_left`; `marks_and_esc_change_no_query` |
 | 47 | any | `Back` | — | what `QueryView::esc_does` answered, E1 to E5 (*Marking files*); no query effect | unchanged | `esc_table_is_exhaustive`; `marks_and_esc_change_no_query` |
 | 48 | any | `OpenMarkedSheet`, and `OpenSheet` when `sheet::offer` says the sheet is about the marks | — | clears the deadline; opens the sheet on the marks. Issues nothing and leaves the box alone, so a glob typed just before waits there for Enter | unchanged | `the_sheet_offers_what_the_person_is_working_on`; `marks_and_esc_change_no_query` |
+| 49 | any | `Past(queries)`, at most once | — | `History::adopt` (H12); no query effect | unchanged | `past_queries_show_below_this_runs_and_run_again` |
 
 Every row that issues a query or empties the pattern goes through
 `Driver::retire_current`, which leaves the marked list and keeps the marks.
@@ -5177,9 +5180,11 @@ scrolling*).
 
 ### History
 
-The history lists past queries, newest first. **Everything it shows comes
-from the session**: the session records each query as it runs and ends,
-and the TUI draws a snapshot of that record. The TUI computes no field of
+The history lists past queries, newest first: this app's own, then those of
+earlier runs (*History across runs*). **Everything it shows comes
+from the session**: the session records each query as it runs and ends, is
+given the earlier ones once, and the TUI draws a snapshot of that record. The
+TUI computes no field of
 an entry; it derives the age's words, from the entry's `listed_at` and
 the clock, as the status line does for the rows, and draws the entry's
 downloads, which the driver owns, beside it (*Downloading § Progress*).
@@ -5188,9 +5193,10 @@ downloads, which the driver owns, beside it (*Downloading § Progress*).
 and `Session` holds one `History` behind its own `parking_lot::Mutex`. The
 module's types have fields private to it. Its only mutators are
 `History::begin(glob, report) -> Recorder`, called by the session when a
-run starts, `History::keep(glob)` (H11), and the
+run starts, `History::keep(glob)` (H11), `History::adopt(past)` (H12), and the
 `Recorder`'s `add`, `end` and `Drop`, each of which does the `RunId` check
-below. Nothing else in `session` can write an
+below. `History::log_to(writer)` and `History::close()` (H14) set and drop the
+query log's writer, and change no entry. Nothing else in `session` can write an
 entry. There is one read:
 
 ```text
@@ -5201,10 +5207,11 @@ HistoryEntry   (fields private to `session::history`; read through accessors)
   glob:       String                 the glob as given to `query_glob`
   state:      RunState               of its latest run
   matches:    usize                  of its latest run
-  listed_at:  Option<ListedAt>       of its latest run, once it has ended
+  listed_at:  Option<ListedAt>       of its latest run here, once it has ended
   annotation: Option<Annotation>     task 007's slot; always None here
 
 RunState  = Listing | Complete | Incomplete(Partial)
+          | Past { ended, ran_at }   an earlier app's run; ended = Complete | Incomplete(Partial)
 Partial   = Cancelled | Failed
 Annotation                           an enum with no variants (task 007)
 ```
@@ -5236,7 +5243,8 @@ task 009's `list_history` will. It holds plain values, and no
   limit now in force. Because the limit only goes up, no re-run stops
   where an earlier run of the glob got past.
 - **Newest first** means by the start of the latest run, ordered by a
-  sequence number `History::begin` takes, not by wall time.
+  sequence number `History::begin` takes, not by wall time. Past entries have
+  no number and come after all that do.
 - **`matches`** counts the matches the run's `QueryHandle::next` returned,
   to the client or inside `finish` (which reads and drops a superseded
   query's remaining stream). For the current query that equals the count
@@ -5257,7 +5265,8 @@ task 009's `list_history` will. It holds plain values, and no
   tests call it, and the session oracle's step loop uses `query_glob`
   (*Tests*).
 - **No bound, no eviction for size.** An entry is a glob and a few values; the
-  cache it describes is itself unbounded until task 015.
+  cache it describes is itself unbounded until task 015. The past entries are
+  at most `PAST_SHOWN`.
 - **Every debounced query is recorded, and empty ones are folded
   away.** The session cannot tell a pause from a choice, so each
   debounced pattern starts a run and an entry, and the history then
@@ -5280,7 +5289,7 @@ the same pattern, or `r`), from overwriting the newer run.
 | # | Event | Guard | Does | Test |
 | --- | --- | --- | --- | --- |
 | H1 | `query_glob(g)` parses; `launch` calls `History::begin(g)` for run `r` | no entry has glob `g` | a new entry: a fresh `EntryId`, glob `g`, run `r` `Listing` with 0 matches and no `listed_at`; it is the newest | `the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top` |
-| H2 | as H1 | an entry has glob `g` | that entry keeps its id; its run becomes `r`: `Listing`, 0 matches, no `listed_at`; it becomes the newest | `the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top` |
+| H2 | as H1 | an entry has glob `g` | a run it replaces while `Listing` is logged first (H13); that entry keeps its id; its run becomes `r`: `Listing`, 0 matches, no `listed_at`; it becomes the newest | `the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top` |
 | H3 | `query_glob(g)` fails to parse | — | no entry is created or changed | `an_invalid_glob_leaves_the_history_alone` |
 | H4 | run `r`'s `next()` returns `Matches(batch)`: `Recorder::add` | the entry's run is `r` | `matches += batch.len()` | `the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top` |
 | H5 | run `r`'s `finish` computes its `RunOutcome`: `Recorder::end` | the entry's run is `r` | `state = RunState::of(&outcome)`; `listed_at = report.oldest_listed_at()` | `the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top`, and `run_state_of_every_outcome` |
@@ -5299,12 +5308,12 @@ neither is part of `HistoryEntry`. An entry is kept because it has a
 download to show; the session only knows that it was asked to.
 
 ```text
-settled(e) = e.state != Listing                       the latest run has ended
+settled(e) = e.state is not Listing or Past           the latest run, one of this app's, has ended
 empty(e)   = settled(e) && !e.kept && e.matches == 0 && match e.state {
                Complete               => true          it matches nothing now
                Incomplete(Cancelled)  => !e.ever_matched
                Incomplete(Failed)     => false
-               Listing                => unreachable by settled(e)
+               Listing, Past          => unreachable by settled(e)
              }
 ```
 
@@ -5379,7 +5388,8 @@ is the old step and still covers H7. The negative control is
 is for H7.
 
 **`RunState::of(&RunOutcome)` is the one decider for "incomplete", and
-the only producer of a `RunState`** other than `begin`'s `Listing`. It
+the only producer of a `RunState`** other than `begin`'s `Listing` and
+`adopt`'s `Past`. It
 maps `RunOutcome`, the session's own outcome of a run that ran (from
 `terminal_status`), exhaustively: `Completed` → `Complete`, `Cancelled` →
 `Incomplete(Cancelled)`, `Incomplete { .. }` → `Incomplete(Failed)`.
@@ -5421,6 +5431,13 @@ by state:
 | `Listing` | "· listing" |
 | `Complete` | "· <age>" |
 | `Incomplete(Cancelled)`, `Incomplete(Failed)` | "· incomplete · <age>" |
+| `Past`, `ended` complete | "· ran <time>" |
+| `Past`, `ended` incomplete | "· incomplete · ran <time>" |
+
+`<time>` is `ago` of the time since `ran_at`: "ran just now", "ran 3d ago". It is
+the query's age, where `<age>` is a listing's. "ran" says so, since nothing is
+cached for a past entry and running it lists S3 again. `ran_at` is a `RanAt`,
+a type of its own, so it can't be given to `status::age`.
 
 `<age>` is `status::age(state == Listing, listed_at, now)`, worded by
 `status::age_words`, the one wording of an `Age`, which the status line
@@ -5472,6 +5489,223 @@ comes back into the window by itself, after which it is followed. What stays is 
 entries, so one more entry above it moves the lines down by one.
 
 With no entries the pane says "No queries yet".
+
+#### History across runs
+
+The TUI and the GUI append the queries they run to one file, the **query log**,
+and at their start show what earlier runs left there. It holds no key, size or
+listing. `ls`, `dl` and the daemon neither read nor write it.
+
+```text
+{"at":"2026-12-22T16:02:12Z","bucket":"logs","endpoint":"http://minio:9000","glob":"2026-*/*.gz","matches":42,"end":"complete"}
+```
+
+**A stored query is an entry of `session::history` that no run has touched.**
+Its state is `RunState::Past { ended, ran_at }`, where `ended` is `Complete` or
+`Incomplete(Partial)`. So the one list, its one key (the glob), `EntryId`, the
+selection, `RowRef`, Enter, `r` and `d` work on it with no rule of their own, and
+running it is H2: the same entry, now with a run. A list kept in the driver would
+need a second id and a second rule for duplicates. Only the driver calls `adopt`
+and `log_to`, so a daemon's session has neither past entries nor a writer.
+
+| Part of the history | A past entry |
+| --- | --- |
+| `EntryId` | a fresh one from the same counter |
+| `RunId` | none (`Option<RunId>`), and none sorts below every run |
+| order | below every entry that has run in this app, however late the log is read; among themselves, the newest line first |
+| `fold` | never removes one, and one never counts as the newest settled run |
+| `HistorySelected::Newest` | the first query in the list, so the newest past one until something has run |
+| "No queries yet" | shown only when there are no past ones either |
+
+These rows continue the entry lifecycle's table:
+
+| # | Event | Guard | Does |
+| --- | --- | --- | --- |
+| H12 | `History::adopt(past)`, once, when the log has been read | no entry has the glob | a new entry, `Past`, with the line's matches and `ever_matched` set |
+| | | an entry has the glob | sets its `ever_matched`, nothing else: this app's run is the later one |
+| H13 | H2, H5 or H6 | there is a writer, and the run has matches. For H2 it is the run being replaced, if that is still `Listing`; for H5 and H6 the write passed the `RunId` check | the run goes to the writer's queue, under the same lock; H2's as cancelled, before its matches are reset |
+| H14 | `History::close()`, when the app ends | there is a writer | each run still `Listing` that has matches goes to the queue as cancelled, in the order they started; then the writer is dropped. No entry changes. A second call finds no writer and does nothing |
+
+**A run is written if it has matches, however it ended.** One with none is most
+often a pattern typed through; with expired credentials each of those fails. A
+failed query, and the last one even if it matched nothing, are on screen until the
+app ends and not after a restart. A line is never taken back, so a past entry that
+is run again and matches nothing folds away once a later run settles, and is back
+at the next start with its old count.
+
+If `g` has run here with no matches before the log is read, H12 finds its entry
+and sets `ever_matched`: a completed `g` still folds, and one cancelled before its
+first page now stays. Once `g` has folded away, H12 adds it as a past entry.
+
+**How the app ends.** Each run is written when it ends or is replaced, so only
+the query still listing depends on the way out:
+
+| End | The query still listing |
+| --- | --- |
+| `q`, Ctrl-C, the first SIGINT, SIGTERM or SIGHUP, the input ending, an error | H14 writes it |
+| SIGKILL, a second signal, the stop signal's clock, a panic, a power cut | lost, with whatever the queue or the system had not yet written |
+
+**The file.** `query_log::LogLine` is the boundary: a type of its own with
+exactly the fields above, built field by field. The core gains `serde_json` and
+`url` for it, both already in the build and permissive.
+
+- **There is no version number.** A field's meaning never changes; a new meaning
+  gets a new name. A reader ignores fields it doesn't know, and skips a line it
+  can't read, one with an empty glob and one whose `end` it doesn't know.
+- `at` is when the run ended or was replaced, by the session's clock, in whole
+  seconds. It only gives the words their age; one in the future reads "just now".
+  **Which line is newer is its place in the log**, so a clock that steps back
+  reorders nothing. The screen orders this app's runs by their start, so two that
+  overlapped can change places after a restart.
+- **Where**: `s3glob/queries.jsonl` in the first of these that is set and
+  absolute. It is state, neither configuration nor a cache.
+
+  | System | Directory |
+  | --- | --- |
+  | Linux, macOS and other Unix | `$XDG_STATE_HOME` |
+  | macOS | `$HOME/Library/Application Support` |
+  | other Unix | `$HOME/.local/state` |
+  | Windows | `%LOCALAPPDATA%` |
+
+  With none there is no history across runs. `query_log::path` is these few
+  lines and no crate: `dirs` brings in an MPL-2.0 crate. It doesn't use
+  `std::env::home_dir`, which falls back to the password file, so a test that
+  cleared its environment would find the person's own log.
+- The directories it makes are 0700 and its files 0600, since a glob can hold a
+  key's text. On Windows they inherit the profile's access list. What exists
+  already keeps its mode.
+
+**Several apps at once.**
+
+- **An append takes no lock.** It opens the log in append mode and makes one
+  write call, of a newline and then the line. The system places each such write
+  at the end, whole. The newline comes first so that a line cut short by a full
+  disk spoils only itself, with no need to read the last byte.
+- **Rotation** keeps the log small. An app that has read the log at its start and
+  found it above `LOG_LIMIT`, 1 MiB, takes `queries.lock` with `try_lock`, reads
+  the size again, and renames `queries.jsonl` over `queries.old.jsonl`. If the
+  lock is taken, the size is now small or anything fails, it leaves the log for a
+  later start. Two apps that start together need both checks: a second rename
+  would put the new, small log over the full one.
+- **A reader takes no lock.** It reads `queries.jsonl` first and
+  `queries.old.jsonl` second. A rename between the two gives it the same file
+  twice, which is harmless; the other way round it would miss that file.
+  `query_log::newest` then puts the old file's lines before the current one's and
+  keeps the last line of each glob.
+- An append that opened the log just before a rename lands in the old file, and is
+  read from there.
+
+What another app adds shows at the next start.
+
+**The bound** is the last 1 to 2 MiB of lines, over all buckets: several thousand
+runs. It counts lines, not queries, so a query run once drops out sooner when
+others are run again and again. A read needs no cap on bytes: only what people
+type makes the log grow between two starts, and no key waits for the read. An app
+takes at most the newest `PAST_SHOWN`, 1,000, queries, because `apply` copies the
+whole snapshot after every input.
+
+**Which bucket.** An app shows the lines of its `Place`: the bucket's name, and
+the endpoint's scheme, host and port, absent for AWS's own.
+`Place::of(&BucketIdentity)` is its only constructor, so a user name, a password,
+or a token in the endpoint's path or query string reaches neither the file nor a
+log line. The cost: two stores behind one host that differ only by path share the
+history of a bucket name they both have. With an endpoint that doesn't parse there
+is no history across runs. The region and the credentials are not stored.
+**Nor are the delimiter and `cross_delim`, though they change what a glob
+matches.** A past entry says what its run found, which stays true, and running it
+is like typing it, under the options now in force. As part of the key they would
+hide a whole history on the day a default changes.
+
+**Turning it off.** `--no-history`, or `S3GLOB_HISTORY=false` (`0`, `no` and `off`
+too), which `--history` (hidden) overrides. Off, the log is neither opened nor
+created. They are in `GlobalOpts`; the help says that only `tui` and `gui` use
+them. `GlobalOpts::history` is `history && !no_history`, so both flags together
+are off, in either order. Neither names the other in `overrides_with`: clap would
+then refuse `--no-history` whenever the variable is set.
+
+**No disk call is on the app's thread.** `Driver::new` starts one task, through
+`crate::spawn` and on a `RunControl` of its own. It reads the log, rotates it if
+it is too big, then writes what is queued, one call at a time, each in
+`run_blocking`. H13 only sends on an unbounded channel.
+
+- The first frame doesn't wait: the entries arrive as `Input::Past` (row 49). On a
+  home directory that hangs they never do, and one pool thread is stuck.
+- `Driver::stop_downloads` also calls `History::close`. Its future waits for the
+  queue as well, for at most `LOG_WAIT` (500 ms), at the same time as for the
+  downloads and so within `STOP_WAIT`. The futures of a second call wait for the
+  same queue, since each waits for the task's `RunControl` to drain.
+- **A failure shows nowhere in the app.** The first one is a `debug!` line that
+  names the file, never a glob; `s3glob -v tui` prints it when it ends. A missing
+  log is no failure. A warning would greet each quit on a read-only home.
+
+**What changes for an app.** `driver::Config` gains `log: Option<PathBuf>`,
+`None` for off, which each program sets from `query_log::path(&opts)`. `Input`
+gains `Past`, which only `poll_input` makes. `Driver`'s functions keep their
+signatures.
+
+| Rule | Decider |
+| --- | --- |
+| Whether there is a log, and where | `query_log::path`, from `GlobalOpts::history` and the environment |
+| Whose lines an app shows | `Place::of`, and equality |
+| What the log says | `query_log::newest` |
+| Whether a run is written | `session::history`'s one function that sends to the queue, which H2, H5, H6 and H14 call |
+
+| Invariant | Enforced by |
+| --- | --- |
+| Once closed, a glob has a line from this app exactly when some run of it here added a match to its entry (H4), the bound and a failed write aside | H13 and H14; `prop_a_restart_shows_what_was_logged` |
+| A glob has one entry, and a past one is below all that have run | `adopt` and `begin` look the glob up under the lock; `None < Some`; the same property |
+| The log holds no key, size, listing or credential, beyond a glob's own text | type: `LogLine`'s fields, and `Place`, whose fields are private; `a_line_holds_only_its_fields`, on an endpoint with a user name, a password, a path and a query string |
+| No app loses another's line but to the bound | one write call for each append, and rotation's two checks; `appends_and_a_rotation_lose_nothing`, `a_log_is_rotated_once` |
+| No call on the log is made by the app's thread or an async worker | `query_log`'s file functions are private to it, and its task calls them in `run_blocking`; `a_log_that_hangs_delays_nothing` |
+| No test or tape reaches the person's log | below |
+
+**Tests**, each at the lowest layer that sees its rule:
+
+- In `query_log`: `a_line_holds_only_its_fields`, which compares the line's text,
+  and `the_log_is_where_the_system_keeps_state`, a table over each system, whose
+  name is an argument.
+- `prop_the_log_is_the_newest_line_of_each_query`: steps of an append, a torn
+  tail, an unreadable line, a rotation, and a read with a rotation between its two
+  files, on real files with a small limit, against an oracle that keeps both
+  files' lines in memory. Mutations: an append leaves out the newline; the reader
+  reads the old file first.
+- `appends_and_a_rotation_lose_nothing`: threads append while one rotates.
+  Mutation: an append in two write calls.
+- `a_log_is_rotated_once`: two apps find the log too big; one rotates it and
+  appends, then the other tries. While the lock is held, a big log stays where it
+  is. Mutations: no second size check, which puts the small log over the full one;
+  no lock.
+- `prop_a_restart_shows_what_was_logged`, on `History` alone: runs that start,
+  match, end and overlap, of one glob too, an `adopt` at any point, a close, then a
+  second `History` that adopts the lines, each compared with a model after every
+  step. Mutation: H2 logs nothing. The session oracle keeps its steps, so its saved
+  seeds still replay their cases.
+- Through the driver: `past_queries_show_below_this_runs_and_run_again`;
+  `ending_logs_the_query_still_listing`, which stops twice; and, under
+  `cfg(unix)`, `a_log_that_hangs_delays_nothing`, where the log is a FIFO, whose
+  `open` blocks: a query runs, and the stop takes `LOG_WAIT`. It opens the other
+  end before it returns, since a runtime waits for its blocking threads.
+- In `tests/tui_pty.rs`, `a_killed_tui_leaves_its_history_to_the_next`: a query
+  completes, SIGKILL once its line is in the file, and the next start shows it.
+
+**What keeps tests off the person's log:**
+
+- **In a test's process**, clippy's `disallowed-methods` lists `query_log::path`,
+  the only way to the real one, with an `expect` in each program's start alone.
+- **For the built program**, `tests/tui_pty.rs`, the one test that starts the TUI,
+  clears its environment and sets `HOME` to a temporary directory, which decides
+  the log's place on Linux and macOS. It is `cfg(unix)`; on Windows a cleared
+  environment has no `LOCALAPPDATA`, and so no log.
+- **Each tape** in `demo/` that starts the TUI has the line
+  `Env S3GLOB_HISTORY "false"`, which `every_tape_turns_the_history_off` checks.
+
+**What Linux can't show.** That an append in append mode is whole on macOS and
+Windows, and that Windows lets the log be renamed, and the old one replaced, while
+another app has it open, as Rust opens files for shared deletion. CI's Windows job
+runs only clippy, so it gains
+`cargo nextest run -p s3glob-core -E 'test(query_log)'`; the macOS run is by hand.
+On a network file system two appends at once can overwrite each other, which costs
+a line.
 
 ### Marking files
 
@@ -6334,7 +6568,8 @@ the loop.
 
 `stop_downloads` cancels every live run at once, and its future waits for each
 to drain, for at most `STOP_WAIT` (2 s) in all, so that the dropped downloads remove
-their temporary files. The wait is normally as long as the filesystem
+their temporary files. It waits for the query log at the same time, for less
+(*History § History across runs*). The wait is normally as long as the filesystem
 calls under way and those removals take; the bound is for a disk that
 has stopped answering, and **a wait that times out may leave temporary
 files**. The bound holds on such a disk because no download calls the
@@ -7082,7 +7317,8 @@ of these and `Driver::next_input`, which polls the rest in this order
    terminal § Ending without a key*);
 2. the terminal: crossterm's `EventStream`;
 3. the debounce deadline, `Debounce`, only while it is set;
-4. `finishing.next()`, only while it is non-empty;
+4. `finishing.next()`, only while it is non-empty, then the past queries, once,
+   when the query log has been read (*History § History across runs*);
 5. the progress clock, every 100 ms, only while a download is live
    (*Downloading § Progress*);
 6. the current query's `next()`, only in `Running`;
@@ -7284,12 +7520,12 @@ process-global; its tests rely on nextest's one process per test.
 | The deadline is the last edit plus `DEBOUNCE`, and issuing clears it | `apply` is its only writer; `an_edit_arms_the_debounce_and_the_next_edit_resets_it` on a paused clock: no request at the old deadline, one at the new |
 | Every issued query is finished, or dropped (and so cancelled) at quit | a handle leaves `Phase::Running` only into `finishing`, and the driver owns both |
 | The age shown is the age of the rows shown | `status::line` reads `Age` from `Rows` only |
-| Every field the history pane shows comes from the session | type: `HistoryEntry`'s fields are private to `session::history` and it has no non-test constructor (`for_test` is under `test-support`), so production TUI code can only hold what `Session::history()` returned; the driver has no query log of its own. `the_history_lists_queries_newest_first_and_enter_recalls_one` asserts the pane's entries against `Session::history()` |
+| Every field the history pane shows comes from the session | type: `HistoryEntry`'s fields are private to `session::history` and it has no non-test constructor (`for_test` is under `test-support`), so production TUI code can only hold what `Session::history()` returned; the driver hands past queries to the session and keeps none. `the_history_lists_queries_newest_first_and_enter_recalls_one` asserts the pane's entries against `Session::history()` |
 | An entry shows its latest run: a superseded run's matches, end or drop never change it | the `RunId` check in each of `Recorder::add`, `end` and `Drop`, the only mutators after `begin` (`session::history`'s privacy); `a_superseded_run_never_overwrites_the_newer_one` re-issues a parked glob, grows the keyspace, then lets the old run add and complete, fail, be cancelled or be dropped after the new one completes |
 | The history equals a from-scratch model of the runs the session was asked for | `prop_session_matches_uncached` compares `Session::history()` with its model after every step (*Tests*); `oracle_catches_a_stale_run_overwriting_the_newer_one` shows it red with the `RunId` check off |
 | For the current query, its entry's `matches` equals the driver's `Progress.matched.total()` | the two count the same `next()` returns; `the_history_lists_queries_newest_first_and_enter_recalls_one` asserts the equality after each step while a query runs |
 | Locks are taken `queries` before `history`, never the reverse | `History::begin`'s contract: it is called with the session's `queries` lock held, and takes `history` itself (its docblock says so). The recorder, `keep_entry` and `history()` take only `history`, and `session::history` cannot name `queries`, so nothing there can take the locks in the other order |
-| A `RunState` other than `Listing` comes only from `RunState::of` | H5 and H6 both call it; `RunState`'s variants are built nowhere else in non-test code (by review: an enum's variants can't be made private; the test-only `HistoryEntry::for_test` takes one; `run_state_of_every_outcome` pins the mapping) |
+| A `RunState` other than `Listing` and `Past` comes only from `RunState::of` | H5 and H6 both call it; `RunState`'s variants are built nowhere else in non-test code (by review: an enum's variants can't be made private; the test-only `HistoryEntry::for_test` takes one; `run_state_of_every_outcome` pins the mapping) |
 | An invalid glob never reaches the history | type: `RunState::of` takes `RunOutcome`, which has no invalid-glob variant, and a query rejected at the start carries no recorder; `an_invalid_glob_leaves_the_history_alone` |
 | `EntryId`s are never reused, and an entry's id is stable across its runs | the history's counter, taken under its lock; H2 keeps the id. `the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top` |
 | Shift-Tab visits every control, and `prev` undoes `next`; Tab follows `next` everywhere but the results, where it picks | exhaustive `match`es in `next` and `prev`; `focus_cycle_visits_every_control_and_shift_tab_reverses_it` over `Focus::ALL`, whose completeness its own exhaustive `match` checks; `key_table_is_exhaustive` pins Tab's row per focus |
@@ -7373,7 +7609,7 @@ process-global; its tests rely on nextest's one process per test.
 | Whether the terminal's keyboard protocol is pushed | `TerminalGuard::enter`, from `supports_keyboard_enhancement` | `restore_once` |
 | Whether the TUI must end without a key saying so, and why | `Stops`, worded by `Stop`'s `Display` | `Screen::next_input` |
 | What any input does to the query state, rows, scrolls, history snapshot and deadline | `Driver::apply` | the event loop in `tui::run`, and the tests |
-| What the history holds, and which run an entry shows | `session::history`: `History::begin` and the `Recorder`'s `add`, `end` and `Drop` and `History::keep` (H1–H8, H11), read through `Session::history` | the TUI's history pane; task 009's `list_history` |
+| What the history holds, and which run an entry shows | `session::history`: `History::begin` and the `Recorder`'s `add`, `end` and `Drop`, `History::keep` and `History::adopt` (H1–H8, H11, H12), read through `Session::history` | the TUI's history pane; task 009's `list_history` |
 | Which entries the history removes | `History::fold`, through the private `Entry::settled` and `Entry::empty` (H9) | `Recorder::end` and the `Recorder`'s `Drop`, after each run's end |
 | Whether a run is incomplete | `RunState::of(&RunOutcome)` | `Recorder::end` (H5) and the `Recorder`'s `Drop` (H6); the TUI's wording through `status::history_state` |
 | An entry's words, and task 007's slot | `status::history_state` | `render` |
@@ -7690,7 +7926,7 @@ test `Clock` shared by the cache and the driver.
   driver's snapshot. So no assertion runs before rows 17–21 have been
   applied. A parse error's test asserts that the history did not change,
   after the same wait.
-- The history's own session tests (H1–H11, `run_state_of_every_outcome`,
+- The history's own session tests (H1–H14, `run_state_of_every_outcome`,
   `history_table_is_exhaustive`) sit beside the session's tests. Wording
   tests build entries with `HistoryEntry::for_test`.
 - 011's deferrals: `keys_that_leave_the_text_alone_change_no_query`
@@ -7779,8 +8015,10 @@ Elsewhere in the core:
 - `session::history`: `History`, `HistoryEntry`,
   `EntryId`, `RunId`, `RunState`, `Partial`, `Annotation` and the
   `Recorder` a `RunningQuery` carries. Its fields are private to it, and
-  its only mutators are `History::begin`, `History::keep` and the
-  `Recorder`.
+  its only mutators are `History::begin`, `History::keep`, `History::adopt` and
+  the `Recorder`.
+- `query_log`: `LogLine`, `Place`, `newest`, `path`, and the task that reads the
+  log and writes to it.
 - `stderr_capture` (crate level, since `main`'s hook, `setup_logging` and
   `progress` use it): the held-output buffer.
 
