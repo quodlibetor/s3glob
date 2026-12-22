@@ -138,6 +138,12 @@ impl App {
         self.focus.get(LimitShown::of(self.limit_box()))
     }
 
+    /// Whether `control` has the keys, and so is drawn as focused. While the
+    /// sheet is open its opener keeps the focus, but the keys go to the sheet.
+    pub fn has_keys(&self, control: Focus) -> bool {
+        self.sheet.is_none() && self.focus() == control
+    }
+
     /// Whether a press, a click or the wheel does anything. The open sheet
     /// covers the rows, and a click elsewhere would move the focus from under
     /// it.

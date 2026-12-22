@@ -1,0 +1,992 @@
+//! Draws [`App`]. It reads state only; the words come from the core's `status`
+//! and `sheet`.
+//!
+//! ```text
+//! Pattern                                    Raise 100 to   100+ found
+//! [ s3://bucket/glob                       ] [ 1000          ] [ Download ]
+//! +- Results: a/* · 3 · complete --- 1 marked -+ +- History ---------------+
+//! |  2024-01-02T03:04:05Z   1.2kB  a/b         | | a/*                     |
+//! |                                            | | 3 matches · ...         |
+//! +--------------------------------------------+ +-------------------------+
+//! s3://bucket
+//! 3 matches · 3.6 kB                                  cache 1 kB · listed 2s ago
+//! key hints
+//! ```
+//!
+//! The limit control is there while the core shows it, and the open download
+//! sheet is drawn in the results' place. A control with the keyboard has a
+//! coloured edge with a ring around it.
+
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, App as Gpui, BoxShadow, Div, ElementId, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, Pixels, Role, SharedString, Size, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Text, Toggled, Window, WindowTextSystem, canvas,
+    div, fill, font, point, px, size,
+};
+use gpui_component::{ActiveTheme as _, Theme};
+use s3glob::app::downloads;
+use s3glob::app::driver::{HistoryItem, ResultsRow};
+use s3glob::app::input::Pane;
+use s3glob::app::line_edit::LineBox;
+use s3glob::app::sheet::{self, Field, Sheet};
+use s3glob::app::state::{App, Focus};
+use s3glob::app::status;
+use s3glob::columns::{MatchColumns, decimal_format, match_columns, object_columns};
+use s3glob::session::ListedAt;
+
+use crate::fit::{Measure, cursor_byte, drawn};
+use crate::screen::{Part, Room};
+
+/// Told the size that a part was drawn with, when it is another one.
+pub type Drew = Rc<dyn Fn(Part, Size<Pixels>, &mut Window, &mut Gpui)>;
+
+const WORDS_SIZE: Pixels = px(13.);
+/// Of titles, labels and what is said beside something larger.
+const SMALL_SIZE: Pixels = px(12.);
+const KEY_SIZE: Pixels = px(13.);
+const BOX_HEIGHT: Pixels = px(32.);
+/// Fits its word in bold too, so that focus moves nothing.
+const DOWNLOAD_WIDTH: Pixels = px(104.);
+const LIMIT_WIDTH: Pixels = px(230.);
+const RESULT_HEIGHT: Pixels = px(22.);
+const ENTRY_HEIGHT: Pixels = px(42.);
+const PREVIEW_HEIGHT: Pixels = px(20.);
+/// Of a sheet's field.
+const FIELD_HEIGHT: Pixels = px(30.);
+/// Of a field in a sheet that has no room for its words otherwise.
+const LEAST_FIELD_HEIGHT: Pixels = px(20.);
+const LABEL_WIDTH: Pixels = px(72.);
+/// Between a pane's edge and what is in it.
+const INSET: Pixels = px(10.);
+/// Of a result's columns, and what is between them.
+const MARK_WIDTH: Pixels = px(7.);
+const DATE_WIDTH: Pixels = px(160.);
+const SIZE_WIDTH: Pixels = px(64.);
+const COLUMN_GAP: Pixels = px(12.);
+/// What a result's key is left before a column is dropped for it.
+const LEAST_KEY_WIDTH: Pixels = px(160.);
+
+/// The height of an item of `pane`.
+fn item_height(pane: Pane) -> Pixels {
+    match pane {
+        Pane::Results => RESULT_HEIGHT,
+        Pane::History => ENTRY_HEIGHT,
+    }
+}
+
+/// How many whole items of `pane` a height has room for: the one decider.
+pub fn items_in(pane: Pane, height: Pixels) -> usize {
+    whole(height, item_height(pane))
+}
+
+/// How many times `each` goes into `height`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a negative count becomes 0, and a window's height is far below 2^24"
+)]
+fn whole(height: Pixels, each: Pixels) -> usize {
+    (height / each).floor() as usize
+}
+
+/// Which columns are beside a result's key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Columns {
+    DateAndSize,
+    Size,
+    None,
+}
+
+impl Columns {
+    /// Those that a pane of this width has room for: the one decider. The key
+    /// is the last to give way.
+    fn in_width(width: Pixels) -> Self {
+        let key = width - 2. * INSET - MARK_WIDTH - COLUMN_GAP;
+        let beside_size = key - SIZE_WIDTH - COLUMN_GAP;
+        if beside_size - DATE_WIDTH - COLUMN_GAP >= LEAST_KEY_WIDTH {
+            Columns::DateAndSize
+        } else if beside_size >= LEAST_KEY_WIDTH {
+            Columns::Size
+        } else {
+            Columns::None
+        }
+    }
+}
+
+/// The colours, from the theme's. What tells one thing from another is 3:1 or
+/// more from its ground, and text 4.5:1, which a test holds.
+#[derive(Debug, Clone, Copy)]
+struct Colors {
+    background: Hsla,
+    /// A pane's and a box's.
+    surface: Hsla,
+    text: Hsla,
+    dim: Hsla,
+    /// Of a box, a button or a pane.
+    edge: Hsla,
+    /// Between a pane's title and what is in it.
+    divider: Hsla,
+    accent: Hsla,
+    /// Under the selected row and the sheet's field that has the keys, whose
+    /// words are all `text`.
+    selected: Hsla,
+    alert: Hsla,
+}
+
+impl Colors {
+    fn new(theme: &Theme) -> Self {
+        let dark = theme.is_dark();
+        Colors {
+            background: theme.sidebar,
+            surface: theme.background,
+            text: theme.foreground,
+            dim: theme.muted_foreground,
+            // The theme's border is for lines nobody needs to see.
+            edge: theme
+                .muted_foreground
+                .opacity(if dark { 0.65 } else { 0.85 }),
+            divider: theme.border,
+            accent: theme.blue,
+            selected: theme.blue.opacity(if dark { 0.4 } else { 0.3 }),
+            alert: theme.red,
+        }
+    }
+}
+
+/// What every part is drawn with: the theme's colours and fonts, and how much
+/// room there was in the last frame.
+pub struct Look {
+    room: Room,
+    drew: Drew,
+    text_system: Rc<WindowTextSystem>,
+    words: SharedString,
+    keys: SharedString,
+    colors: Colors,
+}
+
+impl Look {
+    pub fn new(room: Room, drew: Drew, window: &Window, cx: &Gpui) -> Self {
+        let theme = cx.theme();
+        Look {
+            room,
+            drew,
+            text_system: window.text_system().clone(),
+            words: theme.font_family.clone(),
+            keys: theme.mono_font_family.clone(),
+            colors: Colors::new(theme),
+        }
+    }
+
+    /// The measure of small words.
+    fn small(&self) -> Measure {
+        Measure {
+            text_system: self.text_system.clone(),
+            font: font(self.words.clone()),
+            size: SMALL_SIZE,
+        }
+    }
+
+    /// The width of `part` in whole pixels, for the words that must fit it.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a window's width is no less than 0 and far below 2^24"
+    )]
+    fn width(&self, part: Part) -> usize {
+        f32::from(self.room.of(part).width) as usize
+    }
+
+    /// Fills its parent, and tells when that is another size than in the last
+    /// frame.
+    fn measured(&self, part: Part) -> impl gpui::IntoElement {
+        let (drew, last) = (Rc::clone(&self.drew), self.room.of(part));
+        canvas(
+            move |bounds, window, cx| {
+                if bounds.size != last {
+                    drew(part, bounds.size, window, cx);
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    /// The edge of a control or a pane, with a ring while it is `focused`.
+    fn framed(&self, id: &'static str, role: Role, focused: bool) -> Stateful<Div> {
+        let frame = div()
+            .id(id)
+            .role(role)
+            .rounded(px(6.))
+            .border_1()
+            .border_color(self.colors.edge)
+            .bg(self.colors.surface);
+        if !focused {
+            return frame;
+        }
+        let ring = BoxShadow {
+            spread_radius: px(2.),
+            ..BoxShadow::new(px(0.), px(0.), self.colors.accent.opacity(0.35))
+        };
+        frame.border_color(self.colors.accent).shadow(vec![ring])
+    }
+
+    /// A line of words, cut with `…` where it doesn't fit.
+    fn line(&self, id: impl Into<ElementId>, words: impl AsRef<str>) -> Div {
+        div().min_w_0().truncate().child(text(id, words))
+    }
+
+    /// A line of small dim words.
+    fn aside(&self, id: impl Into<ElementId>, words: impl AsRef<str>) -> Div {
+        self.line(id, words)
+            .text_size(SMALL_SIZE)
+            .text_color(self.colors.dim)
+    }
+}
+
+/// Every text but a box's is made here: a key, a glob, a path or an error can
+/// have a character that breaks the line or isn't seen, and so has any words
+/// that hold one.
+pub fn text(id: impl Into<ElementId>, words: impl AsRef<str>) -> Text {
+    Text::new(id.into(), drawn(words.as_ref()))
+}
+
+/// Tell a screen reader that `element` has the keys, if it is `focused`. One
+/// element in a frame may be: gpui panics on a second.
+fn has_keys(element: Stateful<Div>, focused: bool) -> Stateful<Div> {
+    if focused {
+        element.aria_active_descendant()
+    } else {
+        element
+    }
+}
+
+/// The whole window, `now` being what listings' ages are counted to.
+pub fn screen(app: &App, now: ListedAt, look: &Look) -> Div {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .p(px(12.))
+        .bg(look.colors.background)
+        .text_color(look.colors.text)
+        .font_family(look.words.clone())
+        .text_size(WORDS_SIZE)
+        .line_height(px(18.))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_end()
+                .gap(px(10.))
+                .child(pattern(app, look))
+                .children(limit(app, look))
+                .child(download(app, look)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .gap(px(10.))
+                .child(match app.sheet() {
+                    Some(sheet) => sheet_pane(app, sheet, look),
+                    None => results(app, look),
+                })
+                .child(history(app, now, look)),
+        )
+        .child(status_lines(app, now, look))
+}
+
+fn pattern(app: &App, look: &Look) -> impl gpui::IntoElement {
+    let focused = app.has_keys(Focus::Pattern);
+    let bucket = format!("s3://{}", app.bucket());
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .gap(px(4.))
+        .child(look.aside("pattern-label", "Pattern"))
+        .child(
+            text_box("pattern", "Pattern", app.pattern(), focused, false, look).child(
+                // A long name gives way to the glob, but for the `/` that
+                // tells the two apart. The status area has all of it.
+                div()
+                    .flex()
+                    .flex_none()
+                    .max_w(gpui::relative(0.5))
+                    .text_color(look.colors.dim)
+                    .child(look.line("bucket", bucket))
+                    .child(div().flex_none().child(text("bucket-end", "/"))),
+            ),
+        )
+}
+
+/// The limit control, while the core shows it.
+fn limit(app: &App, look: &Look) -> Option<impl gpui::IntoElement> {
+    let limit = app.limit_box()?;
+    let (above, below) = status::limit_words(limit);
+    let focused = app.has_keys(Focus::Limit);
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(LIMIT_WIDTH)
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(look.aside("limit-label", &above).flex_none())
+                    .child(look.aside("limit-found", below)),
+            )
+            .child(text_box("limit", above, limit.text(), focused, false, look)),
+    )
+}
+
+fn download(app: &App, look: &Look) -> impl gpui::IntoElement {
+    let focused = app.has_keys(Focus::Download);
+    let button = look.framed("download", Role::Button, focused);
+    let button = has_keys(button, focused)
+        .aria_label("Download")
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(DOWNLOAD_WIDTH)
+        .h(BOX_HEIGHT)
+        .child(Text::new_inaccessible("Download".into()));
+    if focused {
+        button.font_weight(FontWeight::SEMIBOLD)
+    } else {
+        button
+    }
+}
+
+/// A text box: its text, the cursor while it is `focused`, and a coloured
+/// ground while typing would replace all of it. What is put in it comes before
+/// the text.
+fn text_box(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    text: &LineBox,
+    focused: bool,
+    replaced: bool,
+    look: &Look,
+) -> TextBox {
+    TextBox {
+        frame: has_keys(look.framed(id, Role::TextInput, focused), focused)
+            .aria_label(label)
+            .aria_value(drawn(text.value()))
+            .aria_selected(replaced)
+            .flex()
+            .items_center()
+            .w_full()
+            .h(BOX_HEIGHT)
+            .max_h_full()
+            .px(px(8.))
+            .overflow_hidden()
+            .font_family(look.keys.clone())
+            .text_size(KEY_SIZE),
+        text: box_text(text, focused, replaced, look),
+    }
+}
+
+/// [`text_box`]'s, so that what is put before its text can be given last.
+#[derive(gpui::IntoElement)]
+struct TextBox {
+    frame: Stateful<Div>,
+    text: AnyElement,
+}
+
+impl TextBox {
+    fn child(self, before: impl gpui::IntoElement) -> Self {
+        TextBox {
+            frame: self.frame.child(before),
+            text: self.text,
+        }
+    }
+}
+
+impl gpui::RenderOnce for TextBox {
+    fn render(self, _: &mut Window, _: &mut Gpui) -> impl gpui::IntoElement {
+        self.frame.child(self.text)
+    }
+}
+
+/// A box's text on one line, moved to the left as far as the cursor needs to
+/// be seen.
+fn box_text(text: &LineBox, focused: bool, replaced: bool, look: &Look) -> AnyElement {
+    let measure = Measure {
+        text_system: look.text_system.clone(),
+        font: font(look.keys.clone()),
+        size: KEY_SIZE,
+    };
+    let line = measure.shape(drawn(text.value()), look.colors.text);
+    let cursor = line.x_for_index(cursor_byte(text.value(), text.cursor()));
+    let (caret, ground) = (look.colors.accent, look.colors.accent.opacity(0.25));
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, cx| {
+            const CARET: Pixels = px(2.);
+            let hidden = (cursor + CARET - bounds.size.width).max(px(0.));
+            let start = point(bounds.left() - hidden, bounds.top());
+            let height = bounds.size.height;
+            let mask = Some(gpui::ContentMask { bounds });
+            window.with_content_mask(mask, |window| {
+                if replaced {
+                    let ground_bounds = gpui::Bounds::new(start, size(line.width, height));
+                    window.paint_quad(fill(ground_bounds, ground));
+                }
+                // An error is a glyph no font could draw; the others are.
+                let _ = line.paint(start, height, gpui::TextAlign::Left, None, window, cx);
+                if focused {
+                    let at = point(start.x + cursor, start.y);
+                    window.paint_quad(fill(gpui::Bounds::new(at, size(CARET, height)), caret));
+                }
+            });
+        },
+    )
+    .flex_1()
+    .min_w(px(40.))
+    .h(px(18.))
+    .into_any_element()
+}
+
+/// A pane: its title, words at the title's other end, and what is in it.
+fn pane(
+    id: &'static str,
+    title: &str,
+    aside: Option<String>,
+    focused: bool,
+    look: &Look,
+) -> (Stateful<Div>, Div) {
+    let title = drawn(title.trim());
+    let frame = look
+        .framed(id, Role::Group, focused)
+        .aria_label(title.clone())
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .h(px(30.))
+                .px(INSET)
+                .border_b_1()
+                .border_color(look.colors.divider)
+                .text_size(SMALL_SIZE)
+                .child(
+                    look.line("title", title)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(look.colors.text),
+                )
+                .children(aside.map(|words| look.aside("aside", words).flex_none())),
+        );
+    let body = div().relative().flex_1().min_h_0().my(px(4.));
+    (frame, body)
+}
+
+/// How many of a pane's items are below its window.
+fn more(words: String, height: Pixels, look: &Look) -> Div {
+    look.aside("more", words)
+        .h(height)
+        .px(INSET)
+        .line_height(height)
+}
+
+/// A pane that says why it has no items.
+fn empty(words: impl AsRef<str>, look: &Look) -> Div {
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(INSET)
+        .child(look.line("empty", words).text_color(look.colors.dim))
+}
+
+/// The rows, as `ls` shows them, after their marks; dim while they are an
+/// earlier query's. The window comes from their scroll; the rows below it are
+/// counted on the last line.
+fn results(app: &App, look: &Look) -> Stateful<Div> {
+    let view = app.view();
+    let (title, old) = status::results_title(app);
+    let focused = app.has_keys(Focus::Results);
+    let marks = status::marks_words(view.marks().total());
+    let (frame, body) = pane("results", &title, marks, focused, look);
+    let frame = has_keys(frame, focused).flex_1();
+    let body = body.child(look.measured(Part::Results));
+    if let Some(words) = status::instead_of_rows(app) {
+        return frame.child(body.child(empty(words, look)));
+    }
+    let scroll = view.results_scroll();
+    let height = items_in(Pane::Results, look.room.of(Part::Results).height);
+    let window = scroll.window(view.results_len(), height);
+    let sizes = decimal_format();
+    let shown = Columns::in_width(look.room.of(Part::Results).width);
+    let rows = window.items().filter_map(|i| {
+        let row = view.results_row(i)?;
+        let columns = match row {
+            ResultsRow::Match(item) => match_columns(item, sizes),
+            ResultsRow::Marked(mark) => object_columns(mark.object(), sizes),
+        };
+        let marked = view.marks().contains(row.key());
+        let selected = focused && i == scroll.selected();
+        let drawing = Drawing {
+            marked,
+            selected,
+            old,
+        };
+        Some(result(i, columns, shown, drawing, look))
+    });
+    frame.child(
+        body.child(
+            div()
+                .font_family(look.keys.clone())
+                .text_size(KEY_SIZE)
+                .children(rows),
+        )
+        .children(
+            (window.more > 0)
+                .then(|| more(format!("… and {} more", window.more), RESULT_HEIGHT, look)),
+        ),
+    )
+}
+
+/// What a result is besides its columns.
+struct Drawing {
+    marked: bool,
+    selected: bool,
+    /// An earlier query's.
+    old: bool,
+}
+
+fn result(
+    index: usize,
+    columns: MatchColumns<'_>,
+    shown: Columns,
+    drawing: Drawing,
+    look: &Look,
+) -> Stateful<Div> {
+    let MatchColumns { date, size, key } = columns;
+    let Drawing {
+        marked,
+        selected,
+        old,
+    } = drawing;
+    let (with_date, with_size) = match shown {
+        Columns::DateAndSize => (true, true),
+        Columns::Size => (false, true),
+        Columns::None => (false, false),
+    };
+    // Dim words can't be read on the selected row's ground.
+    let beside = if selected {
+        look.colors.text
+    } else {
+        look.colors.dim
+    };
+    let key_color = if old { beside } else { look.colors.text };
+    let row = div()
+        .id(("result", index))
+        .role(Role::ListItem)
+        .aria_selected(selected)
+        .aria_toggled(if marked {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
+        .flex()
+        .items_center()
+        .h(RESULT_HEIGHT)
+        .px(INSET)
+        .gap(COLUMN_GAP)
+        .child(
+            div()
+                .flex_none()
+                .size(MARK_WIDTH)
+                .rounded_full()
+                .bg(if marked {
+                    look.colors.accent
+                } else {
+                    gpui::transparent_black()
+                }),
+        )
+        .children(with_date.then(|| {
+            look.line("date", date.unwrap_or_default())
+                .flex_none()
+                .w(DATE_WIDTH)
+                .text_color(beside)
+        }))
+        .children(with_size.then(|| {
+            look.line("size", size)
+                .flex_none()
+                .w(SIZE_WIDTH)
+                .text_right()
+                .text_color(beside)
+        }))
+        .child(look.line("key", key).flex_1().text_color(key_color));
+    if selected {
+        row.bg(look.colors.selected)
+    } else {
+        row
+    }
+}
+
+/// The marked files' entry, then the session's history, newest first; the
+/// entries below the window are counted on the last line.
+fn history(app: &App, now: ListedAt, look: &Look) -> Stateful<Div> {
+    let view = app.view();
+    let focused = app.has_keys(Focus::History);
+    let (frame, body) = pane("history", "History", None, focused, look);
+    let frame = has_keys(frame, focused)
+        .flex_none()
+        .w(gpui::relative(0.32))
+        .max_w(px(380.));
+    let body = body.child(look.measured(Part::History));
+    if view.history_len() == 0 {
+        return frame.child(body.child(empty(status::NO_QUERIES, look)));
+    }
+    let scroll = view.history_scroll();
+    let height = items_in(Pane::History, look.room.of(Part::History).height);
+    let window = scroll.window(view.history_len(), height);
+    let measure = look.small();
+    let inset = 2 * f32::from(INSET) as usize;
+    let width = look.width(Part::History).saturating_sub(inset);
+    let entries = window.items().filter_map(|i| {
+        let item = view.history_item(i)?;
+        let download = downloads::of_entry(view.downloads(), &item.download_of());
+        let download = download.as_ref();
+        // The marked files' line is words, and a query's a glob.
+        let (first, state) = match item {
+            HistoryItem::Marked => (
+                look.line("glob", status::marked_words(view.marks().total())),
+                status::marked_state(download, &measure, width),
+            ),
+            HistoryItem::Query(entry) => (
+                look.line("glob", entry.glob())
+                    .font_family(look.keys.clone()),
+                status::history_state(entry, download, now, &measure, width),
+            ),
+        };
+        let selected = focused && i == scroll.selected();
+        let entry = div()
+            .id(("entry", i))
+            .role(Role::ListItem)
+            .aria_selected(selected)
+            .flex()
+            .flex_col()
+            .justify_center()
+            .h(ENTRY_HEIGHT)
+            .px(INSET)
+            .child(first)
+            // Its indent is for the terminal, whose mark stands in it.
+            .child(
+                look.aside("state", state.trim_start())
+                    .text_color(if selected {
+                        look.colors.text
+                    } else {
+                        look.colors.dim
+                    }),
+            );
+        Some(if selected {
+            entry.bg(look.colors.selected)
+        } else {
+            entry
+        })
+    });
+    frame.child(body.child(div().children(entries)).children(
+        (window.more > 0).then(|| more(format!("… and {} older", window.more), ENTRY_HEIGHT, look)),
+    ))
+}
+
+/// An empty strip that goes when the height is needed.
+fn space(height: f32) -> Div {
+    div().h(px(height)).min_h_0()
+}
+
+/// The download sheet: its fields, then what a start would do or why it
+/// can't, then the first local paths.
+fn sheet_pane(app: &App, sheet: &Sheet, look: &Look) -> Stateful<Div> {
+    let view = app.view();
+    let marks = status::marks_words(view.marks().total());
+    let (frame, body) = pane("sheet", "Download", marks, true, look);
+    let plan = sheet::plan(sheet, view);
+    let said = match &plan {
+        Ok(plan) => status::plan_words(plan.total(), plan.set(), plan.elsewhere()),
+        Err(refusal) => sheet::refusal_words(refusal),
+    };
+    let fields = Field::ALL.map(|field| sheet_field(app, sheet, field, look));
+
+    // The paths take the room that the rest leaves.
+    let room = whole(look.room.of(Part::Preview).height, PREVIEW_HEIGHT);
+    let preview = plan.as_ref().ok().map(|plan| plan.preview(room));
+    let (paths, unseen) = preview.map_or_else(Default::default, |list| (list.lines, list.more));
+    let paths = paths.into_iter().enumerate().map(|(i, line)| {
+        let words = look.aside(("path", i), format!("→ {}", line.words()));
+        let words = words.h(PREVIEW_HEIGHT).font_family(look.keys.clone());
+        if line.keeps_end() {
+            words.text_ellipsis_start()
+        } else {
+            words.text_color(look.colors.alert)
+        }
+    });
+    let said_color = if plan.is_ok() {
+        look.colors.text
+    } else {
+        look.colors.alert
+    };
+    // With too little height the paths go first, and then the fields and the
+    // spaces shrink, so that the plan's words are the last to be cut.
+    let content = div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .children(fields)
+        .child(space(10.))
+        .child(
+            div()
+                .flex_none()
+                .px(INSET)
+                .debug_selector(|| "plan".to_owned())
+                .text_color(said_color)
+                .child(text("plan", said)),
+        )
+        .children(plan.is_ok().then(|| {
+            div()
+                .flex_none()
+                .px(INSET)
+                .debug_selector(|| "overwrites".to_owned())
+                .text_color(look.colors.dim)
+                .child(text("overwrites", sheet::OVERWRITES))
+        }))
+        .child(space(6.))
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .px(INSET)
+                .debug_selector(|| "preview".to_owned())
+                .overflow_hidden()
+                .child(look.measured(Part::Preview))
+                .children(paths)
+                .children(unseen.map(|unseen| {
+                    look.aside("unseen", format!("… and {unseen} more"))
+                        .h(PREVIEW_HEIGHT)
+                })),
+        );
+    // The results' room is told of while the sheet is over them, too.
+    let body = body.child(look.measured(Part::Results)).child(content);
+    frame.flex_1().child(body)
+}
+
+/// A field of the sheet: its label and its value, between `‹ ›` when the
+/// arrows change it.
+fn sheet_field(app: &App, sheet: &Sheet, field: Field, look: &Look) -> Stateful<Div> {
+    let focused = sheet.field() == field;
+    let changes = sheet.arrows_change(field, app.view());
+    let value = match field {
+        Field::To => None,
+        Field::What => Some(sheet::what_words(sheet, app.view())),
+        Field::Paths => Some(sheet.paths_words().to_owned()),
+        Field::Flatten => Some(sheet.flatten_words().to_owned()),
+    };
+    // To's box has the keys itself.
+    let row = has_keys(div().id(field.label()), focused && value.is_some())
+        .role(Role::ListItem)
+        .aria_label(field.label())
+        .aria_selected(focused)
+        .flex()
+        .items_center()
+        .h(FIELD_HEIGHT)
+        .min_h(LEAST_FIELD_HEIGHT)
+        .px(INSET)
+        .child(
+            div()
+                .flex_none()
+                .w(LABEL_WIDTH)
+                .text_color(if focused {
+                    look.colors.text
+                } else {
+                    look.colors.dim
+                })
+                .child(Text::new_inaccessible(field.label().into())),
+        );
+    let row = if focused {
+        row.font_weight(FontWeight::SEMIBOLD)
+            .bg(look.colors.selected)
+    } else {
+        row
+    };
+    let Some(words) = value else {
+        return row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .font_weight(FontWeight::NORMAL)
+                .child(text_box(
+                    "to",
+                    field.label(),
+                    sheet.to(),
+                    focused,
+                    sheet.untouched(),
+                    look,
+                )),
+        );
+    };
+    let arrow = |id: &'static str, arrow: &'static str| div().flex_none().child(text(id, arrow));
+    // In line with the text in To's box.
+    let value = div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .pl(px(9.))
+        .gap(px(6.))
+        .children(changes.then(|| arrow("previous", "‹")))
+        .child(look.line("value", words))
+        .children(changes.then(|| arrow("next", "›")));
+    row.child(value)
+}
+
+/// The status line, and the hints for where the keys go or why a row could not
+/// be marked.
+fn status_lines(app: &App, now: ListedAt, look: &Look) -> impl gpui::IntoElement {
+    let view = app.view();
+    let line = status::line(app, now);
+    let (left, right) = status::words(&line, &look.small(), look.width(Part::Status));
+    let asked = view.asked().is_some();
+    let left = look.line("said", left).flex_1();
+    let left = if asked {
+        left.font_weight(FontWeight::SEMIBOLD)
+            .text_color(look.colors.accent)
+    } else {
+        left
+    };
+    let hints = match view.mark_refused() {
+        Some(refusal) => look
+            .line("hints", status::mark_refusal_words(refusal))
+            .text_size(SMALL_SIZE)
+            .text_color(look.colors.alert),
+        None => {
+            // Ctrl-C is no quit here.
+            let words: Vec<&str> = status::current_hints(app)
+                .iter()
+                .filter(|hint| !hint.is_ctrl_c())
+                .map(|hint| hint.words)
+                .collect();
+            look.aside("hints", words.join(" · "))
+        }
+    };
+    div()
+        .id("status")
+        .role(Role::Status)
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap(px(2.))
+        .child(look.aside("bucket-name", format!("s3://{}", app.bucket())))
+        .child(
+            div()
+                .relative()
+                .flex()
+                .justify_between()
+                .gap(px(16.))
+                .text_size(SMALL_SIZE)
+                .child(look.measured(Part::Status))
+                .child(left)
+                .child(look.aside("cache", right).flex_none()),
+        )
+        .child(hints)
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Rgba, TestAppContext};
+    use gpui_component::ThemeMode;
+
+    use super::*;
+
+    /// As WCAG has it, of `on`, which may be see-through, on `ground`.
+    fn contrast(on: Hsla, ground: Hsla) -> f32 {
+        let luminance = |color: Hsla| {
+            let Rgba { r, g, b, a } = color.into();
+            assert!((a - 1.).abs() < 0.001, "{color:?} is see-through");
+            let linear = |c: f32| match c {
+                c if c <= 0.04045 => c / 12.92,
+                c => ((c + 0.055) / 1.055).powf(2.4),
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        };
+        let (a, b) = (luminance(ground.blend(on)), luminance(ground));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[gpui::test]
+    fn everything_that_must_be_seen_stands_out_in_both_themes(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let colors = cx.update(|cx| {
+                Theme::change(mode, None, cx);
+                Colors::new(cx.theme())
+            });
+            let Colors {
+                background,
+                surface,
+                text,
+                dim,
+                edge,
+                // Only the title above it says what it does too.
+                divider: _,
+                accent,
+                selected,
+                alert,
+            } = colors;
+            let selected = surface.blend(selected);
+            for (what, on, ground, least) in [
+                ("text", text, surface, 4.5),
+                ("text", text, background, 4.5),
+                ("dim words", dim, surface, 4.5),
+                ("dim words", dim, background, 4.5),
+                ("alert", alert, surface, 4.5),
+                ("alert", alert, background, 4.5),
+                ("question", accent, background, 4.5),
+                ("selected row's text", text, selected, 4.5),
+                ("selected row's mark", accent, selected, 3.),
+                ("edge", edge, surface, 3.),
+                ("edge", edge, background, 3.),
+                ("focused edge", accent, surface, 3.),
+                ("selected row", selected, surface, 1.5),
+            ] {
+                let is = contrast(on, ground);
+                assert!(is >= least, "{what} in {mode:?}: {is:.2} < {least}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_key_is_the_last_column_to_give_way() {
+        for (width, want) in [
+            (700., Columns::DateAndSize),
+            (447., Columns::DateAndSize),
+            (446., Columns::Size),
+            (275., Columns::Size),
+            (274., Columns::None),
+            (0., Columns::None),
+        ] {
+            assert_eq!(Columns::in_width(px(width)), want, "{width}");
+        }
+    }
+}

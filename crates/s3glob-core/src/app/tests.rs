@@ -12,7 +12,6 @@ mod past;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
@@ -41,7 +40,6 @@ use super::sheet::{self, Field, StartRequest, refusal_words};
 use super::state::{App, Focus, LimitShown};
 use super::status::{self, Fit as _};
 use super::testing::*;
-use crate::download::KeyRefusal;
 use crate::glob_matcher::{PrefixLimit, PrefixResult};
 use crate::listing::fake::{FakeKeyspace, FakeRequest};
 use crate::listing::parked::Parked;
@@ -179,14 +177,10 @@ impl<S: PageSource> Harness<S> {
         let Ok(plan) = sheet::plan(self.app().sheet().unwrap(), self.app().view()) else {
             return Vec::new();
         };
-        let line = |path: Result<PathBuf, KeyRefusal>| match path {
-            Ok(path) => path.display().to_string(),
-            Err(refusal) => refusal.to_string(),
-        };
-        plan.preview(plan.total().objects)
-            .into_iter()
-            .map(line)
-            .collect()
+        let preview = plan.preview(plan.total().objects);
+        assert_eq!(preview.more, None);
+        let lines = preview.lines.iter();
+        lines.map(|line| line.words().to_owned()).collect()
     }
 }
 

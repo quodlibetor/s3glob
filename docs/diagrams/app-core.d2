@@ -12,7 +12,7 @@ cli: "s3glob (root package, binary)\nratatui, crossterm, tui-panel-select" {
 }
 
 gui: "s3glob-gui (binary)\ngpui, gpui-component" {
-  app: "gpui app\ntask: poll_input, apply, yield\nkeystroke to Key\nlists own pixels, widgets draw texts"
+  app: "gpui app\nshell: connect, then a screen\nscreen: loop of poll_input, apply, yield\nkeys: keystroke to Key\ndraw: App to elements, and their room"
 }
 
 core: "s3glob-core (library, crate name s3glob)\ntui-input without its terminal backend;\nno terminal and no GUI dependency" {
@@ -27,4 +27,4 @@ core: "s3glob-core (library, crate name s3glob)\ntui-input without its terminal 
 cli.gui_cmd -> gui: "starts the program\n(no crate edge)" {style.stroke-dash: 4}
 cli.commands -> core.engine
 cli.tui <-> core.app: "in: Key, Press, Click(Target),\nWheel, Viewport, Other\nout: &App, Flow"
-gui.app <-> core.app: "in: Key, Press, Click(Target),\nViewport; with the GUI also\nScrolledTo and Edited\nout: &App, Flow"
+gui.app <-> core.app: "in: Key, Viewport\nout: &App, Flow"

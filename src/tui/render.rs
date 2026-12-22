@@ -294,12 +294,6 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, text: TextSelection, now: Liste
     draw_status(frame, app, text, now, bottom);
 }
 
-/// Whether `control` is drawn as having focus. While the sheet is open its
-/// opener keeps the focus, but the keys go to the sheet.
-fn has_focus(app: &App, control: Focus) -> bool {
-    app.sheet().is_none() && app.focus() == control
-}
-
 /// A control's frame in the results' place, with the marks counted on its
 /// bottom border.
 fn results_block(app: &App, focused: bool) -> Block<'static> {
@@ -315,7 +309,7 @@ fn results_block(app: &App, focused: bool) -> Block<'static> {
 /// are counted on the last line.
 fn draw_results(frame: &mut Frame, app: &App, text: TextSelection, area: Rect) {
     let (title, dim) = status::results_title(app);
-    let focused = has_focus(app, Focus::Results);
+    let focused = app.has_keys(Focus::Results);
     let block = results_block(app, focused).title(title);
     if let Some(words) = status::instead_of_rows(app) {
         frame.render_widget(Paragraph::new(words.dark_gray()).block(block), area);
@@ -347,7 +341,7 @@ fn draw_results(frame: &mut Frame, app: &App, text: TextSelection, area: Rect) {
 /// The marked files' entry, then the session's history, newest first, two
 /// lines an entry; the entries below the window are counted on the last line.
 fn draw_history(frame: &mut Frame, app: &App, text: TextSelection, now: ListedAt, area: Rect) {
-    let focused = has_focus(app, Focus::History);
+    let focused = app.has_keys(Focus::History);
     let block = control_block(focused).title(" History ");
     if app.view().history_len() == 0 {
         frame.render_widget(
@@ -404,14 +398,14 @@ fn control_block(focused: bool) -> Block<'static> {
 }
 
 fn draw_pattern(frame: &mut Frame, app: &App, area: Rect) {
-    let focused = has_focus(app, Focus::Pattern);
+    let focused = app.has_keys(Focus::Pattern);
     let block = control_block(focused).title(" Pattern ");
     let bucket = Some(app.bucket());
     draw_line_box(frame, block, bucket, app.pattern(), focused, area);
 }
 
 fn draw_limit(frame: &mut Frame, app: &App, limit: &LimitBox, area: Rect) {
-    let focused = has_focus(app, Focus::Limit);
+    let focused = app.has_keys(Focus::Limit);
     let (above, below) = status::limit_words(limit);
     let block = control_block(focused)
         .title(format!(" {above} "))
@@ -444,7 +438,7 @@ fn draw_line_box(
 }
 
 fn draw_download(frame: &mut Frame, app: &App, area: Rect) {
-    let focused = has_focus(app, Focus::Download);
+    let focused = app.has_keys(Focus::Download);
     let label = Span::from("Download");
     let label = if focused { label.bold() } else { label };
     frame.render_widget(
@@ -497,28 +491,20 @@ fn draw_sheet(frame: &mut Frame, app: &App, sheet: &Sheet, area: Rect) {
         lines.push(Line::from(sheet::OVERWRITES));
     }
     if let Ok(plan) = &plan {
-        let objects = plan.total().objects;
-        let shown = if objects <= room {
-            objects
-        } else {
-            room.saturating_sub(1)
-        };
-        for path in plan.preview(shown) {
-            // A path keeps its end, the file name; a refusal its start.
-            let (text, at_end) = match path {
-                Ok(path) => {
-                    let path = path.strip_prefix(".").unwrap_or(&path);
-                    (path.to_string_lossy().into_owned(), true)
-                }
-                Err(refusal) => (refusal.to_string(), false),
+        let preview = plan.preview(room);
+        for line in &preview.lines {
+            let words = line.words();
+            let cursor = if line.keeps_end() {
+                words.chars().count()
+            } else {
+                0
             };
-            let cursor = if at_end { text.chars().count() } else { 0 };
             let mut spans = vec![Span::from("→ ")];
-            spans.extend(cut(&text, cursor, width.saturating_sub(2)).spans);
+            spans.extend(cut(words, cursor, width.saturating_sub(2)).spans);
             lines.push(Line::from(spans).dark_gray());
         }
-        if objects > shown && room > 0 {
-            lines.push(Line::from(format!("… and {} more", objects - shown)).dark_gray());
+        if let Some(more) = preview.more {
+            lines.push(Line::from(format!("… and {more} more")).dark_gray());
         }
     }
     frame.render_widget(ratatui::widgets::Clear, area);
@@ -561,8 +547,7 @@ fn field_line(app: &App, sheet: &Sheet, field: Field, width: usize) -> Line<'sta
     let focused = sheet.field() == field;
     let label = Span::from(format!("{:<LABEL_WIDTH$}", field.label()));
     let mut spans = vec![if focused { label.bold() } else { label }];
-    let choices = sheet.choices(app.view());
-    let changes = focused && (field != Field::What || choices.len() > 1);
+    let changes = sheet.arrows_change(field, app.view());
     let room = width.saturating_sub(LABEL_WIDTH + if changes { 4 } else { 0 });
     let value = match field {
         Field::To => {

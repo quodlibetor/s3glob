@@ -1,13 +1,20 @@
 //! The program that `s3glob gui` starts: a window on one bucket, over the app
 //! core that the TUI runs on too (ARCHITECTURE.md § *The shared app core*).
 //!
-//! [`shell`] is the window: it connects, or says why it can't.
+//! [`shell`] is the window: it connects, or says why it can't. [`screen`] is
+//! what it holds then: the core's driver, its loop and the keys, which
+//! [`keys`] translates. [`draw`] draws the core's state, and [`fit`] measures
+//! text for it.
 
 // Started by a click, it opens no console.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(target_os = "linux")]
 mod display;
+mod draw;
+mod fit;
+mod keys;
+mod screen;
 mod shell;
 #[cfg(test)]
 mod tests;
@@ -24,7 +31,7 @@ use s3glob::options::{GlobalOpts, GuiOpts};
 use s3glob::{message_err, progress};
 use tokio::runtime::Runtime;
 
-use shell::Shell;
+use shell::{Host, Shell};
 
 fn main() -> ExitCode {
     let GuiOpts { pattern, global } = GuiOpts::parse();
@@ -51,7 +58,12 @@ fn run(pattern: Option<String>, global: GlobalOpts) -> anyhow::Result<()> {
     // gpui has the main thread, so nothing runs on this one: what needs it
     // enters it.
     let runtime = Runtime::new()?;
-    let handle = runtime.handle().clone();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the program itself, whose log is the person's"
+    )]
+    let log = s3glob::query_log::path(&global);
+    let host = Host::new(runtime.handle().clone(), gpui::App::quit);
     gpui_platform::application().run(move |cx| {
         gpui_component::init(cx);
         let size = size(px(1100.), px(700.));
@@ -67,7 +79,7 @@ fn run(pattern: Option<String>, global: GlobalOpts) -> anyhow::Result<()> {
         };
         let window = cx.open_window(options, |window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
-            let shell = cx.new(|cx| Shell::new(pattern, global, handle, window, cx));
+            let shell = cx.new(|cx| Shell::new(pattern, global, log, host, window, cx));
             cx.new(|cx| Root::new(shell, window, cx))
         });
         cx.spawn(async move |cx| match window.await {

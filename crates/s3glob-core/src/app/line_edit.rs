@@ -80,6 +80,14 @@ pub(crate) fn request(key: &Key) -> Option<InputRequest> {
     }
 }
 
+/// Whether `key` is an edit other than typing its character. An app asks where
+/// one press can be both, as Option with a letter is on a Mac.
+pub fn is_edit_key(key: &Key) -> bool {
+    EDITS
+        .iter()
+        .any(|(code, modifiers, _)| *code == key.code && *modifiers == key.modifiers)
+}
+
 /// What a key did to a box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Applied {

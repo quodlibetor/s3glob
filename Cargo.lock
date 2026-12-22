@@ -7406,12 +7406,15 @@ dependencies = [
  "anyhow",
  "assert_fs",
  "clap",
+ "futures",
  "gpui",
  "gpui-component",
  "gpui_platform",
  "s3glob-core",
  "serde_json",
  "tokio",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

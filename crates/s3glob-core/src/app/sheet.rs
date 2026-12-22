@@ -4,7 +4,9 @@
 //! [`offer`] is the one decider for what a sheet is about and opens on, and
 //! [`choices`] for what it offers. [`plan`] is the one decider for what a
 //! start would do, or why it can't: the sheet draws it, and Enter starts it.
-//! [`handle_key`] is the one decider for a key in the sheet.
+//! [`handle_key`] is the one decider for a key in the sheet,
+//! [`Sheet::arrows_change`] for which field the arrows change, and
+//! [`Plan::preview`] for what the list of local paths says.
 //! [`refusal_words`] words every refusal, [`set_words`] what the matches are,
 //! and [`destination`] reads the To box.
 
@@ -239,7 +241,7 @@ impl Sheet {
     }
 
     /// What What can be now.
-    pub fn choices(&self, view: &QueryView) -> &'static [What] {
+    pub(crate) fn choices(&self, view: &QueryView) -> &'static [What] {
         choices(self.about, Listing::of(view), view.marks())
     }
 
@@ -251,6 +253,12 @@ impl Sheet {
         } else {
             What::Matched
         }
+    }
+
+    /// Whether Left and Right change the value of `field` now, so that an app
+    /// draws it between arrows.
+    pub fn arrows_change(&self, field: Field, view: &QueryView) -> bool {
+        self.field == field && arrows_change(field, self.choices(view))
     }
 
     pub fn to(&self) -> &LineBox {
@@ -302,6 +310,17 @@ impl Sheet {
         }
         self.untouched = false;
         self.to.apply(key);
+    }
+}
+
+/// Whether Left and Right give `field`, when it has the keys, another value,
+/// What being any of `choices`.
+fn arrows_change(field: Field, choices: &[What]) -> bool {
+    match field {
+        Field::What => choices.len() > 1,
+        // They move its cursor.
+        Field::To => false,
+        Field::Paths | Field::Flatten => true,
     }
 }
 
@@ -396,6 +415,50 @@ pub struct Plan<'a> {
     settings: SheetSettings,
 }
 
+/// The sheet's list of local paths, for a room of so many lines.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Preview {
+    pub lines: Vec<PreviewLine>,
+    /// How many paths the list has no line for, which its last line counts.
+    /// `None` when there are none, or no line to say it on.
+    pub more: Option<usize>,
+}
+
+/// Where one object goes.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PreviewLine {
+    Path(String),
+    /// Why it can't be downloaded.
+    Refused(String),
+}
+
+impl PreviewLine {
+    fn new(path: Result<PathBuf, KeyRefusal>) -> Self {
+        match path {
+            Ok(path) => {
+                let path = path.strip_prefix(".").unwrap_or(&path);
+                PreviewLine::Path(path.to_string_lossy().into_owned())
+            }
+            Err(refusal) => PreviewLine::Refused(refusal.to_string()),
+        }
+    }
+
+    pub fn words(&self) -> &str {
+        match self {
+            PreviewLine::Path(words) | PreviewLine::Refused(words) => words,
+        }
+    }
+
+    /// Whether words too long for their line lose their start: a path keeps
+    /// its end, the file name, and a refusal its start.
+    pub fn keeps_end(&self) -> bool {
+        match self {
+            PreviewLine::Path(_) => true,
+            PreviewLine::Refused(_) => false,
+        }
+    }
+}
+
 impl Plan<'_> {
     pub fn total(&self) -> Matched {
         self.total
@@ -411,8 +474,24 @@ impl Plan<'_> {
         self.elsewhere
     }
 
+    /// Where the first objects go, as many as `room` lines hold beside the
+    /// count of the others.
+    pub fn preview(&self, room: usize) -> Preview {
+        let objects = self.total.objects;
+        let shown = if objects <= room {
+            objects
+        } else {
+            room.saturating_sub(1)
+        };
+        let paths = self.first_paths(shown);
+        Preview {
+            lines: paths.into_iter().map(PreviewLine::new).collect(),
+            more: (objects > shown && room > 0).then_some(objects - shown),
+        }
+    }
+
     /// Where the first `n` objects go, or why one can't be downloaded.
-    pub fn preview(&self, n: usize) -> Vec<Result<PathBuf, KeyRefusal>> {
+    fn first_paths(&self, n: usize) -> Vec<Result<PathBuf, KeyRefusal>> {
         let path = |object: &S3Object| local_path(&self.to, &object.key, &self.strip, self.flatten);
         match self.objects {
             Objects::All(items) => objects(items).take(n).map(path).collect(),
@@ -757,21 +836,20 @@ pub(crate) fn hints(field: Field, startable: bool, choices: &[What]) -> &'static
     const CHANGE: Hint = Hint::acts(&[K::Left, K::Right], "← →: change");
     const GLOB: Hint = Hint::acts(&[K::Char], "type: new glob");
     const BACK: Hint = Hint::acts(&[K::Esc], "Esc: back");
-    if field == Field::What && choices.len() == 1 {
-        return if startable {
-            const { &[START, FIELD, GLOB, BACK] }
-        } else {
-            const { &[FIELD, GLOB, BACK] }
-        };
-    }
-    match (field, startable) {
-        (Field::To, true) => const { &[START, FIELD, BACK] },
-        (Field::To, false) => const { &[FIELD, BACK] },
-        (Field::What | Field::Paths | Field::Flatten, true) => {
+    match (field, arrows_change(field, choices), startable) {
+        (Field::To, _, true) => const { &[START, FIELD, BACK] },
+        (Field::To, _, false) => const { &[FIELD, BACK] },
+        (Field::What | Field::Paths | Field::Flatten, true, true) => {
             const { &[START, FIELD, CHANGE, GLOB, BACK] }
         }
-        (Field::What | Field::Paths | Field::Flatten, false) => {
+        (Field::What | Field::Paths | Field::Flatten, true, false) => {
             const { &[FIELD, CHANGE, GLOB, BACK] }
+        }
+        (Field::What | Field::Paths | Field::Flatten, false, true) => {
+            const { &[START, FIELD, GLOB, BACK] }
+        }
+        (Field::What | Field::Paths | Field::Flatten, false, false) => {
+            const { &[FIELD, GLOB, BACK] }
         }
     }
 }

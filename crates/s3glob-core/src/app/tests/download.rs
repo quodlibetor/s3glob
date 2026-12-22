@@ -12,7 +12,8 @@ use crate::app::downloads::{DownloadEnd, DownloadOutcome, EntryDownload, SetOf};
 use crate::app::driver::STOP_WAIT;
 use crate::app::scroll::Wheel;
 use crate::app::sheet::{
-    About, Offer, PlannedSet, Sheet, SheetOutcome, SheetSettings, StartRefusal, What, set_words,
+    About, Offer, PlannedSet, PreviewLine, Sheet, SheetOutcome, SheetSettings, StartRefusal, What,
+    set_words,
 };
 use crate::app::status::{Age, QueryState, StatusLine};
 use crate::cache::{Break, Cache};
@@ -634,6 +635,33 @@ async fn opening_the_sheet_issues_the_pattern_in_the_box() {
     assert_eq!(plan_refusal(&h), Some(StartRefusal::NoMatchesYet));
     h.step_until(|h| plan_refusal(h).is_none()).await;
     assert_eq!(h.preview().len(), 1);
+}
+
+/// The paths of a sheet on three objects and one that can't be written, for
+/// each number of lines.
+#[tokio::test(start_paused = true)]
+async fn the_preview_counts_what_its_room_leaves_out() {
+    let keys = ["d/../x", "d/a", "d/b"];
+    let h = Harness::sheet_on(&keys, "d/**", ".".as_ref()).await;
+    let preview = |room| {
+        let plan = sheet::plan(h.app().sheet().unwrap(), h.app().view()).unwrap();
+        plan.preview(room)
+    };
+    for (room, lines, more) in [
+        (0, 0, None),
+        (1, 0, Some(3)),
+        (2, 1, Some(2)),
+        (3, 3, None),
+        (4, 3, None),
+    ] {
+        let got = preview(room);
+        assert_eq!((got.lines.len(), got.more), (lines, more), "room {room}");
+    }
+    // A path keeps the file name at its end; a refusal has none.
+    let all = preview(3).lines;
+    let kept: Vec<bool> = all.iter().map(PreviewLine::keeps_end).collect();
+    assert_eq!(kept, [false, true, true]);
+    assert_eq!([all[1].words(), all[2].words()], ["a", "b"], "with no ./");
 }
 
 #[test]

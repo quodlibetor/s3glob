@@ -96,7 +96,7 @@ impl Key {
     }
 
     /// Whether it is Ctrl-C, whatever else is held.
-    pub(crate) fn is_ctrl_c(self) -> bool {
+    pub fn is_ctrl_c(self) -> bool {
         self.code == KeyCode::Char('c') && self.modifiers.ctrl
     }
 }

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::cache::Cache;
+use std::path::PathBuf;
 
 /// An app over `source` whose query log is at `log`.
 fn logging<S: PageSource>(source: S, log: PathBuf) -> Harness<S> {

@@ -567,10 +567,6 @@ impl KeyClass {
 #[derive(Debug, Clone, Copy)]
 pub struct Hint {
     /// The keys the words name.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "`key_table_is_exhaustive` checks the words by it")
-    )]
     pub(crate) keys: &'static [KeyClass],
     pub words: &'static str,
     /// The control the words say the key goes to, if they name one.
@@ -582,6 +578,12 @@ pub struct Hint {
 }
 
 impl Hint {
+    /// Whether it is for Ctrl-C alone, which quits only in a terminal: an app
+    /// that keeps the key from the driver leaves the hint out.
+    pub fn is_ctrl_c(&self) -> bool {
+        matches!(self.keys, [KeyClass::CtrlC])
+    }
+
     /// Words for keys that do something where they are pressed.
     pub(super) const fn acts(keys: &'static [KeyClass], words: &'static str) -> Hint {
         Hint {

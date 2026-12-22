@@ -78,7 +78,8 @@ you picked from a result holds that file's key. They are in
 `s3glob/queries.jsonl`, under `$XDG_STATE_HOME`, or else `~/.local/state` on Linux,
 `~/Library/Application Support` on macOS and `%LOCALAPPDATA%` on Windows. Delete
 the file, and `queries.old.jsonl` beside it, to forget them. To neither show nor
-store any, use `--no-history` or set `S3GLOB_HISTORY=false`.
+store any, use `--no-history` or set `S3GLOB_HISTORY=false`. `s3glob gui` shares
+this history.
 
 In the results and the history, click a row to select it, turn the wheel to
 scroll, and drag to select text, which is copied when you let go. The wheel

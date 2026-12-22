@@ -361,8 +361,8 @@ impl GlobalOpts {
 /// The command line of `s3glob-gui`. It is here so that `s3glob gui`, which
 /// hands its own arguments to that program, can test that they are accepted.
 ///
-/// An option given twice is no error, the last one counts: `s3glob` takes a
-/// global option both before `gui` and after it.
+/// An option given twice is no error, since `s3glob` takes a global option both
+/// before `gui` and after it. The last one counts, but `-v` and `-q` add up.
 #[derive(Debug, Parser)]
 #[command(
     name = "s3glob-gui",

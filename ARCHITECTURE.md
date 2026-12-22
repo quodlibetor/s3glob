@@ -3610,9 +3610,9 @@ state. The rules themselves are in *TUI*: its tables are the spec for both
 apps, except for the cells, the terminal and the mouse's text selection,
 which are the TUI's alone.
 
-*TUI § Modules* lists what is where. What only the GUI calls is in *What the
-GUI adds* and comes with the GUI, so the core has no public item without a
-caller.
+*TUI § Modules* lists what is where. *In the GUI* is the GUI as it is. What its
+later parts need of the core is in *What the GUI adds*, and comes with the part
+that calls it, so the core has no public item without a caller.
 
 ### Crates
 
@@ -3694,9 +3694,9 @@ over, and runs it with the same arguments. An argument that is no option can be
 `gui` too, so `gui::arguments` finds the subcommand by parsing. That program's
 command line is `options::GuiOpts`, in the core, so that the test of `arguments`
 parses its result with it. It takes an option given twice, since `s3glob` takes
-one before `gui` and again after it; the last one counts. On Unix `s3glob`
-becomes that program; on Windows it waits, and exits with its status. When there
-is none it prints this and exits 1:
+one before `gui` and again after it; the last one counts, but `-v` and `-q` add
+up. On Unix `s3glob` becomes that program; on Windows it waits, and exits with
+its status. When there is none it prints this and exits 1:
 
 ```text
 s3glob gui needs the program s3glob-gui, which is not installed.
@@ -3841,10 +3841,11 @@ whole: `fitted` cuts a message between two of them, and only the app's drawing
 knows where a grapheme ends. The TUI's `Fit` is `line_view::Columns`: columns,
 and `�` for a character no cell would show. `symbols` carries a safety rule,
 that text from a key shows every character, so a `Fit` must show a control and
-a zero-width character as something visible, at least 1 wide.
+a zero-width character as something visible, at least 1 wide. The GUI's is
+`fit::Measure`: pixels in the line's font, and `�` for the same characters.
 
-`copy_words`, `LineView`, `select::runs` and the "… and N more" line are the
-TUI's.
+`copy_words`, `LineView` and `select::runs` are the TUI's, and the "… and N more"
+line is each app's own.
 
 ### The driver's loop
 
@@ -3872,8 +3873,8 @@ Four things follow from polling and not awaiting:
   holds and none was done. The next poll rests.
 - **tokio is entered, not run on.** `query_glob`, a download's start and a new
   timer need a runtime entered, so an app that doesn't run on tokio enters its
-  own around every call into the driver, and never holds the guard across an
-  await. The waits themselves work on any executor.
+  own around `Driver::new` and each `apply`, and never holds the guard across an
+  await. The waits themselves, `poll_input`, work on any executor.
 
 **The `Driver` is `Send` and not `Sync`**, and nothing needs either: the TUI
 runs it under `block_on`, gpui on its main thread. The core has no lock and
@@ -3912,13 +3913,25 @@ a tokio timer in it, so it is polled with a runtime entered. Stop signals, the
   and both of CI's lint jobs therefore also run `cargo clippy -- -D warnings`,
   where it is off.
 
+- **In the GUI**: what is drawn in each state, native keys, the loop, sizes and the
+  end, on gpui's test platform, which needs no display. The accessibility tree of
+  a frame is what the tests read, so a screen reader gets what they assert.
+  Colours, fonts and what a box's text looks like are not in it: those are for
+  the eye.
+
 ### Deciders and invariants
 
 *TUI § Deciders* holds, with the functions in `app`. New or changed:
 
 | Rule | Decider |
 | --- | --- |
-| Which native event is which `Key` | `tui::keys::key`; the GUI's one function |
+| Which native event is which `Key` | `tui::keys::key`; the GUI's `keys::key` |
+| Which keystroke is the system's, and not the GUI's | the GUI's `keys::is_systems` |
+| Which control is drawn as having the keys | `App::has_keys`: none while the sheet has them |
+| Whether the arrows change the sheet's field, and so are drawn and hinted | `sheet::arrows_change`, for `hints` and, through `Sheet::arrows_change`, for both apps |
+| What the sheet's list of paths says in so many lines, and which end of a line is kept | `Plan::preview` and `PreviewLine` |
+| Which of a result's columns the GUI's pane has room for | `draw::Columns::in_width` |
+| How any text but a box's is drawn in the GUI | `draw::text`, by `fit::drawn` |
 | Whether the mouse does anything now | `App::takes_mouse` |
 | Which row a click means, and whether it is still there | `App`, which makes each `RowRef` and resolves it |
 | Which core event comes first | `Driver::poll_input` |
@@ -3936,10 +3949,78 @@ a tokio timer in it, so it is polled with a runtime entered. Stop signals, the
 | A pending `poll_input` wakes for whatever `apply` armed, and does not poll in a busy loop | `a_pending_poll_wakes_for_whatever_apply_set`, on an executor that is not tokio's: it arms the deadline and issues a query between two polls, and polls only when woken |
 | The core's own inputs come in one order | `the_drivers_own_inputs_come_in_their_order`, with all of them ready at once |
 | A stop needs no `Driver`, and cancels before it is awaited | type: the future borrows nothing; `a_stop_cancels_at_once_and_needs_no_driver` |
+| The GUI's loop goes on when the runtime has something, with no key pressed | `a_poll_left_pending_is_woken` |
+| The GUI's loop never keeps the main thread | `the_loop_gives_way_while_it_has_more_to_do` |
+| The GUI enters the runtime wherever something needs it | `the_window_runs_on_a_thread_that_is_no_runtimes` |
+| The system's chords reach the system, and no other key does | `the_systems_chords_go_through_and_no_other_key_does` |
+| The close button and a Mac's menu Quit end the GUI the same way | `the_window_goes_to_the_screen_once_it_is_connected`, `a_macs_menu_quits_as_closing_the_window_does` |
+| What must be seen in the GUI stands out from its ground, in both themes | `everything_that_must_be_seen_stands_out_in_both_themes` |
+| The core pages by the rows the GUI draws, at any size of the window | `the_viewport_is_what_the_panes_have_room_for` |
+| Closing the GUI's window leaves no unfinished file | `closing_the_window_stops_a_download_and_leaves_no_partial_file` |
+
+### In the GUI
+
+The window connects first, off the main thread, and says that it does. A failure
+is shown in the window, in the lines the command line prints for it
+(`messaging::error_lines`). Once connected it holds a `Screen`: the `Driver`, the
+loop, and the room each pane had in the last frame.
+
+**It shows what the TUI shows, arranged the same, in the core's words.** Words are in
+the system's proportional font, and keys, globs and paths in its fixed one. The
+colours are those of the system's light or dark theme, and follow it while the
+app runs; edges and the selected row's ground are stronger than the theme's own
+(`draw::Colors`). A mark is a dot. `draw` reads `&App` only. The bucket is in the
+window's title, in the status area, and before the glob, where a long name is cut
+and keeps its `/`.
+
+**Every key is the core's, but for the system's own chords.** The app takes each
+through gpui's keystroke interceptor, before any widget's binding, and sends it to
+`apply` as a `Key`. The text boxes are drawn from the core's `LineBox`es, with its
+cursor. A chord that `keys::is_systems` names is neither sent nor stopped, or the
+platform would never hear of it:
+
+| System | Its chords |
+| --- | --- |
+| Linux | Alt-F4 |
+| Windows | Alt-F4, Alt-Space, F10 |
+| macOS | every chord with Cmd that is not a line edit (`line_edit::is_edit_key`) |
+
+For the others:
+
+- A chord goes by the key, whatever the layout, and typing by the character the
+  layout gives.
+- On macOS, Option types what the layout has for it (`[` on a German one), but
+  for the chords that edit a line, which `line_edit::is_edit_key` knows.
+- Ctrl-C does nothing, and its hint, "Ctrl-C quit", is left out
+  (`Hint::is_ctrl_c`).
+- The interceptor doesn't tell a held key's repeats from presses. They act as
+  presses, as in a terminal that doesn't mark them.
+
+**The loop** is a task on gpui's main thread. It polls and applies for at most
+4 ms, asks for a frame, and yields by waking itself. Keys call `apply` from their
+handler, on the same thread, between two polls.
+
+**Sizes.** The window asks to be no smaller than 800 by 500. A tiling system can
+make it smaller still: a result then drops its date and its size before its key
+has less than 160 pixels, and the sheet gives up its paths, then the height of its
+fields, before its words. A pane tells how big it was drawn, and `draw::items_in`
+is the one decider for how many items that holds. When that number changes the core
+gets a `Viewport`, after the frame. The last item gives way to "… and N more".
+
+**Ending.** The close button, `Flow::Quit` and, on macOS, Quit in the app's menu
+(Cmd-Q) do the same: `Screen::end`. The close is refused, the downloads stop, keys
+are ignored, and the app quits when `stop_downloads`' future ends. Before there is
+a `Screen` nothing has to stop, and the app quits at once. So the close button
+doesn't ask, as `q` does while a download runs. A stop signal, Quit in a Mac's
+Dock and the session ending wait for nothing yet: they can leave an unfinished
+file and lose the query log's last line.
+
+It has no mouse, no clipboard and no input method yet, and *Its first commits*
+says what brings them.
 
 ### What the GUI adds
 
-Task 003 adds this to the core together with its caller, the GUI.
+What the later parts of the GUI add to the core, each together with its caller.
 
 ```text
 Input    += ScrolledTo { pane, first }             the window now starts at an item
@@ -3956,9 +4037,9 @@ bytes in some calls and UTF-16 in others; the app converts.
 
 gpui-component's `Input` widget draws a text and does what the core has no key
 for: typing, input methods, the clipboard, undo and selecting. **The app asks
-the core which keys those are.** It takes every key first, through gpui's
-keystroke interceptor, since a handler on an element runs after the widget's own
-bindings.
+the core which keys those are.** It takes every key that isn't the system's first,
+through gpui's keystroke interceptor, since a handler on an element runs after the
+widget's own bindings.
 
 1. While an input method composes in the widget, every key is the widget's.
 2. `App::types_in_widget(&Key)`: a key whose line edit inserts a character, while
@@ -3966,9 +4047,6 @@ bindings.
    since `q` is a command and only digits are text.
 3. Any other key goes to `apply`. `Flow::Unused` gives it to the widget: undo,
    Shift with an arrow, the clipboard's chords.
-
-The interceptor doesn't tell a held key's repeats from presses. They act as
-presses, as in a terminal that doesn't mark them.
 
 **With text selected in the box**, `Key` carries its range and `LineBox::apply`
 decides: every delete and kill removes just that range and leaves the kill
@@ -4035,14 +4113,10 @@ PageUp moves by the pane's rows less one.
 - A pane's elements are keyed by `RowRef`, so a press on one row and a release on
   the one that took its place is no click (M12).
 
-#### The loop, large results and ending
+#### Large results and the other ways out
 
-The loop is a task on gpui's main thread. It polls and applies for at most 4 ms,
-asks for a frame, and yields by waking itself. Keys and clicks call `apply` from
-their handlers, on the same thread, between two polls.
-
-A frame also waits for the longest single piece of work, and discovery can send
-a million matches at once. So:
+A frame waits for the longest single piece of work, and discovery can send a
+million matches at once. So:
 
 - `Config` says the most matches one `Query` input holds: 1,000 for the GUI, no
   limit for the TUI, which draws once per input and would draw a thousand times.
@@ -4055,11 +4129,10 @@ a million matches at once. So:
   panic would otherwise record `Cancelled` while the status line says failed.
 - Replaced rows are dropped by `run_blocking` in a task of that same run.
 
-**Ending.** The close button is refused, the downloads stop, and the app quits
-when `stop_downloads`' future ends. Every other way out (Cmd-Q, the session
-ending) reaches only gpui's quit hook, whose future is cut off after 200 ms. So
-the hook blocks on `stop_downloads` instead. With no download it takes as
-long as the query log's last line, and `LOG_WAIT` at most.
+**The other ways out**, the session ending and Quit in a Mac's Dock, reach only
+gpui's quit hook, whose future is cut off after 200 ms. So the hook blocks on
+`stop_downloads` instead. With no download it takes as long as the query log's
+last line, and `LOG_WAIT` at most.
 
 #### What shows that the apps agree
 
@@ -4074,8 +4147,8 @@ classes it can't produce, with a reason; the test fails for one that is neither
 run nor listed.
 
 `KeyClass` gains a class for Super with a letter, since `q`, `r`, `j` and `k` are
-commands with any modifier. A menu's shortcuts, Cmd-Q among them, are taken by
-gpui before the core sees them.
+commands with any modifier. On macOS the core sees none of them, since those
+chords are the system's (`keys::is_systems`).
 
 | Rule | Decider |
 | --- | --- |
@@ -4097,8 +4170,8 @@ is no difference: in both it leaves the selection.
 
 | Where | TUI | GUI by default |
 | --- | --- | --- |
-| Ctrl-C | quits at once | the platform's own: it copies on Windows and Linux, as Cmd-C does on macOS, and never quits. It copies the text selected in a text box, or else the selected row's key; with neither it does nothing. Closing the window, or Cmd-Q on macOS, quits as `q` does |
-| Closing the window | no such thing; the terminal's end stops downloads | as `q`: asks when a download is live |
+| Ctrl-C | quits at once | the platform's own: it copies on Windows and Linux, as Cmd-C does on macOS, and never quits. It copies the text selected in a text box, or else the selected row's key; with neither it does nothing |
+| Closing the window | no such thing; the terminal's end stops downloads | stops the downloads and quits, without asking |
 | Selecting result text with the mouse | drag, copied on release | none at first; the copy key, or a right click's menu, copies the row's key |
 | A click in a text box | focuses it | also puts the cursor there; dragging, double click and undo work |
 | Pasting | arrives as keys, line ends included | goes whole into the focused text box, line ends dropped, and never starts anything |
@@ -4115,7 +4188,8 @@ lines to a file or its own view. Neither changes `app`.
 
 #### Its first commits
 
-Each adds to the core only what it calls. The one that first makes a second
+The first is in; the others are to come. Each adds to the core only what it
+calls. The one that first makes a second
 `Driver` gives each `Driver` an id and puts it in `RowRef`, so a click on a row
 of the last bucket names nothing in the new one.
 
@@ -5554,8 +5628,8 @@ the query still listing depends on the way out:
 
 | End | The query still listing |
 | --- | --- |
-| `q`, Ctrl-C, the first SIGINT, SIGTERM or SIGHUP, the input ending, an error | H14 writes it |
-| SIGKILL, a second signal, the stop signal's clock, a panic, a power cut | lost, with whatever the queue or the system had not yet written |
+| `q`; in the TUI Ctrl-C, the first SIGINT, SIGTERM or SIGHUP, the input ending, an error; in the GUI the close button and a Mac's menu Quit | H14 writes it |
+| in the TUI a second signal and the stop signal's clock; in the GUI any signal, Quit in a Mac's Dock, the session ending; in both SIGKILL, a panic, a power cut | lost, with whatever the queue or the system had not yet written |
 
 **The file.** `query_log::LogLine` is the boundary: a type of its own with
 exactly the fields above, built field by field. The core gains `serde_json` and
@@ -6312,7 +6386,8 @@ none is dropped silently.
 
 **The preview** is the first objects of the plan, as many as fit, each
 mapped by `download::local_path`, which the download uses. A key it
-refuses shows its `KeyRefusal`'s words in place of the path.
+refuses shows its `KeyRefusal`'s words in place of the path. Both apps draw
+`Plan::preview(room)`, which counts the objects that the room leaves out.
 
 **Overwriting is `dl`'s rule**: an existing file of the same name is
 replaced, whole, when its download completes. The sheet says so on a
@@ -7606,7 +7681,7 @@ process-global; its tests rely on nextest's one process per test.
 | A text box's whole new text | `LineBox::replace` | `Driver::apply` (rows 31, 33, 35, 36, 41); `LimitBox::new`; `sheet::handle_key`, for the text To opened with |
 | Whether the limit control is shown | `QueryView::issued_is` with the phase's box, asked through `limit_box` and `limit_box_mut` | `render` and its `layout` (through `App::limit_box`), `handle_key` |
 | Where a click moves the focus, and what the Download button does | `input::handle_click` | `Driver::apply`; `handle_key`, for Enter on the button |
-| Which control has focus | `StoredFocus::get` | `handle_key`; `render`, through `App::focus()` |
+| Which control has focus | `StoredFocus::get` | `handle_key`; `render`, through `App::has_keys` |
 | Which text is a limit, and why not | `LimitBox::raised`, returning `NotALimit`; worded by `status::limit_words` | `handle_key`'s Enter, the control's border |
 | The limit the control offers | `limit::suggested` | `LimitBox::new` |
 | What a key does in the sheet | `sheet::handle_key`, called by `input::handle_sheet_key` | `Driver::apply` |
@@ -8005,7 +8080,7 @@ core*), here `app::…`; what needs the terminal is in the binary's `tui`. In
   `of_entry`.
 - `app::key`: `Key`, `KeyCode` and `Modifiers`, a key press in the app's own
   type, which every rule about keys is over.
-- `app::line_edit`: `EDITS`, `request` and `LineBox` (`apply`, `replace`,
+- `app::line_edit`: `EDITS`, `request`, `is_edit_key` and `LineBox` (`apply`, `replace`,
   `go_to_end` and read accessors), the line-editing keymap and the text
   box every box is, over a private `tui-input` `Input`.
 
@@ -8027,6 +8102,19 @@ In `tui`, `tui` itself owning the terminal, the panic hook and the event loop:
 - `tui::keys`: `key`, crossterm's key events to `Key`s.
 - `tui::line_view`: `LineView`, what a text box shows of its line;
   `graphemes`, how any text is drawn; and `Columns`, the TUI's `Fit`.
+
+In `s3glob-gui`, whose `main` starts the runtime and gpui:
+
+- `shell`: `Shell`, the window, which connects and then holds a `Screen` or says
+  why not, and a Mac's menu; `Host`, the runtime and how the app quits; and
+  `Entered`, a future polled with tokio's runtime entered.
+- `screen`: `Screen`, the `Driver` with its loop, the keys, the ending and the
+  `Room` of each `Part` as last drawn.
+- `draw`: draws an `App` and tells the room; `items_in`, `Columns` and `Colors`.
+  It reads state only.
+- `keys`: `is_systems`, and `key`, gpui's keystrokes to `Key`s.
+- `fit`: `drawn`, how any text is drawn; `cursor_byte`; and `Measure`, the GUI's
+  `Fit`.
 
 Elsewhere in the core:
 
