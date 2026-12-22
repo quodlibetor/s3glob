@@ -2471,7 +2471,7 @@ review:
 | A stopped run reports no missing prefixes | `missing_prefixes_message_only_while_running`: a cancelled check finds nothing, which says nothing about the bucket |
 | Pattern text and the delimiter reach a regex only escaped, so any delimiter works, except that `**` and a crossing `?` don't match a newline (*Glob semantics*; task 045) | `literal_regex` and `not_in_regex` are the only functions that render them; `prop_renaming_the_delimiter_changes_nothing`, `prop_a_negated_class_matches_what_it_does_not_hold` |
 | The pipeline reports what `EntityMatcher` accepts, with no excused case | `full_pipeline_equals_oracle`, `full_pipeline_equals_oracle_on_overlaps` and `find_prefixes_returns_every_oracle_match`; the rule itself is pinned by `a_match_may_be_a_folder_once` and `an_empty_alternative_matches_the_folder_with_an_empty_name` |
-| `from-first-glob` strips only text every match starts with, and never reads the pattern's text (*Downloads*) | type: `prefix_to_strip` takes a `LiteralLead`, which only the parser's parts build; the oracle properties check that every reported entry starts with it |
+| `from-first-glob` strips only text every match starts with, and never reads the pattern's text (*Downloads*) | type: `prefix_to_strip` takes a `LiteralLead`, made only from the parser's parts or as the text two leads share; the oracle properties check that every reported entry starts with it |
 | No key is written outside the destination directory (*Downloads*) | `download::local_path` decides from the path's components, before the request and before any directory is created; checked by `local_path_stays_inside_the_destination` over the path forms, path modes and `--flatten`, and by `test_dl_refuses_keys_outside_the_destination` through the CLI |
 | Once the root has fired, the download pools refuse work instead of panicking | `DownloadQueue::push` returns `Queued::RunStopped`; checked by `stopped_pools_refuse_work` |
 | A download that ends early, by an error, a panic or a stop, leaves no temporary file, and no two downloads share one (*Downloads*) | type: `temporary_file` is the one place a download creates a file, and returns it in a guard that removes it on drop, on the blocking pool. `fail_fast_leaves_no_temporary_file`, `a_panicked_download_leaves_no_temporary_file` and `two_runs_into_one_directory_use_their_own_temporary_files`, each with a body held after its first chunk; `a_cancel_while_the_temporary_file_is_created_leaves_none` |
@@ -2770,9 +2770,11 @@ lead.** The lead is the text before the first part that could match more
 than one text. `S3GlobMatcher::parse` decides it once, from the parsed
 parts before it merges them, and `S3GlobMatcher::literal_lead` returns it.
 It is a `LiteralLead`, a newtype with a private field in a leaf module of
-its own (`src/glob_matcher/lead.rs`), whose one constructor takes the
-parsed parts. `prefix_to_strip` takes a `&LiteralLead`, so passing it a
-raw pattern doesn't compile.
+its own (`src/glob_matcher/lead.rs`). `LiteralLead::of` makes one from the
+parsed parts, and `LiteralLead::shared_with` from two others (*TUI § Marking
+files § Downloading marked files*), so none is made from text.
+`prefix_to_strip` takes a `&LiteralLead`, so passing it a raw pattern
+doesn't compile.
 A part belongs to the lead when it can only be one text: plain text, or a
 class or brace whose alternatives are all the same (`[*]`, `[a]`, `{a}`).
 `[a]` is a way to write `a`, as `[*]` is for `*`. The parts are read
@@ -3628,8 +3630,8 @@ through the code `dl` runs on (*Downloading*).
 ┃ s3://bucket/<glob>                                  ┃│ Download │
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────┘
 ┌ Results: <glob> · 42 ────────────────┐┌ History ────────────────┐
-│ date   size   key                    ││ logs/2026-*/*.gz        │
-│ date   size   key                    ││   42 matches · 3m ago   │
+│   date   size   key                  ││ logs/2026-*/*.gz        │
+│ * date   size   key                  ││   42 matches · 3m ago   │
 │ … and 17 more                        ││ logs/**                 │
 │                                      ││   9 matches · incomplete│
 └──────────────────────────────────────┘└─────────────────────────┘
@@ -3651,13 +3653,15 @@ through the code `dl` runs on (*Downloading*).
   rows and the panes' heights stay as they were. `render::layout` takes
   the `LimitShown`; `LIMIT_WIDTH` fits both borders' words for a limit of
   nine digits.
-- Results fill the middle; history is a fixed-width pane to their right,
-  two lines per entry (*History § The pane*).
+- Results fill the middle, a marked file with `*` before it and the marks'
+  count on the bottom border (*Marking files*); history is a fixed-width
+  pane to their right, two lines per entry (*History § The pane*).
 - The status block is one status line (query state left, cache size and
   listing age right) and one line of key hints, or of what was copied
-  while copied text is highlighted (*The mouse § Copying*). A download's
-  progress and result, and the question `q` asks, are on the status line,
-  so they show beside either; on the second line the copy notice wins.
+  while copied text is highlighted (*The mouse § Copying*), or of why a
+  row can't be marked (*Marking files*). A download's
+  progress and result, and the questions `q` and Esc ask, are on the status
+  line, so they show beside either; on the second line the copy notice wins.
 - A key or glob too long for its pane ends in `…` (*The mouse § What is
   selectable*).
 
@@ -3730,10 +3734,14 @@ is open, every key goes to `input::handle_sheet_key` instead
 `limit` the limit control as an `Option<&mut LimitBox>`, `None` while
 hidden. `results_at` is a `ResultsAt`, `FirstRow` or `Below`: `FirstRow`
 when the results' selection is on the first row or there are no rows.
-The driver computes it from `Rows`' scroll on each call, since Up's row
-depends on it and `handle_key` holds no query state; a two-variant enum
-rather than a `bool`, so a call site cannot pass it the wrong way round
-unseen. `focus` is the `StoredFocus` (*The limit control*).
+Two more such enums say what the panes hold: `ResultsShow`, `Search` or
+`MarkedList`, and `HistoryAt`, `Query` or `Marked`, for the selected entry
+(*Marking files § The marked list*).
+The driver computes `results_at` from the scroll of what the results show on
+each call, since Up's row depends on it and `handle_key` holds no query
+state; a two-variant enum rather than a `bool`, so a call site cannot pass
+it the wrong way round unseen. `focus` is the `StoredFocus` (*The limit
+control*).
 
 | Key | Focus | Focus becomes | `KeyOutcome` |
 | --- | --- | --- | --- |
@@ -3760,30 +3768,36 @@ unseen. `focus` is the `StoredFocus` (*The limit control*).
 | Enter, the pattern empty | `Download` | `Pattern` | `Nothing`: a glob is what is missing |
 | any other printable character, with no modifier but Shift | `Download` | `Pattern` | as in the results, so `Edited` |
 | any other key | `Download` | unchanged | `Nothing` |
-| Up or `k`, `results_at` is `FirstRow` | `Results` | `Pattern` | `Nothing` |
-| Up or `k` with `results_at` `Below`, Down or `j`, PgUp, PgDn, Home, End | `Results` | unchanged | `Move(Pane::Results, m)` |
+| Space, with no modifier but Shift | `Results` | unchanged | `Mark(ToggleAndDown)` (*Marking files*) |
+| Down or Up with Shift and no other modifier, whatever `results_at` is | `Results` | unchanged | `Mark(RunDown)`, `Mark(RunUp)` |
+| Esc | `Results` | unchanged | `Back` (*Marking files*, E1 to E5) |
+| any other Up, or `k`, `results_at` is `FirstRow` | `Results` | `Pattern` | `Nothing` |
+| any other Up, or `k`, with `results_at` `Below`, any other Down, `j`, PgUp, PgDn, Home, End | `Results` | unchanged | `Move(Pane::Results, m)` |
 | Enter | `Results` | `Pattern` | `Pick(Then::Edit)` |
 | Right | `Results` | `History` | `Nothing` |
-| `d`, the pattern non-empty | `Results` | unchanged | `OpenSheet` |
-| `d`, the pattern empty | `Results` | `Pattern` | `Nothing` |
+| `d`, `ResultsShow` is `MarkedList` | `Results` | unchanged | `OpenMarkedSheet` |
+| `d`, `Search`, the pattern non-empty | `Results` | unchanged | `OpenSheet` |
+| `d`, `Search`, the pattern empty | `Results` | `Pattern` | `Nothing` |
 | any other printable character, with no modifier but Shift | `Results` | `Pattern` | the cursor goes to the end and the character is inserted there, so `Edited` |
 | any other key | `Results` | unchanged | `Nothing` |
 | Up or `k`, Down or `j`, PgUp, PgDn, Home, End | `History` | unchanged | `Move(Pane::History, m)` |
 | Left | `History` | `Results` | `Nothing` |
-| Enter | `History` | `Pattern` | `Recall` |
-| `r` | `History` | unchanged | `Rerun` |
-| `d` | `History` | unchanged | `OpenSheetForEntry` |
+| Enter, `HistoryAt` is `Marked` | `History` | `Results` | `ShowMarked` |
+| Enter, `Query` | `History` | `Pattern` | `Recall` |
+| `r`, `Marked` | `History` | unchanged | `Nothing`: it is no query |
+| `r`, `Query` | `History` | unchanged | `Rerun` |
+| `d`, `Marked` | `History` | unchanged | `OpenMarkedSheet` |
+| `d`, `Query` | `History` | unchanged | `OpenSheetForEntry` |
 | `x` | `History` | unchanged | `CancelDownloads` |
 | any other printable character, with no modifier but Shift | `History` | `Pattern` | as in the results, so `Edited` |
 | any other key | `History` | unchanged | `Nothing` |
 
 `m` is a `Move`: `Up`, `Down`, `PageUp`, `PageDown`, `Home` or `End`
-(*Results and history scrolling*). `Then` is `Run` or `Edit`. Enter in
-the history moves focus to the pattern even when the history is empty,
-and Enter in the results does so even when there is nothing to pick; the
-recall and the pick themselves are the driver's (rows 31, 32 and 35–37
-of the query table). Down from the pattern box always selects the first
-row, wherever an earlier visit left the selection.
+(*Results and history scrolling*). `Then` is `Run` or `Edit`. An empty
+history is `HistoryAt::Query`. Enter moves focus to the pattern even from an
+empty history, and from results with nothing to pick; the recall and the pick themselves are the driver's (rows 31, 32 and
+35–37 of the query table). Down from the pattern box always selects the
+first row, wherever an earlier visit left the selection.
 
 **Modifiers.** The text boxes' crossing keys, Down, Right at the end of
 the text and, in the limit control, Left at the start, match whatever
@@ -3797,16 +3811,16 @@ match their modifiers exactly (*Line editing*).
 `LineBox::apply` compares the two, so a key that only moves the cursor,
 or a delete with nothing to delete, never arms the debounce. In the
 pattern box `q`, `j`, `k`, `r`, `d` and `x` are part of a glob. Outside
-it the letters that the focused control's table rows name are commands,
-and any other printable character moves focus to the pattern box and is
-typed there: typing starts a new ls. The limit control ignores it instead.
-On the Download button only `q` is a command. A glob that begins with a
-command letter needs Shift-Tab or Up first. Ctrl
-and Alt chords in the results and the history do nothing: they are line
-edits only where there is a line.
+it the characters that the focused control's table rows name are commands
+(Space is one in the results alone), and any other printable character moves
+focus to the pattern box and is typed there: typing starts a new ls. The
+limit control ignores it instead. On the Download button only `q` is a
+command. A glob that begins with a command character needs Shift-Tab or Up
+first. Ctrl and Alt chords in the results and the history do nothing: they
+are line edits only where there is a line.
 
 **Key hints.** The status block's second line, but for the notice of a
-copy, is declared per focus as
+copy and a refused mark, is declared per focus as
 data: `input::hints(Focus, LimitShown) -> &'static [Hint]`, joined with
 " · " by `render`. A `Hint` is `{ keys: &'static [KeyClass], words:
 &'static str, to: Option<Focus> }`: the key classes it names, its words
@@ -3832,26 +3846,33 @@ that names the wrong control for what is shown, fails. The words, with
 | `Limit` | "Enter: raise, rerun (more requests)" · "type: edit" (`Digit`) · "Tab: results" ⇒ `Results` · "q quit" |
 | `Download`, control hidden | "Enter: download" · "←: pattern" ⇒ `Pattern` · "Tab: results" ⇒ `Results` · "type: new glob" · "q quit" |
 | `Download`, control shown | "Enter: download" · "←: pattern" ⇒ `Pattern` · "Tab or →: raise the limit" ⇒ `Limit` · "q quit" |
-| `Results` | "↑↓ j k: move" · "Tab: run" · "Enter: edit" · "d: download" · "type: new glob" · "q quit" |
+| `Results`, a search, no marks | "↑↓ j k: move" · "Space: mark" · "Tab: run" · "Enter: edit" · "d: download" · "q quit" |
+| `Results`, a search, with marks | "Space: mark" · "Shift+↑↓: mark run" · "Esc: clear marks" · "d: download" · "q quit" |
+| `Results`, the marked list | "Space: unmark" · "Tab: run" · "Enter: edit" · "d: download" · "Esc: back" · "q quit" |
+| `History`, on the Marked entry | "↑↓ j k: move" · "Enter: show marked" · "d: download", or "x: cancel download" while one is live · "q quit" |
 | `History`, no live download on the selected entry | "↑↓ j k: move" · "Enter: recall" · "r: rerun" · "d: download" · "←: results" ⇒ `Results` · "q quit" |
 | `History`, a live one | "↑↓ j k: move" · "Enter: recall" · "r: rerun" · "x: cancel download" · "q quit" |
-| the sheet, by field | "Enter: download", only when the plan is `Ok` · "↑↓: field" · "← →: change", except in To · "type: new glob", except in To · "Esc: back" |
+| the sheet, by field | "Enter: download", only when the plan is `Ok` · "↑↓: field" · "← →: change", except in To and in What with one choice · "type: new glob", except in To · "Esc: back" |
 
-The history's words depend on whether the selected entry has a live
-download, so the function is `hints(Focus, LimitShown, LiveDownload)`,
-the last a two-variant enum. `sheet::hints` takes the field and whether
-the plan is `Ok`, and gives `Hint`s too. `KeyClass` gains `D`, `X`, `Esc`
-and `Space`.
+The history's words depend on the selected entry and whether it has a live
+download, and the results' on what they show and whether there are marks, so
+the function is `hints(Focus, LimitShown, HistoryAt, LiveDownload,
+ResultsShow, HasMarks)`, all but the first two-variant enums. `sheet::hints`
+takes the field, whether the plan is `Ok` and What's choices, and gives
+`Hint`s too.
+`KeyClass` has a class each for `D`, `X`, `Esc`, `Space`, `ShiftUp` and
+`ShiftDown`.
 
 "↑" leaving the results at the first row is not hinted: Up also moves
 the selection, so the hint would read as a move. "→" from the pattern box
 to the Download button isn't either: it needs the cursor at the end. PgUp,
 PgDn, Home and End move in both panes and aren't hinted. Nor, for want of
-room, are "→: history" in the results, Ctrl-C on the button, and `d` and
+room, are "→: history" and typing a new glob in the results, moving, Tab and
+Enter there with marks, Ctrl-C on the button, and `d` and
 "←: results" beside a live download; the keys work all the same. Every
 control's hints fit an 80-column terminal, which
-`every_controls_hints_fit_80_columns` checks, over both `LiveDownload`
-values and every field of the sheet.
+`every_controls_hints_fit_80_columns` checks, over every value of those enums
+and every field of the sheet.
 
 #### Picking a match
 
@@ -4173,11 +4194,14 @@ lead is `QueryHandle::literal_lead`, an `Option<&LiteralLead>` that is
 `None` exactly for a glob that failed to parse (`RejectedAtStart`).
 `Running` reads it from its handle, the stream's end copies it from there
 into `Ending`, and `Finished` needs none, since the current query's finish finds
-it in `Ending`. `Rows` holds a `LiteralLead`, not an option, so its two
-constructing sites, the first `Matches` (row 12) and a finish with no
-match (rows 17, 18 and 20), each need one. A rejected query sends no
-event, and its finish (row 19) finds no lead, which is what leaves the
-rows alone. `Ended` drops the lead: rows built by then hold their own.
+it in `Ending`. `Rows` holds an `Arc<Source>`, the glob and its lead
+(*Marking files § What a mark is*), which each mark made on them shares. It
+is built where `Rows` are, from the phase's pattern and lead: at the first
+`Matches` (row 12) and at a finish with no match (rows 17, 18 and 20). A
+`Source` holds a `LiteralLead`, not an option, so each needs one. A rejected
+query sends no event, and its finish (row 19) finds no lead, which is what
+leaves the rows alone. `Ended` drops the lead: rows built by then hold their
+own.
 
 `Outcome` is `Complete`, `Incomplete { messages, lost }`, `Cancelled`,
 or `ParseError { message }`, mapped from `TerminalStatus` field by
@@ -4198,8 +4222,8 @@ status)`; it is *the current one* when `id` is the `Ending` phase's id,
 and *another* otherwise.
 
 **Rows.** The results pane shows `Rows`: the matches of one query, its
-owner, with the owner's pattern and literal lead, its state (`Live`, `Complete`,
-`Incomplete`, `Cancelled`) and its `listed_at`, which is
+owner, with the owner's `Source` (its pattern and literal lead), its state
+(`Live`, `Complete`, `Incomplete`, `Cancelled`) and its `listed_at`, which is
 `CoverageReport::oldest_listed_at` of the report in its terminal status.
 The rows change hands when the current query sends its first `Matches`,
 or ends (other than by a parse error) having sent none, which leaves
@@ -4249,7 +4273,7 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 24 | any | tick | — | if the cache size is stale, reads `Cache::stats()` and clears the mark; redraw | unchanged | `a_tick_refreshes_a_stale_cache_size_and_nothing_else` |
 | 25 | any | terminal resize | — | records the size and re-follows both scrolls with its pane heights; when the size changed, drops the text selection (*The mouse § The selection's states*); redraw | unchanged | `a_resize_keeps_the_selection_in_view`, `a_selection_lasts_while_its_lines_stay_put` |
 | 26 | any | any other terminal event (`Paste`, `FocusGained`, `FocusLost`), the sheet open or not | — | nothing; redraw | unchanged | `other_terminal_events_change_nothing` |
-| 26a | any | a mouse event | — | *The mouse*'s table decides. No query effect, but for a press on the Download button: its outcome `OpenSheet` is row 39 or 40 | unchanged, or as row 39 | `mouse_table_is_exhaustive` and the tests it names |
+| 26a | any | a mouse event | — | *The mouse*'s table decides. No query effect, but for a press on the Download button: its outcome `OpenSheet` is row 39 or 40. A click in the mark column is row 45 | unchanged, or as row 39 | `mouse_table_is_exhaustive` and the tests it names |
 | 27 | any | `Quit(Now)`, or `Quit(Ask)` | no download is live, or `Quit(Now)`, or the question is already asked | returns; `tui::run` stops the live downloads (D11); dropping the driver drops every unfinished handle, which cancels its query | — | `ctrl_c_quits_from_the_download_button`, `quitting_cancels_the_running_query`, and 011's `q_is_text_in_the_pattern_and_quits_elsewhere_and_ctrl_c_always_quits` |
 | 28 | any | the terminal's event stream ends | — | returns, as Quit | — | `the_input_ending_quits` |
 | 29 | any | the terminal's event stream errors | — | ends the loop with the error; `tui::run` restores the terminal, stops the live downloads (D11), then returns it | — | `an_input_error_ends_the_loop_with_it`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file` |
@@ -4265,12 +4289,21 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 36 | any | `Pick(Edit)` | the results hold rows | `LineBox::replace` sets the pattern's text to the same, cursor at the end; clears the deadline; issues nothing | unchanged | `enter_in_the_results_puts_the_match_in_the_pattern_to_edit` |
 | 37 | any | `Pick(Run)`, `Pick(Edit)` | no rows, or rows with no items | nothing (for Enter, `handle_key` has already moved focus to the pattern) | unchanged | `picking_from_empty_results_does_nothing` |
 | 38 | startup | `Config::glob` | non-empty | `Driver::new` sets the pattern with `LineBox::replace` (cursor at the end, focus in the pattern box) and issues it, as for Enter (row 10): there is no input to apply, so the one row that needs no key is here; the history snapshot is refreshed so the first frame shows the entry. An invalid glob ends row 19's way, with its text in the box | `Running` | `a_startup_glob_is_issued_at_once`, `an_invalid_startup_glob_shows_its_parse_error` |
-| 39 | any | `OpenSheet` | the pattern differs from the last issued, or `Idle` | issue, as for Enter (row 10); opens the sheet | `Running` | `opening_the_sheet_issues_the_pattern_in_the_box` |
-| 40 | `Running`, `Ending`, `Ended` | `OpenSheet` | the pattern equals the last issued | clears the deadline; opens the sheet | unchanged | `download_from_the_matches_writes_the_files_and_shows_them_on_the_entry` |
+| 39 | any | `OpenSheet` | `sheet::offer` says the sheet is about the search, and the pattern differs from the last issued, or `Idle` | issue, as for Enter (row 10); opens the sheet | `Running` | `opening_the_sheet_issues_the_pattern_in_the_box` |
+| 40 | `Running`, `Ending`, `Ended` | `OpenSheet` | the sheet is about the search, and the pattern equals the last issued | clears the deadline; opens the sheet | unchanged | `download_from_the_matches_writes_the_files_and_shows_them_on_the_entry` |
 | 41 | any | `OpenSheetForEntry` | the history is non-empty | `LineBox::replace` with the selected entry's glob, storing its id as the selection as in row 33; then row 39 or 40 | as there | `d_in_the_history_downloads_that_entry` |
 | 42 | any | `OpenSheetForEntry` | the history is empty | nothing | unchanged | `recall_and_rerun_on_an_empty_history_do_nothing` |
 | 43 | any | `StartDownload`, `CancelDownloads`, progress frame | — | D1, D6 or D8, and D3 to D7 (*Downloading § A download's lifecycle*); no query effect | unchanged | those rows' |
 | 44 | any | `Quit(Ask)` | a download is live and the question is not asked | asks it; the next key press of any other outcome, a press of the left button anywhere, or the last live download ending, withdraws it | unchanged | `q_asks_before_stopping_a_download_and_ctrl_c_does_not` |
+| 45 | any | `Mark(m)` | — | K1 to K4 (*Marking files*); no query effect | unchanged | `mark_table_is_exhaustive` and the tests named there |
+| 46 | any | `ShowMarked` | (the Marked entry is selected) | shows the marked list; no query effect | unchanged | `the_marked_list_shows_unmarked_files_until_it_is_left` |
+| 47 | any | `Back` | — | what `QueryView::esc_does` answered, E1 to E5 (*Marking files*); no query effect | unchanged | `esc_table_is_exhaustive` |
+| 48 | any | `OpenMarkedSheet`, and `OpenSheet` when `sheet::offer` says the sheet is about the marks | — | clears the deadline; opens the sheet on the marks. Issues nothing and leaves the box alone, so a glob typed just before waits there for Enter | unchanged | `the_sheet_offers_what_the_person_is_working_on` |
+
+Every row that issues a query or empties the pattern goes through
+`Driver::retire_current`, which leaves the marked list and keeps the marks.
+Rows 31, 33 and 41 leave the list too. "The results" in rows 30 and 35 to 37
+are what the pane shows, so on the marked list they act on its files.
 
 A growing download follows the current query: rows 12 and 13 also queue
 their objects (D13), rows 17 and 18 fix its set (D14), and every row that
@@ -4486,6 +4519,7 @@ and nothing else words a query's state.
 ```text
 StatusLine = { state: QueryState, cache_bytes: usize, age: Age }
 QueryState = QuitAsked  { downloads }                 q pressed with downloads live
+           | ClearAsked { marks }                     Esc pressed in the results with marks
            | Download(EntryDownload)                  history focused, on an entry with one
            | Prompt                                   empty pattern
            | Typing                                   the deadline is set
@@ -4500,7 +4534,8 @@ Matched    = { objects, prefixes: usize, bytes: u64 }  the query's matches so fa
 
 The left side, decided in this order:
 
-1. The quit question gives `QuitAsked`; then history focus on an entry
+1. The question asked, if any, gives `QuitAsked` or `ClearAsked`
+   (*Marking files § Keys and clicks*); then history focus on an entry
    with a download gives `Download` (*Downloading § Progress*).
 2. `Ended` with `ParseError` gives `ParseError`, even while the deadline
    is set: the error stays until the next query replaces it.
@@ -4527,21 +4562,22 @@ has no size, so `bytes` is the objects' alone, and the words say so:
 none is an object. `count_and_size` is the one wording. The size is in
 the status line because the Download button is only as wide as its label.
 
-The right side describes **the rows**, so the age always belongs to the
-results on screen. `cache_bytes` is `App::cache_bytes`. `Age` comes from
-`status::age(live, listed_at, now)`, the one function from a listing's
-state and time to an `Age`, which the history calls too: `Listing` while
-`live`; otherwise `NotListed` when `listed_at` is `None`, else
-`Listed(listed_at.age_at(now))`. For the status line, `live` is the rows'
-owner being `Live` and `listed_at` is the rows'; with no rows the age is
-`NotListed`. Words: "not listed yet", "listing", "listed just
-now" under 10 s, then "listed 42s ago", "7m ago", "5h ago", "3d ago".
-`ListedAt::age_at` is a new named function beside `oldest` and `newest`
-(it saturates at zero when `now` is earlier), keeping listing times
+The right side describes **the search's rows**, so the age always belongs to
+the search on screen, or behind the marked list. `cache_bytes` is
+`App::cache_bytes`. `Age` comes from `status::age(live, listed_at, now)`,
+the one function from a listing's state and time to an `Age`, which the
+history calls too: `Listing` while `live`; otherwise `NotListed` when
+`listed_at` is `None`, else `Listed(listed_at.age_at(now))`. For the status
+line, `live` is the rows' owner being `Live` and `listed_at` is the rows';
+with no rows the age is `NotListed`. Words: "not listed yet", "listing",
+"listed just now" under 10 s, then "listed 42s ago", "7m ago", "5h ago", "3d
+ago". `ListedAt::age_at` is a new named function beside `oldest` and
+`newest` (it saturates at zero when `now` is earlier), keeping listing times
 uncomparable elsewhere.
 
 The results pane's title comes from the same module:
-`status::results_title(&App)` gives, when the rows belong to the
+`status::results_title(&App)` gives "Marked files" over the marked list;
+otherwise, when the rows belong to the
 query of the current phase, "Results: <pattern> · <count>" and, for a
 state other than `Complete`, "· listing", "· incomplete" or
 "· cancelled"; when they belong to an earlier query (a new query has
@@ -4751,7 +4787,7 @@ you ran shows even when it matched nothing.
   reused, so a re-issued glob of a removed entry gets a fresh entry (H1).
   An older run of a removed entry still finishing finds no entry in
   `latest`, and its writes are dropped, as in H7.
-- **The selection.** An `Option<EntryId>` that names a removed entry is
+- **The selection.** An `EntryId` that names a removed entry is
   unlisted, so the selection falls to the newest entry (*Selection*);
   pinned by the TUI test `a_selected_entry_that_folds_away_selects_the_newest`.
 
@@ -4834,26 +4870,434 @@ match until each is worded, and their words go at the end of line 2.
 Nothing here decides what an annotation is computed from; task 007's
 rule that it comes from data the cache holds stands.
 
-**Selection.** The history's selected entry is kept as an
-`Option<EntryId>`, not a position, so it stays on its entry as new
-entries arrive above it, and follows an entry that `r` moves to the top.
-The id is written only by a `Move` (row 30), a `Recall` (row 31), a
-`Rerun` (row 33), a `d` in the history (row 41), a download's start (D1),
-a click on its row or a wheel that moves the selection
-(*The mouse*), each storing the entry it acted on. Until one of those
-happens it is `None`, and the selection is the newest entry, worked out
-again at every refresh: a new query's entry, arriving on top, becomes the
-selection. An id that is no longer listed, because `fold` removed its entry,
-also selects the newest entry. The selected entry is
-drawn reversed while the history has focus. Enter recalls the selected
-glob into the pattern box (row 31); `r` issues it at once (row 33). Starting a
-download selects its glob's entry and moves focus there (D1).
+**The Marked entry** comes before the newest query while
+`QueryView::marked_entry()` says so (*Marking files § The marked list*). It is
+an item of the pane's list like the others, for the scroll, the wheel and a
+click, and it is no entry of the session's: everything said here of an entry's
+fields, runs and folding is of the others.
+
+**Selection.** The history's selected entry is kept as a
+`HistorySelected`, `Newest`, `Entry(EntryId)` or `Marked`, not a position,
+so it stays on its entry as new entries arrive above it, and follows an
+entry that `r` moves to the top. It is written only by a `Move` (row 30), a
+`Recall` (row 31), a `Rerun` (row 33), a `d` in the history (row 41), a
+download's start (D1), a click on its row or a wheel that moves the
+selection (*The mouse*), each storing the entry it acted on. Until one of
+those happens it is `Newest`, the newest query's entry, below the Marked
+one, worked out again at every refresh: a new query's entry, arriving on
+top, becomes the selection. An id that is no longer listed, because `fold`
+removed its entry, and `Marked` once that entry has gone, also select the
+newest query's. The selected entry is drawn reversed while the history has
+focus. Enter recalls the selected glob into the pattern box (row 31); `r`
+issues it at once (row 33). Starting a download selects its glob's entry, or
+the Marked one, and moves focus there (D1).
 
 With no entries the pane says "No queries yet".
 
+### Marking files
+
+A person can mark files in the results of any number of searches, and
+download exactly those. **A mark is on a file, not on a row**: it is found by
+the file's key, holds what a download needs from the listing, and outlives
+the rows, the query and the history entry it was made in.
+
+On an 80-column terminal, with `logs/a.gz` marked in an earlier search and
+the second row selected after Space marked it:
+
+```text
+┏ Results: logs/* · 4 ━━━━━━━━━━━━━━━━━┓┌ History ─────────────────────────────┐
+┃* 2026-01-02T03:04:05Z   1.2MB logs/a…┃│Marked: 2 files · 12.40 MB            │
+┃* 2026-01-02T03:04:06Z  11.2MB logs/b…┃│  Enter: show them                    │
+┃                           PRE logs/2…┃│logs/*                                │
+┃  2026-01-02T03:04:07Z   980kB logs/c…┃│  4 matches · just now                │
+┃                                      ┃│logs/a*                               │
+┃                                      ┃│  1 match · 3m ago                    │
+┗ 2 marked · 12.40 MB ━━━━━━━━━━━━━━━━━┛└──────────────────────────────────────┘
+┌ s3://bucket ─────────────────────────────────────────────────────────────────┐
+│4 matches · 13.38 MB in 3 objects            cache 1.20 MB · listed just now  │
+│Space: mark · Shift+↑↓: mark run · Esc: clear marks · d: download · q quit    │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+#### What a mark is
+
+```text
+Mark    = { object: S3Object, source: Arc<Source> }
+Source  = { glob: String, lead: LiteralLead }               the search it was marked in
+Marks   = { files: BTreeMap<key, Mark>, total: Matched, sources: BTreeMap<glob, (Arc<Source>, usize)> }
+Marking = ToggleAndDown | Toggle | RunDown | RunUp
+MarkRefusal = Prefix
+```
+
+`Marks` is a field of `QueryView`, its fields are private to `tui::marks`,
+and only `Driver::apply` changes it. One TUI has one bucket, so a key names
+one file. `sources` counts the marks made for each glob. A search is its glob
+here: a re-run, a raised limit, and the same glob typed or recalled again are
+new queries with the marks of the first.
+
+**What removes a mark**: Space, a click in the mark column, and the clear
+that Esc asks about. Nothing else does: no search, `r`, raised limit,
+emptied pattern, folded entry, resize or download.
+
+**`marks::can_mark(&PrefixResult) -> Result<&S3Object, MarkRefusal>` is the
+one decider for whether a row can be marked**: an object can, and a common
+prefix can't (`Prefix`). `Marks::add` takes the object it returns, so a prefix
+can't be marked by mistake. The rows of an earlier search, still on screen
+and dim, can be marked like any others: `Rows` hold their search's
+`Arc<Source>`, so the mark belongs to the glob that found it.
+
+A refusal is `QueryView::mark_refused`, worded by
+`status::mark_refusal_words` on the status block's second line in place of
+the key hints: "only files can be marked · Tab: list what is under this
+prefix". The next key press or press of the left button takes it away. The
+notice of a copy wants the same line, and the two never meet: each press
+that can end in a refusal drops the copied text first.
+
+**A mark keeps the size and date from when it was made**, whatever a later
+search lists for the key. So the size shown for a mark, and every total with
+it, may be old, and may differ from the row's. The download gets the file as
+it is then, as every download does. Unmarking the key and marking it again on
+a search's row takes that row's. A marked file that has since been deleted is
+found out only by the download, as a failed file.
+
+#### The mark column and the count
+
+**The first two columns inside the results' border are the mark column**,
+`render::MARK_WIDTH`: `*` on a row whose key is marked and a space on any
+other, then a space. It is always there, so the first mark moves nothing.
+The date, size and key are one space apart, so what is before the key takes
+31 columns, and the key has 7 on 80 columns.
+
+`*` is a character, so a marked row shows without colour. The selected row
+is reversed whole, its `*` included, so marked, selected, both and neither
+are four different looks. The mark is in `Shown::lead`, which is never
+selected or copied (*The mouse § What is selectable*), so **copied text never
+holds the marker**.
+
+**The count and size are on the bottom border of the results' place**,
+"3 marked · 12.40 MB", while there are any marks. The download sheet, which
+is drawn in that place, has them on its own border. So they show from every
+focus, and beside every use of the status line: the question of `q` and a
+download's progress take the whole of that line, and would hide them there.
+`status::marks_words(Matched)` words them, for the border and for the history's
+Marked entry.
+
+#### Keys and clicks
+
+`QueryView::mark(Marking)` applies one, from `KeyOutcome::Mark` (query row
+45). "The row" is the selected one, or the clicked one, of what the results
+show: a search's rows or the marked list. "Moves" is `Scroll::moved`, so the
+last row has nothing below it and the view follows.
+
+| # | `Marking` | An unmarked file | A marked file | A prefix (never in the marked list) | No row |
+| --- | --- | --- | --- | --- | --- |
+| K1 | `ToggleAndDown`: Space | marks it, moves down; on the last row it stays | unmarks it, wherever it was marked, and moves down; on the last row it stays | refused; doesn't move, so the words are about the selected row | nothing |
+| K2 | `Toggle`: a click in the mark column | marks it | unmarks it | refused | unreachable: a click is on a row |
+| K3 | `RunDown`: Shift+Down | marks it, moves down, marks the row it lands on; on the last row it marks and stays | it stays marked; moves down and marks the row it lands on | moves down and marks the row it lands on | nothing |
+| K4 | `RunUp`: Shift+Up | as K3, upwards; on the first row it marks and stays, and doesn't go to the pattern box as Up does | as K3, upwards | as K3, upwards | nothing |
+
+- **A run only ever marks.** Going back over it leaves it marked. A run past
+  the last file wanted is corrected with Space, which unmarks the row the run
+  ended on. So no anchor is kept, and what a key does never depends on the
+  keys before it. A run is never refused: over prefixes, two in a row
+  included, it moves and says nothing.
+- **Space is a command in the results.** Everywhere else it is text: from the
+  button, the history and the sheet it goes to the pattern box. A glob that
+  begins with a space needs Shift-Tab first. No letter changes its meaning.
+- Some terminals keep Shift with an arrow for themselves, or send the arrow
+  alone, which only moves. Space does the same work a row at a time. Shift
+  with PgUp, PgDn, Home or End moves, as without Shift.
+- **A click in the mark column also selects the row and focuses the
+  results.** A click anywhere else on the row only selects. A drag that
+  begins in the mark column selects the key's text from its first character,
+  as one from the date does, and marks nothing.
+
+**Esc in the results takes away one thing**, the first of these that there is
+when it is pressed. `QueryView::esc_does() -> EscDoes` is the one decider, a
+closed enum with a variant for each row, `Clear`, `TakeAway`, `LeaveList`,
+`Ask` and `Nothing`:
+
+| # | What there is | Esc does |
+| --- | --- | --- |
+| E1 | the question "clear 3 marks?" | clears all the marks |
+| E2 | `q`'s question, selected text (a press or a drag in progress included), or a mark's refusal | takes away all of these there are, and asks nothing |
+| E3 | the marked list | goes back to the search's results |
+| E4 | marks | asks: "clear 3 marks? · Esc again: clear" |
+| E5 | none of these | nothing |
+
+Every key press drops the question, the selection and the refusal before it
+acts, so `Driver::apply` calls `esc_does` before that, and query row 47 acts
+on the answer. Esc in the middle of a drag drops the selection as any key
+does: the rest of the drag and its release copy and mark nothing.
+
+The question takes the status line whole, as `q`'s does:
+
+```text
+┗ 3 marked · 12.40 MB ━━━━━━━━━━━━━━━━━┛└──────────────────────────────────────┘
+┌ s3://bucket ─────────────────────────────────────────────────────────────────┐
+│clear 3 marks? · Esc again: clear                                             │
+```
+
+**One question at a time, by type**: `QueryView::asked: Option<Question>`,
+where `Question = Quit | ClearMarks`. `apply` takes it out before it acts on
+any key press or press of the left button, and only the same key puts its
+answer in force: Esc answers `ClearMarks` and `q` answers `Quit`. Any other
+key withdraws it and does its own work, so `q` under "clear 3 marks?" is a
+first `q`, which quits when no download is running, and the question promises
+nothing about other keys. The last live download ending withdraws `Quit`
+alone, never `ClearMarks`. `ClearMarks` is asked only by a key in the
+results, and the focus can't leave them without a press, so the second Esc is
+always there too. The Esc that closes the sheet goes to the sheet and never
+comes here. Outside the results Esc clears nothing.
+
+Only Esc, Esc clears the marks, and no printable character is an Esc, so
+typed text can't.
+
+#### The marked list
+
+**While there are marks, the first entry in the history is "Marked"**, above
+the newest query. Its first line is "Marked: 3 files · 12.40 MB" and its
+second how its newest download is doing (*Downloading § Progress*), or
+"  Enter: show them". It is the TUI's, not the session's, and stays without
+marks while the list is shown or a download of marked files has been started,
+since it is where that is followed. Its first line is then "Marked: no
+files". `QueryView::marked_entry()` is the one
+decider for whether it is there. The words of its first line are the item's
+`lead`, so it can't be taken for a glob when text is selected.
+
+Enter on it shows the marked files in the results pane, in the order of
+their keys, and moves the focus there:
+
+```text
+┏ Marked files ━━━━━━━━━━━━━━━━━━━━━━━━┓┌ History ─────────────────────────────┐
+┃* 2026-01-02T03:04:05Z   1.2MB logs/a…┃│Marked: 2 files · 12.40 MB            │
+┃* 2026-01-02T03:04:06Z  11.2MB logs/b…┃│  Enter: show them                    │
+┃  2026-01-02T03:04:07Z   980kB logs/c…┃│logs/*                                │
+┃                                      ┃│  4 matches · just now                │
+┗ 2 marked · 12.40 MB ━━━━━━━━━━━━━━━━━┛└──────────────────────────────────────┘
+┌ s3://bucket ─────────────────────────────────────────────────────────────────┐
+│4 matches · 13.38 MB in 3 objects            cache 1.20 MB · listed just now  │
+│Space: unmark · Tab: run · Enter: edit · d: download · Esc: back · q quit     │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+Here Space has just unmarked `logs/c.gz`, whose row stays until the list is
+left, so a slip can be undone with Space again. The list is
+`QueryView::marked_list: Option<MarkedList>`, a copy of the marks made when it
+is shown, `{ files: Vec<Mark>, scroll: Scroll }`. A `*` still means that the
+key is in `Marks`, and marking again puts back the list's `Mark`, `source`
+included. Nothing can be marked from elsewhere while it is shown, so it holds
+every mark. The search's `Rows` stay behind it with their scroll, and go on
+taking matches; the status line goes on describing that search.
+
+| Event | The list isn't shown | It is shown |
+| --- | --- | --- |
+| Enter on the Marked entry (`ShowMarked`, query row 46) | shows it, from the top; with no marks it is empty and says "no marked files" | made again from the marks, from the top: files unmarked in it are gone |
+| Space, Shift+Up, Shift+Down, a click in the mark column | on the search's rows | on its files, K1 to K4 |
+| moves, the wheel, a resize, a click, a drag | on the search's rows | on its own scroll and rows |
+| Tab, Enter (a pick) | picks the search's row | picks its file. Tab runs it, which leaves the list; Enter only fills the box |
+| Esc | E1, E2, E4 or E5 | E2 or E3 |
+| `d` | the sheet, about the search | the sheet, about the marks |
+| a query is issued, or the pattern is emptied (`retire_current`) | — | left |
+| a history entry's glob is put in the box (`Recall`, `Rerun`, `d`) | — | left, even when that glob is the current query's and nothing is issued |
+| matches, a listing's end, a finished download, a tick | — | stays |
+
+#### Downloading marked files
+
+**The sheet says what it is about, and opens on marks only when the person
+is plainly working on them.** `sheet::offer(Opener, ResultsShow, in_box: &str,
+BoxHolds, &Marks) -> Offer { about, first }` is the one decider. `Opener` is
+`Box` for the button and for `d` over a search's rows, `Entry` for `d` on a
+query's entry, and `Marks` for `d` in the marked list or on the Marked entry:
+the three outcomes a key or click has for opening it. `in_box` is the box's glob, and `BoxHolds`, `Issued` or `Other`, is
+whether that is the current query's. `QueryView::box_holds` makes it from
+`QueryView::issued_is`, which rows 39 and 40 and the deadline ask too, so the
+sheet and the query it issues can't disagree. For `d` on a query's entry, that
+entry's glob is in the box by then. `about` is `Search` or `Marked`:
+
+| Opened by | Shown in the results | `about` | What opens on | Other choices |
+| --- | --- | --- | --- | --- |
+| `d` in the results, or the button | a search, with at least one mark made in a search for the box's glob | `Search` | "N marked" | the matches; with later ones while listing; the selected row |
+| the same | a search, with no such mark | `Search` | the matches | with later ones while listing; the selected row; "N marked" when there are marks |
+| `d` in the results, whatever the box holds, an empty box included | the marked list | `Marked` | "N marked" | none |
+| the button, when the box holds the current query's glob | the marked list | `Marked` | "N marked" | none |
+| the button, when the box holds anything else | the marked list | `Search` | as for a search shown | as for a search shown |
+| `d` on a query's entry in the history | either | `Search` | the matches, since it names that entry | as in the second row |
+| `d` on the Marked entry | either | `Marked` | "N marked" | none |
+
+A sheet about a search is about the box's glob, which is run first when it
+isn't the current query's (query row 39). "Made in a search for the box's
+glob" is that glob in `Marks::sources`. So marks made only for other globs
+never become what `d`, Enter takes, though What offers them one press of Left
+away, and the sheet's border counts them. Marks from several searches are one
+choice: when some were made for other globs, the set line says so, "5 objects
+· 12.40 MB · 3 of them marked in other searches".
+
+**The open sheet remembers `about`**, a field of `Sheet` that nothing changes
+until it closes. `first` is used once, as What's value at opening. What's
+other values are `sheet::choices(About, Listing, &Marks)`, asked for by its
+Left and Right, its drawing and the hints. That needs no opener and no box,
+since neither can change under an open sheet, and it is asked again rather
+than kept because the listing can end. A sheet about the
+marks has one choice, so there What has no `‹ ›` and its hints don't name the
+arrows.
+
+```text
+┏ Download ━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃What    ‹ 2 marked ›                  ┃
+┃To      .                             ┃
+┃Paths   from first glob               ┃
+┃Flatten no                            ┃
+┃                                      ┃
+┃2 objects · 12.40 MB · 1 of them      ┃
+┃marked in other searches              ┃
+┃Overwrites files already there.       ┃
+┃→ a.gz                                ┃
+┃→ b.gz                                ┃
+┗ 2 marked · 12.40 MB ━━━━━━━━━━━━━━━━━┛
+```
+
+A plan of marked files reads `Marks` alone. It needs no query and issues
+none, so a glob in the box that doesn't parse, or that matches nothing,
+doesn't stop it. With no marks it is `StartRefusal::NoMarks`, "no
+marked files: Esc, then Space marks one in the results". A listing may go
+on: the set is what is marked at Enter.
+
+**One strip for the whole set.** Two marked files never differ in what is
+taken off their paths, so `logs/a/x` and `logs/b/x` never both become `x`:
+
+| Paths | Strips from every marked file | `logs/a/x` from `logs/a/*` and `logs/b/x` from `logs/b/*` |
+| --- | --- | --- |
+| from first glob | the directories that the literal leads of all their searches share | `a/x`, `b/x` |
+| absolute | nothing | `logs/a/x`, `logs/b/x` |
+| shortest | the directories that all their keys share | `a/x`, `b/x` |
+
+Marks from one search share one lead, so there from first glob is what it is
+for the search itself. A mark from another search can only make the strip
+shorter, for all of them, and the sheet's preview shows it. Each lead starts
+every match of its search, so what they share starts every marked key.
+`LiteralLead` needs one operation for this, in its own module, since its
+field is private: `LiteralLead::shared_with(&self, &LiteralLead) ->
+LiteralLead`, the longest text both start with, cut between characters.
+`Marks::lead()` folds it over `sources`, and `prefix_to_strip` cuts the
+result after its last `/` as it cuts any lead. `Marks::common()` is the
+`CommonDir` of the first and the last key alone: in sorted keys, what those
+two share, all between them share.
+
+**A shared strip can make a key refused** that its own search would download.
+`a/y` from `a/*` and `a//b/x` from `a//b/*` share `a/`, which leaves `/b/x`
+of the second. `download::local_path` refuses that as absolute, so the
+preview shows the refusal and the download counts a failed file. Nothing is
+written outside the destination or over another file. Absolute paths download
+it.
+
+**A download of marked files belongs to the Marked entry.** `Download` holds
+`of: DownloadOf`, `Glob(String)` or `Marked`, and `downloads::of_entry` and `x`
+match an entry by it. So its progress, its result and its cancel are on one
+entry that no search moves or folds. D1 selects that entry, and calls
+`Session::keep_entry` only for a `Glob`. The set is `SetOf::Marked`; its result
+reads "saved 3 marked files" and never "all".
+
+**A download, however it ends, leaves the marks as they are.** They are wanted
+again when the destination was wrong or a file failed, and marks that went by
+themselves, seconds later, would do so while the person was marking more.
+Esc, Esc clears them.
+
+**Quitting doesn't ask about marks.** `q` already asks about the one thing
+that leaves work half done, a running download. Marks stay after they are
+downloaded, so a question about them would come at nearly every quit of a
+person who uses them, and be answered without reading.
+
+#### Cost
+
+Nothing walks a listing, which can have 500,000 rows. A mark, an unmark and
+drawing one row are a lookup by key, and an arriving batch costs the marks
+nothing. `total` and `sources` are kept as marks come and go. The sheet reads
+those, two keys, one lead for each search that has marks, and the first files
+for its preview. The marks are walked in two places, each at one key press:
+Enter on the Marked entry, which copies them, and Enter in the sheet.
+
+A mark takes its key twice, an `S3Object` and a pointer, some hundreds of
+bytes, and the marked list doubles that while it is shown. Marks are made by
+hand, at most two for a key press, so thousands of them stay in the low
+megabytes and need no limit. All the matches of a search are What's first
+choice, not a mark each.
+
+`marks_match_a_from_scratch_count` holds `Marks` to an oracle: over generated
+marks and unmarks of a few keys, from rows with different sizes, globs and
+leads and from the list, and clears, after every step `total`, `sources`,
+`lead()` and `common()` equal those counted afresh over a plain list of the
+marks.
+
+#### Tests for marking
+
+`mark_table_is_exhaustive` enumerates `Marking` × the row's kind × what the
+results show, `esc_table_is_exhaustive` what there is to take away × whether
+there are marks, and `the_sheet_offers_what_the_person_is_working_on` the
+opener × what is shown × the box (the current glob, another, empty) × the
+marks (none, some made for the box's glob, only for others) × `Listing`; each
+through exhaustive `match`es, and each fails until a new case is classified.
+The rest:
+
+- `the_sheet_offers_what_the_person_is_working_on` also goes through the
+  driver: mark a file, then `r`, or a raised limit, or a stray letter that is
+  issued and the glob recalled; `d` opens on "N marked" after each. Mutation:
+  key `sources` by query. And two more: a glob with marks is recalled, and `d`,
+  Enter pressed before its first match saves the marked files; and a file is
+  marked on rows left under a glob that doesn't parse, where `d` shows
+  `BadGlob`, since the mark is the earlier glob's, and Left reaches "N
+  marked", which can start.
+- `space_marks_the_selected_file_and_moves_down`: again unmarks; the last
+  row; the border's count and size after each; and Space elsewhere is text.
+- `shift_arrows_mark_a_run_and_never_unmark`: down, back up, both ends (the
+  focus stays in the results), over a prefix, over files already marked.
+- `a_prefix_cannot_be_marked_and_says_so`, by Space and by a click; the next
+  key brings the hints back. A run over two prefixes moves and says nothing.
+- `a_click_in_the_mark_column_marks_the_row`: both its columns and not the
+  third, from every focus; and a drag from it copies the key alone.
+- `a_mark_outlives_its_search`: one case for each way of replacing a query, a
+  glob that doesn't parse and an emptied pattern included, and one for a
+  folded entry. The count stays, and a later search that finds the key draws
+  its `*`, where Space unmarks it. Mutation: `retire_current` empties `Marks`.
+- `a_mark_keeps_its_size_until_it_is_made_again`: a re-run lists the key with
+  another size: the mark and the total stay; Space twice on the row takes the
+  row's; Space twice in the marked list puts back the mark's own.
+- `esc_asks_before_it_clears_the_marks`: the words; the second Esc clears;
+  any other key and a left press keep them and withdraw the question; under
+  `q`'s question, a press, a drag, copied text and a refusal the first Esc
+  only takes that away; the last download ending leaves the question; and Esc
+  in the sheet, then one Esc, only asks.
+- `no_typed_text_clears_the_marks_or_takes_old_ones`: with marks made for
+  another glob, the strings of `only_the_listed_strings_start_a_download`
+  from every focus: the marks that no Space unmarked are all there, and
+  nothing marked is downloaded unless a Space in the string marked a file for
+  this glob, or the string began in the marked list, or it began on, or its
+  moves reached, the Marked entry.
+- `the_marked_list_shows_unmarked_files_until_it_is_left`: unmark, mark
+  again with the same lead, and each way of leaving; the search's rows and
+  selection are as they were, with matches that arrived meanwhile.
+- `marked_files_from_two_searches_keep_apart`: `logs/a/x` and `logs/b/x`,
+  each path mode, with and without flatten: the preview and the files on
+  disk. Also `a/y` and `a//b/x`: refused by from first glob and shortest,
+  saved by absolute. Mutation: strip each by its own lead.
+- `marks_from_one_search_strip_as_the_search_does`, for each pattern of
+  `test_prefix_to_strip`'s table.
+- `shared_with_is_a_lead_of_both`, a property beside `LiteralLead`: it starts
+  both, no longer text does, and the order doesn't matter.
+- `a_marked_download_lives_on_the_marked_entry`: progress, `x`, "saved 3
+  marked files", with the searches it came from replaced; the entry stays
+  after the marks are cleared, reading "Marked: no files"; and the marks are
+  there after each outcome.
+- `the_marks_show_from_every_focus`: also under both questions, a download's
+  progress, a copy's notice and the sheet; with six-digit counts at 80
+  columns; and the four looks of a row, from the buffer's symbols and its
+  reversed cells.
+- `quitting_with_marks_does_not_ask`.
+
 ### Downloading
 
-The Download button turns the matches on screen into files on disk. The
+The Download button turns the matches on screen, or the marked files, into
+files on disk. The
 whole path from the pattern box is Tab, Enter, Enter: the first Enter
 opens the *sheet*, already filled in, and the second starts the download
 and moves focus to the query's history entry. From the results or the
@@ -4891,12 +5335,14 @@ stored focus, is drawn plain.
 
 | Field | Values | First value |
 | --- | --- | --- |
-| What | while the query lists: matches so far; all, with later matches; the selected row. Once it has ended: all matches, or "matches found" when the listing was not whole; the selected row | the first |
+| What | while the query lists: matches so far; all, with later matches; the selected row. Once it has ended: all matches, or "matches found" when the listing was not whole; the selected row. Last, "N marked" when there are marks | the matches, or "N marked" as `sheet::offer` decides (*Marking files § Downloading marked files*) |
 | To | a `LineBox`: a directory, relative to where `s3glob` was started | `.` |
 | Paths | from first glob, absolute, shortest: `dl`'s `--path-mode` | from first glob, `dl`'s default |
 | Flatten | no, yes: `dl`'s `--flatten` | no |
 
-What is stored as `Matched`, `WithLater` or `Row`. `WithLater` is offered
+What is stored as `Matched`, `WithLater`, `Row` or `Marked`. The marks can't
+be added to or removed while the sheet is open, since keys go to it and the
+mouse does nothing. `WithLater` is offered
 only while the query lists, and once the listing has ended it reads as
 `Matched`, which is then the same set. So a listing that ends under an
 open sheet changes the words and never what the person asked for.
@@ -4912,12 +5358,13 @@ middle part, and names the `Matched` value to go with it:
 | `Fixed(Incomplete)` | "listing incomplete" | "matches found" |
 | `Fixed(ListingStopped)` | "listing stopped early" | "matches found" |
 | `Fixed(Row)` | nothing more | the row's key |
+| `Fixed(Marked)` | nothing more; in a sheet about a search, "3 of them marked in other searches" when some were | "N marked", N being `Marks::total`'s objects |
 | `Growing` | "later matches join until you run another glob" | "all, with later matches" |
 
 To, Paths and Flatten keep their values from the last download started in
 this TUI, so a second download to the same place is `d`, Enter again. What
-always starts at the matches: the set is what the button is for, and a
-kept "selected row" would silently download one file of many.
+starts where `sheet::offer` says and never at the last download's: a kept
+"selected row" would silently download one file of many.
 
 **Typing in To replaces the text it opened with**, which is drawn reversed
 until then: with the cursor after `.`, typing `out` would otherwise name
@@ -4933,7 +5380,8 @@ a leading `~` or `~/` with `std::env::home_dir`, which a shell does for
 `dl` and nothing else would do here, and is `None` for a blank box. The
 directory is created as files arrive, as `dl` creates it.
 
-**The sheet is about the pattern box's glob.** Opening it issues the
+**The sheet is about the pattern box's glob, or about the marks** (*Marking
+files*). For the glob, opening it issues the
 pattern when that differs from the last issued one, or in `Idle`, by the
 comparison row 7 makes, and otherwise only clears the deadline. So
 pressing the button within the debounce, or after Enter picked a match to
@@ -4945,10 +5393,12 @@ opens on a query that is listing and What says "matches so far". A quick
 Enter then takes only those, even when the cache answers everything,
 since matches reach the rows a batch at a time.
 
-While the sheet is open nothing can issue a query: keys go to the sheet
-and the deadline is clear. So the current query is the sheet's query from
-opening to closing, and the sheet follows it live: the count, the size and
-the preview grow as matches arrive.
+While the sheet is open nothing can issue a query: keys go to the sheet and
+the deadline is clear, whichever the sheet is about. So for a search the
+current query is the sheet's query from opening to closing, and the sheet
+follows it live: the count, the size and the preview grow as matches arrive.
+A sheet about the marks issues nothing at opening either. A glob typed just
+before it waits in the box for Enter.
 
 **One value says what a start would do.**
 `sheet::plan<'a>(&Sheet, &'a QueryView) -> Result<Plan<'a>, StartRefusal>`
@@ -4957,10 +5407,11 @@ is the one decider. Drawing the sheet calls it for the words and the preview.
 Enter turns that same plan into the `KeyOutcome`:
 
 ```text
-Plan<'a>     = { glob, objects: Objects<'a>, strip, to: PathBuf, flatten,
+Plan<'a>     = { of: DownloadOf, objects: Objects<'a>, strip, to: PathBuf, flatten,
                  total: Matched, set: PlannedSet,
                  settings: SheetSettings }                       what the next sheet opens with
 Objects      = All(&'a [PrefixResult]) | One(&'a S3Object)       borrowed from the rows
+             | Marked(&'a Marks)                                 in the order of their keys
 PlannedSet   = Fixed(SetOf) | Growing
 Plan::take(self) -> StartRequest                                 the same fields, objects cloned
 KeyOutcome::StartDownload(StartRequest)
@@ -4970,11 +5421,13 @@ SetOf        = Whole            every match of a listing that completed
              | Incomplete       the listing failed in part, or stopped at the prefix limit
              | ListingStopped   the listing was cancelled or replaced before it ended
              | Row              the one selected row
+             | Marked           the marked files, whatever searches they are from
 
 StartRefusal = NoMatchesYet                      the query has sent none and is still listing
              | NoMatches                         it ended with none
              | OnlyPrefixes { prefixes }         the matches so far hold no object
              | RowIsPrefix                       the selected row is a common prefix
+             | NoMarks                           the sheet is about the marks, and there are none
              | ShortestNeedsAll                  all with later matches, and Paths is shortest
              | BadGlob { message }
              | NoDestination
@@ -4985,27 +5438,31 @@ the plan said: D1 reads the request and nothing else. A plan borrows the
 rows and reads running totals, so making one at each draw and key costs
 the same for ten matches and a million; only Enter clones the objects.
 
-The checks run in this order: the parse error, no rows of this query
+For marked files the checks are `NoMarks` and then the destination. For the
+rest they run in this order: the parse error, no rows of this query
 (listing or ended), `ShortestNeedsAll`, then what What selects, then the
 destination. So when the matches so far are all prefixes and the choice is
 all, with later matches and shortest, `ShortestNeedsAll` is the reason
 shown.
 `total` is the driver's running `Matched` for the matches (the count and
-size the status line shows) and `Matched::add` of the one row for the
-selected one. `sheet::refusal_words(&StartRefusal)` is the one wording
-map, an exhaustive `match`; each reason says what to do. `OnlyPrefixes`
-and `RowIsPrefix` read "prefixes hold no data: end the glob with `**` to
-match the objects under them", the first after its count ("3 prefixes, no
-objects"), and `ShortestNeedsAll` "shortest is known
-only when the listing ends: wait, or take the matches so far". A sheet
-opened before the first match becomes startable by itself.
+size the status line shows), `Marks::total` for the marked files, and
+`Matched::add` of the one row for the selected one.
+`sheet::refusal_words(&StartRefusal)` is the one wording map, an exhaustive
+`match`; each reason says what to do. `OnlyPrefixes` and `RowIsPrefix` read
+"prefixes hold no data: end the glob with `**` to match the objects under
+them", the first after its count ("3 prefixes, no objects"), and
+`ShortestNeedsAll` "shortest is known only when the listing ends: wait, or
+take the matches so far". A sheet opened before the first match becomes
+startable by itself.
 
 `strip` is `download::prefix_to_strip` of the pattern's literal lead,
 which the rows hold, and the objects the plan takes, as `dl` strips by
 the objects it downloads. With `shortest`
 that is the common directory of **the set**: of all the matched objects,
 from `Rows`' `CommonDir`, or of the one selected row, which then lands
-under its bare file name.
+under its bare file name. Marked files strip what `Marks::lead` and
+`Marks::common` give (*Marking files § Downloading marked files*), and
+`shortest` is known for them while a query lists.
 
 **A common prefix is not downloaded**, as in `dl`, which skips prefixes.
 Downloading what lies under one needs another listing, whose size the
@@ -5036,8 +5493,8 @@ or refusal are never cut while the terminal has 24 rows.
 Starting never waits for the listing. `dl` doesn't either, and a long
 listing would hold back files that are already found.
 
-**Matches so far** takes the objects there are at Enter. The set is
-fixed: no later match, new query or re-run changes it.
+**Marked files and matches so far** take the objects there are at Enter. The
+set is fixed: no later match, new query or re-run changes it.
 
 **All, with later matches** takes those too and stays *growing*: each
 batch the same query sends is queued as it reaches the rows, until that
@@ -5065,18 +5522,18 @@ sheet says so before the start, on its set line, and the result says so
 after it. `d` on the entry, then all, with later matches, takes the whole
 set, listing only what the cache lacks.
 
-**"Saved all" is said for `Whole` alone.** `SetOf` is made in two places,
-each an exhaustive `match`: `SetOf::of_rows(RowsState)` when a plan is
-made, and `SetOf::of_outcome(&Outcome)` when a growing download's query
-ends. Only a listing that completed gives `Whole` in either.
-`of_outcome(ParseError)` is unreachable, since a growing download has
-matches and a glob that doesn't parse has none; it is mapped to
-`ListingStopped`. A set that
-stops growing for any other reason is given one of the others by the row
-that stops it. When a query is replaced after its stream has ended but
-before its outcome is known, the set is `ListingStopped`, though the
-listing may have been complete: the words may claim too little, never too
-much.
+**"Saved all" is said for `Whole` alone.** `Row` and `Marked` come from the
+choice itself, in `PlannedSet::of`, even when every match is marked. What the
+matches are is decided in two places, each an exhaustive `match`:
+`SetOf::of_rows(RowsState)` when a plan is made, and
+`SetOf::of_outcome(&Outcome)` when a growing download's query ends. Only a
+listing that completed gives `Whole` in either. `of_outcome(ParseError)` is
+unreachable, since a growing download has matches and a glob that doesn't
+parse has none; it is mapped to `ListingStopped`. A set that stops growing
+for any other reason is given one of the others by the row that stops it.
+When a query is replaced after its stream has ended but before its outcome
+is known, the set is `ListingStopped`, though the listing may have been
+complete: the words may claim too little, never too much.
 
 #### Keys in the sheet
 
@@ -5106,6 +5563,7 @@ refused plan doesn't always tell. `StartRequest` owns the objects, so
 globs, and files are overwritten without asking, so this is a safety rule:
 *a string of printable characters, then Enter, starts a download only
 when every character is a command where it lands and the last one is `d`.*
+Space in the results is such a command.
 
 - Any other character reaches the pattern box, from the button, the
   results, the history and the sheet, and Enter there runs a query. So
@@ -5114,11 +5572,16 @@ when every character is a command where it lands and the last one is `d`.*
 - On the Download button only `q` is a command, so any glob typed there,
   `d` and `prod` included, goes to the pattern box. Only Enter and a click
   open the sheet from it.
-- `d`, Enter starts from the results and the history, and so do `jd`,
-  `kd` and, in the history, `rd` and `xd`: they are a move, a re-run or a
-  cancel, then the short path. A glob that is only such letters can't be
-  told from those commands, and is accepted: the alternative is a second
-  confirmation on every download.
+- `d`, Enter starts from the results and the history, and so do `jd`, `kd`,
+  in the results Space then `d`, and in the history `rd` and `xd`: they are a
+  move, a mark, a re-run or a cancel, then the short path. When the box's
+  glob has marks already, `d` in the results takes every mark there is, those
+  made for other globs included, as the sheet says. When all the marks were
+  made for other globs, none of these strings takes them, unless it marks a
+  file for this one, or begins in the marked list, or begins on the Marked
+  entry or its moves reach it, as `kd` does from the newest entry. A glob that
+  is only such characters can't be told from those commands, and is accepted:
+  the alternative is a second confirmation on every download.
 - **Pasted text arrives as keys**, since the TUI doesn't turn on
   bracketed paste. So it follows the same rule: a pasted glob with a line
   end starts nothing unless it is one of those strings. Two exceptions are
@@ -5131,10 +5594,10 @@ when every character is a command where it lands and the last one is `d`.*
 #### Focus, `d`, `x` and `q`
 
 This settles what task 013 left open. In the history `j`, `k`, `q`, `r`,
-`d` and `x` are commands, in the results `j`, `k`, `q` and `d` are, on
+`d` and `x` are commands, in the results `j`, `k`, `q`, `d` and Space are, on
 the Download button and the limit control `q` is, and every other
 printable character starts a new glob in the pattern box (the limit
-control, a number box, ignores it). A glob beginning with a command letter
+control, a number box, ignores it). A glob beginning with a command character
 needs Shift-Tab or Up first. A command letter is a command even when it
 has nothing to act on: `x` on an entry with no download does nothing,
 since a key that is text on some entries and a cancel on others would be
@@ -5161,7 +5624,7 @@ The TUI starts a download with the functions `dl` uses (*Downloads*):
 
 | Function | The TUI's caller |
 | --- | --- |
-| `CommonDir::add` | `Rows`' constructor and append, for each object; `sheet::plan`, for one row |
+| `CommonDir::add` | `Rows`' constructor and append, for each object; `Marks::common`, for two keys; `sheet::plan`, for one row |
 | `prefix_to_strip` | `sheet::plan` |
 | `local_path` | the sheet's preview, and the downloader itself |
 | `begin` | `Driver`, in D1 |
@@ -5205,7 +5668,8 @@ with flatten so are `a/b` and `a-b`. Nothing detects this.
 ended one is a few words and numbers.
 
 ```text
-Download = { glob, to: PathBuf, total: Matched, tally: Tally, state }
+Download = { of: DownloadOf, to: PathBuf, total: Matched, tally: Tally, state }
+DownloadOf = Glob(String) | Marked
 state    = Live { run: RunControl, downloads: Downloads, feed: Feed }
          | Ended(DownloadEnd)
 Feed     = Growing(DownloadQueue) | Fixed(SetOf)
@@ -5236,7 +5700,7 @@ query stays current through `Ending`, and its feeds wait for the outcome
 
 | # | State | Event | Guard | Does | To | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| D1 | — | `StartDownload(request)` | — | `Session::keep_entry(glob)`, and selects the entry it returns; `begin`; queues every object; drops the queue unless the set is growing; keeps To, Paths and Flatten for the next sheet | `Live`, `Fixed` or `Growing` | `download_from_the_matches_writes_the_files_and_shows_them_on_the_entry` |
+| D1 | — | `StartDownload(request)` | — | for a glob, `Session::keep_entry(glob)`, and selects the entry it returns; for marked files, selects the Marked entry; `begin`; queues every object; drops the queue unless the set is growing; keeps To, Paths and Flatten for the next sheet | `Live`, `Fixed` or `Growing` | `download_from_the_matches_writes_the_files_and_shows_them_on_the_entry` |
 | D2 | — | Enter in the sheet | the plan is `Err` | nothing | — | `the_sheet_says_why_it_cannot_start` |
 | D3 | `Live` | progress frame | the run is not over | `Downloads::drain` into the tally | `Live` | `progress_shows_on_the_entry_while_a_body_is_held` |
 | D4 | `Live` | a file fails, seen by a drain | `KeepGoing` | counted, first message kept; the rest go on | `Live` | `a_failed_file_is_counted_and_the_rest_are_saved` |
@@ -5312,17 +5776,18 @@ because the arm is rate-limited it can sit above the query's events
 without starving them.
 
 **An entry's downloads are found by its glob**, since an entry is a glob
-(*History*). The TUI keeps the downloads, and the session keeps the
-entry: `Session::keep_entry(&glob) -> Option<EntryId>` marks it so that
-`fold` never removes it (H11). So a re-run, which reuses the entry and
-moves it to the top, takes the progress along, and nothing the entry's own
-runs do can lose it. Without the mark, a re-run that matches nothing would
-let the entry fold away, and the progress, the failures and the only place
-to press `x` would go with it. D1 always gets an id, because an entry
-whose query has matches is never empty; `None` would leave the selection
-where it is.
+(*History*), and those of marked files belong to the Marked entry, which is
+the TUI's own and needs no keeping. The TUI keeps the downloads, and the
+session keeps the entry: `Session::keep_entry(&glob) -> Option<EntryId>`
+marks it so that `fold` never removes it (H11). So a re-run, which reuses
+the entry and moves it to the top, takes the progress along, and nothing the
+entry's own runs do can lose it. Without the mark, a re-run that matches
+nothing would let the entry fold away, and the progress, the failures and
+the only place to press `x` would go with it. D1 always gets an id, because
+an entry whose query has matches is never empty; `None` would leave the
+selection where it is.
 
-`downloads::of_entry(&[Download], glob) -> Option<EntryDownload>` is the
+`downloads::of_entry(&[Download], &DownloadOf) -> Option<EntryDownload>` is the
 one summary of an entry's downloads: the sum over the live ones if any is
 live, else the newest ended one. `status::history_state` takes it beside
 the entry. An entry keeps its two lines, so scrolling is unchanged:
@@ -5331,9 +5796,14 @@ the entry. An entry keeps its two lines, so scrolling is unchanged:
 | --- | --- |
 | none | as in *History § The pane* |
 | live | "↓ 12 of 42 files · 44.10 of 142.80 MB"; "42+" while the set is growing |
-| newest is `Saved`, and the set `Whole` or `Row` | "✓ " then the run's own words, "42 matches · 3m ago" |
+| newest is `Saved`, and the set `Whole`, `Row` or `Marked` | "✓ " then the run's own words, "42 matches · 3m ago" |
 | newest is `Saved` with any other set, `SomeFailed`, `StoppedAtFailure`, or `Cancelled` with a loss | "! " then the run's own words |
 | newest is `Cancelled`, with nothing lost | "✗ " then the run's own words |
+
+On the Marked entry, whose first line has the count, line 2 is the live line
+above, or for an ended download its sign and how many files it saved:
+"✓ saved 3 files" when all were, "! saved 3 of 4 files" otherwise, and "✗ "
+for one cancelled with nothing lost.
 
 The mark takes the line's two-column indent, so nothing the entry said is
 lost or pushed off the edge. A live line too long for the pane loses its
@@ -5350,13 +5820,14 @@ the count, then the set, then the rest:
 | live | "downloading 12 of 42 files · 44.10 of 142.80 MB · to out" |
 | live and growing | "downloading 12 of 42+ files · still listing · 44.10 of 142.80+ MB · to out" |
 | `Saved`, `Whole` | "saved all 42 files · 142.80 MB · to out"; "saved 1 file" for one |
+| `Saved`, `Marked` | "saved 3 marked files · 12.40 MB · to out"; in the three states below too, "marked" goes before "files" |
 | `Saved`, any other set | "saved 42 files", the set's words, then as above |
 | `SomeFailed` | "saved 40 of 42 files", the set's words, "2 failed: <first message>" when files failed, the loss, "to out" |
 | `StoppedAtFailure` | "saved 12 of 42 files", the set's words, "--fail-fast: <message>", the loss, "to out" |
 | `Cancelled` | "saved 12 of 42 files", the set's words, "cancelled", the loss, "to out" |
 
-The set's words, one exhaustive `match` over `SetOf`: nothing for `Whole`
-and `Row`, "matches so far" for `SoFar`, "listing incomplete" for
+The set's words, one exhaustive `match` over `SetOf`: nothing for `Whole`,
+`Row` and `Marked`, "matches so far" for `SoFar`, "listing incomplete" for
 `Incomplete`, and "listing stopped early" for `ListingStopped`. After them, in every
 state but the row's own, comes "3 prefixes left out" when `total` holds
 any, as on the sheet. The loss is "1 lost: <the first `Lost`'s words>",
@@ -5403,7 +5874,7 @@ a byte count) and never on elapsed time.
   stops at a `q` that quits. Once a character leads to the pattern box the
   rest is typed there, so its longer strings are the pattern box's. The
   permitted starts are written in the test as patterns, not derived from
-  the key tables: from the results `([jk]|dq)*d`, less those whose `k` is
+  the key tables: from the results `([jk ]|dq)*d`, less those whose `k` is
   pressed on the first row, which leaves for the pattern box; from the
   history `([jkrx]|dq)*d`; from the pattern box, the limit control and the
   button none. A start outside the list fails, and so does a listed string
@@ -5436,7 +5907,8 @@ a byte count) and never on elapsed time.
 - `every_download_has_words`, over `DownloadOutcome` × `SetOf` × whether a
   task was lost × whether prefixes were left out (`Saved` with a loss is
   marked unreachable). It also asserts that only `Saved` with `Whole` says
-  "all", and that every loss shows;
+  "all", that every loss shows, and the entry's sign for each `SetOf`: "✓"
+  for `Saved` with `Whole`, `Row` and `Marked`, and "!" with any other;
   `every_refusal_has_words`; and in the session, H11's test and a `Keep`
   step in the oracle.
 
@@ -5455,18 +5927,18 @@ is relative to where `vhs` runs, so the `cd` does not move the gif.
 
 #### Left out
 
-Marking several rows: all matches or the one selected row is enough for
-the first version, and marks are a later addition. Also: downloading a
-prefix's subtree; keeping a replaced query's listing alive for its
-download; pause, resume and retry of failed files only (start again);
-skipping existing files; speed and time left; clicks and text selection in the sheet;
-detecting two keys that map to one path; bracketed paste, which would let
-a paste be told from typing.
+Marking a prefix, or all of a search's matches at once; marks that outlive
+the TUI; downloading a prefix's subtree; keeping a replaced query's listing
+alive for its download; pause, resume and retry of failed files only (start
+again); skipping existing files; speed and time left; clicks and text
+selection in the sheet; detecting two keys that map to one path; bracketed
+paste, which would let a paste be told from typing.
 
 ### Results and history scrolling
 
 Both panes show a window onto a list: the results onto `Rows::items`,
-the history onto the snapshot's entries. Each keeps a `Scroll`:
+the history onto the Marked entry, when there is one, and the snapshot's
+entries. Each keeps a `Scroll`:
 
 ```text
 Scroll = { selected: usize, offset: usize }   index of the selection; first index shown
@@ -5474,17 +5946,18 @@ Window = { offset: usize, shown: usize, more: usize }
 Move   = Up | Down | PageUp | PageDown | Home | End
 ```
 
-The results' `Scroll` lives in `Rows`, so it belongs to the rows' owner:
-rows that change hands (rows 12 and 17 of the query table) start at
-`Scroll::TOP` (`selected` 0, `offset` 0), and an emptied pattern drops
-it with the rows. That is how **a new query resets the selection to the
-top**: when its rows replace the old ones, at its first match or its end,
-not at the moment it is issued, so the dim previous rows keep their
-place until then. The history's `Scroll` lives in `QueryView` beside the
-selected `Option<EntryId>`. Before each follow, its `selected` is set to
-that id's index in the snapshot (0 when the id is `None` or unlisted).
-After a move, the id becomes the entry at the new index (*History §
-Selection*).
+The marked list has its own (*Marking files*). The search results' `Scroll`
+lives in `Rows`, so it belongs to the rows' owner: rows that change hands
+(rows 12 and 17 of the query table) start at `Scroll::TOP` (`selected` 0,
+`offset` 0), and an emptied pattern drops it with the rows. That is how **a
+new query resets the selection to the top**: when its rows replace the old
+ones, at its first match or its end, not at the moment it is issued, so the
+dim previous rows keep their place until then. The history's `Scroll` lives
+in `QueryView` beside the `HistorySelected`. Before each follow, its
+`selected` is set to that entry's index in the pane's list: the snapshot,
+after the Marked entry when there is one. `Newest` and an unlisted id are
+the snapshot's first. After a move, the id becomes the entry at the new
+index (*History § Selection*).
 
 **`Scroll::follow(self, len, height) -> Scroll` is the one decider for
 the visible window**, and `Scroll::window(self, len, height) -> Window`
@@ -5573,7 +6046,7 @@ keys. The date and size are still reachable with Shift+drag.
 
 ```text
 render::shown(&QueryView, Pane, height) -> Vec<Shown>   one per item in the pane's window
-Shown = { lead: String, text: String }                  lead: the date and size columns; empty in the history
+Shown = { lead: String, text: String }                  lead: the mark, date and size columns; in the history empty, but for the Marked entry's words
 ```
 
 `shown` is the one source of these lines, for drawing and for selecting,
@@ -5651,7 +6124,7 @@ terminal's `Size`, and `render::layout` of it says which control an event
 is on and how wide each pane is (*Pane heights*).
 
 Events are the left button's unless the table says otherwise. "On a row"
-means inside a pane's border on a line of an item: the date and size
+means inside a pane's border on a line of an item: the mark, date and size
 columns and an entry's second line count, and so does a row too narrow to
 show any of its key, whose press has no run. "Elsewhere" is any cell not on
 a row and not on a text box: borders, the empty part of a pane, the
@@ -5666,7 +6139,7 @@ cell is "under the open sheet", whatever it holds.
 | press | the Download button | does what Enter on it does (M18) | `None`, and as M18 | as M18 | as M18 |
 | drag, same cell as the press | — | nothing (M5) | nothing (M6) | extends (M7) | nothing (M5) |
 | drag, in the pane or out of it | any | nothing (M5) | `Dragging`, extended to the nearest run (M7), or `None` when the press had no run (M17) | extends (M7) | nothing (M5) |
-| release, same cell as the press | — | nothing (M5) | **a click**: `None`, and the row is selected and its pane focused (M8) | as M9: a drag that came back is still a drag | nothing (M5) |
+| release, same cell as the press | — | nothing (M5) | **a click**: `None`, and the row is selected and its pane focused (M8); in the results' mark column, its mark also changes (M20) | as M9: a drag that came back is still a drag | nothing (M5) |
 | release, in the pane or out of it | any | nothing (M5) | as a drag to there (M7, M17), then M9: a terminal that reports no drags still selects | extends to there, then `Copied` and `Flow::Copy` (M9), or `None` when the text is only spaces (M10) | nothing (M5) |
 | wheel up or down | over a pane, border included | scrolls that pane (M11) | scrolls; the lines moved, so `None`: the click is lost (M12) | as M12: nothing is copied | as M12 |
 | wheel up or down | over a pane already at that end | nothing | unchanged (M13) | as M13 | as M13 |
@@ -5681,6 +6154,7 @@ the pattern (query rows 39 and 40).
 | Rows | Test |
 | --- | --- |
 | M1, M2, M8 | `a_click_selects_the_row_and_focuses_its_pane`: in the results and the history, from every focus, on the key, the date column and an entry's second line, and in a pane too narrow to show a key. The press moves nothing and drops an old text selection; the release selects. The offset is unchanged, no query is issued, nothing is recalled, and a clicked entry stays selected when a newer one arrives above it. A drag that came back to its first cell copies instead |
+| M20 | `a_click_in_the_mark_column_marks_the_row` (*Marking files*) |
 | M8, M12 | `a_click_is_lost_when_its_row_moves`: between press and release, a new query's rows arrive, the count line's first appearance moves the window, or the wheel scrolls: no row is selected and the focus stays. Rows appended below, and a wheel at the end of the list, leave the click alone |
 | M3, M4 | `a_press_elsewhere_drops_the_text_selection`, and moves no focus: on a border, the empty part of a pane, the count line and the status block |
 | M5, M6 | `a_drag_or_release_without_a_press_does_nothing`: from `None` and after a copy, and a drag inside the pressed cell |
@@ -5699,12 +6173,15 @@ through exhaustive `match`es and asserts that each cell has one of these
 tests, as `query_table_is_exhaustive` does.
 
 **A click on a row selects it and focuses its pane**, so Tab, Enter and
-`r` then act on it. It acts on the release, since the press may start a
-drag, and a drag, which copies text, must leave the selected row and the
-focus alone. **A control that takes no drag acts on the press**: the
+`r` then act on it. In the mark column it also marks or unmarks the row.
+`Selection` knows nothing of that column: a click releases in the cell it
+pressed, so `Driver::on_mouse` asks `render::in_mark_column(Pane, Rect,
+Position)` once a click is known. It acts on the release, since the press
+may start a drag, and a drag, which copies text, must leave the selected row
+and the focus alone. **A control that takes no drag acts on the press**: the
 pattern box and the limit control (M16), and the Download button (M18).
-Without M16 a click into the results could not be undone with the mouse.
-It moves only the focus: the cursor stays where it was, and so does a
+Without M16 a click into the results could not be undone with the mouse. It
+moves only the focus: the cursor stays where it was, and so does a
 half-typed limit.
 
 - **The row.** `Scroll::select(self, index, len, height) -> Scroll` sets
@@ -5713,8 +6190,9 @@ half-typed limit.
   also stores the entry's `EntryId`, as a `Move` does (row 30). It does not
   recall.
 - **The focus.** `input::handle_click(&mut StoredFocus, Click)` sets it.
-  `Click<'a>` is `Pattern`, `Limit(&'a LimitBox)`, `Download(&'a LineBox)`
-  or `Row(Pane)`. It returns a `KeyOutcome`: `Nothing` for all but
+  `Click<'a>` is `Pattern`, `Limit(&'a LimitBox)`, `Download(&'a LineBox)`,
+  `Row(Pane)` or `Mark`, a click in the mark column. It returns a
+  `KeyOutcome`: `Mark(Toggle)` for `Mark`, and `Nothing` for all others but
   `Download`, which holds the pattern box because an empty pattern has
   nothing to download. That one focuses the button and gives `OpenSheet`,
   or focuses the pattern box and gives `Nothing`. Enter on the button
@@ -6157,6 +6635,13 @@ process-global; its tests rely on nextest's one process per test.
 | A TUI whose thread is blocked ends within `END_WITHIN` of the first stop signal, and at once on a second SIGINT or SIGTERM | both are decided in the signal handler; `one_signal_ends_a_blocked_tui_in_time`, `a_second_signal_ends_a_tui_that_is_blocked` |
 | The selection is always inside the window, and "… N more" counts only items below it | `Scroll::follow` and `Scroll::scrolled` are the only writers of an offset (`moved` and `select` go through `follow`), and `follow` leaves what `scrolled` returns alone; `scroll_follow_matches_the_brute_force_window`, a property test of all four against an oracle that tries every offset |
 | Arriving rows keep the selected row visible, and on its line, except once: when the count line first appears under a view that showed the last row, the window moves down one so the selection stays above it | `Rows::items` is private and only appended to while its owner is unchanged; row 13 follows the scroll after the append and stores it, so a move starts from the drawn window. `arriving_rows_keep_the_selected_row_in_place` checks both: a mid-list selection keeps its line exactly, and the bottom case shifts by exactly one with the selection still visible, then Up moves the highlight one line with the content unchanged |
+| Only Space, a click in the mark column and a confirmed clear remove a mark | `Marks`' fields are private to `tui::marks`, and `QueryView::mark` and E1 are the only callers that remove; `a_mark_outlives_its_search`, `a_marked_download_lives_on_the_marked_entry` |
+| Only an object can be marked | type: `Marks::add` takes the `&S3Object` that `marks::can_mark` returns; `mark_table_is_exhaustive` |
+| The marks' count, size, lead and common directory are those of the marked files | `marks_match_a_from_scratch_count` |
+| All the files of one download lose the same prefix, and each starts with it | `Settings` holds one `strip`; `LiteralLead::shared_with` only shortens; `shared_with_is_a_lead_of_both`, `marked_files_from_two_searches_keep_apart` |
+| Marks are cleared only by Esc twice with nothing between, the first having nothing else to take away | type: `asked` holds one `Question`, taken out by every press; `esc_table_is_exhaustive`, `no_typed_text_clears_the_marks_or_takes_old_ones` |
+| Marks made only for other globs are never what the sheet of a search opens on | `sheet::offer`; `the_sheet_offers_what_the_person_is_working_on` |
+| Copied text never holds the marker or the Marked entry's words | type: they are in `Shown::lead`, and the panel is given `Shown::text`; `a_click_in_the_mark_column_marks_the_row` |
 | A new query's rows start at the top | the results' `Scroll` lives in `Rows`, and new `Rows` start at `Scroll::TOP`; `a_new_query_resets_the_selection_to_the_top` |
 | A hidden limit control never has focus and can't raise anything | `Focus::next` and `prev` skip it by `LimitShown`; type: a `StoredFocus` can be read only through `get(LimitShown)`, which reads `Limit` as `Pattern` when hidden, and `handle_key`'s `Raise` needs the `&mut LimitBox` that only `QueryView::limit_box_mut` gives. `focus_cycle_visits_every_control_and_shift_tab_reverses_it` runs both ways; `a_stored_limit_focus_without_its_box_is_the_pattern_box`; `the_limit_control_shows_only_for_the_stopped_query_in_the_box` |
 | Tab, Enter from the pattern box never raises the limit, whenever the control appears | `Focus::next(Pattern)` is `Download` for both `LimitShown` values, and appearing never moves focus; `tab_enter_from_the_pattern_never_raises` |
@@ -6173,7 +6658,7 @@ process-global; its tests rely on nextest's one process per test.
 | Only a download asked for with later matches gets any, and only from the query it started on | type: only `Feed::Growing` holds a queue. Convention: `issue` and `clear` replace the phase only through `Driver::retire_current`, which fixes every growing feed; D15's test, with one case per way of replacing the query, catches a way that doesn't. `matches_so_far_are_the_matches_at_enter`, `a_new_glob_ends_the_later_matches_and_the_result_says_so` |
 | No query, re-run or fold cancels or hides a download; replacing the query only ends its later matches | it has its own `RunControl`; the TUI finds its entry by glob, and a kept entry never folds; `a_new_query_leaves_the_download_running`, `an_entry_with_a_download_survives_a_rerun_that_matches_nothing` |
 | A typed or pasted string of printable characters, then Enter, starts a download only when every character is a command where it lands and the last is `d` (text typed into To aside; a pasted tab or second line end acts as its key, *Downloading § Keys in the sheet*) | on the button and on every sheet field but To, a printable key that is not a command goes to the pattern box; `only_the_listed_strings_start_a_download` |
-| The sheet's count and preview are of the query it would download | keys go to the sheet and the deadline is clear while it is open, so nothing issues; `sheet::plan` reads the rows only when the current query owns them; `opening_the_sheet_issues_the_pattern_in_the_box` |
+| The sheet's count and preview are of what it would download: the current query's, or the marks | keys go to the sheet and the deadline is clear while it is open, so nothing issues; `sheet::plan` reads the rows only when the current query owns them; `opening_the_sheet_issues_the_pattern_in_the_box` |
 | While the sheet is open no text is selected and no mouse event does anything | each way to open it is a key press or a press on the button, and both drop the selection; `Driver::on_mouse` returns before `Selection::on_mouse` while `App::sheet` is `Some`. `the_open_sheet_ignores_the_mouse` |
 | Text from a key, in the sheet or a download's words, shows every character | the sheet's boxes, keys and paths go through `LineView`, the words through `line_view::graphemes`; `keys_in_the_sheet_and_the_words_are_marked` |
 | A key acts once | the `Press` filter in `handle_key`; `keys_that_leave_the_text_alone_change_no_query` sends a release |
@@ -6200,7 +6685,14 @@ process-global; its tests rely on nextest's one process per test.
 | The limit the control offers | `limit::suggested` | `LimitBox::new` |
 | What a key does in the sheet | `sheet::handle_key`, called by `input::handle_sheet_key` | `Driver::apply` |
 | What a download would take, and why it can't start | `sheet::plan`, worded by `sheet::refusal_words` | the sheet's drawing, Enter in it (whose `StartRequest` D1 runs), and its hints |
-| Which part of the matches a download covers | `SetOf::of_rows` at the start, `SetOf::of_outcome` when a growing one's query ends, and D6, D7 and D15 | `status::history_state`, `status::line` |
+| Whether a row can be marked, and why not | `marks::can_mark`, worded by `status::mark_refusal_words` | `QueryView::mark`, for every key and click that marks |
+| What marking does | `QueryView::mark` | `Driver::apply` (row 45) |
+| What Esc in the results does | `QueryView::esc_does` | `Driver::apply` (row 47) |
+| Whether the history has the Marked entry | `QueryView::marked_entry` | the history's drawing, its scroll and its selection |
+| Whether a sheet is about the marks, and what it opens on | `sheet::offer` | `Driver::apply`, for every way to open it |
+| What an open sheet offers | `sheet::choices` | What's Left and Right; What's drawing; `sheet::hints` |
+| Which cells are the mark column | `render::in_mark_column` | `Driver::on_mouse` |
+| Which part of the matches a download covers | `PlannedSet::of` for the marked files and the selected row, `SetOf::of_rows` at the start, `SetOf::of_outcome` when a growing one's query ends, and D6, D7 and D15 | `status::history_state`, `status::line` |
 | Which directory the To box names | `sheet::destination` | `sheet::plan` |
 | How a download ended | `DownloadOutcome::of` | D7 |
 | What an entry shows of its downloads | `downloads::of_entry` | `status::history_state`, `status::line`, `input::hints`, `x` |
@@ -6504,6 +6996,8 @@ test `Clock` shared by the cache and the driver.
 - `tui::select`: `Selection`, `Notice`, `Run` and `runs`, and what
   `on_mouse` takes and returns, `PaneText`, `Button` and `Act`: the text
   selected with the mouse, over the crate's `SelectablePanel`.
+- `tui::marks`: `Marks`, `Mark`, `Source`, `MarkedList`, `Marking` and
+  `MarkRefusal`: the marked files, and what is worked out from them.
 - `tui::clipboard`: `Env`, `mode` and `copy`, the one way to the clipboard.
 - `tui::scroll`: `Scroll`, `Window`, `Move` and `Wheel`; `follow`,
   `window`, `moved`, `select` and `scrolled`. Pure, with no ratatui
@@ -6511,7 +7005,8 @@ test `Clock` shared by the cache and the driver.
 - `tui::driver`: `Driver`, the session, the current and finishing
   queries; `next_input` and `apply`; and `QueryView` (`Phase`, `Rows` with
   their scroll, the history snapshot with its
-  scroll and selected id, the text selection, the terminal's size, the
+  scroll and selected entry, the marks and the marked list, the question asked,
+  the text selection, the terminal's size, the
   deadline, the stale-size mark), with fields private to
   this module and read-only accessors.
 - `tui::status`: the deciders and wording of the status line, the
@@ -6558,10 +7053,13 @@ test `Clock` shared by the cache and the driver.
 
 ![TUI: the text selected with the mouse](docs/diagrams/tui-select.svg)
 
+![TUI: marked files, and what the results pane shows](docs/diagrams/tui-marks.svg)
+
 ![TUI: from the matches to files, and a download's lifecycle](docs/diagrams/tui-download.svg)
 
 Sources: [`docs/diagrams/tui.d2`](docs/diagrams/tui.d2),
 [`docs/diagrams/tui-select.d2`](docs/diagrams/tui-select.d2),
+[`docs/diagrams/tui-marks.d2`](docs/diagrams/tui-marks.d2),
 [`docs/diagrams/tui-query.d2`](docs/diagrams/tui-query.d2),
 [`docs/diagrams/tui-history.d2`](docs/diagrams/tui-history.d2) and
 [`docs/diagrams/tui-download.d2`](docs/diagrams/tui-download.d2). Render
