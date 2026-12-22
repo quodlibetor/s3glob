@@ -453,7 +453,7 @@ pub(crate) fn plan<'a>(sheet: &Sheet, view: &'a QueryView) -> Result<Plan<'a>, S
     if set == PlannedSet::Growing && shortest {
         return Err(StartRefusal::ShortestNeedsAll);
     }
-    let strip = |common| prefix_to_strip(rows.pattern(), sheet.paths, common);
+    let strip = |common| prefix_to_strip(rows.literal_lead(), sheet.paths, common);
     let (objects, total, strip) = match (set, selected) {
         (PlannedSet::Fixed(SetOf::Row), PrefixResult::Prefix(_)) => {
             return Err(StartRefusal::RowIsPrefix);

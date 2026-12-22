@@ -121,12 +121,21 @@ async fn test_s3glob_pattern_matching(
     Ok(())
 }
 
+/// Every file the default path mode writes under the destination, by its
+/// path there.
 #[rstest]
 #[case("prefix/2024-01/file1.txt", &["file1.txt"])]
 #[case("prefix/2024-01/file*.txt", &["file1.txt", "file2.txt"])]
-#[case("prefix/2024-*/file1.txt", &["2024-02/file1.txt"])]
+#[case("prefix/2024-*/file1.txt", &["2024-01/file1.txt"])]
 #[case("prefix/2024-*/nested/*3*", &["2024-02/nested/file3.txt"])]
-#[case("prefix/2024-0{1,3}/*", &["2024-01/file1.txt", "2024-03/file5.txt"])]
+#[case("prefix/2024-0{1,3}/*", &["2024-01/file1.txt", "2024-01/file2.txt", "2024-03/file5.txt"])]
+// A one-character class is that character, not the first glob.
+#[case("logs/we[*]rd/*", &["x"])]
+#[case("logs/[w]eird/*", &["x"])]
+#[case("logs/we*rd/*", &["we*rd/x", "weird/x"])]
+// With no directory before the first glob, the full name.
+#[case("top*", &["topfile.txt"])]
+#[case("topfile.txt", &["topfile.txt"])]
 #[tokio::test]
 async fn test_download_prefix_from_first_glob(
     #[case] glob: &str,
@@ -137,14 +146,16 @@ async fn test_download_prefix_from_first_glob(
     let bucket = "test-bucket";
     client.create_bucket().bucket(bucket).send().await?;
 
-    let test_objects = vec![
+    for key in [
         "prefix/2024-01/file1.txt",
         "prefix/2024-01/file2.txt",
         "prefix/2024-02/nested/file3.txt",
         "prefix/2024-02/nested/file4.txt",
         "prefix/2024-03/file5.txt",
-    ];
-    for key in &test_objects {
+        "logs/we*rd/x",
+        "logs/weird/x",
+        "topfile.txt",
+    ] {
         create_object(&client, bucket, key).await?;
     }
 
@@ -163,15 +174,26 @@ async fn test_download_prefix_from_first_glob(
 
     let _ = cmd.assert().success();
 
-    for object in test_objects {
-        if expected.contains(&object) {
-            tempdir.child(object).assert(predicate::path::exists());
-        } else {
-            tempdir.child(object).assert(predicate::path::missing());
+    assert_eq!(files_under(tempdir.path())?, expected);
+    Ok(())
+}
+
+/// Every file under `dir`, relative to it, sorted.
+fn files_under(dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
+    let mut found = Vec::new();
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(next) = dirs.pop() {
+        for entry in std::fs::read_dir(next)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                found.push(path.strip_prefix(dir)?.display().to_string());
+            }
         }
     }
-
-    Ok(())
+    found.sort();
+    Ok(found)
 }
 
 #[rstest]

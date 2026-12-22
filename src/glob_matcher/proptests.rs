@@ -576,6 +576,13 @@ fn check_case(case: &Case) -> Result<Outcome, TestCaseError> {
         "full pipeline output disagrees with oracle\n  case: {case:?}\n  missing: {missing:?}\n  extra:   {extra:?}",
     );
 
+    // What `dl` strips from the keys is part of the lead.
+    let lead = unlimited.literal_lead().as_str();
+    prop_assert!(
+        actual.iter().all(|entity| entity.starts_with(lead)),
+        "an entry doesn't start with the literal lead {lead:?}\n  case: {case:?}\n  actual: {actual:?}",
+    );
+
     let LimitCase::Small { limit, .. } = case.limit else {
         return Ok(Outcome::DefaultOnly);
     };

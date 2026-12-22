@@ -38,6 +38,8 @@ s3glob dl "s3://my-bucket/a*/something/1*/other/*" my-local-dir
 Local paths keep the directories that tell objects apart, so two objects with the same filename
 don't normally overwrite each other. They can with `--flatten`, and where keys differ only by a doubled
 slash (`a/b/c` and `a/b//c`): the file written last wins, without a warning.
+By default the directories before the first glob are left out: `logs/2024-*/a*` saves
+`logs/2024-01/abc` as `2024-01/abc`, and `foo*` saves `foobar` under its full name.
 See `s3glob dl --help` to configure exactly how local paths are created.
 A key whose local path contains `..` or is absolute, so that it could land outside the directory, is not
 downloaded: it is reported as an error, and the other downloads go on.
@@ -118,8 +120,9 @@ Glob syntax supported:
   with the same `--no-cross-delim` rule for the negated form.
 - `{a,b,c}` matches any of the comma-separated options (but nested globs are not
   supported). Empty alternatives are allowed: `{a,}` matches either `a` or
-  the empty string. Matching the empty string names the folder `/`, if any key
-  starts with `/`.
+  the empty string. A pattern without `**` that matches the empty string
+  lists the folder with an empty name, shown as just the delimiter, if any
+  key starts with it.
 - `**` matches any number of characters, including the delimiter. At a `**`,
   `s3glob` discovers sub-prefixes via a bounded breadth-first walk so it can
   list them in parallel; if your bucket shape isn't suited to that, pass

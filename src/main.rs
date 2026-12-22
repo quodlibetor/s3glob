@@ -127,7 +127,9 @@ enum Command {
         ///   destination
         /// - from-first-glob | g: the key path relative to the first path part
         ///   containing a glob in the pattern will be reproduced in the
-        ///   destination
+        ///   destination: `logs/2024-*/a*` saves `2024-01/abc`, and `foo*`
+        ///   saves `foobar` under its full name. One character in brackets
+        ///   (`[*]`) is not a glob
         /// - shortest | s: the shortest path that can be made without conflicts.
         ///   This strips the longest common directory prefix from the key path.
         #[clap(short, long, verbatim_doc_comment, default_value = "from-first-glob")]
@@ -1089,8 +1091,13 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
             };
             // Downloads start while the listing runs, except under
             // `shortest`: what it strips is known only once every key is.
-            let started = (!shortest)
-                .then(|| begin(download::prefix_to_strip(&raw_pattern, path_mode, &common)));
+            let started = (!shortest).then(|| {
+                begin(download::prefix_to_strip(
+                    matcher.literal_lead(),
+                    path_mode,
+                    &common,
+                ))
+            });
             let matches_progress = if !matcher.is_complete() {
                 Some(progress::get().spinner(progress::matches_spinner_style()))
             } else {
@@ -1153,7 +1160,8 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
             let (queue, mut downloads) = match started {
                 Some(started) => started,
                 None => {
-                    let strip = download::prefix_to_strip(&raw_pattern, path_mode, &common);
+                    let strip =
+                        download::prefix_to_strip(matcher.literal_lead(), path_mode, &common);
                     progressln!("Stripping longest common prefix from keys: {}", strip);
                     begin(strip)
                 }

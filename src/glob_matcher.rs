@@ -32,6 +32,9 @@ use crate::{S3Object, progressln};
 
 mod glob;
 
+mod lead;
+pub(crate) use lead::LiteralLead;
+
 mod listed;
 pub(crate) use listed::CoverCounts;
 use listed::{KeyPath, ListedLevels};
@@ -41,7 +44,7 @@ mod proptests;
 #[cfg(test)]
 mod session_oracle;
 
-pub(crate) const GLOB_CHARS: &[char] = &['*', '?', '[', '{'];
+const GLOB_CHARS: &[char] = &['*', '?', '[', '{'];
 
 /// `text` as a pattern that matches it literally: each of `GLOB_CHARS`
 /// becomes a one-character class (`*` → `[*]`, `[` → `[[]`), which the
@@ -104,6 +107,7 @@ pub struct S3GlobMatcher {
     /// discovery builds are made of these.
     part_res: Vec<String>,
     entity: EntityMatcher,
+    lead: LiteralLead,
     max_parallelism: usize,
     min_prefixes: usize,
     max_prefixes: NonZeroUsize,
@@ -213,6 +217,7 @@ impl S3GlobMatcher {
             }
         }
 
+        let lead = LiteralLead::of(&parts);
         let mut new_parts: Vec<glob::Glob> = Vec::new();
         for part in parts {
             if let Some(last) = new_parts.last_mut() {
@@ -240,6 +245,7 @@ impl S3GlobMatcher {
             parts: new_parts,
             part_res,
             entity,
+            lead,
             max_parallelism: 500,
             min_prefixes: DESIRED_MIN_PREFIXES,
             max_prefixes: DEFAULT_MAX_PREFIXES,
@@ -253,6 +259,11 @@ impl S3GlobMatcher {
     // all the tests right now
     pub(in crate::glob_matcher) fn set_max_parallelism(&mut self, max_parallelism: usize) {
         self.max_parallelism = max_parallelism;
+    }
+
+    /// The text every match starts with, up to the pattern's first glob.
+    pub(crate) fn literal_lead(&self) -> &LiteralLead {
+        &self.lead
     }
 
     /// True if `key`, a key or a common prefix, matches this pattern.
@@ -1423,9 +1434,9 @@ fn can_match_the_delimiter(part: &Glob, delimiter: char, cross_delim: bool) -> b
         part.re_string(&delimiter.to_string(), cross_delim)
     );
     // The full pattern regex is built from these strings, a whole `*`
-    // narrowed to `[^d]+`, so this builds. If it ever doesn't, the answer is "can match": that makes
-    // the next `Choice` continue prefixes, which costs checks, where
-    // "can't" would let a `Local` step drop matches.
+    // narrowed to `[^d]+`, so this builds. If it ever doesn't, the answer is
+    // "can match": that makes the next `Choice` continue prefixes, which costs
+    // checks, where "can't" would let a `Local` step drop matches.
     Regex::new(&re).map_or(true, |re| re.is_match(&delimiter.to_string()))
 }
 
@@ -4017,6 +4028,14 @@ mod tests {
         // `[!` starts a negated class, whatever the delimiter.
         assert!(S3GlobMatcher::parse("foo[!]".to_owned(), "!", true).is_err());
         Ok(())
+    }
+
+    /// The regex crate refuses it, which is an error and not a panic.
+    #[test]
+    fn a_pattern_too_large_to_compile_is_an_error() {
+        let err = S3GlobMatcher::parse("?".repeat(400_000), "/", true).unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("exceeds size limit"), "{err}");
     }
 
     /// Each match is emitted once, however many of discovery's paths reach

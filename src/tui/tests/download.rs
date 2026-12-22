@@ -17,6 +17,7 @@ use super::mouse::{LEFT_DOWN, LEFT_DRAG, LEFT_UP};
 use super::*;
 use crate::cache::Break;
 use crate::download::fake::{Disk, DiskFault, names};
+use crate::glob_matcher::pattern_for_match;
 use crate::tui::downloads::{Download, DownloadEnd, DownloadOutcome, EntryDownload, SetOf};
 use crate::tui::driver::STOP_WAIT;
 use crate::tui::line_view::columns;
@@ -1109,6 +1110,21 @@ async fn what_starts_is_what_the_sheet_showed() {
     // A single row with `shortest` is its bare file name.
     assert!(written.contains(&vec!["whole-2".to_owned()]), "{written:?}");
     assert!(written.contains(&vec!["c/whole-2".to_owned(), "whole-1".to_owned()]));
+
+    // A picked folder's escaped glob character is literal, so the file
+    // lands in the destination itself.
+    let folder = PrefixResult::Prefix("logs/a*b/".to_owned());
+    let picked = pattern_for_match(&folder, '/');
+    assert_eq!(picked, "logs/a[*]b/*");
+    let dir = TempDir::new().unwrap();
+    let mut h = sheet_on(&["logs/a*b/whole-1", "logs/aXb/whole-2"], &picked, &dir).await;
+    assert_eq!(
+        h.preview(),
+        [dir.path().join("whole-1").display().to_string()]
+    );
+    h.start().await;
+    h.until_ended().await;
+    assert_eq!(files(dir.path()), ["whole-1"]);
 
     // With later matches, those shown are among them.
     for paths in 0..2 {

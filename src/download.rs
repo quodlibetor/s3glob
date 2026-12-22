@@ -19,7 +19,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use super::PathMode;
 use super::S3Object;
 use crate::bucket::Bucket;
-use crate::glob_matcher::GLOB_CHARS;
+use crate::glob_matcher::LiteralLead;
 use crate::run_control::{FailureKind, Lost, ReportOutcome, RunControl, RunEnd, RunToken};
 use crate::spawn::{clean_up_blocking, run_blocking, spawn_until_cancelled};
 
@@ -473,25 +473,22 @@ impl CommonDir {
     }
 }
 
-/// What `path_mode` strips from each key `raw_pattern` matched. Only
-/// [`PathMode::Shortest`] reads `common`, which must then hold every key
-/// to be downloaded.
+/// What `path_mode` strips from each key a pattern matched, given the
+/// pattern's literal lead. Only [`PathMode::Shortest`] reads `common`,
+/// which must then hold every key to be downloaded.
 pub(crate) fn prefix_to_strip(
-    raw_pattern: &str,
+    lead: &LiteralLead,
     path_mode: PathMode,
     common: &CommonDir,
 ) -> String {
     match path_mode {
         PathMode::Abs | PathMode::Absolute => String::new(),
         PathMode::FromFirstGlob | PathMode::G => {
-            let up_to_glob: String = raw_pattern
-                .chars()
-                .take_while(|c| !GLOB_CHARS.contains(c))
-                .collect();
-            // find the last slash in the prefix and only include that
-            match up_to_glob.rfind('/') {
-                Some(slash_idx) => up_to_glob[..slash_idx + 1].to_string(),
-                None => up_to_glob,
+            // Whole directories only: the path component the first glob is
+            // in is kept in full, so `foo*` saves `foobar` under that name.
+            match lead.as_str().rsplit_once('/') {
+                Some((directories, _)) => format!("{directories}/"),
+                None => String::new(),
             }
         }
         PathMode::S | PathMode::Shortest => common.as_str().to_owned(),
@@ -506,6 +503,7 @@ mod tests {
 
     use super::fake::{Disk, DiskFault, FakeS3, names, object};
     use super::*;
+    use crate::glob_matcher::{DEFAULT_MAX_PREFIXES, GlobOptions};
     use crate::run_control::{ErrorPolicy, StopCause};
 
     fn sized(key: &str, size: i64) -> S3Object {
@@ -743,9 +741,22 @@ mod tests {
         check!(queue.push(object("whole")) == Queued::RunStopped);
     }
 
+    /// [`prefix_to_strip`] of a pattern's text, read by the real parser.
+    fn strip(pattern: &str, mode: PathMode, common: &CommonDir) -> String {
+        let options = GlobOptions {
+            delimiter: '/',
+            cross_delim: true,
+            max_prefixes: DEFAULT_MAX_PREFIXES,
+            min_prefixes: 0,
+            max_parallelism: 1,
+        };
+        let matcher = options.matcher(pattern).unwrap();
+        prefix_to_strip(matcher.literal_lead(), mode, common)
+    }
+
     macro_rules! assert_prefix_to_strip {
         ($pattern:expr, $path_mode:expr, $expected:expr) => {
-            let actual = prefix_to_strip($pattern, $path_mode, &CommonDir::default());
+            let actual = strip($pattern, $path_mode, &CommonDir::default());
             assert2::check!(
                 actual == $expected,
                 "input: {} path_mode: {:?}",
@@ -815,7 +826,7 @@ mod tests {
         for (mode, flatten, pattern, key, expected) in cases.iter().chain(platform) {
             let mut common = CommonDir::default();
             common.add(key);
-            let prefix = prefix_to_strip(pattern, *mode, &common);
+            let prefix = strip(pattern, *mode, &common);
             let actual = local_path(Path::new("dest"), key, &prefix, *flatten);
             // As strings: `Path` equality ignores `//` and `/./`. Windows
             // joins with a backslash.
@@ -864,5 +875,30 @@ mod tests {
             PathMode::FromFirstGlob,
             "prefix/path/"
         );
+
+        // ARCHITECTURE.md § Downloads: a part that can be only one text is
+        // literal, however it is written.
+        for (pattern, stripped) in [
+            ("logs/weird/*", "logs/weird/"),
+            ("logs/we[*]rd/*", "logs/we*rd/"),
+            ("logs/[2]024/*", "logs/2024/"),
+            ("logs/{a}/x*", "logs/a/"),
+            ("logs/{a,a}/x*", "logs/a/"),
+            ("logs[/]a/x*", "logs/a/"),
+            ("logs/{a,b}/x*", "logs/"),
+            // The brace is a glob, though both its texts start with `a/`.
+            ("logs/{a/b,a/c}", "logs/"),
+            ("logs/[!a]/x*", "logs/"),
+            ("logs/**", "logs/"),
+            ("logs/", "logs/"),
+            // With no `/` before the first glob there is nothing to strip.
+            ("foo*", ""),
+            ("a.txt", ""),
+            ("a[*]b.txt", ""),
+        ] {
+            assert_prefix_to_strip!(pattern, PathMode::FromFirstGlob, stripped);
+            assert_prefix_to_strip!(pattern, PathMode::Absolute, "");
+            assert_prefix_to_strip!(pattern, PathMode::Shortest, "");
+        }
     }
 }

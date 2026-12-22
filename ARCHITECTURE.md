@@ -3907,7 +3907,7 @@ character (`[[]` parses because `[` in a class's first position is an
 ordinary member, and the `]` that follows closes it). The parser does
 not change. `escape_literal` iterates `GLOB_CHARS` itself, so a glob
 character added there is escaped too, and the property test below fails
-if `[c]` is not a literal for it (a `!`, `]` or `-` would not be).
+if `[c]` is not a literal for it (a `!` would not be).
 It asks nothing of the delimiter: with `--delimiter '*'` the picked folder
 `foo*` becomes `foo[*]*`, whose `[*]` is the delimiter (*Glob semantics §
 The delimiter is any one character*) and whose appended `*` is a whole
@@ -3942,7 +3942,7 @@ plans: list the one literal prefix, or list it one level down for the
 the engine as the same plan the TUI test runs through the real engine,
 and the escaped characters can no longer change the plan, only the
 literal text.
-`matches_key` is the regex oracle that `prop_session_matches_uncached`
+`matches_key` asks `EntityMatcher`, and is the oracle that `prop_session_matches_uncached`
 holds the listing engine to, and the TUI test of the pick runs the real
 engine over a fake keyspace holding `a*b.txt` beside `aXb.txt`.
 
@@ -4164,15 +4164,15 @@ gets a `QueryId` from a counter in `Driver`.
 | Phase | Holds | Meaning |
 | --- | --- | --- |
 | `Idle` | nothing | The pattern is empty, or nothing has been issued. |
-| `Running` | the current query's id, pattern, literal lead, `QueryHandle` and `Progress`: match count, listing failures and, once it stopped at the limit, the limit control's `LimitBox` | The current query's events are read. |
-| `Ending` | the id, pattern, literal lead, and the `Progress`, moved from `Running` | The current query's stream has ended; its `finish` is in the finishing set. |
+| `Running` | the current query's id, pattern, `QueryHandle` (which has the literal lead) and `Progress`: match count, listing failures and, once it stopped at the limit, the limit control's `LimitBox` | The current query's events are read. |
+| `Ending` | the id, pattern and `Progress`, moved from `Running`, and the literal lead, copied from its handle | The current query's stream has ended; its `finish` is in the finishing set. |
 | `Ended` | the id, pattern, counts, its `Outcome`, and the `LimitBox` if it has one, moved from `Ending` | The current query has its terminal status. |
 
 **A rejected query has no literal lead and never builds `Rows`.** The
 lead is `QueryHandle::literal_lead`, an `Option<&LiteralLead>` that is
 `None` exactly for a glob that failed to parse (`RejectedAtStart`).
-`Driver::issue` copies it into `Running`, the stream's end moves it into
-`Ending`, and `Finished` needs none, since the current query's finish finds
+`Running` reads it from its handle, the stream's end copies it from there
+into `Ending`, and `Finished` needs none, since the current query's finish finds
 it in `Ending`. `Rows` holds a `LiteralLead`, not an option, so its two
 constructing sites, the first `Matches` (row 12) and a finish with no
 match (rows 17, 18 and 20), each need one. A rejected query sends no

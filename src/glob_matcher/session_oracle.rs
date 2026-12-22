@@ -1046,6 +1046,21 @@ async fn first_query_on_an_empty_cache_emits_each_key_once() {
     );
 }
 
+/// The random globs never have an empty alternative, whose folder is found
+/// by a listing under the delimiter: here cold, warm, and after a listing of
+/// the same keys.
+#[tokio::test]
+async fn an_empty_alternative_is_answered_from_the_cache_too() {
+    messaging::silence_for_tests();
+    let mut case = queries(&["/b", "bac"], &["{bac,}", "/*"]);
+    case.steps = [0, 0, 1, 0].map(|glob| Step::Query { glob }).into();
+    run_case(&case, pass_through).await.unwrap();
+    run_case(&case, real_cache).await.unwrap();
+    let mut want = objects(&["bac"]);
+    want.insert(("PRE".to_owned(), "/".to_owned()), 1);
+    check_eq(session_results(&case, "{bac,}").await, want);
+}
+
 fn check_eq(got: Multiset, want: Multiset) {
     assert2::check!(got == want);
 }

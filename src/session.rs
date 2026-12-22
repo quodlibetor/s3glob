@@ -22,8 +22,8 @@ use tracing::debug;
 use crate::S3Object;
 use crate::cache::{Question, Recording, ServeMode};
 use crate::glob_matcher::{
-    GlobOptions, ListingError, MatchBatch, MatchSender, PrefixLimit, PrefixResult, S3Engine,
-    S3GlobMatcher,
+    GlobOptions, ListingError, LiteralLead, MatchBatch, MatchSender, PrefixLimit, PrefixResult,
+    S3Engine, S3GlobMatcher,
 };
 use crate::listing::{
     BucketIdentity, Direct, DirectPages, FirstPage, ListingSource, Page, PageSource, PageStream,
@@ -504,9 +504,12 @@ impl<C: SessionCache> Session<C> {
     /// `glob` is recorded in the history; a rejected one never is.
     fn start(&self, parsed: Result<S3GlobMatcher, String>, glob: Option<&str>) -> QueryHandle {
         match parsed {
-            Ok(matcher) => self.launch(glob, move |engine, tx| async move {
-                matcher.get_objects(engine, tx).await.map(drop)
-            }),
+            Ok(matcher) => {
+                let lead = matcher.literal_lead().clone();
+                self.launch(glob, lead, move |engine, tx| async move {
+                    matcher.get_objects(engine, tx).await.map(drop)
+                })
+            }
             Err(message) => {
                 let mut queries = self.queries.lock();
                 self.supersede(&queries);
@@ -519,7 +522,7 @@ impl<C: SessionCache> Session<C> {
     /// Supersede, take the drain set, and spawn `body` as the query's root
     /// task once the drain set has drained. An `Err` from `body` is sent
     /// through the run's `MatchSender`, like every other producer's.
-    fn launch<B, Fut>(&self, glob: Option<&str>, body: B) -> QueryHandle
+    fn launch<B, Fut>(&self, glob: Option<&str>, lead: LiteralLead, body: B) -> QueryHandle
     where
         B: FnOnce(S3Engine<C::Source>, MatchSender) -> Fut + Send + 'static,
         Fut: Future<Output = Result<()>> + Send + 'static,
@@ -559,6 +562,7 @@ impl<C: SessionCache> Session<C> {
         control.seal();
         queries.push(control.clone());
         QueryHandle(Handle::Ran(RunningQuery {
+            lead,
             rx,
             cancel_on_drop: CancelOnDrop(Some(control.clone())),
             control,
@@ -646,6 +650,8 @@ enum Handle {
 }
 
 struct RunningQuery {
+    /// Its pattern's.
+    lead: LiteralLead,
     rx: UnboundedReceiver<MatchBatch>,
     cancel_on_drop: CancelOnDrop,
     control: RunControl,
@@ -720,6 +726,15 @@ impl QueryHandle {
         }
     }
 
+    /// The literal lead of the query's pattern; `None` exactly when the
+    /// glob failed to parse.
+    pub(crate) fn literal_lead(&self) -> Option<&LiteralLead> {
+        match &self.0 {
+            Handle::Ran(query) => Some(&query.lead),
+            Handle::RejectedAtStart { .. } => None,
+        }
+    }
+
     pub(crate) fn canceller(&self) -> QueryCanceller {
         match &self.0 {
             Handle::Ran(query) => QueryCanceller(Some(query.control.clone())),
@@ -778,6 +793,7 @@ impl RunningQuery {
         // cancels the query.
         self.cancel_on_drop.0 = None;
         let RunningQuery {
+            lead: _,
             rx: _,
             cancel_on_drop: _,
             control,
@@ -987,6 +1003,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A lead for a query launched without a pattern.
+    fn some_lead() -> LiteralLead {
+        let matcher = glob_options().matcher("a").unwrap();
+        matcher.literal_lead().clone()
     }
 
     fn glob_options() -> GlobOptions {
@@ -1481,7 +1503,7 @@ mod tests {
                 Supersession::RunConcurrently,
                 policy,
             );
-            let mut handle = session.launch(None, |_, tx| async move {
+            let mut handle = session.launch(None, some_lead(), |_, tx| async move {
                 tx.send_matches(vec![PrefixResult::Prefix("a/".to_owned())]);
                 Err(anyhow::anyhow!("the matcher gave up"))
             });
@@ -1536,7 +1558,7 @@ mod tests {
             Supersession::RunConcurrently,
             ErrorPolicy::KeepGoing,
         );
-        let handle = session.launch(None, |_, _| async move {
+        let handle = session.launch(None, some_lead(), |_, _| async move {
             if std::hint::black_box(true) {
                 panic!("payload-with-user-data");
             }

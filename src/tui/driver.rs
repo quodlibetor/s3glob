@@ -33,7 +33,7 @@ use super::stop::Stop;
 use crate::bucket::Bucket;
 use crate::cache::Cache;
 use crate::download::CommonDir;
-use crate::glob_matcher::{GlobOptions, PrefixResult, pattern_for_match};
+use crate::glob_matcher::{GlobOptions, LiteralLead, PrefixResult, pattern_for_match};
 use crate::listing::PageSource;
 use crate::run_control::{ErrorPolicy, Lost};
 use crate::session::history::EntryId;
@@ -127,6 +127,8 @@ pub(crate) struct Running {
 pub(crate) struct Ending {
     id: QueryId,
     pattern: String,
+    /// `QueryHandle::literal_lead`: `None` exactly for a rejected glob.
+    lead: Option<LiteralLead>,
     progress: Progress,
 }
 
@@ -240,6 +242,8 @@ pub(crate) enum RowsState {
 pub(crate) struct Rows {
     owner: QueryId,
     pattern: String,
+    /// The pattern's. A rejected glob has none, so it never builds rows.
+    lead: LiteralLead,
     items: Vec<PrefixResult>,
     /// The common directory of the objects among `items`.
     common: CommonDir,
@@ -253,10 +257,11 @@ pub(crate) struct Rows {
 }
 
 impl Rows {
-    fn new(owner: QueryId, pattern: String, batch: Vec<PrefixResult>) -> Self {
+    fn new(owner: QueryId, pattern: String, lead: LiteralLead, batch: Vec<PrefixResult>) -> Self {
         let mut rows = Rows {
             owner,
             pattern,
+            lead,
             items: Vec::new(),
             common: CommonDir::default(),
             state: RowsState::Live,
@@ -294,6 +299,10 @@ impl Rows {
 
     pub(crate) fn pattern(&self) -> &str {
         &self.pattern
+    }
+
+    pub(crate) fn literal_lead(&self) -> &LiteralLead {
+        &self.lead
     }
 
     pub(crate) fn items(&self) -> &[PrefixResult] {
@@ -1208,7 +1217,11 @@ impl<S: PageSource> Driver<S> {
                         rows.scroll = rows.scroll.follow(rows.items.len(), height);
                     }
                     Some(_) | None => {
-                        *rows = Some(Rows::new(running.id, running.pattern.clone(), batch));
+                        // Always there: a rejected glob sends no event.
+                        if let Some(lead) = running.handle.literal_lead() {
+                            let pattern = running.pattern.clone();
+                            *rows = Some(Rows::new(running.id, pattern, lead.clone(), batch));
+                        }
                     }
                 }
             }
@@ -1228,10 +1241,12 @@ impl<S: PageSource> Driver<S> {
                     handle,
                     progress,
                 } = running;
+                let lead = handle.literal_lead().cloned();
                 self.finish(id, pattern.clone(), progress.matched, handle);
                 self.app.view.phase = Phase::Ending(Ending {
                     id,
                     pattern,
+                    lead,
                     progress,
                 });
             }
@@ -1251,14 +1266,20 @@ impl<S: PageSource> Driver<S> {
         let (outcome, listed_at) = outcome_of(status);
         let view = &mut self.app.view;
         view.size_stale = true;
-        let current = matches!(&view.phase, Phase::Ending(e) if e.id == id);
-        let parse_error = matches!(outcome, Outcome::ParseError { .. });
+        let ending = match &view.phase {
+            Phase::Ending(e) if e.id == id => Some(e),
+            Phase::Idle | Phase::Running(_) | Phase::Ending(_) | Phase::Ended(_) => None,
+        };
+        let current = ending.is_some();
+        let lead = ending.and_then(|e| e.lead.clone());
         if current {
             view.fix_downloads(SetOf::of_outcome(&outcome));
             // A query that ended having sent no match owns the rows, empty;
-            // a parse error never touches them.
-            if !parse_error && view.rows.as_ref().is_none_or(|r| r.owner != id) {
-                view.rows = Some(Rows::new(id, pattern.clone(), Vec::new()));
+            // a rejected glob has no lead, and never touches them.
+            if let Some(lead) = lead
+                && view.rows.as_ref().is_none_or(|r| r.owner != id)
+            {
+                view.rows = Some(Rows::new(id, pattern.clone(), lead, Vec::new()));
             }
         }
         if let Some(rows) = view.rows.as_mut().filter(|r| r.owner == id) {
