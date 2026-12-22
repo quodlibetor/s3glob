@@ -2869,7 +2869,8 @@ download completes.
 **A key never chooses a path outside the destination.** Keys are untrusted:
 whoever can write to the bucket names them. `download::local_path` is the
 only function that turns a key into a local path. It strips the path mode's
-prefix, flattens if asked, and then reads the result's
+prefix, flattens if asked (every character that the platform splits a path
+at becomes a `-`: `/`, and on Windows `\` too), and then reads the result's
 `std::path::Component`s. The check comes last because stripping can expose
 a leading `/`: `a//etc/x` without `a/` is `/etc/x`, and joining an absolute
 path replaces the destination.

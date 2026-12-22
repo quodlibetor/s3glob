@@ -418,7 +418,7 @@ pub fn local_path(
         .ok_or(KeyRefusal::OutsidePrefix)?
         .to_string();
     if flatten {
-        suffix = suffix.replace(std::path::MAIN_SEPARATOR_STR, "-");
+        suffix = suffix.replace(std::path::is_separator, "-");
     }
     let mut names_a_file = false;
     for component in Path::new(&suffix).components() {
@@ -790,26 +790,30 @@ mod tests {
             (Glob, false, "a/**", "a//b/c", Err(Absolute)),
             (Glob, false, "**", "/b/c", Err(Absolute)),
             (Abs, false, "**", "/b/c", Err(Absolute)),
+            // Flattened to one name, so no `..` and no root is left.
+            (Glob, true, "a/**", "a/b/c", Ok("dest/b-c")),
+            (Glob, true, "a/**", "a/../b", Ok("dest/..-b")),
+            (Glob, true, "a/**", "a//b/c", Ok("dest/-b-c")),
+            (Abs, true, "a/**", "a/../b", Ok("dest/a-..-b")),
+            (Shortest, true, "a/**", "a/b", Ok("dest/b")),
             // The destination itself.
             (Glob, false, "a/**", "a/", Err(NoFileName)),
             (Glob, false, "a/**", "a/.", Err(NoFileName)),
             (Shortest, false, "a/**", "a/b/", Err(NoFileName)),
         ];
-        // Flattening replaces the platform's separator, `/` only on Unix.
+        // Flattening replaces every separator of the platform's, `\` only on
+        // Windows.
         #[cfg(unix)]
-        let platform: &[Case] = &[
-            (Glob, true, "a/**", "a/../b", Ok("dest/..-b")),
-            (Glob, true, "a/**", "a//b/c", Ok("dest/-b-c")),
-            (Abs, true, "a/**", "a/../b", Ok("dest/a-..-b")),
-            (Shortest, true, "a/**", "a/b", Ok("dest/b")),
-        ];
+        let platform: &[Case] = &[(Glob, true, "a/**", r"a/b\c", Ok(r"dest/b\c"))];
         #[cfg(windows)]
         let platform: &[Case] = &[
             (Glob, false, "a/**", "a/C:/b", Err(DriveOrShare)),
             (Glob, false, "a/**", "a/C:b", Err(DriveOrShare)),
             (Glob, false, "a/**", r"a/\\host\share\b", Err(DriveOrShare)),
             (Glob, false, "a/**", r"a/b\..\c", Err(ParentDir)),
-            (Glob, true, "a/**", "a/../b", Err(ParentDir)),
+            (Glob, true, "a/**", r"a/b\c/d", Ok("dest/b-c-d")),
+            (Glob, true, "a/**", r"a/b\..\c", Ok("dest/b-..-c")),
+            (Glob, true, "a/**", "a/C:/b", Err(DriveOrShare)),
         ];
         for (mode, flatten, pattern, key, expected) in cases.iter().chain(platform) {
             let mut common = CommonDir::default();
@@ -818,7 +822,10 @@ mod tests {
             let actual = local_path(Path::new("dest"), key, &prefix, *flatten);
             // As strings: `Path` equality ignores `//` and `/./`. Windows
             // joins with a backslash.
-            let actual = actual.map(|p| p.to_str().unwrap().replace('\\', "/"));
+            let actual = actual.map(|p| {
+                let path = p.to_str().unwrap();
+                path.replace(std::path::MAIN_SEPARATOR, "/")
+            });
             assert2::check!(
                 actual.as_deref() == expected.as_ref().copied(),
                 "{pattern} over {key:?}, {mode:?}, flatten: {flatten}"
