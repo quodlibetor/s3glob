@@ -5303,8 +5303,8 @@ the same pattern, or `r`), from overwriting the newer run.
 **Folding empty entries** (task 030, the maintainer's rule). Two
 predicates on an entry, both private to `session::history`. The stored
 `Entry` has `ever_matched: bool`, set by H4 when a write that passed
-the `RunId` check adds at least one match, and `kept: bool`, set by H11;
-neither is part of `HistoryEntry`. An entry is kept because it has a
+the `RunId` check adds at least one match and by H12, and `kept: bool`, set by
+H11; neither is part of `HistoryEntry`. An entry is kept because it has a
 download to show; the session only knows that it was asked to.
 
 ```text
@@ -5652,7 +5652,7 @@ signatures.
 
 | Invariant | Enforced by |
 | --- | --- |
-| Once closed, a glob has a line from this app exactly when some run of it here added a match to its entry (H4), the bound and a failed write aside | H13 and H14; `prop_a_restart_shows_what_was_logged` |
+| Once closed, a glob has a line from this app exactly when some run of it here added a match to its entry (H4) before the close, the bound and a failed write aside | H13 and H14; `prop_a_restart_shows_what_was_logged` |
 | A glob has one entry, and a past one is below all that have run | `adopt` and `begin` look the glob up under the lock; `None < Some`; the same property |
 | The log holds no key, size, listing or credential, beyond a glob's own text | type: `LogLine`'s fields, and `Place`, whose fields are private; `a_line_holds_only_its_fields`, on an endpoint with a user name, a password, a path and a query string |
 | No app loses another's line but to the bound | one write call for each append, and rotation's two checks; `appends_and_a_rotation_lose_nothing`, `a_log_is_rotated_once` |

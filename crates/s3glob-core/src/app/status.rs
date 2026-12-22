@@ -20,7 +20,7 @@ use super::limit::{LimitBox, NotALimit};
 use super::marks::MarkRefusal;
 use super::sheet::{self, PlannedSet, set_words};
 use super::state::{App, Focus, LimitShown};
-use crate::session::{HistoryEntry, ListedAt, Partial, RunState};
+use crate::session::{Ended, HistoryEntry, ListedAt, Partial, RunState};
 
 /// How an app measures and draws text.
 pub trait Fit {
@@ -195,7 +195,8 @@ pub(crate) fn age(live: bool, listed_at: Option<ListedAt>, now: ListedAt) -> Age
 /// download's progress, else its match count and state, after a mark for how
 /// its newest download ended. Words for every `RunState` and `Annotation`;
 /// the age in the status line's words, without "listed" before a time (the
-/// pane is narrow, and it is implied there).
+/// pane is narrow, and it is implied there). "ran" before one says that it is
+/// the query's age, an earlier app's: nothing of it is cached.
 pub fn history_state(
     entry: &HistoryEntry,
     download: Option<&EntryDownload>,
@@ -217,12 +218,21 @@ pub fn history_state(
     let state = entry.state();
     let age = age_words(age(state == RunState::Listing, entry.listed_at(), now), "");
     let matches = count(entry.matches());
+    let incomplete = state_word(RowsState::Incomplete);
     let words = match state {
         RunState::Listing | RunState::Complete => format!("{mark}{matches} · {age}"),
-        RunState::Incomplete(Partial::Cancelled | Partial::Failed) => format!(
-            "{mark}{matches} · {} · {age}",
-            state_word(RowsState::Incomplete)
-        ),
+        RunState::Incomplete(Partial::Cancelled | Partial::Failed) => {
+            format!("{mark}{matches} · {incomplete} · {age}")
+        }
+        RunState::Past { ended, ran_at } => {
+            let ran = ago(ran_at.ago(now));
+            match ended {
+                Ended::Complete => format!("{mark}{matches} · ran {ran}"),
+                Ended::Incomplete(Partial::Cancelled | Partial::Failed) => {
+                    format!("{mark}{matches} · {incomplete} · ran {ran}")
+                }
+            }
+        }
     };
     // Task 007 words each variant here, at the end of the line.
     if let Some(annotation) = entry.annotation() {
@@ -754,6 +764,7 @@ fn ago(age: Duration) -> String {
 mod tests {
     use super::super::testing::Chars;
     use super::*;
+    use crate::session::history::RanAt;
 
     /// Every width a line is held to is in the app's measure, which needn't
     /// be a character's.
@@ -926,6 +937,10 @@ mod tests {
         let at = |secs| {
             ListedAt::from_clock(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
         };
+        let past = |ended, ran_at| RunState::Past {
+            ended,
+            ran_at: RanAt::from_clock(at(ran_at)),
+        };
         let entries = [
             (RunState::Listing, 2, None, "  2 matches · listing"),
             (RunState::Complete, 1, Some(at(0)), "  1 match · 42s ago"),
@@ -941,6 +956,31 @@ mod tests {
                 3,
                 Some(at(0)),
                 "  3 matches · incomplete · 42s ago",
+            ),
+            (
+                past(Ended::Complete, 0),
+                3,
+                None,
+                "  3 matches · ran 42s ago",
+            ),
+            // A clock that was ahead.
+            (
+                past(Ended::Complete, 99),
+                1,
+                None,
+                "  1 match · ran just now",
+            ),
+            (
+                past(Ended::Incomplete(Partial::Cancelled), 40),
+                3,
+                None,
+                "  3 matches · incomplete · ran just now",
+            ),
+            (
+                past(Ended::Incomplete(Partial::Failed), 0),
+                3,
+                None,
+                "  3 matches · incomplete · ran 42s ago",
             ),
         ];
         for (state, matches, listed_at, want) in entries {

@@ -30,8 +30,8 @@ use crate::listing::{
 use crate::object::S3Object;
 use crate::run_control::{ErrorPolicy, Lost, RunControl, RunEnd, StopCause};
 use crate::spawn::spawn_until_cancelled;
-use history::{History, Recorder};
-pub use history::{HistoryEntry, Partial, RunState};
+pub use history::{Ended, HistoryEntry, Partial, RunState};
+use history::{History, Log, Past, Recorder};
 
 /// Where `listed_at` times come from. Wall time, so a time still means
 /// something after a restart.
@@ -442,7 +442,7 @@ impl<C: SessionCache> Session<C> {
     }
 
     /// Every glob this session has run, less the empty ones a later run
-    /// has settled past, newest run first.
+    /// has settled past, newest run first; then the adopted ones.
     pub fn history(&self) -> Vec<HistoryEntry> {
         self.history.lock().snapshot()
     }
@@ -451,6 +451,26 @@ impl<C: SessionCache> Session<C> {
     /// return its id. Takes only the `history` lock.
     pub fn keep_entry(&self, glob: &str) -> Option<history::EntryId> {
         self.history.lock().keep(glob)
+    }
+
+    /// Show the queries that earlier apps left, the newest first, below this
+    /// session's own.
+    #[expect(dead_code, reason = "the driver calls it once there is a query log")]
+    pub(crate) fn adopt(&self, past: Vec<Past>) {
+        self.history.lock().adopt(past);
+    }
+
+    /// Send each run that matches something to `log`, until
+    /// [`Self::close_log`].
+    #[expect(dead_code, reason = "the driver calls it once there is a query log")]
+    pub(crate) fn log_to(&self, log: Log) {
+        self.history.lock().log_to(log);
+    }
+
+    /// Log the runs that are still listing, as cancelled, and let the log go.
+    #[expect(dead_code, reason = "the driver calls it once there is a query log")]
+    pub(crate) fn close_log(&self) {
+        self.history.lock().close();
     }
 
     /// Let a superseded run write over its entry's newer run: the session
@@ -1669,7 +1689,7 @@ mod tests {
         check!(fake.requests().len() == 3, "{:?}", fake.requests());
     }
 
-    // --- the history (ARCHITECTURE.md § TUI § History, rows H1-H11) ---
+    // --- the history (ARCHITECTURE.md § TUI § History, rows H1-H14) ---
 
     fn shown(session: &Session<impl SessionCache>) -> Vec<(String, RunState, usize)> {
         session
@@ -2082,6 +2102,9 @@ mod tests {
         DropUnfinished,
         DropEnded,
         Keep,
+        Adopt,
+        LogTo,
+        Close,
     }
 
     /// Whether the event's run is its entry's latest.
@@ -2159,6 +2182,12 @@ mod tests {
             (E::Keep, L::ThisRun, "a_kept_entry_never_folds"),
             (E::Keep, L::Newer, "a_kept_entry_never_folds"),
         ];
+        // They name no run.
+        for event in [E::Adopt, E::LogTo, E::Close] {
+            for latest in [L::ThisRun, L::Newer] {
+                table.push((event, latest, "prop_a_restart_shows_what_was_logged"));
+            }
+        }
         for kind in [
             OutcomeKind::Completed,
             OutcomeKind::Cancelled,
@@ -2192,6 +2221,9 @@ mod tests {
             HistoryEvent::DropUnfinished,
             HistoryEvent::DropEnded,
             HistoryEvent::Keep,
+            HistoryEvent::Adopt,
+            HistoryEvent::LogTo,
+            HistoryEvent::Close,
         ];
         events.extend(outcomes.iter().map(|o| HistoryEvent::End(outcome_kind(o))));
         let mut want = std::collections::BTreeSet::new();

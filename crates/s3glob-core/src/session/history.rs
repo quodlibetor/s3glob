@@ -3,19 +3,25 @@
 //!
 //! An entry is a glob; each query of it is a run, and the entry shows its
 //! latest run. The only mutators are [`History::begin`], which starts a
-//! run, [`History::keep`], which marks an entry so that it never folds, and
-//! the [`Recorder`] `begin` returns, whose every write is dropped when the
+//! run, [`History::keep`], which marks an entry so that it never folds,
+//! [`History::adopt`], which adds the queries of earlier apps, and the
+//! [`Recorder`] `begin` returns, whose every write is dropped when the
 //! entry's latest run is another or the entry is gone. Every run's end
 //! folds away the empty entries a later run has settled past
 //! ([`History::fold`]). [`HistoryEntry`] is the boundary type every surface
 //! reads: plain values, no shared handle.
+//!
+//! A history given a [`Log`] sends it each run that matched something, as a
+//! [`Past`], for a later app to adopt (§ *History across runs*).
 
 use std::cmp::Reverse;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use parking_lot::Mutex;
+use tokio::sync::mpsc::UnboundedSender;
 
-use super::{CoverageReport, ListedAt, RunOutcome};
+use super::{Clock, CoverageReport, ListedAt, RunOutcome};
 
 /// An entry's identity: stable across its runs, never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -32,6 +38,18 @@ pub enum RunState {
     Listing,
     Complete,
     /// The run stopped partway; re-issuing it resumes from the cache.
+    Incomplete(Partial),
+    /// The run was an earlier app's: this one has no listing of it.
+    Past {
+        ended: Ended,
+        ran_at: RanAt,
+    },
+}
+
+/// How an earlier app's run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    Complete,
     Incomplete(Partial),
 }
 
@@ -54,6 +72,65 @@ impl RunState {
                 lost: _,
             } => RunState::Incomplete(Partial::Failed),
         }
+    }
+}
+
+/// When a run ended, in whole seconds: the age of a query, where a
+/// [`ListedAt`] is a listing's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RanAt(SystemTime);
+
+impl RanAt {
+    /// A run that ends at this reading of the session's clock.
+    pub(crate) fn from_clock(ListedAt(reading): ListedAt) -> Self {
+        let since = reading.duration_since(SystemTime::UNIX_EPOCH);
+        let secs = since.map_or(0, |since| since.as_secs());
+        RanAt(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+    }
+
+    /// How long before `now` it was; zero if `now` is earlier.
+    pub(crate) fn ago(self, now: ListedAt) -> Duration {
+        ListedAt(self.0).age_at(now)
+    }
+}
+
+/// A run that matched something, as it outlives its app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Past {
+    pub(crate) glob: String,
+    pub(crate) matches: usize,
+    pub(crate) ended: Ended,
+    pub(crate) ran_at: RanAt,
+}
+
+/// Where the runs that matched something go, to outlive the app.
+pub(crate) struct Log {
+    pub(crate) queue: UnboundedSender<Past>,
+    pub(crate) clock: Arc<dyn Clock>,
+}
+
+impl Log {
+    /// Send the entry's latest run, if it matched anything. One still listing
+    /// is over for its entry, so it goes as cancelled. The one sender.
+    fn send(&self, entry: &HistoryEntry) {
+        let ended = match entry.state {
+            RunState::Listing => Ended::Incomplete(Partial::Cancelled),
+            RunState::Complete => Ended::Complete,
+            RunState::Incomplete(partial) => Ended::Incomplete(partial),
+            // It is in the log already.
+            RunState::Past { .. } => return,
+        };
+        if entry.matches == 0 {
+            return;
+        }
+        // The receiver goes only when the log's task has died; the history
+        // of this app is unharmed.
+        let _ = self.queue.send(Past {
+            glob: entry.glob.clone(),
+            matches: entry.matches,
+            ended,
+            ran_at: RanAt::from_clock(self.clock.now()),
+        });
     }
 }
 
@@ -93,7 +170,7 @@ impl HistoryEntry {
     }
 
     /// The oldest listing the latest run read, set when it ended; `None`
-    /// while it lists, or if it read nothing.
+    /// while it lists, if it read nothing, or if it was an earlier app's.
     pub fn listed_at(&self) -> Option<ListedAt> {
         self.listed_at
     }
@@ -125,19 +202,24 @@ impl HistoryEntry {
 /// The stored form of an entry: its latest run's id beside what is shown.
 struct Entry {
     shown: HistoryEntry,
-    run: RunId,
-    /// Some run of this entry has added a match. Every re-run resets
-    /// `matches` to 0 (`begin`), so this is what keeps an entry that has shown results from
-    /// counting as empty when its re-run is cancelled.
+    /// `None` until this app runs it, which sorts below every run.
+    run: Option<RunId>,
+    /// Some run of this entry has added a match, an earlier app's included.
+    /// Every re-run resets `matches` to 0 (`begin`), so this is what keeps an
+    /// entry that has shown results from counting as empty when its re-run is
+    /// cancelled.
     ever_matched: bool,
     /// Asked to be kept ([`History::keep`]), whatever its runs do.
     kept: bool,
 }
 
 impl Entry {
-    /// The latest run has ended.
+    /// The latest run is this app's, and has ended.
     fn settled(&self) -> bool {
-        self.shown.state != RunState::Listing
+        match self.shown.state {
+            RunState::Listing | RunState::Past { .. } => false,
+            RunState::Complete | RunState::Incomplete(_) => true,
+        }
     }
 
     /// Settled with nothing to show for it: typing noise the fold removes.
@@ -145,7 +227,7 @@ impl Entry {
         !self.kept
             && self.shown.matches == 0
             && match self.shown.state {
-                RunState::Listing => false,
+                RunState::Listing | RunState::Past { .. } => false,
                 RunState::Complete => true,
                 RunState::Incomplete(Partial::Cancelled) => !self.ever_matched,
                 // An error the user may want to re-issue with `r`.
@@ -154,14 +236,15 @@ impl Entry {
     }
 }
 
-/// Every glob the session has run, less the empty ones folded away. Not
-/// bounded by size, like the cache it describes.
+/// Every glob the session has run, less the empty ones folded away, and the
+/// adopted ones. Not bounded by size, like the cache it describes.
 #[derive(Default)]
 pub(crate) struct History {
     /// Private, so `fold`'s `retain` is the one removal.
     entries: Vec<Entry>,
     next_entry: u64,
     next_run: u64,
+    log: Option<Log>,
     /// Turns off the `RunId` check, for the oracle's negative control.
     #[cfg(test)]
     skip_run_check: bool,
@@ -179,20 +262,26 @@ impl History {
         glob: &str,
         report: &CoverageReport,
     ) -> Recorder {
-        let mut h = history.lock();
+        let mut guard = history.lock();
+        let h = &mut *guard;
         let run = RunId(h.next_run);
         h.next_run += 1;
         let id = match h.entries.iter_mut().find(|e| e.shown.glob == glob) {
             Some(entry) => {
-                entry.run = run;
+                // The run it replaces can write no end of its own (H7).
+                if let Some(log) = &h.log
+                    && entry.shown.state == RunState::Listing
+                {
+                    log.send(&entry.shown);
+                }
+                entry.run = Some(run);
                 entry.shown.state = RunState::Listing;
                 entry.shown.matches = 0;
                 entry.shown.listed_at = None;
                 entry.shown.id
             }
             None => {
-                let id = EntryId(h.next_entry);
-                h.next_entry += 1;
+                let id = h.new_id();
                 h.entries.push(Entry {
                     shown: HistoryEntry {
                         id,
@@ -202,7 +291,7 @@ impl History {
                         listed_at: None,
                         annotation: None,
                     },
-                    run,
+                    run: Some(run),
                     ever_matched: false,
                     kept: false,
                 });
@@ -218,6 +307,66 @@ impl History {
         }
     }
 
+    fn new_id(&mut self) -> EntryId {
+        let id = EntryId(self.next_entry);
+        self.next_entry += 1;
+        id
+    }
+
+    /// Add the queries that earlier apps left, the newest first, below all
+    /// that have run here. A glob that has an entry keeps its own: this
+    /// app's run is the later one.
+    pub(super) fn adopt(&mut self, past: Vec<Past>) {
+        for Past {
+            glob,
+            matches,
+            ended,
+            ran_at,
+        } in past
+        {
+            if let Some(entry) = self.entries.iter_mut().find(|e| e.shown.glob == glob) {
+                entry.ever_matched = true;
+                continue;
+            }
+            let id = self.new_id();
+            self.entries.push(Entry {
+                shown: HistoryEntry {
+                    id,
+                    glob,
+                    state: RunState::Past { ended, ran_at },
+                    matches,
+                    listed_at: None,
+                    annotation: None,
+                },
+                run: None,
+                ever_matched: true,
+                kept: false,
+            });
+        }
+    }
+
+    /// Send each run that matches something to `log` from now on.
+    pub(super) fn log_to(&mut self, log: Log) {
+        self.log = Some(log);
+    }
+
+    /// Send what is still listing, in the order it started, then let the log
+    /// go. No entry changes, and a second call does nothing.
+    pub(super) fn close(&mut self) {
+        let Some(log) = self.log.take() else {
+            return;
+        };
+        let mut listing: Vec<&Entry> = self
+            .entries
+            .iter()
+            .filter(|e| e.shown.state == RunState::Listing)
+            .collect();
+        listing.sort_by_key(|e| e.run);
+        for entry in listing {
+            log.send(&entry.shown);
+        }
+    }
+
     /// Mark the entry of `glob` as kept, for good, and return its id;
     /// `None` when there is no such entry. It settles nothing, and marking
     /// an entry can't make another removable, so it doesn't fold.
@@ -227,7 +376,8 @@ impl History {
         Some(entry.shown.id)
     }
 
-    /// The entries, newest run first.
+    /// The entries, newest run first, then the past ones as they were
+    /// adopted: the sort is stable.
     pub(super) fn snapshot(&self) -> Vec<HistoryEntry> {
         let mut entries: Vec<&Entry> = self.entries.iter().collect();
         entries.sort_by_key(|e| Reverse(e.run));
@@ -256,7 +406,7 @@ impl History {
         self.entries
             .iter_mut()
             .find(|e| e.shown.id == entry)
-            .filter(|e| skip || e.run == run)
+            .filter(|e| skip || e.run == Some(run))
     }
 
     /// Remove every empty entry whose run is older than the newest settled
@@ -312,7 +462,7 @@ impl Recorder {
         self.ended = true;
     }
 
-    /// Write the run's end, then fold under the same lock, so no
+    /// Write the run's end, log it, then fold under the same lock, so no
     /// `history()` snapshot sees an entry the fold should have removed.
     /// The fold runs even when the write is dropped: it is idempotent.
     fn record_end(&self, state: RunState) {
@@ -321,6 +471,10 @@ impl Recorder {
         if let Some(entry) = history.latest(self.entry, self.run) {
             entry.shown.state = state;
             entry.shown.listed_at = listed_at;
+            let ended = entry.shown.clone();
+            if let Some(log) = &history.log {
+                log.send(&ended);
+            }
         }
         history.fold();
     }
@@ -333,3 +487,6 @@ impl Drop for Recorder {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

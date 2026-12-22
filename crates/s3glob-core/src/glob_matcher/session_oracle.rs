@@ -285,6 +285,8 @@ impl ModelEntry {
         !self.kept
             && self.matches == 0
             && match self.state {
+                // The oracle adopts none.
+                RunState::Past { .. } => false,
                 RunState::Listing | RunState::Incomplete(Failed) => false,
                 RunState::Complete => true,
                 RunState::Incomplete(Cancelled) => !self.ever_matched,
