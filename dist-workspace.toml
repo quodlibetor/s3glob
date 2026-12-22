@@ -21,6 +21,11 @@ publish-jobs = ["homebrew"]
 install-updater = false
 # Whether to enable GitHub Attestations
 github-attestations = true
+# Steps before each build, relative to .github/workflows: they turn on code signing
+# while the repository variable SIGN_RELEASES asks for it (RELEASING.md)
+github-build-setup = "../release-build-setup.yml"
+# Checks the signatures, if there should be any, before anything is published
+global-artifacts-jobs = ["./release-signatures"]
 
 [dist.github-custom-runners]
 global = "ubuntu-22.04"

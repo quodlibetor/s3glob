@@ -1,0 +1,57 @@
+# The release runs this after its builds and before it publishes anything
+# (`global-artifacts-jobs` in dist-workspace.toml): a failure here means that
+# nothing is released.
+name: Release signatures
+
+on:
+  workflow_call:
+    inputs:
+      # dist gives it to every job of ours.
+      plan:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  switch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read SIGN_RELEASES
+        env:
+          SIGN_RELEASES: ${{ vars.SIGN_RELEASES }}
+        run: |
+          case "$SIGN_RELEASES" in
+            windows) say='Signing is on for Windows.' ;;
+            '' | off) say='Signing is off.' ;;
+            *) echo "::error::SIGN_RELEASES is '$SIGN_RELEASES', not 'windows' or 'off'"; exit 1 ;;
+          esac
+          echo "::notice::$say"
+          echo "$say" >> "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    needs: switch
+    if: ${{ vars.SIGN_RELEASES == 'windows' }}
+    runs-on: windows-2022
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: artifacts-build-local-*windows*
+          path: built
+          merge-multiple: true
+      - name: Check that every program and installer is signed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-ChildItem built -Filter *.zip | ForEach-Object {
+            Expand-Archive $_.FullName -DestinationPath (Join-Path built $_.BaseName)
+          }
+          $files = @(Get-ChildItem built -Recurse -Include *.exe, *.msi)
+          foreach ($kind in '.exe', '.msi') {
+            if (-not ($files | Where-Object Extension -eq $kind)) { throw "no $kind was built" }
+          }
+          $signatures = @($files | Get-AuthenticodeSignature)
+          $signatures | Format-List Status, StatusMessage, Path, @{ n = 'By'; e = { $_.SignerCertificate.Subject } }
+          $bad = @($signatures | Where-Object Status -ne 'Valid')
+          if ($bad) { throw "$($bad.Count) of $($files.Count) files have no valid signature" }
