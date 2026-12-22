@@ -983,7 +983,7 @@ can depend on several listings.
 `Cache::regions()` returns a `RegionView` for each record: its key, its
 state kind (open, stopped, or exhausted), `f`, and the oldest and newest
 page times. A `RegionView` carries **no continuation token**, so no token
-reaches daemon or MCP output. `RegionView` and the per-query
+reaches daemon output. `RegionView` and the per-query
 `CoverageReport` are what history annotations (task 007) can read. The
 cache exposes them and makes no claim about what they mean between
 queries.
@@ -1847,8 +1847,8 @@ glob so far and how many prefixes the refused set would have held
   having built two candidates, yet the full run lists nothing. A stopped
   run can't vouch for completeness, so it still exits 1.
   Each surface says how to raise the limit in its own words. The CLI
-  names `--max-prefixes`, MCP and the daemon name their own
-  parameter, and the TUI offers a control that raises it.
+  names `--max-prefixes`, the daemon names its own parameter, and the TUI
+  offers a control that raises it.
 - `RunControl` sees both variants as `FailureKind::Listing`, because
   `MatchSender::send_error` reports every error that way. So the
   `RunControl` table, keep-going and `--fail-fast` don't change.
@@ -2089,9 +2089,8 @@ deliberately broken `SessionCache`s.
     and they end `Cancelled`. A query that has already ended keeps its
     outcome (*The query's lifecycle*). The TUI and each daemon
     connection use this.
-  - `RunConcurrently`: a new query leaves the others running. This is
-    for clients that run queries in parallel (MCP), so they don't
-    cancel themselves.
+  - `RunConcurrently`: a new query leaves the others running. Only
+    tests use it, to run queries that don't cancel each other.
 - `error_policy: ErrorPolicy`, used to build each query's `RunControl`.
 
 The session has no coverage logic. It never inspects records. Whether a
@@ -2354,7 +2353,7 @@ Failure        = InvalidGlob { message }
 
 Every status of a query that ran carries its `CoverageReport`,
 `Cancelled` included, so a surface that shows a cancelled query's
-partial matches (task 010 decides whether MCP does) can show their age.
+partial matches can show their age.
 `InvalidGlob` read nothing and has no report. The three top-level
 statuses are the requirement's completed, cancelled and error; the error
 kinds are a closed enum, so the TUI renders a parse error and a listing
@@ -2412,7 +2411,7 @@ every match the query sent: no match is older than that time. Its
 entries give the age and serve mode of each question. A per-match time
 would need `Page` to carry its `listed_at` through the engine, a change
 to the seam for a figure no surface has asked for; the TUI (task 012)
-and MCP (task 009) show the query's age. This is how AC 5's "each
+shows the query's age. This is how AC 5's "each
 result" is read.
 
 #### Decisions
@@ -2540,7 +2539,7 @@ review:
 | A query's terminal status | `session::terminal_status` returns the `RunOutcome`, from `RunControl`'s `RunEnd` and the forwarded errors; a rejected glob's `InvalidGlob` comes from the handle's `RejectedAtStart` | `QueryHandle::finish` |
 | Whether a cancel stops a run or finds it ended | `RunControl::cancel`, reading whether the run is sealed and its task tracker empty, under its lock | `Session::supersede`, `QueryCanceller`, the handle's drop |
 | When a run's set of untracked spawns is complete | `RunControl::seal()`, called by the session's start right after it spawns the root task, by `ls` once `get_objects` returns, and by `download::begin` for `dl` and for a TUI download | `RunControl::cancel`, `RunControl::drained()` |
-| Which registered queries a new query cancels | `Session::supersede`, from the `Supersession` chosen at construction (whether that cancel stops anything is `RunControl::cancel`'s) | `query` and `query_glob`, through the one start; the daemon, MCP and TUI surfaces choose the policy |
+| Which registered queries a new query cancels | `Session::supersede`, from the `Supersession` chosen at construction (whether that cancel stops anything is `RunControl::cancel`'s) | `query` and `query_glob`, through the one start; the daemon and TUI surfaces choose the policy |
 | Which earlier queries a new query waits for before it plans | `Session::drain_set`: listing token fired and a task still live | the new query's root task, bounded by `DRAIN_BOUND` |
 | Whether a run's tasks are all gone | `RunControl::drained()`, over the run's task tracker, which only the spawn helper adds to | `QueryHandle::finish`, the drain wait, registry pruning, and `main` before it reads a run's losses |
 
@@ -2718,8 +2717,8 @@ recovers from (AC 15).
 This design crosses no authorization boundary. The seam and session
 outputs (`Page`, `FirstPage`, `CoverageReport`, `RegionView`) are still
 dedicated types built field by field, so no SDK field and no
-continuation token reaches the engine, the session, or daemon and MCP
-output by accident.
+continuation token reaches the engine, the session, or daemon output by
+accident.
 
 ### Diagrams
 
@@ -2889,9 +2888,8 @@ followed.
 
 `s3glob daemon` is a Unix-socket server
 that speaks NDJSON. It is a test harness for the session, so its polish
-is low, but its protocol is a boundary: the MCP server (task 009) maps
-the same session outputs, and should reuse the wire types below for
-them rather than serialize session types.
+is low, but its protocol is a boundary: session outputs cross it as the
+wire types below, and session types are never serialized.
 
 ```text
 s3glob daemon --socket <path> --bucket <name> [global flags]
@@ -2915,8 +2913,7 @@ What this design adds:
 - **backpressure** between a query's events and a slow socket;
 - a **clean shutdown** on a signal, with a bound;
 - `Cache::stats()`, the one source of the cache's counts, for the
-  daemon's `stats` op and later the MCP `cache_stats` tool and the TUI's
-  stats pane;
+  daemon's `stats` op and the TUI's status line;
 - `Opts::glob_options()` and `GlobOptions::matcher`: the one place flags
   become matcher settings, and the one place those settings reach a
   matcher, for the daemon and `ls`/`dl` alike;
@@ -3410,9 +3407,8 @@ has nothing to cut short. The socket path is unlinked under the lock
 `Cache::stats() -> CacheStats` is the one source of the cache's counts.
 It is computed under the records lock by a `Records` method beside
 `regions()`, so the counts are one consistent snapshot, and no consumer
-re-derives them from `regions()`. The daemon's `stats` op, MCP's
-`cache_stats` (task 009) and the TUI's status line all call
-it. `CacheStats` is a dedicated type, mapped field by field to the wire:
+re-derives them from `regions()`. The daemon's `stats` op and the TUI's
+status line both call it. `CacheStats` is a dedicated type, mapped field by field to the wire:
 
 | Wire field | Meaning |
 | --- | --- |
@@ -3454,13 +3450,13 @@ counts.
 | --- | --- | --- |
 | Where a request line ends, and whether it is too long (`request_too_long`) | `daemon::LineFramer` | the driver |
 | What a line is (a request, or which other error, UTF-8 included) | `wire::parse_request` | the driver |
-| What crosses the wire for each session and cache type | the `From` maps in `daemon::wire` | the driver; MCP (task 009) should call the same maps for the same outputs |
+| What crosses the wire for each session and cache type | the `From` maps in `daemon::wire` | the driver |
 | What the connection does with each input in each state | the driver loop, one `match` over (state, input) with no `_` arm | — |
 | Which queries a new query cancels | `Session::supersede` under `CancelPrevious` (unchanged) | the driver, through `query_glob` |
 | Why a daemon query was cancelled | `Connection::cancel_live(cause)`, the only writer of a cause; the first set wins | the driver's `cancel`, supersession and shutdown paths, `send`'s grace and notice; read by the `status` map |
 | When a slow reader's queries are cancelled, and when its connection is closed | `Connection::send`, with deadline `max(last_progress, wait_start) + SLOW_READER_GRACE` (and the same rule from the first expiry for the second) | every send of the driver |
 | Whether a peer is served | `daemon::peer_is_owner` | the accept loop |
-| The cache's counts | `Cache::stats()` | the daemon's `stats`; MCP `cache_stats`; the TUI's status line |
+| The cache's counts | `Cache::stats()` | the daemon's `stats`; the TUI's status line |
 | A query's matcher settings | `Opts::glob_options()` (flags to settings), `GlobOptions::matcher` (settings to matcher) | the daemon, `ls`, `dl`, `Session::query_glob` |
 | Whether the socket path may be taken | the daemon's bind step under `flock(<path>.lock)` (lock, probe, temporary bind and rename) | — |
 | When the daemon exits, and with what status | the shutdown sequence, bounded by `SHUTDOWN_BOUND` | `main` |

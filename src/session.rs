@@ -398,7 +398,10 @@ pub(crate) enum Supersession {
     /// Queries run side by side; a new query leaves the others running.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "for MCP (task 009); only tests run it so far")
+        expect(
+            dead_code,
+            reason = "only tests run queries that don't cancel each other"
+        )
     )]
     RunConcurrently,
 }
