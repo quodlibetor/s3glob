@@ -3712,7 +3712,7 @@ another bucket: one `Driver` per bucket.
 Input = Key { key: Key, selected: Selected }       a key press
       | Press                                      the left button went down anywhere
       | Click(Target)                              a control or a row was clicked
-      | Wheel { pane, wheel }                      the window moves by items
+      | Wheel { pane, wheel }                      the window moves by items, the selection stays
       | Viewport { results, history }              how many rows the panes hold
       | Other                                      an app event with no meaning here
       | Deadline | Finished | Progress | Query | StreamEnded | Tick
@@ -3723,7 +3723,8 @@ Key      = { code: KeyCode, modifiers: Modifiers }
 ```
 
 **The input is a key, not an intent.** What a key means depends on the
-focus, the text's cursor, the rows, the open sheet and the question asked.
+focus, the text's cursor, the rows, whether the wheel has left the selected row
+off screen, the open sheet and the question asked.
 An app that sent intents would have to work that out, which is the copy this
 design is for avoiding. So `handle_key`, `handle_sheet_key`,
 `line_edit::request` and the hints stay in the core, over the core's own
@@ -3767,12 +3768,15 @@ ended and a failed draw are the TUI's loop's, and so is `Flow::Copy`.
 ### Geometry
 
 **The core counts in items and never in cells or pixels.** It owns each
-pane's `Scroll`: the selected item and the first one shown.
+pane's `Scroll`: the selected item, the first one shown, and whether the wheel
+has left the selection outside the window. So it is the core that knows a row is
+off screen (`OffScreen`), and that a key which acts on such a row only shows it
+(`KeyOutcome::needs_row`, `Show`).
 
 | What | Owner |
 | --- | --- |
 | How many whole items a pane holds | the app, told to the core as `Viewport` at the start and on each resize |
-| Paging, End, following the selection, arriving rows, what a wheel does to the selection | the core, `Scroll` |
+| Paging, End, following the selection, arriving rows, how far a wheel moves the window | the core, `Scroll` |
 | Which item or control is under a point, the mark column | the app |
 | Text selected with the mouse, and copying it | the app |
 | Fitting words and keys into a width | the app, through `Fit` (*Words*) |
@@ -4014,7 +4018,8 @@ PageUp moves by the pane's rows less one.
 - After any other input the app scrolls the list to the core's offset, unless
   that is its first whole item already or the list is at its end and can't
   go further, as when the pane grew. Then it scrolls as little as shows the whole
-  selected row. Moves the app makes itself are not reported.
+  selected row, or not at all while the wheel has left that row off screen
+  (`Scroll::off_screen`). Moves the app makes itself are not reported.
 - `scroll_follow_matches_the_brute_force_window` gains a list in pixels with a
   pane of any fractional height, which it drives by these rules: a second input
   moves nothing, and the last row can be reached by scrolling and by End.
