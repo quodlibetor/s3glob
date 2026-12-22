@@ -78,17 +78,17 @@ impl<S: PageSource> Harness<S> {
 
     fn scroll(&self, pane: Pane) -> Scroll {
         match pane {
-            Pane::Results => self.app().view.results_scroll(),
-            Pane::History => self.app().view.history_scroll(),
+            Pane::Results => self.app().view().results_scroll(),
+            Pane::History => self.app().view().history_scroll(),
         }
     }
 
     /// The selected key or glob of `pane`.
     fn selected_text(&self, pane: Pane) -> Option<String> {
-        let view = &self.app().view;
+        let view = self.app().view();
         match pane {
             Pane::Results => view
-                .results_row(view.results_scroll().selected)
+                .results_row(view.results_scroll().selected())
                 .map(|row| row.key().to_owned()),
             Pane::History => self.selected_glob(),
         }
@@ -115,18 +115,18 @@ impl<S: PageSource> Harness<S> {
     }
 
     fn left(&self) -> Left {
-        let view = &self.app().view;
+        let view = self.app().view();
         Left {
             selected: (
                 self.selected_text(Pane::Results),
                 self.selected_text(Pane::History),
             ),
             marks: self.marked().into_iter().map(str::to_owned).collect(),
-            pattern: self.app().pattern.value().to_owned(),
+            pattern: self.app().pattern().value().to_owned(),
             focus: self.app().focus(),
             downloads: view.downloads().len(),
             live: view.live_downloads(),
-            sheet: self.app().sheet.is_some(),
+            sheet: self.app().sheet().is_some(),
             history: view.history().iter().map(|e| e.glob().to_owned()).collect(),
         }
     }
@@ -141,7 +141,7 @@ impl<S: PageSource> Harness<S> {
         }
         self.turn(list.pane(), turns).await;
         let scroll = self.scroll(list.pane());
-        assert_eq!(scroll.selected, index, "{list:?}");
+        assert_eq!(scroll.selected(), index, "{list:?}");
         assert!(scroll.off_screen(), "{list:?} {scroll:?}");
         assert_eq!(self.drawn_selected(list.pane()), None);
     }
@@ -192,7 +192,7 @@ async fn the_window_stays_where_the_wheel_left_it() {
         h.turn(Pane::Results, turns).await;
         assert!(h.scroll(Pane::Results).off_screen());
         let left = h.scroll(Pane::Results);
-        assert_eq!(left.offset, offset);
+        assert_eq!(left.offset(), offset);
         assert_eq!(h.step().await.input, "tick");
         assert_eq!(h.scroll(Pane::Results), left, "a tick");
         release.cancel();
@@ -207,10 +207,10 @@ async fn the_window_stays_where_the_wheel_left_it() {
     h.press(KeyCode::End).await;
     h.turn(Pane::Results, -1).await;
     h.turn(Pane::Results, 1).await;
-    assert_eq!(h.scroll(Pane::Results).offset, 13);
+    assert_eq!(h.scroll(Pane::Results).offset(), 13);
     release.cancel();
     h.run_to_end().await;
-    assert_eq!(h.scroll(Pane::Results).offset, 14, "above the count line");
+    assert_eq!(h.scroll(Pane::Results).offset(), 14, "above the count line");
 
     // A resize, in each list.
     for list in LISTS {
@@ -234,10 +234,13 @@ async fn the_window_stays_where_the_wheel_left_it() {
         assert!(left.off_screen());
         h.resize(WIDTH, HEIGHT + 12).await;
         let taller = h.scroll(list.pane());
-        assert_eq!((taller.offset, taller.off_screen()), (left.offset, false));
+        assert_eq!(
+            (taller.offset(), taller.off_screen()),
+            (left.offset(), false)
+        );
         h.resize(WIDTH, HEIGHT).await;
         let last = 40 - list.height();
-        assert_eq!(h.scroll(list.pane()).offset, last, "{list:?}");
+        assert_eq!(h.scroll(list.pane()).offset(), last, "{list:?}");
     }
 }
 
@@ -246,7 +249,7 @@ async fn the_window_stays_where_the_wheel_left_it() {
 async fn the_history_stays_where_the_wheel_left_it() {
     let at = |h: &Harness<FakeKeyspace>| {
         let scroll = h.scroll(Pane::History);
-        (scroll.offset, scroll.selected)
+        (scroll.offset(), scroll.selected())
     };
     // Nothing is chosen: a new query's entry is the selection.
     let (mut h, _fake) = forty(List::History).await;
@@ -277,10 +280,10 @@ async fn the_history_stays_where_the_wheel_left_it() {
         }
         // The Marked entry comes and goes.
         h.mark_first_row().await;
-        assert_eq!(h.app().view.history_len(), 43);
+        assert_eq!(h.app().view().history_len(), 43);
         assert_eq!(at(&h), (offset, index + 4));
         h.mark_first_row().await;
-        assert_eq!(h.app().view.history_len(), 42);
+        assert_eq!(h.app().view().history_len(), 42);
         assert_eq!(at(&h), (offset, index + 3));
         assert_eq!(h.selected_glob(), glob);
     }
@@ -294,7 +297,7 @@ async fn the_history_stays_where_the_wheel_left_it() {
         h.search(search).await;
     }
     let scroll = h.scroll(Pane::History);
-    assert_eq!((scroll.offset, scroll.selected), (3, 3));
+    assert_eq!((scroll.offset(), scroll.selected()), (3, 3));
     assert!(!scroll.off_screen());
     h.search(&glob).await;
     assert_eq!(at(&h), (0, 0));
@@ -343,7 +346,7 @@ async fn a_key_shows_an_off_screen_row_before_it_acts() {
             h.class(class).await;
             assert_eq!(h.left(), before, "{case}");
             assert_eq!(fake.requests().len(), requests, "{case}");
-            assert!(!h.app().view.typing(), "{case}");
+            assert!(!h.app().view().typing(), "{case}");
             assert_eq!(h.drawn_selected(list.pane()), Some(text.clone()), "{case}");
             assert!(!h.hint_line().contains(words), "{case}");
 
@@ -353,7 +356,7 @@ async fn a_key_shows_an_off_screen_row_before_it_acts() {
             match (list, class) {
                 (List::Search | List::Marked, K::Tab) => {
                     assert_eq!((&after.pattern, after.focus), (&text, Focus::Results));
-                    assert_eq!(h.app().view.phase().pattern(), Some(&*text), "{case}");
+                    assert_eq!(h.app().view().phase().pattern(), Some(&*text), "{case}");
                 }
                 (List::Search | List::Marked, K::Enter) => {
                     assert_eq!((&after.pattern, after.focus), (&text, Focus::Pattern));
@@ -370,14 +373,14 @@ async fn a_key_shows_an_off_screen_row_before_it_acts() {
                     assert!(!after.marks.contains(&text), "{case}");
                 }
                 // They are marked already: only the selection moves.
-                (List::Marked, K::ShiftDown) => assert_eq!(h.selected(), index + 1),
-                (List::Marked, K::ShiftUp) => assert_eq!(h.selected(), index - 1),
+                (List::Marked, K::ShiftDown) => assert_eq!(h.selected_file(), index + 1),
+                (List::Marked, K::ShiftUp) => assert_eq!(h.selected_file(), index - 1),
                 (List::History, K::Enter) => {
                     assert_eq!((&after.pattern, after.focus), (&text, Focus::Pattern));
                 }
                 (List::History, K::R) => {
                     assert_eq!((&after.pattern, after.focus), (&text, Focus::History));
-                    assert_eq!(h.app().view.phase().pattern(), Some(&*text), "{case}");
+                    assert_eq!(h.app().view().phase().pattern(), Some(&*text), "{case}");
                 }
                 (List::History, K::D) => {
                     assert_eq!((&after.pattern, after.sheet), (&text, true), "{case}");
@@ -391,12 +394,12 @@ async fn a_key_shows_an_off_screen_row_before_it_acts() {
     let (mut h, _fake) = forty(List::History).await;
     h.mark_first_row().await;
     h.leave_behind(List::History, 0, 3).await;
-    assert_eq!(h.app().view.history_at(), HistoryAt::OffScreen);
+    assert_eq!(h.app().view().history_at(), HistoryAt::OffScreen);
     h.press(KeyCode::Enter).await;
-    assert_eq!(h.app().view.results_show(), ResultsShow::Search);
-    assert_eq!(h.app().view.history_at(), HistoryAt::Marked);
+    assert_eq!(h.app().view().results_show(), ResultsShow::Search);
+    assert_eq!(h.app().view().history_at(), HistoryAt::Marked);
     h.press(KeyCode::Enter).await;
-    assert_eq!(h.app().view.results_show(), ResultsShow::MarkedList);
+    assert_eq!(h.app().view().results_show(), ResultsShow::MarkedList);
 
     // `d` in the results is about the search. The sheet's selected row names
     // its key, and the window is where it was.
@@ -417,14 +420,14 @@ async fn x_shows_an_off_screen_entry_before_it_cancels() {
     let mut h = turned_from(&["d/held-1", "e/1"], &["e/*", "d/*"], dir.path()).await;
     h.open_sheet().await;
     h.start().await;
-    assert_eq!(h.app().view.live_downloads(), 1);
+    assert_eq!(h.app().view().live_downloads(), 1);
     h.turn(Pane::History, 1).await;
     assert!(h.scroll(Pane::History).off_screen());
     h.press(KeyCode::Char('x')).await;
     assert_eq!(h.drawn_selected(Pane::History).as_deref(), Some("d/*"));
     assert!(!h.says().contains("cancel"), "{}", h.says());
     assert_eq!(h.step().await.input, "progress");
-    assert_eq!(h.app().view.live_downloads(), 1);
+    assert_eq!(h.app().view().live_downloads(), 1);
     h.press(KeyCode::Char('x')).await;
     h.until_ended().await;
     assert!(h.entry_line().starts_with('✗'), "{}", h.entry_line());
@@ -473,7 +476,7 @@ async fn a_move_starts_from_the_selected_row_wherever_the_window_is() {
                 }
                 h.class(class).await;
                 assert_eq!(h.app().focus(), list.focus(), "{case}");
-                assert_eq!(h.scroll(list.pane()).selected, want, "{case}");
+                assert_eq!(h.scroll(list.pane()).selected(), want, "{case}");
                 assert_eq!(
                     h.drawn_selected(list.pane()),
                     h.selected_text(list.pane()),
@@ -486,7 +489,7 @@ async fn a_move_starts_from_the_selected_row_wherever_the_window_is() {
         h.leave_behind(list, 0, 9).await;
         h.press(KeyCode::Up).await;
         assert_eq!(h.app().focus(), list.focus());
-        assert_eq!(h.scroll(list.pane()).selected, 0);
+        assert_eq!(h.scroll(list.pane()).selected(), 0);
         assert!(h.drawn_selected(list.pane()).is_some());
         h.press(KeyCode::Up).await;
         let leaves = match list {

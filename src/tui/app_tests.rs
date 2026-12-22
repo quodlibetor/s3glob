@@ -1,0 +1,2336 @@
+//! The keys and the query state machine: one test per row of
+//! ARCHITECTURE.md § TUI § Queries' transition table, with an exhaustiveness
+//! guard over (phase, input, guard case). Each drives a `Driver` through the
+//! real `next_input` and `apply` over a `Session` on a `Cache` over the fake
+//! keyspace, on a paused tokio clock, and reads the state and the core's
+//! words. The downloads' are in [`download`] and the marked files' in
+//! [`marks`]; what an app draws is that app's to test.
+
+mod download;
+mod marks;
+
+use std::collections::{BTreeSet, VecDeque};
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use aws_sdk_s3::primitives::DateTime;
+use futures::FutureExt as _;
+use tokio::time::Instant;
+
+use super::downloads;
+use super::driver::{
+    Config, DEBOUNCE, Driver, Finished, Flow, HistoryItem, Input, Matched, PhaseView, Selected,
+    Target, Viewport,
+};
+use super::input::{
+    Hint, HistoryAt, KEY_CLASSES, KeyClass, KeyOutcome, Pane, Panes, Quit, ResultsAt, ResultsShow,
+    StoredFocus, Then, handle_key,
+};
+use super::key::{Key, KeyCode, Modifiers};
+use super::limit::LimitBox;
+use super::line_edit::LineBox;
+use super::marks::Marking;
+use super::scroll::{Move, Scroll, Wheel};
+use super::sheet::{self, Field, StartRequest, refusal_words};
+use super::state::{App, Focus, LimitShown};
+use super::status::{self, Fit as _};
+use super::testing::*;
+use crate::download::KeyRefusal;
+use crate::glob_matcher::{PrefixLimit, PrefixResult};
+use crate::listing::fake::{FakeKeyspace, FakeRequest};
+use crate::listing::parked::Parked;
+use crate::listing::{PageRequest, PageSource};
+use crate::run_control::{ErrorPolicy, Lost};
+use crate::session::{Clock as _, CoverageReport, Failure, QueryEvent, RunState, TerminalStatus};
+use s3glob::object::S3Object;
+
+/// An app with nothing of its own: the driver, and the inputs sent to it.
+struct Harness<S: PageSource> {
+    driver: Driver<S>,
+    /// Read before the driver is waited for, as an app's own events are.
+    sent: VecDeque<Input>,
+    fixture: Fixture<S>,
+}
+
+impl<S: PageSource> Drive for Harness<S> {
+    type Source = S;
+    type Flow = Flow;
+
+    fn on(fixture: Fixture<S>, config: Config) -> Self {
+        let viewport = Viewport {
+            results: 27,
+            history: 13,
+        };
+        Harness {
+            driver: Driver::new(fixture.cache.clone(), config, viewport),
+            sent: VecDeque::new(),
+            fixture,
+        }
+    }
+
+    fn fixture(&self) -> &Fixture<S> {
+        &self.fixture
+    }
+
+    fn driver(&self) -> &Driver<S> {
+        &self.driver
+    }
+
+    fn driver_mut(&mut self) -> &mut Driver<S> {
+        &mut self.driver
+    }
+
+    fn send_key(&mut self, key: Key) {
+        self.sent.push_back(Input::Key {
+            key,
+            selected: Selected::Nothing,
+        });
+    }
+
+    async fn step(&mut self) -> Step<Flow> {
+        let input = match self.sent.pop_front() {
+            Some(input) => input,
+            None => self.driver.next_input().await,
+        };
+        Step {
+            input: input_name(&input),
+            flow: self.driver.apply(input),
+        }
+    }
+
+    fn nothing_ready(&mut self) -> bool {
+        self.sent.is_empty() && self.driver.next_input().now_or_never().is_none()
+    }
+
+    fn feed(&mut self, input: Input) -> Flow {
+        self.driver.apply(input)
+    }
+}
+
+/// What the core says, in its words, each whole.
+impl<S: PageSource> Harness<S> {
+    /// The status line, its two halves apart.
+    fn says(&self) -> String {
+        let line = status::line(self.app(), self.fixture.clock.now());
+        let (left, right) = status::words(&line, &Chars(1), 118);
+        format!("{left}  {right}").trim_end().to_owned()
+    }
+
+    fn results_title(&self) -> String {
+        status::results_title(self.app()).0
+    }
+
+    fn hint_line(&self) -> String {
+        let hints = status::current_hints(self.app());
+        let words: Vec<&str> = hints.iter().map(|hint| hint.words).collect();
+        words.join(" · ")
+    }
+
+    /// The second line of the newest query's entry.
+    fn entry_line(&self) -> String {
+        self.entry_line_of(0)
+    }
+
+    /// The second line of the `i`th query's entry, the newest being 0.
+    fn entry_line_of(&self, i: usize) -> String {
+        let view = self.app().view();
+        let entry = &view.history()[i];
+        let of = HistoryItem::Query(entry).download_of();
+        let download = downloads::of_entry(view.downloads(), &of);
+        let now = self.fixture.clock.now();
+        status::history_state(entry, download.as_ref(), now, &Chars(1), 38)
+    }
+
+    /// The limit control, while it is shown: the words above its text, the
+    /// text, and the words below.
+    fn limit_shown(&self) -> Option<[String; 3]> {
+        let limit = self.app().limit_box()?;
+        let (above, below) = status::limit_words(limit);
+        Some([above, limit.text().value().to_owned(), below])
+    }
+
+    /// The value of a field of the open sheet.
+    fn sheet_value(&self, field: Field) -> String {
+        let (sheet, view) = (self.app().sheet().unwrap(), self.app().view());
+        match field {
+            Field::What => sheet::what_words(sheet, view),
+            Field::To => sheet.to().value().to_owned(),
+            Field::Paths => sheet.paths_words().to_owned(),
+            Field::Flatten => sheet.flatten_words().to_owned(),
+        }
+    }
+
+    /// What the open sheet will take, or why it can't start.
+    fn sheet_says(&self) -> String {
+        match sheet::plan(self.app().sheet().unwrap(), self.app().view()) {
+            Ok(plan) => status::plan_words(plan.total(), plan.set(), plan.elsewhere()),
+            Err(refusal) => refusal_words(&refusal),
+        }
+    }
+
+    /// Where the open sheet's objects go, or why one is refused.
+    fn preview(&self) -> Vec<String> {
+        let Ok(plan) = sheet::plan(self.app().sheet().unwrap(), self.app().view()) else {
+            return Vec::new();
+        };
+        let line = |path: Result<PathBuf, KeyRefusal>| match path {
+            Ok(path) => path.display().to_string(),
+            Err(refusal) => refusal.to_string(),
+        };
+        plan.preview(plan.total().objects)
+            .into_iter()
+            .map(line)
+            .collect()
+    }
+}
+
+fn plain(code: KeyCode) -> Key {
+    Key::new(code, Modifiers::NONE)
+}
+
+fn press(app: &mut App, code: KeyCode) -> KeyOutcome {
+    press_event(app, plain(code))
+}
+
+/// A search's results on their first row, or with none.
+const NO_ROWS: Panes = Panes {
+    results_at: ResultsAt::FirstRow,
+    results: ResultsShow::Search,
+    history: HistoryAt::Query,
+};
+
+/// A key in an app with no query, so with no limit control.
+fn press_event(app: &mut App, key: Key) -> KeyOutcome {
+    handle_key(&mut app.focus, &mut app.pattern, None, NO_ROWS, key)
+}
+
+#[test]
+fn q_is_text_in_the_pattern_and_quits_elsewhere_and_ctrl_c_always_quits() {
+    let mut app = App::new("bkt".to_owned());
+    assert_eq!(press(&mut app, KeyCode::Char('q')), KeyOutcome::Edited);
+    assert_eq!(app.pattern().value(), "q");
+    let ctrl_c = KeyClass::CtrlC.example();
+    assert_eq!(press_event(&mut app, ctrl_c), KeyOutcome::Quit(Quit::Now));
+    assert_eq!(app.pattern().value(), "q");
+
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(
+        press(&mut app, KeyCode::Char('q')),
+        KeyOutcome::Quit(Quit::Ask)
+    );
+}
+
+fn p_keys(range: std::ops::Range<usize>) -> Vec<String> {
+    range.map(|i| format!("p/{i:03}")).collect()
+}
+
+/// Rows 8 and 21: the old query has sent its first pages' matches, which
+/// the TUI has not read, and is parked on a later page; the refinement
+/// supersedes it, none of those matches reach the rows, and it ends
+/// cancelled.
+#[tokio::test(start_paused = true)]
+async fn a_refining_key_cancels_the_running_query_and_issues_the_next() {
+    let (mut h, reached, release) = Harness::parked_p();
+    h.type_text("p/**").await;
+    assert_eq!(h.step().await.input, "deadline");
+    h.until_parked(&reached, 1).await;
+    h.backspaces(2).await;
+    h.type_text("00?").await;
+    tokio::time::advance(DEBOUNCE).await;
+    assert_eq!(h.step().await.input, "deadline");
+    assert_eq!(
+        h.driver().finishing(),
+        1,
+        "the old handle went to finishing"
+    );
+    assert!(h.app().view().rows().is_none(), "{:?}", h.row_keys());
+    release.cancel();
+    h.run_to_end().await;
+    assert_eq!(h.row_keys(), p_keys(0..10));
+    let new_owner = h.app().view().rows().unwrap().owner();
+    assert_eq!(h.app().view().phase().id(), Some(new_owner));
+    h.step_until(Harness::settled).await;
+    assert_eq!(
+        h.history(),
+        [("p/00?", RunState::Complete), ("p/**", CANCELLED)]
+    );
+
+    // In `Ending`, the refinement is issued and the old finish, already in
+    // flight, becomes another's.
+    let (mut e, _release) = Harness::in_phase(PhaseKind::Ending).await;
+    e.backspaces(1).await;
+    e.type_text("1").await;
+    tokio::time::advance(DEBOUNCE).await;
+    assert_eq!(e.step().await.input, "deadline");
+    assert_eq!(phase(&e), "Running");
+    assert_eq!(e.app().view().phase().pattern(), Some("p/001"));
+    e.run_to_end().await;
+    e.step_until(Harness::settled).await;
+    assert_eq!(e.row_keys(), ["p/001"]);
+    assert_eq!(
+        e.history(),
+        [("p/001", RunState::Complete), ("p/00?", RunState::Complete)]
+    );
+}
+
+/// Row 19.
+#[tokio::test(start_paused = true)]
+async fn a_parse_error_shows_in_the_status_line_and_keeps_the_results() {
+    let (mut h, _fake) = Harness::fake(&KEYS, 10);
+    h.list("foo/*").await;
+    assert_eq!(h.row_keys(), ["foo/a", "foo/b", "foo/c"]);
+    h.type_text("{").await;
+    h.run_to_end().await;
+    assert_eq!(
+        h.history(),
+        [("foo/*", RunState::Complete)],
+        "a parse error never reaches the history"
+    );
+    assert!(h.says().starts_with("parse error: "), "{}", h.says());
+    assert_eq!(h.row_keys(), ["foo/a", "foo/b", "foo/c"]);
+    assert!(
+        h.results_title().contains("previous results: foo/* "),
+        "{}",
+        h.results_title()
+    );
+    // The error stays while the person keeps typing.
+    h.type_text("x").await;
+    assert!(h.says().starts_with("parse error: "), "{}", h.says());
+}
+
+/// Row 38: a glob the TUI starts with is in the box, cursor at its end,
+/// and is issued before any key or the debounce.
+#[tokio::test(start_paused = true)]
+async fn a_startup_glob_is_issued_at_once() {
+    let fake = FakeKeyspace::new(KEYS.iter().map(|k| (*k).to_owned()), 10);
+    let mut h = Harness::starting_with(fake, "foo/?", glob_options(10_000), ErrorPolicy::KeepGoing);
+    assert_eq!(h.app().pattern().value(), "foo/?");
+    assert_eq!(h.app().pattern().cursor(), "foo/?".len());
+    assert_eq!(h.app().focus(), Focus::Pattern);
+    assert_eq!(phase(&h), "Running", "before any input");
+    assert!(!h.app().view().typing(), "no debounce is waiting");
+    assert_eq!(h.history(), [("foo/?", RunState::Listing)]);
+    let seen = h.step_until(|h| phase(h) == "Ended").await;
+    assert!(
+        !seen.contains(&"key") && !seen.contains(&"deadline"),
+        "{seen:?}"
+    );
+    assert_eq!(h.row_keys(), ["foo/a", "foo/b", "foo/c"]);
+    assert_eq!(h.history(), [("foo/?", RunState::Complete)]);
+}
+
+/// Row 38: a startup glob that does not parse is in the box with the
+/// parse error showing, as if it had been typed.
+#[tokio::test(start_paused = true)]
+async fn an_invalid_startup_glob_shows_its_parse_error() {
+    let fake = FakeKeyspace::new(KEYS.iter().map(|k| (*k).to_owned()), 10);
+    let mut h = Harness::starting_with(fake, "{", glob_options(10_000), ErrorPolicy::KeepGoing);
+    h.run_to_end().await;
+    assert_eq!(h.app().pattern().value(), "{");
+    assert!(h.says().starts_with("parse error: "), "{}", h.says());
+    assert_eq!(h.history(), [], "a parse error never reaches the history");
+}
+
+/// Row 9: a refinement served from the cache shows the age of what it was
+/// served from.
+#[tokio::test(start_paused = true)]
+async fn a_cache_hit_shows_its_listing_age() {
+    let (mut h, fake) = Harness::fake(&KEYS, 10);
+    h.list("foo/*").await;
+    assert!(h.says().contains("listed just now"), "{}", h.says());
+    let requests = fake.requests().len();
+    h.fixture().clock.set(1180);
+    h.backspaces(1).await;
+    h.list("a*").await;
+    assert_eq!(h.app().pattern().value(), "foo/a*");
+    assert_eq!(h.row_keys(), ["foo/a"]);
+    assert_eq!(fake.requests().len(), requests, "a cache hit asks nothing");
+    assert!(h.says().contains("listed 3m ago"), "{}", h.says());
+}
+
+/// Row 1, in every phase.
+#[tokio::test(start_paused = true)]
+async fn an_edit_arms_the_debounce_and_the_next_edit_resets_it() {
+    let (mut h, _fake) = Harness::fake(&KEYS, 10);
+    h.type_text("f").await;
+    assert!(h.app().view().typing());
+    tokio::time::advance(DEBOUNCE - Duration::from_millis(50)).await;
+    h.type_text("oo/*").await;
+    let last_edit = Instant::now();
+    // The first deadline would have passed 50 ms after the second edit.
+    assert!(h.nothing_ready());
+    assert_eq!(h.step().await.input, "deadline");
+    assert_eq!(last_edit.elapsed(), DEBOUNCE);
+    assert_eq!(phase(&h), "Running");
+    h.run_to_end().await;
+
+    h.type_text("x").await;
+    assert!(h.app().view().typing(), "an edit in Ended arms it");
+
+    let (mut p, _fake, reached, _release) = Harness::parked();
+    p.type_text("foo/*").await;
+    assert_eq!(p.step().await.input, "deadline");
+    p.until_parked(&reached, 1).await;
+    p.type_text("x").await;
+    assert_eq!(phase(&p), "Running");
+    assert!(p.app().view().typing(), "an edit in Running arms it");
+
+    let (mut e, _release) = Harness::in_phase(PhaseKind::Ending).await;
+    e.type_text("x").await;
+    assert_eq!(phase(&e), "Ending");
+    assert!(e.app().view().typing(), "an edit in Ending arms it");
+}
+
+/// Rows 2, 3 and 4.
+#[tokio::test(start_paused = true)]
+async fn an_edit_that_empties_the_pattern_clears_the_results() {
+    // Ended (and Idle: the edits on the way down do nothing more).
+    let (mut h, _fake) = Harness::fake(&KEYS, 10);
+    h.list("foo/*").await;
+    h.backspaces(5).await;
+    assert_eq!(phase(&h), "Idle");
+    assert!(h.app().view().rows().is_none());
+    assert!(!h.app().view().typing());
+    h.type_text("x").await;
+    h.backspaces(1).await;
+    assert!(!h.app().view().typing(), "an edit to empty in Idle disarms");
+
+    // Running: the query is cancelled and finished.
+    let (mut p, _fake, reached, _release) = Harness::parked();
+    p.type_text("foo/*").await;
+    assert_eq!(p.step().await.input, "deadline");
+    p.until_parked(&reached, 1).await;
+    p.backspaces(5).await;
+    assert_eq!(phase(&p), "Idle");
+    assert_eq!(p.driver().finishing(), 1);
+    p.step_until(Harness::settled).await;
+    assert_eq!(p.history(), [("foo/*", CANCELLED)]);
+    assert!(p.app().view().rows().is_none());
+
+    // Ending: its finish becomes another's.
+    let (mut e, _fake) = Harness::fake(&KEYS, 10);
+    e.type_text("foo/*").await;
+    e.step_until(|e| phase(e) == "Ending").await;
+    e.backspaces(5).await;
+    assert_eq!(phase(&e), "Idle");
+    e.step_until(Harness::settled).await;
+    assert_eq!(phase(&e), "Idle");
+    assert_eq!(e.history(), [("foo/*", RunState::Complete)]);
+    assert!(e.app().view().rows().is_none());
+}
+
+/// Row 5, in every phase: a cursor move, a key on the button and one that
+/// means nothing change no query.
+#[tokio::test(start_paused = true)]
+async fn keys_that_leave_the_text_alone_change_no_query() {
+    let (mut h, _fake) = Harness::fake(&KEYS, 10);
+    h.list("foo/*").await;
+    for code in [KeyCode::Left, KeyCode::Home, KeyCode::Tab, KeyCode::Other] {
+        assert_eq!(h.press(code).await.flow, Flow::Continue);
+    }
+    assert_eq!(h.app().focus(), Focus::Download);
+    assert_eq!(h.app().pattern().value(), "foo/*");
+    assert!(!h.app().view().typing());
+    assert_eq!(phase(&h), "Ended");
+    assert_eq!(h.history(), [("foo/*", RunState::Complete)]);
+
+    for kind in [PhaseKind::Running, PhaseKind::Ending] {
+        let (mut p, _release) = Harness::in_phase(kind).await;
+        let finishing = p.driver().finishing();
+        assert_eq!(p.press(KeyCode::Left).await.input, "key");
+        assert_eq!(phase(&p), format!("{kind:?}"));
+        assert!(!p.app().view().typing(), "{kind:?}");
+        assert_eq!(p.driver().finishing(), finishing, "{kind:?}");
+    }
+}
+
+/// Row 7, in every phase that has an issued pattern.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_on_the_issued_pattern_issues_nothing() {
+    let (mut h, fake) = Harness::fake(&KEYS, 10);
+    h.list("foo/*").await;
+    let requests = fake.requests().len();
+    h.type_text("x").await;
+    h.backspaces(1).await;
+    assert_eq!(h.step().await.input, "deadline");
+    assert!(!h.app().view().typing());
+    assert_eq!(phase(&h), "Ended");
+    assert!(h.nothing_ready());
+    assert_eq!(h.history(), [("foo/*", RunState::Complete)]);
+    assert_eq!(fake.requests().len(), requests);
+
+    let (mut p, _fake, reached, _release) = Harness::parked();
+    p.type_text("foo/*").await;
+    assert_eq!(p.step().await.input, "deadline");
+    p.until_parked(&reached, 1).await;
+    p.type_text("x").await;
+    p.backspaces(1).await;
+    tokio::time::advance(DEBOUNCE).await;
+    assert_eq!(p.step().await.input, "deadline");
+    assert_eq!(phase(&p), "Running");
+    assert_eq!(p.driver().finishing(), 0, "the running query was kept");
+
+    // The deadline comes before the finish in the select, so it is read
+    // while the query is still `Ending`.
+    let (mut e, _release) = Harness::in_phase(PhaseKind::Ending).await;
+    e.type_text("x").await;
+    e.backspaces(1).await;
+    tokio::time::advance(DEBOUNCE).await;
+    assert_eq!(e.step().await.input, "deadline");
+    assert_eq!(phase(&e), "Ending");
+}
+
+/// Rows 10 and 11: Enter issues at once, in every phase; on an empty
+/// pattern (only ever `Idle`) it does nothing.
+#[tokio::test(start_paused = true)]
+async fn enter_issues_at_once_even_for_the_same_pattern() {
+    let (mut h, _fake) = Harness::fake(&KEYS, 10);
+    assert_eq!(h.press(KeyCode::Enter).await.input, "key");
+    assert_eq!(phase(&h), "Idle", "Enter on an empty pattern does nothing");
+    h.type_text("foo/*").await;
+    h.press(KeyCode::Enter).await;
+    assert_eq!(phase(&h), "Running");
+    assert!(!h.app().view().typing());
+    h.run_to_end().await;
+    h.press(KeyCode::Enter).await;
+    assert_eq!(phase(&h), "Running", "the same pattern again");
+    assert_eq!(
+        h.history(),
+        [("foo/*", RunState::Listing)],
+        "one entry per glob"
+    );
+    h.run_to_end().await;
+    assert_eq!(h.history(), [("foo/*", RunState::Complete)]);
+
+    let (mut p, _fake, reached, release) = Harness::parked();
+    p.type_text("foo/*").await;
+    p.press(KeyCode::Enter).await;
+    p.until_parked(&reached, 1).await;
+    p.press(KeyCode::Enter).await;
+    assert_eq!(
+        p.driver().finishing(),
+        1,
+        "the old handle went to finishing"
+    );
+    release.cancel();
+    p.run_to_end().await;
+    p.step_until(Harness::settled).await;
+    assert_eq!(
+        p.history(),
+        [("foo/*", RunState::Complete)],
+        "the superseded run's cancel does not overwrite the newer run"
+    );
+
+    let (mut e, _release) = Harness::in_phase(PhaseKind::Ending).await;
+    e.press(KeyCode::Enter).await;
+    assert_eq!(phase(&e), "Running", "Enter in Ending");
+}
+
+/// Rows 12 and 13: the first pages' matches arrive while a later page is
+/// parked; once released, the rest append. The next query's first match
+/// replaces them.
+#[tokio::test(start_paused = true)]
+async fn the_first_matches_replace_the_rows_and_later_ones_append() {
+    let (mut h, reached, release) = Harness::parked_p();
+    h.type_text("p/**").await;
+    h.step_until(|h| h.app().view().rows().is_some()).await;
+    h.until_parked(&reached, 1).await;
+    let first = h.row_keys();
+    assert!(!first.is_empty() && first.len() < 100, "{first:?}");
+    assert_eq!(first, p_keys(0..first.len()));
+    release.cancel();
+    h.run_to_end().await;
+    assert_eq!(h.row_keys(), p_keys(0..100));
+    let owner = h.app().view().rows().unwrap().owner();
+
+    h.backspaces(2).await;
+    h.type_text("09?").await;
+    h.step_until(|h| h.app().view().rows().is_some_and(|r| r.owner() != owner))
+        .await;
+    h.run_to_end().await;
+    assert_eq!(h.row_keys(), p_keys(90..100));
+}
+
+/// Rows 14 and 15.
+#[tokio::test(start_paused = true)]
+async fn listing_failures_and_the_limit_show_while_listing() {
+    let (mut h, fake) = Harness::fake(&KEYS, 1);
+    fake.fail_page("foo/", Some("/"), None, 1);
+    h.type_text("foo/*").await;
+    h.step_until(|h| {
+        matches!(h.app().view().phase().view(), PhaseView::Listing(p) if !p.failures.is_empty())
+    })
+    .await;
+    assert!(h.says().contains("1 listing error"), "{}", h.says());
+
+    let keys: Vec<String> = (0..5).map(|i| format!("d{i}/x")).collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let (mut l, _fake) = Harness::fake_with(&keys, 10, glob_options(2), ErrorPolicy::KeepGoing);
+    l.type_text("*/x").await;
+    l.step_until(|l| {
+        matches!(l.app().view().phase().view(), PhaseView::Listing(_)) && l.app().view().limit_hit()
+    })
+    .await;
+    assert!(
+        l.says().starts_with("listing · 0 matches · prefix limit "),
+        "{}",
+        l.says()
+    );
+}
+
+/// The status line's size is the sum over every batch, of objects alone.
+#[test]
+fn matched_adds_up_batches_and_counts_prefixes_apart() {
+    let object = |key: &str, size: i64| {
+        PrefixResult::Object(S3Object {
+            key: key.to_owned(),
+            size,
+            last_modified: DateTime::from_secs(0),
+            etag: None,
+            storage_class: None,
+            checksum_algorithms: None,
+            restore_status: None,
+        })
+    };
+    let mut matched = Matched::default();
+    matched.add(&[object("a", 5), PrefixResult::Prefix("b/".to_owned())]);
+    matched.add(&[object("c", 7)]);
+    assert_eq!(
+        matched,
+        Matched {
+            objects: 2,
+            prefixes: 1,
+            bytes: 12
+        }
+    );
+    assert_eq!(matched.total(), 3);
+}
+
+/// Row 17's other case.
+#[tokio::test(start_paused = true)]
+async fn a_query_with_no_matches_empties_the_results() {
+    let (mut h, _fake) = Harness::fake(&KEYS, 10);
+    h.list("foo/*").await;
+    h.backspaces(5).await;
+    h.list("zzz/*").await;
+    assert_eq!(h.row_keys(), Vec::<String>::new());
+    assert!(
+        h.results_title().contains("Results: zzz/* · 0 "),
+        "{}",
+        h.results_title()
+    );
+    assert!(h.says().starts_with("0 matches"), "{}", h.says());
+}
+
+/// Row 18.
+#[tokio::test(start_paused = true)]
+async fn an_incomplete_query_says_why() {
+    let (mut h, fake) = Harness::fake(&KEYS, 1);
+    fake.fail_page("foo/", Some("/"), None, 1);
+    h.list("foo/*").await;
+    let status = h.says();
+    assert!(
+        status.contains("· incomplete · 1 listing error: "),
+        "{status}"
+    );
+    assert!(
+        h.results_title().contains("· incomplete"),
+        "{}",
+        h.results_title()
+    );
+    assert_eq!(h.history(), [("foo/*", FAILED)]);
+}
+
+/// Row 24, in every phase: a tick reads a stale cache size and changes
+/// nothing else.
+#[tokio::test(start_paused = true)]
+async fn a_tick_refreshes_a_stale_cache_size_and_nothing_else() {
+    let (mut h, _fake) = Harness::fake(&KEYS, 10);
+    assert_eq!(h.app().cache_bytes, 0);
+    h.list("foo/*").await;
+    assert_eq!(h.app().cache_bytes, 0, "a finish only marks the size stale");
+    assert_eq!(h.step().await.input, "tick");
+    let stored = h.fixture().cache.stats().stored_bytes;
+    assert!(stored > 0);
+    assert_eq!(h.app().cache_bytes, stored);
+    assert_eq!(phase(&h), "Ended");
+
+    // A tick is applied directly: in `Ending` the finish is always ready
+    // before it.
+    for kind in PHASES {
+        let (mut p, _release) = Harness::in_phase(kind).await;
+        assert_eq!(p.feed(Input::Tick), Flow::Continue);
+        assert_eq!(phase(&p), format!("{kind:?}"));
+        assert!(!p.app().view().typing(), "{kind:?}");
+    }
+}
+
+/// Row 27, in every phase.
+#[tokio::test(start_paused = true)]
+async fn ctrl_c_quits_from_the_download_button() {
+    for kind in PHASES {
+        let (mut h, _release) = Harness::in_phase(kind).await;
+        h.press(KeyCode::Tab).await;
+        assert_eq!(h.app().focus(), Focus::Download);
+        h.send_key(KeyClass::CtrlC.example());
+        assert_eq!(h.step().await.flow, Flow::Quit, "{kind:?}");
+    }
+}
+
+/// Row 27: dropping the driver at quit cancels the running query.
+#[tokio::test(start_paused = true)]
+async fn quitting_cancels_the_running_query() {
+    let (mut h, fake, reached, release) = Harness::parked();
+    h.type_text("foo/*").await;
+    h.press(KeyCode::Enter).await;
+    h.until_parked(&reached, 1).await;
+    h.send_key(KeyClass::CtrlC.example());
+    assert_eq!(h.step().await.flow, Flow::Quit);
+    drop(h);
+    let requests = fake.requests().len();
+    release.cancel();
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(fake.requests().len(), requests, "no page after the quit");
+}
+
+/// Row 21, in every phase: another query's finish changes neither the
+/// phase nor the rows, and the TUI keeps no history of its own: the
+/// session recorded that run. It is applied directly, since the phase a
+/// real superseded finish lands in depends on scheduling.
+#[tokio::test(start_paused = true)]
+async fn another_querys_finish_changes_neither_the_phase_nor_the_rows() {
+    for kind in PHASES {
+        let (mut h, _release) = Harness::in_phase(kind).await;
+        let rows = h.row_keys();
+        let history = h.app().view().history().to_vec();
+        let other = Finished::sample(TerminalStatus::Cancelled {
+            report: CoverageReport::default(),
+        });
+        assert_eq!(h.feed(Input::Finished(other)), Flow::Continue);
+        assert_eq!(phase(&h), format!("{kind:?}"));
+        assert_eq!(h.row_keys(), rows, "{kind:?}");
+        assert_eq!(h.app().view().history(), history, "{kind:?}");
+    }
+}
+
+/// Fails to compile when `Focus` gains a variant; add it to `Focus::ALL`.
+fn focus_index(focus: Focus) -> usize {
+    match focus {
+        Focus::Pattern => 0,
+        Focus::Download => 1,
+        Focus::Limit => 2,
+        Focus::Results => 3,
+        Focus::History => 4,
+    }
+}
+
+/// The limit control of a query that stopped at 5 with 6 found, holding
+/// `text` with the cursor moved left from the end `left` times.
+fn limit_box(text: &str, left: usize) -> LimitBox {
+    let mut limit = LimitBox::new(PrefixLimit::at(small(5), "*", 6));
+    limit.apply(&Key::new(KeyCode::Char('u'), Modifiers::CTRL));
+    for c in text.chars() {
+        limit.apply(&plain(KeyCode::Char(c)));
+    }
+    for _ in 0..left {
+        limit.apply(&plain(KeyCode::Left));
+    }
+    assert_eq!(limit.text().value(), text);
+    limit
+}
+
+/// 011's deferral: Shift-Tab is `prev`, which undoes `next`, and visits
+/// every control shown; Tab follows `next` until the results, where it
+/// picks. The limit control is in the order only while it is shown.
+#[test]
+fn focus_cycle_visits_every_control_and_shift_tab_reverses_it() {
+    use Focus as F;
+    for (i, focus) in Focus::ALL.into_iter().enumerate() {
+        assert_eq!(focus_index(focus), i, "Focus::ALL is in Tab order");
+    }
+    for (shown, want_tab, want_back) in [
+        (
+            LimitShown::No,
+            vec![F::Download, F::Results, F::Results],
+            vec![F::Download, F::Pattern, F::History, F::Results],
+        ),
+        (
+            LimitShown::Yes,
+            vec![F::Download, F::Limit, F::Results, F::Results],
+            vec![F::Limit, F::Download, F::Pattern, F::History, F::Results],
+        ),
+    ] {
+        for focus in Focus::ALL {
+            if focus == F::Limit && shown == LimitShown::No {
+                continue;
+            }
+            assert_eq!(focus.next(shown).prev(shown), focus, "{shown:?}");
+            assert_eq!(focus.prev(shown).next(shown), focus, "{shown:?}");
+        }
+        let mut limit = match shown {
+            LimitShown::Yes => Some(limit_box("50", 0)),
+            LimitShown::No => None,
+        };
+        let mut focus = StoredFocus::new(F::Pattern);
+        let mut pattern = LineBox::default();
+        let mut press = |focus: &mut StoredFocus, code| {
+            let key = plain(code);
+            let outcome = handle_key(focus, &mut pattern, limit.as_mut(), NO_ROWS, key);
+            (focus.get(shown), outcome)
+        };
+        let mut tab = Vec::new();
+        for _ in &want_tab {
+            let from = focus.get(shown);
+            let (at, outcome) = press(&mut focus, KeyCode::Tab);
+            tab.push(at);
+            let want = match from {
+                F::Results => KeyOutcome::Pick(Then::Run),
+                F::Pattern | F::Download | F::Limit | F::History => KeyOutcome::Nothing,
+            };
+            assert_eq!(outcome, want, "{shown:?} {from:?}");
+        }
+        assert_eq!(tab, want_tab, "{shown:?}");
+        let mut back = Vec::new();
+        for _ in &want_back {
+            let (at, outcome) = press(&mut focus, KeyCode::BackTab);
+            back.push(at);
+            assert_eq!(outcome, KeyOutcome::Nothing);
+        }
+        assert_eq!(back, want_back, "{shown:?}");
+        focus = StoredFocus::new(F::History);
+        assert_eq!(
+            press(&mut focus, KeyCode::Tab),
+            (F::Pattern, KeyOutcome::Nothing),
+            "Tab from the history wraps to the pattern box"
+        );
+    }
+}
+
+/// Rows that change hands start at the top: at the new query's first
+/// match, not when it is issued.
+#[tokio::test(start_paused = true)]
+async fn a_new_query_resets_the_selection_to_the_top() {
+    let keys: Vec<String> = (0..40).map(|i| format!("k/{i:02}")).collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let (mut h, _fake) = Harness::fake(&keys, 10);
+    h.list("k/??").await;
+    h.press(KeyCode::Tab).await;
+    h.press(KeyCode::Tab).await;
+    h.press(KeyCode::End).await;
+    let scrolled = h.app().view().results_scroll();
+    assert_eq!(scrolled.selected, 39);
+    h.press(KeyCode::BackTab).await;
+    h.press(KeyCode::BackTab).await;
+    assert_eq!(h.app().focus(), Focus::Pattern);
+    h.backspaces(2).await;
+    h.type_text("3?").await;
+    assert_eq!(h.step().await.input, "deadline");
+    assert_eq!(phase(&h), "Running");
+    assert_eq!(
+        h.app().view().results_scroll(),
+        scrolled,
+        "the previous rows keep their place until new rows replace them"
+    );
+    h.run_to_end().await;
+    assert_eq!(h.row_keys().len(), 10);
+    assert_eq!(h.app().view().results_scroll(), Scroll::TOP);
+}
+
+/// The selected entry is a non-match that the next settled query folds
+/// away: the selection falls to the newest entry (*History § Selection*).
+#[tokio::test(start_paused = true)]
+async fn a_selected_entry_that_folds_away_selects_the_newest() {
+    let (mut h, _fake) = Harness::fake(&KEYS, 10);
+    h.list("foo/?").await;
+    h.backspaces(5).await;
+    h.list("zz?").await;
+    assert_eq!(
+        h.history(),
+        [("zz?", RunState::Complete), ("foo/?", RunState::Complete)]
+    );
+    h.focus_history().await;
+    h.press(KeyCode::Home).await;
+    assert_eq!(h.selected_glob().as_deref(), Some("zz?"));
+
+    h.press(KeyCode::Tab).await;
+    assert_eq!(h.app().focus(), Focus::Pattern);
+    h.backspaces(3).await;
+    h.list("bar/?").await;
+    assert_eq!(
+        h.history(),
+        [("bar/?", RunState::Complete), ("foo/?", RunState::Complete)]
+    );
+    assert_eq!(h.selected_glob().as_deref(), Some("bar/?"));
+}
+
+/// Rows 18 and 33: a listing that fails partway leaves an entry marked
+/// incomplete; `r` issues it again at once, in every phase, and the
+/// cache resumes it where it stopped.
+#[tokio::test(start_paused = true)]
+async fn an_incomplete_entry_is_marked_and_r_resumes_it_from_the_cache() {
+    let (mut h, fake) = Harness::fake(&KEYS, 1);
+    fake.fail_page("foo/", Some("/"), None, 1);
+    h.list("foo/*").await;
+    assert_eq!(h.history(), [("foo/*", FAILED)]);
+    let state = h.entry_line();
+    assert!(state.ends_with(" · incomplete · just now"), "{state}");
+
+    let requests = fake.requests().len();
+    h.backspaces(5).await;
+    h.focus_history().await;
+    assert_eq!(h.press(KeyCode::Char('r')).await.input, "key");
+    assert_eq!(phase(&h), "Running", "r issues at once");
+    assert_eq!(h.app().pattern().value(), "foo/*");
+    h.run_to_end().await;
+
+    let listings: Vec<Option<crate::listing::Position>> = fake.requests()[requests..]
+        .iter()
+        .filter_map(|r| match r {
+            FakeRequest::List(PageRequest {
+                prefix,
+                delimiter,
+                max_keys: None,
+                position,
+            }) if prefix == "foo/" && delimiter.as_deref() == Some("/") => Some(position.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!listings.is_empty(), "the rerun listed foo/");
+    assert!(
+        listings.iter().all(Option::is_some),
+        "resumed, never from the start: {listings:?}"
+    );
+    assert_eq!(h.history(), [("foo/*", RunState::Complete)]);
+    assert_eq!(h.row_keys(), ["foo/a", "foo/b", "foo/c"]);
+    assert_eq!(h.entry_line(), "  3 matches · just now");
+
+    for kind in PHASES {
+        let (mut p, _release) = Harness::with_history(kind).await;
+        p.focus_history().await;
+        let glob = p.selected_glob().unwrap();
+        p.press(KeyCode::Char('r')).await;
+        assert_eq!(phase(&p), "Running", "{kind:?}");
+        assert_eq!(p.app().view().phase().pattern(), Some(glob.as_str()));
+        assert_eq!(p.app().pattern().value(), glob, "{kind:?}");
+        assert_eq!(p.app().focus(), Focus::History, "{kind:?}");
+    }
+}
+
+/// Rows 32, 34 and 42, in every phase: with no entry, Enter only moves
+/// focus and `r`, `d` and `x` do nothing. A parse error is the only way past `Idle` that
+/// leaves the history empty.
+#[tokio::test(start_paused = true)]
+async fn recall_and_rerun_on_an_empty_history_do_nothing() {
+    for kind in PHASES {
+        let (mut h, _fake) = Harness::fake(&KEYS, 1);
+        if kind != PhaseKind::Idle {
+            h.type_text("{").await;
+            h.press(KeyCode::Enter).await;
+        }
+        match kind {
+            PhaseKind::Idle | PhaseKind::Running => {}
+            PhaseKind::Ending => {
+                h.step_until(|h| phase(h) == "Ending").await;
+            }
+            PhaseKind::Ended => h.run_to_end().await,
+        }
+        h.focus_history().await;
+        assert_eq!(phase(&h), format!("{kind:?}"));
+        assert!(h.app().view().history().is_empty(), "{kind:?}");
+        let pattern = h.app().pattern().value().to_owned();
+        let finishing = h.driver().finishing();
+
+        for command in ['r', 'd', 'x'] {
+            assert_eq!(h.press(KeyCode::Char(command)).await.input, "key");
+            assert_eq!(phase(&h), format!("{kind:?}"), "{command} issues nothing");
+            assert_eq!(h.driver().finishing(), finishing, "{kind:?}");
+            assert_eq!(h.app().focus(), Focus::History);
+            assert!(h.app().sheet().is_none(), "{kind:?}");
+        }
+
+        h.press(KeyCode::Enter).await;
+        assert_eq!(h.app().focus(), Focus::Pattern, "{kind:?}");
+        assert_eq!(h.app().pattern().value(), pattern, "{kind:?}");
+        assert!(!h.app().view().typing(), "{kind:?}");
+        assert_eq!(phase(&h), format!("{kind:?}"));
+    }
+}
+
+/// The limit control's text in the key table: `RAISES` is above the limit
+/// in force, `REFUSED` is not.
+const RAISES: &str = "50";
+
+const REFUSED: &str = "03";
+
+/// The focus a key leaves and what it returns: the key table, written
+/// out. A new control, key class, `ResultsAt` or `LimitShown` fails to
+/// compile here. `limit_text` is the limit control's, read only there.
+fn key_row(
+    focus: Focus,
+    class: KeyClass,
+    panes: Panes,
+    shown: LimitShown,
+    limit_text: &str,
+) -> (Focus, KeyOutcome) {
+    use Focus as F;
+    use KeyClass as K;
+    use KeyOutcome as O;
+    let pane = |focus| match focus {
+        F::History => Pane::History,
+        F::Pattern | F::Download | F::Limit | F::Results => Pane::Results,
+    };
+    let step = |class| match class {
+        K::Up | K::ShiftUp | K::K => Move::Up,
+        K::Down | K::CtrlDown | K::ShiftDown | K::J => Move::Down,
+        K::PageUp => Move::PageUp,
+        K::PageDown => Move::PageDown,
+        K::Home => Move::Home,
+        _ => Move::End,
+    };
+    let at_top = match panes.results_at {
+        ResultsAt::FirstRow => true,
+        ResultsAt::Below | ResultsAt::OffScreen => false,
+    };
+    let past_download = match shown {
+        LimitShown::Yes => F::Limit,
+        LimitShown::No => F::Results,
+    };
+    let before_results = match shown {
+        LimitShown::Yes => F::Limit,
+        LimitShown::No => F::Download,
+    };
+    // A selected row that the wheel left off screen is only shown.
+    match (focus, class) {
+        (F::Results, K::Tab | K::Enter | K::Space | K::ShiftUp | K::ShiftDown)
+            if panes.results_at == ResultsAt::OffScreen =>
+        {
+            return (focus, O::Show(Pane::Results));
+        }
+        (F::History, K::Enter | K::R | K::D | K::X) if panes.history == HistoryAt::OffScreen => {
+            return (focus, O::Show(Pane::History));
+        }
+        _ => {}
+    }
+    let off = "returned above";
+    match (focus, class) {
+        (_, K::CtrlC) => (focus, O::Quit(Quit::Now)),
+        (F::Results, K::Tab) => (F::Results, O::Pick(Then::Run)),
+        (F::Pattern, K::Tab) => (F::Download, O::Nothing),
+        (F::Download, K::Tab) => (past_download, O::Nothing),
+        (F::Limit, K::Tab) => (F::Results, O::Nothing),
+        (F::History, K::Tab) => (F::Pattern, O::Nothing),
+        (F::Pattern, K::BackTab) => (F::History, O::Nothing),
+        (F::Download, K::BackTab) => (F::Pattern, O::Nothing),
+        (F::Limit, K::BackTab) => (F::Download, O::Nothing),
+        (F::Results, K::BackTab) => (before_results, O::Nothing),
+        (F::History, K::BackTab) => (F::Results, O::Nothing),
+        (F::Pattern | F::Limit, K::Down | K::CtrlDown | K::ShiftDown) => {
+            (F::Results, O::Move(Pane::Results, Move::Home))
+        }
+        (F::Pattern, K::Right | K::CtrlRight) => (F::Download, O::Nothing),
+        (F::Pattern, K::Enter) => (F::Pattern, O::RunNow),
+        (
+            F::Pattern,
+            K::Q
+            | K::R
+            | K::D
+            | K::X
+            | K::J
+            | K::K
+            | K::Char
+            | K::Space
+            | K::Digit
+            | K::ShiftChar
+            | K::Backspace,
+        ) => (F::Pattern, O::Edited),
+        (
+            F::Pattern,
+            K::RightNotAtEnd
+            | K::Left
+            | K::LeftNotAtStart
+            | K::CtrlLeft
+            | K::Up
+            | K::ShiftUp
+            | K::PageUp
+            | K::PageDown
+            | K::Home
+            | K::End
+            | K::CtrlChar
+            | K::AltChar
+            | K::Esc
+            | K::Unused,
+        ) => (F::Pattern, O::Nothing),
+        (F::Limit, K::Right | K::CtrlRight) => (F::Results, O::Nothing),
+        (F::Limit, K::Left | K::CtrlLeft) => (F::Download, O::Nothing),
+        (F::Limit, K::Enter) if limit_text == RAISES => (F::Pattern, O::Raise(small(50))),
+        // The keys the box takes change it, not the queries.
+        (
+            F::Limit,
+            K::Enter
+            | K::RightNotAtEnd
+            | K::LeftNotAtStart
+            | K::R
+            | K::D
+            | K::X
+            | K::Esc
+            | K::Space
+            | K::J
+            | K::K
+            | K::Up
+            | K::ShiftUp
+            | K::PageUp
+            | K::PageDown
+            | K::Home
+            | K::End
+            | K::Char
+            | K::Digit
+            | K::ShiftChar
+            | K::CtrlChar
+            | K::AltChar
+            | K::Backspace
+            | K::Unused,
+        ) => (F::Limit, O::Nothing),
+        (F::Download, K::Left | K::LeftNotAtStart | K::CtrlLeft) => (F::Pattern, O::Nothing),
+        (F::Download, K::Right | K::RightNotAtEnd | K::CtrlRight) if shown == LimitShown::Yes => {
+            (F::Limit, O::Nothing)
+        }
+        (F::Limit | F::Download | F::Results | F::History, K::Q) => (focus, O::Quit(Quit::Ask)),
+        // The pattern is "ab": an empty one is
+        // `an_empty_pattern_downloads_nothing`'s.
+        (F::Download, K::Enter) => (F::Download, O::OpenSheet),
+        (
+            F::Download,
+            K::R | K::D | K::X | K::J | K::K | K::Char | K::Space | K::Digit | K::ShiftChar,
+        ) => (F::Pattern, O::Edited),
+        (
+            F::Download,
+            K::Right
+            | K::RightNotAtEnd
+            | K::CtrlRight
+            | K::CtrlChar
+            | K::AltChar
+            | K::Up
+            | K::ShiftUp
+            | K::Down
+            | K::CtrlDown
+            | K::ShiftDown
+            | K::PageUp
+            | K::PageDown
+            | K::Home
+            | K::End
+            | K::Esc
+            | K::Backspace
+            | K::Unused,
+        ) => (F::Download, O::Nothing),
+        (F::Results, K::Up | K::K) if at_top => (F::Pattern, O::Nothing),
+        (F::Results, K::ShiftUp) => (F::Results, O::Mark(Marking::RunUp)),
+        (F::Results, K::ShiftDown) => (F::Results, O::Mark(Marking::RunDown)),
+        (F::Results, K::Space) => (F::Results, O::Mark(Marking::ToggleAndDown)),
+        (F::Results, K::Esc) => (F::Results, O::Back),
+        (F::History, K::ShiftUp | K::ShiftDown) => (focus, O::Move(Pane::History, step(class))),
+        (
+            F::Results | F::History,
+            K::Up
+            | K::K
+            | K::Down
+            | K::CtrlDown
+            | K::J
+            | K::PageUp
+            | K::PageDown
+            | K::Home
+            | K::End,
+        ) => (focus, O::Move(pane(focus), step(class))),
+        (F::Results, K::Right | K::RightNotAtEnd | K::CtrlRight) => (F::History, O::Nothing),
+        (F::Results, K::Enter) => (F::Pattern, O::Pick(Then::Edit)),
+        (F::History, K::Left | K::LeftNotAtStart | K::CtrlLeft) => (F::Results, O::Nothing),
+        (F::History, K::Enter) => match panes.history {
+            HistoryAt::Query => (F::Pattern, O::Recall),
+            HistoryAt::Marked => (F::Results, O::ShowMarked),
+            HistoryAt::OffScreen => unreachable!("{off}"),
+        },
+        (F::History, K::R) => match panes.history {
+            HistoryAt::Query => (F::History, O::Rerun),
+            HistoryAt::Marked => (F::History, O::Nothing),
+            HistoryAt::OffScreen => unreachable!("{off}"),
+        },
+        (F::Results, K::D) => match panes.results {
+            ResultsShow::Search => (F::Results, O::OpenSheet),
+            ResultsShow::MarkedList => (F::Results, O::OpenMarkedSheet),
+        },
+        (F::History, K::D) => match panes.history {
+            HistoryAt::Query => (F::History, O::OpenSheetForEntry),
+            HistoryAt::Marked => (F::History, O::OpenMarkedSheet),
+            HistoryAt::OffScreen => unreachable!("{off}"),
+        },
+        (F::History, K::X) => (F::History, O::CancelDownloads),
+        (F::Results, K::R | K::X)
+        | (F::History, K::Space)
+        | (F::Results | F::History, K::Char | K::Digit | K::ShiftChar) => (F::Pattern, O::Edited),
+        // The pattern box takes a printable key only with no modifier but
+        // Shift.
+        (F::Results | F::History, K::CtrlChar | K::AltChar)
+        | (F::History, K::Esc)
+        | (F::Results, K::Left | K::LeftNotAtStart | K::CtrlLeft | K::Backspace | K::Unused)
+        | (F::History, K::Right | K::RightNotAtEnd | K::CtrlRight | K::Backspace | K::Unused) => {
+            (focus, O::Nothing)
+        }
+    }
+}
+
+/// What a key did, for the key table.
+struct Did {
+    focus: Focus,
+    outcome: KeyOutcome,
+    pattern: LineBox,
+    /// The limit control's text after the key, if it was shown.
+    limit: Option<String>,
+}
+
+/// `class`'s key in `focus`. In a text box the cursor is where the class
+/// says, or else at the end of the pattern and inside the limit; the
+/// pattern's is at the start while focus is elsewhere, so a printable key
+/// that moves there shows it is typed at the end.
+fn did(focus: Focus, class: KeyClass, panes: Panes, shown: LimitShown, limit_text: &str) -> Did {
+    let cursor = if focus == Focus::Pattern && class != KeyClass::RightNotAtEnd {
+        2
+    } else {
+        0
+    };
+    let mut pattern = LineBox::with_cursor("ab", cursor);
+    let left = match class {
+        KeyClass::Right | KeyClass::CtrlRight => 0,
+        KeyClass::Left | KeyClass::CtrlLeft => limit_text.len(),
+        KeyClass::CtrlC
+        | KeyClass::Tab
+        | KeyClass::BackTab
+        | KeyClass::RightNotAtEnd
+        | KeyClass::LeftNotAtStart
+        | KeyClass::Enter
+        | KeyClass::Q
+        | KeyClass::R
+        | KeyClass::D
+        | KeyClass::X
+        | KeyClass::Esc
+        | KeyClass::Space
+        | KeyClass::J
+        | KeyClass::K
+        | KeyClass::Up
+        | KeyClass::Down
+        | KeyClass::CtrlDown
+        | KeyClass::ShiftUp
+        | KeyClass::ShiftDown
+        | KeyClass::PageUp
+        | KeyClass::PageDown
+        | KeyClass::Home
+        | KeyClass::End
+        | KeyClass::Char
+        | KeyClass::Digit
+        | KeyClass::ShiftChar
+        | KeyClass::CtrlChar
+        | KeyClass::AltChar
+        | KeyClass::Backspace
+        | KeyClass::Unused => 1,
+    };
+    let mut limit = match shown {
+        LimitShown::Yes => Some(limit_box(limit_text, left)),
+        LimitShown::No => None,
+    };
+    let mut stored = StoredFocus::new(focus);
+    let outcome = handle_key(
+        &mut stored,
+        &mut pattern,
+        limit.as_mut(),
+        panes,
+        class.example(),
+    );
+    Did {
+        focus: stored.get(shown),
+        outcome,
+        pattern,
+        limit: limit.map(|l| l.text().value().to_owned()),
+    }
+}
+
+/// Every focus against every key class, over every value of `Panes`, with
+/// the limit control hidden and shown, and its text accepted and refused,
+/// goes through `handle_key` and lands where the key table says. Then every
+/// key a focus's hints name does something there, and lands on the control
+/// its words name.
+#[test]
+fn key_table_is_exhaustive() {
+    let mut raises = 0;
+    for shown in LIMIT_SHOWN {
+        for focus in Focus::ALL {
+            // `a_stored_limit_focus_without_its_box_is_the_pattern_box`
+            // has the hidden control.
+            if focus == Focus::Limit && shown == LimitShown::No {
+                continue;
+            }
+            for &class in KEY_CLASSES {
+                for panes in all_panes() {
+                    for text in [RAISES, REFUSED] {
+                        let case = format!("{focus:?} {class:?} {panes:?} {shown:?} {text:?}");
+                        let got = did(focus, class, panes, shown, text);
+                        assert_eq!(
+                            (got.focus, got.outcome.clone()),
+                            key_row(focus, class, panes, shown, text),
+                            "{case}"
+                        );
+                        if matches!(got.outcome, KeyOutcome::Raise(_)) {
+                            raises += 1;
+                        }
+                        if got.outcome == KeyOutcome::Edited && focus != Focus::Pattern {
+                            assert!(got.pattern.value().starts_with("ab"), "{case}");
+                            assert_eq!(got.pattern.cursor(), 3, "typed at the end: {case}");
+                        }
+                        if focus == Focus::Results
+                            && got.focus == Focus::Pattern
+                            && got.outcome == KeyOutcome::Nothing
+                        {
+                            assert_eq!(got.pattern.cursor(), 0, "Up keeps the cursor: {case}");
+                        }
+                        // Only a digit and a delete change the limit's text.
+                        let edits = focus == Focus::Limit
+                            && matches!(class, KeyClass::Digit | KeyClass::Backspace);
+                        assert_eq!(
+                            got.limit.is_some_and(|after| after != text),
+                            edits,
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(raises > 0);
+    let mut hinted = 0;
+    for shown in LIMIT_SHOWN {
+        for focus in Focus::ALL {
+            if focus == Focus::Limit && shown == LimitShown::No {
+                continue;
+            }
+            for panes in all_panes() {
+                let named = every_hint(focus, shown, panes).into_iter().flatten();
+                for Hint { keys, words, to } in named {
+                    for &class in *keys {
+                        hinted += 1;
+                        let got = did(focus, class, panes, shown, RAISES);
+                        let case = format!("{focus:?} {words:?} {class:?} {panes:?} {shown:?}");
+                        match to {
+                            Some(to) => assert_eq!(got.focus, *to, "{case}"),
+                            None => assert!(
+                                got.focus != focus
+                                    || got.outcome != KeyOutcome::Nothing
+                                    || (focus == Focus::Limit
+                                        && got.limit.as_deref() != Some(RAISES)),
+                                "the key does nothing: {case}"
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(hinted > 0);
+}
+
+/// With no glob there is nothing to download, so `d` and Enter on the
+/// button lead to where one is typed.
+#[test]
+fn an_empty_pattern_downloads_nothing() {
+    for (focus, code) in [
+        (Focus::Download, KeyCode::Enter),
+        (Focus::Results, KeyCode::Char('d')),
+    ] {
+        let mut stored = StoredFocus::new(focus);
+        let mut pattern = LineBox::default();
+        let key = plain(code);
+        let outcome = handle_key(&mut stored, &mut pattern, None, NO_ROWS, key);
+        assert_eq!(outcome, KeyOutcome::Nothing, "{focus:?}");
+        assert_eq!(stored.get(LimitShown::No), Focus::Pattern, "{focus:?}");
+        assert_eq!(pattern.value(), "");
+    }
+}
+
+/// A limit control that goes while it has focus leaves the person in the
+/// pattern box, where every key acts as it does there.
+#[test]
+fn a_stored_limit_focus_without_its_box_is_the_pattern_box() {
+    let stored = StoredFocus::new(Focus::Limit);
+    assert_eq!(stored.get(LimitShown::Yes), Focus::Limit);
+    assert_eq!(stored.get(LimitShown::No), Focus::Pattern);
+    for (code, want, text) in [
+        (KeyCode::Char('x'), KeyOutcome::Edited, "abx"),
+        (KeyCode::Enter, KeyOutcome::RunNow, "ab"),
+    ] {
+        let mut focus = StoredFocus::new(Focus::Limit);
+        let mut pattern = LineBox::with_cursor("ab", 2);
+        let key = plain(code);
+        let outcome = handle_key(&mut focus, &mut pattern, None, NO_ROWS, key);
+        assert_eq!((outcome, pattern.value()), (want, text));
+        assert_eq!(
+            focus.get(LimitShown::Yes),
+            Focus::Pattern,
+            "the stored focus is the pattern box's"
+        );
+    }
+}
+
+/// An input, split by every guard that splits a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Case {
+    KeyNothing,
+    EditNonEmpty,
+    EditEmpty,
+    EnterNonEmpty,
+    EnterEmpty,
+    MoveResults,
+    MoveHistory,
+    Show,
+    RecallNonEmpty,
+    RecallEmpty,
+    RerunNonEmpty,
+    RerunEmpty,
+    PickRunRows,
+    PickRunNoRows,
+    PickEditRows,
+    PickEditNoRows,
+    Raise,
+    OpenSheetOtherPattern,
+    OpenSheetSamePattern,
+    Mark,
+    ShowMarked,
+    Back,
+    OpenMarkedSheet,
+    EntrySheetNonEmpty,
+    EntrySheetEmpty,
+    StartDownload,
+    CancelDownloads,
+    Quit,
+    QuitAsks,
+    Viewport,
+    Other,
+    Mouse,
+    DeadlineSamePattern,
+    DeadlineOtherPattern,
+    MatchesRowsOwnedByAnother,
+    MatchesRowsOwnedByThis,
+    ListingFailed,
+    LimitReached,
+    StreamEnded,
+    FinishedCurrentCompleted,
+    FinishedCurrentCancelled,
+    FinishedCurrentIncomplete,
+    FinishedCurrentInvalidGlob,
+    FinishedOther,
+    Progress,
+    Tick,
+}
+
+fn key_outcomes() -> [KeyOutcome; 22] {
+    [
+        KeyOutcome::Nothing,
+        KeyOutcome::Edited,
+        KeyOutcome::RunNow,
+        KeyOutcome::Move(Pane::Results, Move::Up),
+        KeyOutcome::Move(Pane::History, Move::Up),
+        KeyOutcome::Show(Pane::Results),
+        KeyOutcome::Show(Pane::History),
+        KeyOutcome::Recall,
+        KeyOutcome::Rerun,
+        KeyOutcome::Pick(Then::Run),
+        KeyOutcome::Pick(Then::Edit),
+        KeyOutcome::Raise(NonZeroUsize::MIN),
+        KeyOutcome::Mark(Marking::Toggle),
+        KeyOutcome::ShowMarked,
+        KeyOutcome::Back,
+        KeyOutcome::OpenMarkedSheet,
+        KeyOutcome::OpenSheet,
+        KeyOutcome::OpenSheetForEntry,
+        KeyOutcome::StartDownload(StartRequest::sample()),
+        KeyOutcome::CancelDownloads,
+        KeyOutcome::Quit(Quit::Now),
+        KeyOutcome::Quit(Quit::Ask),
+    ]
+}
+
+fn key_cases(outcome: KeyOutcome) -> Vec<Case> {
+    match outcome {
+        KeyOutcome::Nothing => vec![Case::KeyNothing],
+        KeyOutcome::Edited => vec![Case::EditNonEmpty, Case::EditEmpty],
+        KeyOutcome::RunNow => vec![Case::EnterNonEmpty, Case::EnterEmpty],
+        KeyOutcome::Move(Pane::Results, _) => vec![Case::MoveResults],
+        KeyOutcome::Move(Pane::History, _) => vec![Case::MoveHistory],
+        KeyOutcome::Show(Pane::Results | Pane::History) => vec![Case::Show],
+        KeyOutcome::Recall => vec![Case::RecallNonEmpty, Case::RecallEmpty],
+        KeyOutcome::Rerun => vec![Case::RerunNonEmpty, Case::RerunEmpty],
+        KeyOutcome::Pick(Then::Run) => vec![Case::PickRunRows, Case::PickRunNoRows],
+        KeyOutcome::Pick(Then::Edit) => vec![Case::PickEditRows, Case::PickEditNoRows],
+        KeyOutcome::Raise(_) => vec![Case::Raise],
+        KeyOutcome::Mark(_) => vec![Case::Mark],
+        KeyOutcome::ShowMarked => vec![Case::ShowMarked],
+        KeyOutcome::Back => vec![Case::Back],
+        KeyOutcome::OpenMarkedSheet => vec![Case::OpenMarkedSheet],
+        KeyOutcome::OpenSheet => vec![Case::OpenSheetOtherPattern, Case::OpenSheetSamePattern],
+        KeyOutcome::OpenSheetForEntry => vec![Case::EntrySheetNonEmpty, Case::EntrySheetEmpty],
+        KeyOutcome::StartDownload(_) => vec![Case::StartDownload],
+        KeyOutcome::CancelDownloads => vec![Case::CancelDownloads],
+        KeyOutcome::Quit(Quit::Now) => vec![Case::Quit],
+        KeyOutcome::Quit(Quit::Ask) => vec![Case::Quit, Case::QuitAsks],
+    }
+}
+
+fn finished_cases(status: &TerminalStatus) -> Vec<Case> {
+    let current = match status {
+        TerminalStatus::Completed { report: _ } => Case::FinishedCurrentCompleted,
+        TerminalStatus::Cancelled { report: _ } => Case::FinishedCurrentCancelled,
+        TerminalStatus::Failed(Failure::Incomplete {
+            messages: _,
+            lost: _,
+            limit: _,
+            report: _,
+        }) => Case::FinishedCurrentIncomplete,
+        TerminalStatus::Failed(Failure::InvalidGlob { message: _ }) => {
+            Case::FinishedCurrentInvalidGlob
+        }
+    };
+    vec![current, Case::FinishedOther]
+}
+
+fn input_cases(input: &Input) -> Vec<Case> {
+    match input {
+        Input::Key { .. } => key_outcomes().into_iter().flat_map(key_cases).collect(),
+        Input::Press | Input::Click(_) | Input::Wheel { .. } => vec![Case::Mouse],
+        Input::Viewport(_) => vec![Case::Viewport],
+        Input::Other => vec![Case::Other],
+        Input::Deadline => vec![Case::DeadlineSamePattern, Case::DeadlineOtherPattern],
+        Input::Query(event) => match event {
+            QueryEvent::Matches(_) => vec![
+                Case::MatchesRowsOwnedByAnother,
+                Case::MatchesRowsOwnedByThis,
+            ],
+            QueryEvent::ListingFailed { message: _ } => vec![Case::ListingFailed],
+            QueryEvent::LimitReached(_) => vec![Case::LimitReached],
+        },
+        Input::StreamEnded => vec![Case::StreamEnded],
+        Input::Finished(done) => finished_cases(done.status()),
+        Input::Progress => vec![Case::Progress],
+        Input::Tick => vec![Case::Tick],
+    }
+}
+
+/// One value of every input variant (and of every `TerminalStatus`).
+fn sample_inputs() -> Vec<Input> {
+    let report = CoverageReport::default;
+    let finished = |status| Input::Finished(Finished::sample(status));
+    vec![
+        Input::Key {
+            key: plain(KeyCode::Enter),
+            selected: Selected::Nothing,
+        },
+        Input::Press,
+        Input::Click(Target::Pattern),
+        Input::Wheel {
+            pane: Pane::Results,
+            wheel: Wheel::Down(1),
+        },
+        Input::Viewport(Viewport::default()),
+        Input::Other,
+        Input::Deadline,
+        Input::Query(QueryEvent::Matches(Vec::new())),
+        Input::Query(QueryEvent::ListingFailed {
+            message: String::new(),
+        }),
+        Input::Query(QueryEvent::LimitReached(PrefixLimit::at(small(1), "x", 2))),
+        Input::StreamEnded,
+        finished(TerminalStatus::Completed { report: report() }),
+        finished(TerminalStatus::Cancelled { report: report() }),
+        finished(TerminalStatus::Failed(Failure::Incomplete {
+            messages: Vec::new(),
+            lost: vec![Lost::Query],
+            limit: None,
+            report: report(),
+        })),
+        finished(TerminalStatus::Failed(Failure::InvalidGlob {
+            message: String::new(),
+        })),
+        Input::Progress,
+        Input::Tick,
+    ]
+}
+
+/// Every (phase, case) with the test that pins its row, or why it can't
+/// happen. One marked "in the TUI" reads what is drawn.
+fn classified() -> Vec<(PhaseKind, Case, &'static str)> {
+    use Case as C;
+    use PhaseKind as P;
+    let all = [P::Idle, P::Running, P::Ending, P::Ended];
+    let mut table = Vec::new();
+    let mut each = |phases: &[PhaseKind], case: Case, test: &'static str| {
+        for p in phases {
+            table.push((*p, case, test));
+        }
+    };
+    each(
+        &all,
+        C::EditNonEmpty,
+        "an_edit_arms_the_debounce_and_the_next_edit_resets_it",
+    );
+    each(
+        &all,
+        C::EditEmpty,
+        "an_edit_that_empties_the_pattern_clears_the_results",
+    );
+    each(
+        &all,
+        C::KeyNothing,
+        "keys_that_leave_the_text_alone_change_no_query",
+    );
+    each(
+        &[P::Idle],
+        C::DeadlineSamePattern,
+        "unreachable: Idle has no issued pattern to equal",
+    );
+    each(
+        &[P::Idle],
+        C::DeadlineOtherPattern,
+        "in the TUI: typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys",
+    );
+    each(
+        &[P::Running, P::Ending, P::Ended],
+        C::DeadlineSamePattern,
+        "a_deadline_on_the_issued_pattern_issues_nothing",
+    );
+    each(
+        &[P::Running, P::Ending],
+        C::DeadlineOtherPattern,
+        "a_refining_key_cancels_the_running_query_and_issues_the_next",
+    );
+    each(
+        &[P::Ended],
+        C::DeadlineOtherPattern,
+        "a_cache_hit_shows_its_listing_age",
+    );
+    each(
+        &all,
+        C::EnterNonEmpty,
+        "enter_issues_at_once_even_for_the_same_pattern",
+    );
+    each(
+        &[P::Idle],
+        C::EnterEmpty,
+        "enter_issues_at_once_even_for_the_same_pattern",
+    );
+    each(
+        &[P::Running, P::Ending, P::Ended],
+        C::EnterEmpty,
+        "unreachable: the edit that empties the pattern goes to Idle (rows 2-4)",
+    );
+    each(
+        &[P::Running],
+        C::MatchesRowsOwnedByAnother,
+        "the_first_matches_replace_the_rows_and_later_ones_append",
+    );
+    each(
+        &[P::Running],
+        C::MatchesRowsOwnedByThis,
+        "the_first_matches_replace_the_rows_and_later_ones_append",
+    );
+    each(
+        &[P::Running],
+        C::ListingFailed,
+        "listing_failures_and_the_limit_show_while_listing",
+    );
+    each(
+        &[P::Running],
+        C::LimitReached,
+        "listing_failures_and_the_limit_show_while_listing",
+    );
+    each(
+        &[P::Running],
+        C::StreamEnded,
+        "in the TUI: typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys",
+    );
+    each(
+        &[P::Ending],
+        C::FinishedCurrentCompleted,
+        "in the TUI: typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys",
+    );
+    each(
+        &[P::Ending],
+        C::FinishedCurrentIncomplete,
+        "an_incomplete_query_says_why",
+    );
+    each(
+        &[P::Ending],
+        C::FinishedCurrentInvalidGlob,
+        "a_parse_error_shows_in_the_status_line_and_keeps_the_results",
+    );
+    each(
+        &[P::Ending],
+        C::FinishedCurrentCancelled,
+        "unreachable: nothing cancels the current query without replacing it (row 20)",
+    );
+    each(
+        &all,
+        C::FinishedOther,
+        "another_querys_finish_changes_neither_the_phase_nor_the_rows",
+    );
+    each(
+        &[P::Idle, P::Ending, P::Ended],
+        C::MatchesRowsOwnedByAnother,
+        "unreachable: only Running holds a handle (row 22)",
+    );
+    each(
+        &[P::Idle, P::Ending, P::Ended],
+        C::MatchesRowsOwnedByThis,
+        "unreachable: only Running holds a handle (row 22)",
+    );
+    each(
+        &[P::Idle, P::Ending, P::Ended],
+        C::ListingFailed,
+        "unreachable: only Running holds a handle (row 22)",
+    );
+    each(
+        &[P::Idle, P::Ending, P::Ended],
+        C::LimitReached,
+        "unreachable: only Running holds a handle (row 22)",
+    );
+    each(
+        &[P::Idle, P::Ending, P::Ended],
+        C::StreamEnded,
+        "unreachable: only Running holds a handle (row 22)",
+    );
+    for case in [
+        C::FinishedCurrentCompleted,
+        C::FinishedCurrentCancelled,
+        C::FinishedCurrentIncomplete,
+        C::FinishedCurrentInvalidGlob,
+    ] {
+        each(
+            &[P::Idle, P::Running, P::Ended],
+            case,
+            "unreachable: only Ending has a current finish (row 23)",
+        );
+    }
+    each(
+        &all,
+        C::Tick,
+        "a_tick_refreshes_a_stale_cache_size_and_nothing_else",
+    );
+    each(
+        &all,
+        C::Viewport,
+        "in the TUI: a_resize_keeps_the_selection_in_view",
+    );
+    each(
+        &all,
+        C::MoveResults,
+        "in the TUI: the_results_scroll_and_the_more_line_counts_only_rows_below",
+    );
+    each(
+        &all,
+        C::MoveHistory,
+        "in the TUI: the_history_lists_queries_newest_first_and_enter_recalls_one",
+    );
+    each(
+        &all,
+        C::Show,
+        "in the TUI: a_key_shows_an_off_screen_row_before_it_acts",
+    );
+    each(
+        &all,
+        C::RecallNonEmpty,
+        "in the TUI: the_history_lists_queries_newest_first_and_enter_recalls_one",
+    );
+    each(
+        &all,
+        C::RerunNonEmpty,
+        "an_incomplete_entry_is_marked_and_r_resumes_it_from_the_cache",
+    );
+    each(
+        &all,
+        C::RecallEmpty,
+        "recall_and_rerun_on_an_empty_history_do_nothing",
+    );
+    each(
+        &all,
+        C::RerunEmpty,
+        "recall_and_rerun_on_an_empty_history_do_nothing",
+    );
+    each(
+        &all,
+        C::Other,
+        "in the TUI: other_terminal_events_change_nothing",
+    );
+    each(&all, C::Mouse, "in the TUI: mouse_table_is_exhaustive");
+    each(
+        &all,
+        C::PickRunRows,
+        "tab_in_the_results_runs_the_match_and_drills_down",
+    );
+    each(
+        &all,
+        C::PickEditRows,
+        "enter_in_the_results_puts_the_match_in_the_pattern_to_edit",
+    );
+    each(
+        &all,
+        C::PickRunNoRows,
+        "picking_from_empty_results_does_nothing",
+    );
+    each(
+        &all,
+        C::PickEditNoRows,
+        "picking_from_empty_results_does_nothing",
+    );
+    each(
+        &[P::Running, P::Ending, P::Ended],
+        C::Raise,
+        "raising_the_limit_reruns_the_glob_and_requests_only_the_rest",
+    );
+    each(
+        &[P::Idle],
+        C::Raise,
+        "unreachable: Idle has no query, so the control is hidden (row 33b)",
+    );
+    each(
+        &all,
+        C::OpenSheetOtherPattern,
+        "opening_the_sheet_issues_the_pattern_in_the_box",
+    );
+    each(
+        &[P::Running, P::Ending, P::Ended],
+        C::OpenSheetSamePattern,
+        "download_from_the_matches_writes_the_files_and_shows_them_on_the_entry",
+    );
+    each(
+        &[P::Idle],
+        C::OpenSheetSamePattern,
+        "unreachable: Idle has no issued pattern to equal (row 39)",
+    );
+    each(
+        &all,
+        C::EntrySheetNonEmpty,
+        "d_in_the_history_downloads_that_entry",
+    );
+    each(
+        &all,
+        C::EntrySheetEmpty,
+        "recall_and_rerun_on_an_empty_history_do_nothing",
+    );
+    each(&all, C::Mark, "marks_and_esc_change_no_query");
+    each(&all, C::Back, "marks_and_esc_change_no_query");
+    each(&all, C::ShowMarked, "marks_and_esc_change_no_query");
+    each(&all, C::OpenMarkedSheet, "marks_and_esc_change_no_query");
+    for case in [C::StartDownload, C::CancelDownloads, C::Progress] {
+        each(&all, case, "download_table_is_exhaustive");
+    }
+    each(
+        &all,
+        C::QuitAsks,
+        "in the TUI: q_asks_before_stopping_a_download_and_ctrl_c_does_not",
+    );
+    each(&all, C::Quit, "ctrl_c_quits_from_the_download_button");
+    table
+}
+
+#[test]
+fn query_table_is_exhaustive() {
+    let cases: BTreeSet<Case> = sample_inputs().iter().flat_map(input_cases).collect();
+    let mut want = BTreeSet::new();
+    for phase in PHASES {
+        for case in &cases {
+            want.insert((phase, *case));
+        }
+    }
+    let table = classified();
+    let mut got = BTreeSet::new();
+    for (phase, case, _) in &table {
+        assert!(
+            got.insert((*phase, *case)),
+            "{phase:?} {case:?} classified twice"
+        );
+    }
+    let missing: Vec<_> = want.difference(&got).collect();
+    let extra: Vec<_> = got.difference(&want).collect();
+    assert!(missing.is_empty(), "unclassified: {missing:?}");
+    assert!(extra.is_empty(), "classified but not an input: {extra:?}");
+}
+
+/// Down from the pattern box selects the first row, wherever an earlier
+/// visit left the selection; Up on the first row returns, and the pattern
+/// box keeps its cursor.
+#[tokio::test(start_paused = true)]
+async fn down_from_the_pattern_selects_the_first_row_and_up_returns_with_the_cursor_kept() {
+    let (mut h, _fake) = Harness::fake(&KEYS, 10);
+    // No rows yet: Down still moves focus, and Up comes straight back.
+    h.press(KeyCode::Down).await;
+    assert_eq!(h.app().focus(), Focus::Results);
+    h.press(KeyCode::Up).await;
+    assert_eq!(h.app().focus(), Focus::Pattern);
+
+    h.list("foo/*").await;
+    h.press(KeyCode::Left).await;
+    h.press(KeyCode::Left).await;
+    assert_eq!(h.app().pattern().cursor(), 3);
+
+    h.press(KeyCode::Down).await;
+    assert_eq!((h.app().focus(), h.selected_file()), (Focus::Results, 0));
+    h.press(KeyCode::End).await;
+    assert_eq!(h.selected_file(), 2);
+    h.press(KeyCode::Up).await;
+    assert_eq!(
+        (h.app().focus(), h.selected_file()),
+        (Focus::Results, 1),
+        "Up below the top moves"
+    );
+    h.press(KeyCode::Char('k')).await;
+    assert_eq!((h.app().focus(), h.selected_file()), (Focus::Results, 0));
+    h.press(KeyCode::Up).await;
+    assert_eq!(
+        h.app().focus(),
+        Focus::Pattern,
+        "Up on the first row returns"
+    );
+    assert_eq!(h.app().pattern().value(), "foo/*");
+    assert_eq!(h.app().pattern().cursor(), 3, "the cursor where it was");
+
+    // Leave the selection low and come back by Shift-Tab: Down still
+    // selects the first row, with a modifier too.
+    h.press(KeyCode::Down).await;
+    h.press(KeyCode::End).await;
+    h.press(KeyCode::BackTab).await;
+    h.press(KeyCode::BackTab).await;
+    assert_eq!((h.app().focus(), h.selected_file()), (Focus::Pattern, 2));
+    h.send_key(KeyClass::CtrlDown.example());
+    h.step().await;
+    assert_eq!((h.app().focus(), h.selected_file()), (Focus::Results, 0));
+    assert_eq!(phase(&h), "Ended", "moving focus issues nothing");
+}
+
+/// Row 35: Tab in the results puts the selected match in the pattern,
+/// runs it at once and keeps focus in the results; a prefix goes in with
+/// `*`, so Down and Tab drill into a tree, and glob characters in a key
+/// are escaped, so the real engine lists exactly that key.
+#[tokio::test(start_paused = true)]
+async fn tab_in_the_results_runs_the_match_and_drills_down() {
+    let keys = [
+        "logs/a*b.txt",
+        "logs/aXb.txt",
+        "logs/2026/01/x.gz",
+        "logs/2026/02/y.gz",
+    ];
+    let (mut h, fake) = Harness::fake(&keys, 10);
+    h.list("logs/*").await;
+    h.press(KeyCode::Down).await;
+    h.select_row("logs/2026/").await;
+    let requests = fake.requests().len();
+    h.press(KeyCode::Tab).await;
+    assert_eq!(h.app().pattern().value(), "logs/2026/*");
+    assert_eq!(
+        h.app().pattern().cursor(),
+        "logs/2026/*".len(),
+        "cursor at the end"
+    );
+    assert_eq!(phase(&h), "Running", "issued at once");
+    assert!(!h.app().view().typing());
+    assert_eq!(h.app().focus(), Focus::Results);
+    h.run_to_end().await;
+    assert!(
+        fake.requests()[requests..].iter().any(|r| matches!(
+            r,
+            FakeRequest::List(PageRequest { prefix, .. }) if prefix == "logs/2026/"
+        )),
+        "{:?}",
+        fake.requests()
+    );
+    // The folder's children, and no row for the folder itself: the `*`
+    // after it is a whole component.
+    let mut rows = h.row_keys();
+    rows.sort();
+    assert_eq!(rows, ["logs/2026/01/", "logs/2026/02/"]);
+    assert_eq!(h.selected_file(), 0, "the new rows start at the first row");
+
+    // Down to a child, Tab: one more level.
+    h.select_row("logs/2026/02/").await;
+    h.press(KeyCode::Tab).await;
+    assert_eq!(h.app().pattern().value(), "logs/2026/02/*");
+    h.run_to_end().await;
+    assert!(
+        h.row_keys().contains(&"logs/2026/02/y.gz".to_owned()),
+        "{:?}",
+        h.row_keys()
+    );
+
+    // A key holding a glob character is escaped: the pattern matches that
+    // key and not its neighbour.
+    let (mut e, _fake) = Harness::fake(&keys, 10);
+    e.list("logs/a?b.txt").await;
+    assert_eq!(e.row_keys().len(), 2, "{:?}", e.row_keys());
+    e.press(KeyCode::Down).await;
+    e.select_row("logs/a*b.txt").await;
+    e.press(KeyCode::Tab).await;
+    assert_eq!(e.app().pattern().value(), "logs/a[*]b.txt");
+    e.run_to_end().await;
+    assert_eq!(e.row_keys(), ["logs/a*b.txt"]);
+
+    // Running: the pick supersedes the query in flight.
+    let (mut r, _release) = Harness::in_phase(PhaseKind::Running).await;
+    r.step_until(|h| h.app().view().rows().is_some()).await;
+    r.press(KeyCode::Down).await;
+    r.press(KeyCode::Tab).await;
+    assert_eq!(r.app().pattern().value(), "p/000");
+    assert_eq!(phase(&r), "Running");
+    assert_eq!(
+        r.driver().finishing(),
+        1,
+        "the old handle went to finishing"
+    );
+
+    // Ending: the rows are there and the pick issues.
+    let (mut g, _release) = Harness::in_phase(PhaseKind::Ending).await;
+    g.press(KeyCode::Down).await;
+    g.press(KeyCode::Tab).await;
+    assert_eq!(g.app().pattern().value(), "p/000");
+    assert_eq!(phase(&g), "Running", "Tab in Ending");
+}
+
+/// Row 36: Enter in the results puts the selected match in the pattern
+/// box to edit: focus moves there, cursor at the end, and nothing runs,
+/// not even a deadline armed by typing just before, until an edit or
+/// Enter.
+#[tokio::test(start_paused = true)]
+async fn enter_in_the_results_puts_the_match_in_the_pattern_to_edit() {
+    let (mut h, fake) = Harness::fake(&KEYS, 10);
+    h.list("foo/*").await;
+    h.type_text("x").await;
+    assert!(h.app().view().typing(), "an edit armed the deadline");
+    h.press(KeyCode::Down).await;
+    h.select_row("foo/b").await;
+    let requests = fake.requests().len();
+    h.press(KeyCode::Enter).await;
+    assert_eq!(h.app().focus(), Focus::Pattern);
+    assert_eq!(h.app().pattern().value(), "foo/b");
+    assert_eq!(h.app().pattern().cursor(), 5, "cursor at the end");
+    assert!(!h.app().view().typing(), "the deadline is cleared");
+    tokio::time::advance(DEBOUNCE * 2).await;
+    while !h.nothing_ready() {
+        // Only the one-second tick may wake the loop.
+        assert_eq!(h.step().await.input, "tick");
+    }
+    assert_eq!(phase(&h), "Ended");
+    assert_eq!(fake.requests().len(), requests, "nothing issued");
+
+    // An edit arms the debounce again, and it issues the edited text.
+    h.type_text("x").await;
+    assert_eq!(h.step().await.input, "deadline");
+    assert_eq!(phase(&h), "Running");
+    h.run_to_end().await;
+
+    // Or Enter in the pattern box issues the pick as it is: list foo/*
+    // again, pick its first row and run it unedited.
+    h.backspaces(2).await;
+    h.list("?").await;
+    assert_eq!(h.row_keys(), ["foo/a", "foo/b", "foo/c"]);
+    h.press(KeyCode::Down).await;
+    h.press(KeyCode::Enter).await;
+    assert_eq!(h.app().pattern().value(), "foo/a");
+    assert_eq!(phase(&h), "Ended");
+    h.press(KeyCode::Enter).await;
+    assert_eq!(phase(&h), "Running");
+    h.run_to_end().await;
+    assert_eq!(h.row_keys(), ["foo/a"], "the picked text is what ran");
+    assert!(
+        h.history().iter().any(|(glob, _)| *glob == "foo/a"),
+        "{:?}",
+        h.history()
+    );
+
+    // Running and Ending: the pattern changes, the phase does not.
+    let (mut r, _release) = Harness::in_phase(PhaseKind::Running).await;
+    r.step_until(|h| h.app().view().rows().is_some()).await;
+    r.press(KeyCode::Down).await;
+    r.press(KeyCode::Enter).await;
+    assert_eq!((phase(&r), r.app().pattern().value()), ("Running", "p/000"));
+    assert_eq!(r.driver().finishing(), 0, "the running query keeps running");
+
+    let (mut g, _release) = Harness::in_phase(PhaseKind::Ending).await;
+    g.press(KeyCode::Down).await;
+    g.press(KeyCode::Enter).await;
+    assert_eq!((phase(&g), g.app().pattern().value()), ("Ending", "p/000"));
+}
+
+/// Row 37: with no rows, or rows with no items, Tab and Enter in the
+/// results pick nothing; Enter still moves focus to the pattern box.
+#[tokio::test(start_paused = true)]
+async fn picking_from_empty_results_does_nothing() {
+    for kind in PHASES {
+        let (mut h, _fake) = Harness::fake(&KEYS, 1);
+        match kind {
+            PhaseKind::Idle => {}
+            // Right after Enter no match has arrived: no rows.
+            PhaseKind::Running => {
+                h.type_text("foo/*").await;
+                h.press(KeyCode::Enter).await;
+            }
+            // A query with no matches has no rows until it finishes, and
+            // then rows with no items.
+            PhaseKind::Ending => {
+                h.type_text("zzz/*").await;
+                h.press(KeyCode::Enter).await;
+                h.step_until(|h| phase(h) == "Ending").await;
+            }
+            PhaseKind::Ended => h.list("zzz/*").await,
+        }
+        assert_eq!(phase(&h), format!("{kind:?}"));
+        assert!(h.row_keys().is_empty(), "{kind:?}");
+        let pattern = h.app().pattern().value().to_owned();
+        let finishing = h.driver().finishing();
+        h.press(KeyCode::Down).await;
+
+        h.press(KeyCode::Tab).await;
+        assert_eq!(h.app().focus(), Focus::Results, "{kind:?}");
+        assert_eq!(phase(&h), format!("{kind:?}"), "Tab issues nothing");
+        assert_eq!(h.driver().finishing(), finishing, "{kind:?}");
+        assert_eq!(h.app().pattern().value(), pattern, "{kind:?}");
+
+        h.press(KeyCode::Enter).await;
+        assert_eq!(h.app().focus(), Focus::Pattern, "{kind:?}");
+        assert_eq!(h.app().pattern().value(), pattern, "{kind:?}");
+        assert_eq!(phase(&h), format!("{kind:?}"));
+    }
+}
+
+/// Row 33a, in every phase it can happen in: Tab, Tab, Enter raises the
+/// limit and issues the same glob, which asks only for what the stopped run
+/// didn't.
+#[tokio::test(start_paused = true)]
+async fn raising_the_limit_reruns_the_glob_and_requests_only_the_rest() {
+    for kind in [PhaseKind::Running, PhaseKind::Ending, PhaseKind::Ended] {
+        let (mut h, fake) = Harness::limited();
+        h.type_text("*/x").await;
+        h.press(KeyCode::Enter).await;
+        h.until_limit().await;
+        h.step_until(|h| phase(h) == format!("{kind:?}")).await;
+        assert_eq!(
+            h.limit_shown().unwrap(),
+            ["Raise 2 to", "20", "5+ found"],
+            "{kind:?}"
+        );
+        let stopped = fake.requests();
+        assert_eq!(stopped.len(), 1, "only the root's listing: {stopped:?}");
+
+        h.press(KeyCode::Tab).await;
+        h.press(KeyCode::Tab).await;
+        assert_eq!(h.app().focus(), Focus::Limit);
+        h.press(KeyCode::Enter).await;
+        assert_eq!(phase(&h), "Running", "{kind:?}");
+        assert_eq!(h.app().focus(), Focus::Pattern);
+        assert_eq!(h.app().pattern().value(), "*/x");
+        assert_eq!(h.limit_shown(), None, "{kind:?}");
+        h.run_to_end().await;
+        h.step_until(Harness::settled).await;
+
+        let rest = fake.requests().split_off(stopped.len());
+        assert!(!rest.contains(&stopped[0]), "{rest:?}");
+        assert_eq!(rest.len(), 10, "a check and a head a directory: {rest:?}");
+        assert_eq!(h.row_keys(), ["d0/x", "d1/x", "d2/x", "d3/x", "d4/x"]);
+        assert_eq!(h.history(), [("*/x", RunState::Complete)]);
+        assert_eq!(h.limit_shown(), None, "{kind:?}");
+        assert!(h.says().starts_with("5 matches · 0 B "), "{kind:?}");
+    }
+}
+
+fn park_d0(request: &PageRequest, _n: usize) -> bool {
+    request.prefix == "d0/"
+}
+
+/// The control is there for the stopped query whose glob is in the pattern
+/// box, and at no other time.
+#[tokio::test(start_paused = true)]
+async fn the_limit_control_shows_only_for_the_stopped_query_in_the_box() {
+    let keys = (0..25).map(|i| format!("d{}/e{}/x", i / 5, i % 5));
+    let fake = FakeKeyspace::new(keys, 100);
+    let (parked, reached, release) = Parked::new(&fake, park_d0);
+    let mut h = Harness::over(parked, glob_options(2), ErrorPolicy::KeepGoing);
+    h.type_text("*/*/*").await;
+    assert_eq!(h.limit_shown(), None, "nothing issued");
+    h.press(KeyCode::Enter).await;
+    assert_eq!(h.limit_shown(), None, "not stopped yet");
+    // Neither Tab, Right nor Shift-Tab finds it.
+    h.press(KeyCode::Tab).await;
+    h.press(KeyCode::Right).await;
+    assert_eq!(h.app().focus(), Focus::Download);
+    for want in [
+        Focus::Pattern,
+        Focus::History,
+        Focus::Results,
+        Focus::Download,
+    ] {
+        h.press(KeyCode::BackTab).await;
+        assert_eq!(h.app().focus(), want);
+    }
+    h.press(KeyCode::BackTab).await;
+
+    // The stop shows it, and leaves focus where it was.
+    h.until_limit().await;
+    assert_eq!(h.limit_shown().unwrap(), ["Raise 2 to", "20", "5+ found"]);
+    assert_eq!(h.app().focus(), Focus::Pattern);
+    h.run_to_end().await;
+
+    // An edit hides it; undoing the edit brings it back.
+    h.type_text("x").await;
+    assert_eq!(h.limit_shown(), None, "the box holds another glob");
+    h.backspaces(1).await;
+    assert!(h.limit_shown().is_some());
+
+    // Shift-Tab, then Right, reach it.
+    for want in [
+        Focus::History,
+        Focus::Results,
+        Focus::Limit,
+        Focus::Download,
+    ] {
+        h.press(KeyCode::BackTab).await;
+        assert_eq!(h.app().focus(), want);
+    }
+    h.press(KeyCode::Right).await;
+    assert_eq!(h.app().focus(), Focus::Limit);
+
+    // Hidden while the raised re-run lists, and back when it stops at the
+    // second `*`, naming the raised limit.
+    h.press(KeyCode::Enter).await;
+    h.until_parked(&reached, 1).await;
+    assert_eq!(phase(&h), "Running");
+    assert_eq!(h.limit_shown(), None, "the re-run is listing");
+    release.cancel();
+    h.run_to_end().await;
+    assert_eq!(
+        h.limit_shown().unwrap(),
+        ["Raise 20 to", "200", "25+ found"]
+    );
+
+    h.press(KeyCode::Tab).await;
+    h.press(KeyCode::Tab).await;
+    h.press(KeyCode::Enter).await;
+    h.run_to_end().await;
+    assert_eq!(h.limit_shown(), None, "the re-run completed");
+    assert_eq!(h.row_keys().len(), 25);
+}
+
+/// Tab, Enter from the pattern box is the download gesture, whenever the
+/// control appears: a raise can't be taken back.
+#[tokio::test(start_paused = true)]
+async fn tab_enter_from_the_pattern_never_raises() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Appears {
+        Never,
+        BeforeTab,
+        BetweenTabAndEnter,
+    }
+    for appears in [
+        Appears::Never,
+        Appears::BeforeTab,
+        Appears::BetweenTabAndEnter,
+    ] {
+        let (mut h, fake) = Harness::limited();
+        h.type_text(if appears == Appears::Never {
+            "d0/*"
+        } else {
+            "*/x"
+        })
+        .await;
+        h.press(KeyCode::Enter).await;
+        match appears {
+            Appears::Never => h.run_to_end().await,
+            Appears::BeforeTab => h.until_limit().await,
+            Appears::BetweenTabAndEnter => assert!(h.app().limit_box().is_none()),
+        }
+        h.press(KeyCode::Tab).await;
+        if appears == Appears::BetweenTabAndEnter {
+            h.until_limit().await;
+        }
+        assert_eq!(h.app().focus(), Focus::Download, "{appears:?}");
+        assert_eq!(h.limit_shown().is_some(), appears != Appears::Never);
+        let query = h.app().view().phase().id();
+        h.press(KeyCode::Enter).await;
+        assert!(h.app().sheet().is_some(), "{appears:?}");
+        assert_eq!(h.app().focus(), Focus::Download, "{appears:?}");
+        assert_eq!(h.app().view().phase().id(), query, "{appears:?}: issued");
+        let requests = fake.requests().len();
+        h.run_to_end().await;
+        assert_eq!(fake.requests().len(), requests, "{appears:?}");
+    }
+}
+
+/// Row 5 in the limit control: a text that is no limit says why, and Enter
+/// there runs nothing.
+#[tokio::test(start_paused = true)]
+async fn a_refused_limit_runs_nothing_and_says_why() {
+    let (mut h, fake) = Harness::limited();
+    h.list("*/x").await;
+    h.press(KeyCode::Tab).await;
+    h.press(KeyCode::Tab).await;
+    h.press(KeyCode::Char('x')).await;
+    assert_eq!(h.limit_shown().unwrap()[1], "20", "a letter is ignored");
+    let query = h.app().view().phase().id();
+    let requests = fake.requests().len();
+    let past_usize = format!("{}0", usize::MAX);
+    for (text, why) in [
+        ("", "type a number"),
+        ("0", "not over 2"),
+        ("2", "not over 2"),
+        (past_usize.as_str(), "too large"),
+    ] {
+        h.clear_line().await;
+        h.type_text(text).await;
+        assert_eq!(h.app().limit_box().unwrap().text().value(), text);
+        assert_eq!(h.limit_shown().unwrap()[2], why, "{text:?}");
+        h.press(KeyCode::Enter).await;
+        assert_eq!(h.app().focus(), Focus::Limit, "{text:?}");
+        assert_eq!(h.app().view().phase().id(), query, "{text:?}");
+        assert!(!h.app().view().typing(), "{text:?}: no debounce");
+    }
+    assert_eq!(fake.requests().len(), requests);
+    // The next number up is a limit.
+    h.clear_line().await;
+    h.type_text("3").await;
+    assert_eq!(h.limit_shown().unwrap()[2], "5+ found");
+    h.press(KeyCode::Enter).await;
+    assert_ne!(h.app().view().phase().id(), query);
+}
+
+/// The limit is the TUI's: a raise holds for a new glob, and for an entry
+/// an earlier limit stopped.
+#[tokio::test(start_paused = true)]
+async fn a_raised_limit_holds_for_later_queries() {
+    let (mut h, _fake) = Harness::limited();
+    h.list("*/y").await;
+    h.backspaces(1).await;
+    h.list("x").await;
+    assert_eq!(h.history(), [("*/x", FAILED), ("*/y", FAILED)]);
+    h.press(KeyCode::Tab).await;
+    h.press(KeyCode::Tab).await;
+    h.press(KeyCode::Enter).await;
+    h.run_to_end().await;
+
+    h.backspaces(1).await;
+    h.list("z").await;
+    assert_eq!(h.app().pattern().value(), "*/z");
+    assert_eq!(h.row_keys().len(), 5);
+
+    h.focus_history().await;
+    h.press(KeyCode::End).await;
+    assert_eq!(h.selected_glob().as_deref(), Some("*/y"));
+    h.press(KeyCode::Char('r')).await;
+    h.run_to_end().await;
+    assert_eq!(h.row_keys(), ["d0/y", "d1/y", "d2/y", "d3/y", "d4/y"]);
+    assert_eq!(
+        h.history(),
+        ["*/y", "*/z", "*/x"].map(|glob| (glob, RunState::Complete))
+    );
+}

@@ -63,6 +63,16 @@ pub(crate) enum Wheel {
 }
 
 impl Scroll {
+    /// The selected item.
+    pub(crate) fn selected(&self) -> usize {
+        self.selected
+    }
+
+    /// The first item shown.
+    pub(crate) fn offset(&self) -> usize {
+        self.offset
+    }
+
     pub(crate) const TOP: Scroll = Scroll {
         selected: 0,
         offset: 0,

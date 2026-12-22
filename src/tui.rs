@@ -11,6 +11,8 @@
 //! the input must end the TUI; this module owns the terminal and the event
 //! loop.
 
+#[cfg(test)]
+mod app_tests;
 mod clipboard;
 mod downloads;
 mod driver;
@@ -29,6 +31,8 @@ mod sheet;
 mod state;
 mod status;
 mod stop;
+#[cfg(test)]
+mod testing;
 #[cfg(test)]
 mod tests;
 

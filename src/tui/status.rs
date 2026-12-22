@@ -756,20 +756,8 @@ fn ago(age: Duration) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::Chars;
     use super::*;
-
-    /// A measure in which each character is this wide.
-    struct Chars(usize);
-
-    impl Fit for Chars {
-        fn width(&self, text: &str) -> usize {
-            self.0 * text.chars().count()
-        }
-
-        fn symbols(&self, text: &str) -> Vec<String> {
-            text.chars().map(String::from).collect()
-        }
-    }
 
     /// Every width a line is held to is in the app's measure, which needn't
     /// be a character's.

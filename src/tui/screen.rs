@@ -248,8 +248,8 @@ impl<S: PageSource> Screen<S> {
 
     /// What a click at `at`, on this line of the pane's window, is on.
     fn target(&self, pane: Pane, line: usize, at: Position) -> Option<Target> {
-        let view = &self.app().view;
-        let row = view.row_ref(pane, view.scroll(pane).offset + line)?;
+        let view = self.app().view();
+        let row = view.row_ref(pane, view.scroll(pane).offset() + line)?;
         Some(
             if render::in_mark_column(pane, pane_area(self.size, pane), at) {
                 Target::Mark(row)
@@ -270,7 +270,7 @@ impl<S: PageSource> Screen<S> {
     }
 
     fn shown(&self, pane: Pane) -> Vec<Shown> {
-        render::shown(&self.app().view, pane, pane_height(self.size, pane))
+        render::shown(self.app().view(), pane, pane_height(self.size, pane))
     }
 
     /// The lines of a pane that can be selected, and where they are.
@@ -308,11 +308,6 @@ impl<S: PageSource> Screen<S> {
     /// The text selected with the mouse.
     pub(crate) fn selection(&self) -> Option<&Selection> {
         self.selection.as_ref()
-    }
-
-    /// What Esc in the results does now.
-    pub(crate) fn esc_does(&self) -> driver::EscDoes {
-        self.app().view.esc_does(self.selected())
     }
 
     pub(crate) fn set_clipboard(&mut self, env: clipboard::Env) {

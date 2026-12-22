@@ -181,7 +181,7 @@ pub(crate) fn shown(view: &QueryView, pane: Pane, height: usize) -> Vec<Shown> {
                 .map(|row| {
                     let MatchColumns { date, size, key } = match row {
                         ResultsRow::Match(item) => match_columns(item, sizes),
-                        ResultsRow::Marked(mark) => object_columns(&mark.object, sizes),
+                        ResultsRow::Marked(mark) => object_columns(mark.object(), sizes),
                     };
                     // `MARK_WIDTH` columns, then the rest.
                     let mark = if view.marks().contains(key) {
@@ -286,7 +286,7 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, text: TextSelection, now: Liste
         draw_limit(frame, app, limit_box, limit);
     }
     draw_download(frame, app, download);
-    match &app.sheet {
+    match app.sheet() {
         Some(sheet) => draw_sheet(frame, app, sheet, results),
         None => draw_results(frame, app, text, results),
     }
@@ -297,14 +297,14 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, text: TextSelection, now: Liste
 /// Whether `control` is drawn as having focus. While the sheet is open its
 /// opener keeps the focus, but the keys go to the sheet.
 fn has_focus(app: &App, control: Focus) -> bool {
-    app.sheet.is_none() && app.focus() == control
+    app.sheet().is_none() && app.focus() == control
 }
 
 /// A control's frame in the results' place, with the marks counted on its
 /// bottom border.
 fn results_block(app: &App, focused: bool) -> Block<'static> {
     let block = control_block(focused);
-    match status::marks_words(app.view.marks().total()) {
+    match status::marks_words(app.view().marks().total()) {
         Some(words) => block.title_bottom(format!(" {words} ")),
         None => block,
     }
@@ -321,16 +321,16 @@ fn draw_results(frame: &mut Frame, app: &App, text: TextSelection, area: Rect) {
         frame.render_widget(Paragraph::new(words.dark_gray()).block(block), area);
         return;
     }
-    let scroll = app.view.results_scroll();
+    let scroll = app.view().results_scroll();
     let height = pane_height(Pane::Results, area);
-    let Window { offset, more, .. } = scroll.window(app.view.results_len(), height);
+    let Window { offset, more, .. } = scroll.window(app.view().results_len(), height);
     let highlights = highlights(text, Pane::Results, frame.area());
     let width = inside(area).width;
-    let mut lines: Vec<Line> = shown(&app.view, Pane::Results, height)
+    let mut lines: Vec<Line> = shown(app.view(), Pane::Results, height)
         .iter()
         .enumerate()
         .map(|(i, item)| {
-            let selected = focused && offset + i == scroll.selected;
+            let selected = focused && offset + i == scroll.selected();
             item_line(item, width, selected, highlight_of(&highlights, i))
         })
         .collect();
@@ -349,25 +349,25 @@ fn draw_results(frame: &mut Frame, app: &App, text: TextSelection, area: Rect) {
 fn draw_history(frame: &mut Frame, app: &App, text: TextSelection, now: ListedAt, area: Rect) {
     let focused = has_focus(app, Focus::History);
     let block = control_block(focused).title(" History ");
-    if app.view.history_len() == 0 {
+    if app.view().history_len() == 0 {
         frame.render_widget(
             Paragraph::new(status::NO_QUERIES.dark_gray()).block(block),
             area,
         );
         return;
     }
-    let scroll = app.view.history_scroll();
+    let scroll = app.view().history_scroll();
     let height = pane_height(Pane::History, area);
-    let window = scroll.window(app.view.history_len(), height);
+    let window = scroll.window(app.view().history_len(), height);
     let Window { offset, more, .. } = window;
     let highlights = highlights(text, Pane::History, frame.area());
     let width = inside(area).width;
-    let items = shown(&app.view, Pane::History, height);
+    let items = shown(app.view(), Pane::History, height);
     let mut lines: Vec<Line> = Vec::with_capacity(2 * items.len() + 1);
-    let entries = window.items().filter_map(|i| app.view.history_item(i));
+    let entries = window.items().filter_map(|i| app.view().history_item(i));
     for (i, (item, entry)) in items.iter().zip(entries).enumerate() {
-        let selected = focused && offset + i == scroll.selected;
-        let download = downloads::of_entry(app.view.downloads(), &entry.download_of());
+        let selected = focused && offset + i == scroll.selected();
+        let download = downloads::of_entry(app.view().downloads(), &entry.download_of());
         let download = download.as_ref();
         let width_of_words = usize::from(width);
         let words = match entry {
@@ -406,8 +406,8 @@ fn control_block(focused: bool) -> Block<'static> {
 fn draw_pattern(frame: &mut Frame, app: &App, area: Rect) {
     let focused = has_focus(app, Focus::Pattern);
     let block = control_block(focused).title(" Pattern ");
-    let bucket = Some(app.bucket.as_str());
-    draw_line_box(frame, block, bucket, &app.pattern, focused, area);
+    let bucket = Some(app.bucket());
+    draw_line_box(frame, block, bucket, app.pattern(), focused, area);
 }
 
 fn draw_limit(frame: &mut Frame, app: &App, limit: &LimitBox, area: Rect) {
@@ -466,7 +466,7 @@ fn draw_sheet(frame: &mut Frame, app: &App, sheet: &Sheet, area: Rect) {
     let block = results_block(app, true).title(" Download ");
     let inner = block.inner(area);
     let width = usize::from(inner.width);
-    let plan = sheet::plan(sheet, &app.view);
+    let plan = sheet::plan(sheet, app.view());
 
     let mut lines: Vec<Line> = Field::ALL
         .into_iter()
@@ -561,7 +561,7 @@ fn field_line(app: &App, sheet: &Sheet, field: Field, width: usize) -> Line<'sta
     let focused = sheet.field() == field;
     let label = Span::from(format!("{:<LABEL_WIDTH$}", field.label()));
     let mut spans = vec![if focused { label.bold() } else { label }];
-    let choices = sheet.choices(&app.view);
+    let choices = sheet.choices(app.view());
     let changes = focused && (field != Field::What || choices.len() > 1);
     let room = width.saturating_sub(LABEL_WIDTH + if changes { 4 } else { 0 });
     let value = match field {
@@ -578,7 +578,7 @@ fn field_line(app: &App, sheet: &Sheet, field: Field, width: usize) -> Line<'sta
             return Line::from(spans);
         }
         Field::What => {
-            let name = sheet::what_words(sheet, &app.view);
+            let name = sheet::what_words(sheet, app.view());
             cut(&name, name.chars().count(), room)
         }
         Field::Paths => Line::from(sheet.paths_words()),
@@ -630,7 +630,7 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
 }
 
 fn draw_status(frame: &mut Frame, app: &App, text: TextSelection, now: ListedAt, area: Rect) {
-    let block = Block::bordered().title(format!(" s3://{} ", app.bucket));
+    let block = Block::bordered().title(format!(" s3://{} ", app.bucket()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let [status, hints] =
@@ -647,7 +647,7 @@ fn draw_status(frame: &mut Frame, app: &App, text: TextSelection, now: ListedAt,
         frame.render_widget(Paragraph::new(copy_words(notice)), hints);
         return;
     }
-    if let Some(refusal) = app.view.mark_refused() {
+    if let Some(refusal) = app.view().mark_refused() {
         frame.render_widget(Paragraph::new(status::mark_refusal_words(refusal)), hints);
         return;
     }

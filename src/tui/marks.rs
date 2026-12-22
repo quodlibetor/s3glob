@@ -31,6 +31,12 @@ pub(crate) struct Mark {
     pub(crate) source: Arc<Source>,
 }
 
+impl Mark {
+    pub(crate) fn object(&self) -> &S3Object {
+        &self.object
+    }
+}
+
 /// What a key or a click does to the marks. "The row" is the selected one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Marking {

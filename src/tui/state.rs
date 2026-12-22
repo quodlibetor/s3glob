@@ -86,19 +86,19 @@ impl LimitShown {
 
 pub(crate) struct App {
     /// The bucket every pattern is matched in.
-    pub(crate) bucket: String,
+    pub(super) bucket: String,
     /// Read it through [`App::focus`].
-    pub(crate) focus: StoredFocus,
+    pub(super) focus: StoredFocus,
     /// The glob, relative to the bucket.
-    pub(crate) pattern: LineBox,
+    pub(super) pattern: LineBox,
     /// `CacheStats::stored_bytes`, as of the last read.
-    pub(crate) cache_bytes: usize,
+    pub(super) cache_bytes: usize,
     /// The download sheet, while it is open: keys go to it, and the mouse
     /// does nothing.
-    pub(crate) sheet: Option<Sheet>,
+    pub(super) sheet: Option<Sheet>,
     /// The queries' and the downloads' state: written only by
     /// `Driver::apply`.
-    pub(crate) view: QueryView,
+    pub(super) view: QueryView,
 }
 
 impl App {
@@ -111,6 +111,26 @@ impl App {
             sheet: None,
             view: QueryView::default(),
         }
+    }
+
+    /// The bucket every pattern is matched in.
+    pub(crate) fn bucket(&self) -> &str {
+        &self.bucket
+    }
+
+    /// The pattern box.
+    pub(crate) fn pattern(&self) -> &LineBox {
+        &self.pattern
+    }
+
+    /// The download sheet, while it is open.
+    pub(crate) fn sheet(&self) -> Option<&Sheet> {
+        self.sheet.as_ref()
+    }
+
+    /// The queries' and the downloads' state.
+    pub(crate) fn view(&self) -> &QueryView {
+        &self.view
     }
 
     /// The control that has focus.

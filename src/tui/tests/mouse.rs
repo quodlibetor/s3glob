@@ -55,7 +55,7 @@ impl<S: PageSource> Harness<S> {
     pub(super) fn drawn(&self) -> Buffer {
         let size = self.screen.size();
         let mut terminal = Terminal::new(TestBackend::new(size.width, size.height)).unwrap();
-        let now = self.clock.now();
+        let now = self.fixture.clock.now();
         terminal.draw(|frame| self.screen.draw(frame, now)).unwrap();
         terminal.backend().buffer().clone()
     }
@@ -68,7 +68,7 @@ impl<S: PageSource> Harness<S> {
 
     /// The highlighted cells of `pane`, joined per line, as (line, text).
     fn highlighted(&self, pane: Pane) -> Vec<(u16, String)> {
-        let view = &self.app().view;
+        let view = self.app().view();
         let buf = self.drawn();
         let areas = render::layout(buf.area, LimitShown::No);
         let inner = render::inside(areas.pane(pane));
@@ -79,8 +79,8 @@ impl<S: PageSource> Harness<S> {
         let mut lines = Vec::new();
         for line in 0..u16::try_from(render::pane_height(pane, areas.pane(pane))).unwrap() {
             let y = inner.y + line * render::rows_each(pane);
-            let selected =
-                self.app().focus() == focus && scroll.offset + usize::from(line) == scroll.selected;
+            let selected = self.app().focus() == focus
+                && scroll.offset() + usize::from(line) == scroll.selected();
             // A selected line is reversed up to the end of its text.
             let cells: Vec<_> = (inner.x + lead..inner.right())
                 .map(|x| &buf[(x, y)])
@@ -125,21 +125,11 @@ impl<S: PageSource> Harness<S> {
 
     /// Both panes' selected items, and where their windows start.
     fn scrolls(&self) -> (Option<Scroll>, Scroll) {
-        let view = &self.app().view;
+        let view = self.app().view();
         (
             view.rows().map(|_| view.results_scroll()),
             view.history_scroll(),
         )
-    }
-
-    pub(super) async fn focus_on(&mut self, focus: Focus) {
-        for _ in Focus::ALL {
-            if self.app().focus() == focus {
-                return;
-            }
-            self.press(KeyCode::BackTab).await;
-        }
-        assert_eq!(self.app().focus(), focus);
     }
 
     /// Bring the selection to `held` through real events, on the first two
@@ -256,20 +246,28 @@ async fn a_click_selects_the_row_and_focuses_its_pane() {
 
             assert_eq!(h.mouse(LEFT_UP, at).await, Flow::Continue);
             assert_eq!(h.held(), "None", "{case}");
-            let mut want = before;
+            let position = |scroll: Scroll| (scroll.offset(), scroll.selected());
+            let positions = |(results, history): (Option<Scroll>, Scroll)| {
+                (results.map(position), position(history))
+            };
+            let mut want = positions(before);
             let to = match pane {
                 Pane::Results => {
-                    want.0.as_mut().unwrap().selected = item;
+                    want.0.as_mut().unwrap().1 = item;
                     Focus::Results
                 }
                 Pane::History => {
-                    want.1.selected = item;
+                    want.1.1 = item;
                     Focus::History
                 }
             };
-            assert_eq!((h.app().focus(), h.scrolls()), (to, want), "{case}");
-            assert_eq!(h.app().pattern.value(), "k/??", "nothing is recalled");
-            assert!(!h.app().view.typing(), "{case}");
+            assert_eq!(
+                (h.app().focus(), positions(h.scrolls())),
+                (to, want),
+                "{case}"
+            );
+            assert_eq!(h.app().pattern().value(), "k/??", "nothing is recalled");
+            assert!(!h.app().view().typing(), "{case}");
         }
     }
     assert_eq!(fake.requests().len(), requests, "no query was issued");
@@ -289,7 +287,7 @@ async fn a_click_selects_the_row_and_focuses_its_pane() {
     assert!(!shown.chars().take(32).any(|c| c == 'k'), "{shown}");
     h.click((5, RESULTS_TOP + 2)).await;
     assert_eq!(h.app().focus(), Focus::Results);
-    assert_eq!(h.scrolls().0.unwrap().selected, 2);
+    assert_eq!(h.scrolls().0.unwrap().selected(), 2);
 
     // A drag that came back is still a drag.
     h.resize(WIDTH, HEIGHT).await;
@@ -298,7 +296,7 @@ async fn a_click_selects_the_row_and_focuses_its_pane() {
     h.mouse(LEFT_DRAG, (KEY_LEFT + 3, RESULTS_TOP)).await;
     h.mouse(LEFT_DRAG, at).await;
     assert_eq!(copied(h.mouse(LEFT_UP, at).await), "k");
-    assert_eq!(h.scrolls().0.unwrap().selected, 2);
+    assert_eq!(h.scrolls().0.unwrap().selected(), 2);
 }
 
 /// M8 and M12: a click lands only on the row that was pressed.
@@ -312,15 +310,15 @@ async fn a_click_is_lost_when_its_row_moves() {
         h.click((20, 1)).await;
         assert_eq!(h.app().focus(), Focus::Pattern);
         h.mouse(LEFT_DOWN, at).await;
-        let offset = h.scrolls().0.unwrap().offset;
+        let offset = h.scrolls().0.unwrap().offset();
         release.cancel();
         h.run_to_end().await;
         let now = h.scrolls().0.unwrap();
-        assert_eq!(now.offset, offset + usize::from(!lands), "{pages}");
+        assert_eq!(now.offset(), offset + usize::from(!lands), "{pages}");
         h.mouse(LEFT_UP, at).await;
         let after = h.scrolls().0.unwrap();
         if lands {
-            assert_eq!((after.selected, h.app().focus()), (5, Focus::Results));
+            assert_eq!((after.selected(), h.app().focus()), (5, Focus::Results));
         } else {
             assert_eq!((after, h.app().focus()), (now, Focus::Pattern));
         }
@@ -359,7 +357,7 @@ async fn a_click_is_lost_when_its_row_moves() {
     h.mouse(MouseEventKind::ScrollDown, at).await;
     h.mouse(LEFT_UP, at).await;
     let end = h.scrolls().0.unwrap();
-    assert_eq!((end.offset, end.selected), (13, 18));
+    assert_eq!((end.offset(), end.selected()), (13, 18));
     assert_eq!(h.app().focus(), Focus::Results);
 }
 
@@ -369,10 +367,10 @@ async fn a_click_is_lost_when_its_row_moves() {
 async fn a_click_on_a_row_that_is_gone_does_nothing() {
     use driver::{Input as I, Target, Viewport};
     let mut h = listing(&KEYS, "foo/?").await;
-    let row = |h: &Harness<_>, pane, index| h.app().view.row_ref(pane, index).unwrap();
+    let row = |h: &Harness<_>, pane, index| h.app().view().row_ref(pane, index).unwrap();
     let does_nothing = |h: &mut Harness<FakeKeyspace>, input, case: &str| {
         let seen = |h: &Harness<FakeKeyspace>| {
-            let view = &h.app().view;
+            let view = h.app().view();
             let marks: Vec<String> = h.marked().into_iter().map(str::to_owned).collect();
             (h.scrolls(), h.app().focus(), marks, view.asked())
         };
@@ -414,14 +412,14 @@ async fn a_click_on_a_row_that_is_gone_does_nothing() {
     // An entry keeps its name where it moves to.
     h.screen.driver_mut().apply(I::Click(Target::Row(listed)));
     assert_eq!(h.app().focus(), Focus::History);
-    assert_eq!(h.app().view.selected_entry().unwrap().glob(), "foo/?");
+    assert_eq!(h.app().view().selected_entry().unwrap().glob(), "foo/?");
 
     // An entry has no mark: a click there is one on the entry.
     let newest = row(&h, Pane::History, 1);
     h.screen.driver_mut().apply(I::Click(Target::Pattern));
     h.screen.driver_mut().apply(I::Click(Target::Mark(newest)));
     assert_eq!(h.app().focus(), Focus::History);
-    assert_eq!(h.app().view.selected_entry().unwrap().glob(), "foo/*");
+    assert_eq!(h.app().view().selected_entry().unwrap().glob(), "foo/*");
     assert_eq!(h.marked(), ["foo/b"]);
     let now = row(&h, Pane::Results, 1);
     h.screen.driver_mut().apply(I::Click(Target::Mark(now)));
@@ -597,7 +595,7 @@ async fn the_wheel_scrolls_the_pane_under_the_pointer() {
     assert_eq!(entries, 23);
     let results = (0, RESULTS_TOP - 1);
     let history = (HISTORY_LEFT, RESULTS_TOP + 3);
-    let of = |scroll: Scroll| (scroll.offset, scroll.selected);
+    let of = |scroll: Scroll| (scroll.offset(), scroll.selected());
     // One down in each, so that no selection is at an end of its list.
     for pane in [Focus::Results, Focus::History] {
         h.focus_on(pane).await;
@@ -738,7 +736,7 @@ async fn a_selection_lasts_while_its_lines_stay_put() {
     assert_eq!(h.highlighted(Pane::Results), [(39, "p/".to_owned())]);
     release.cancel();
     h.run_to_end().await;
-    assert_eq!(h.scrolls().0.unwrap().offset, 0, "the window didn't move");
+    assert_eq!(h.scrolls().0.unwrap().offset(), 0, "the window didn't move");
     assert_eq!(h.held(), "None");
 }
 
@@ -751,7 +749,7 @@ async fn a_key_press_drops_the_selection() {
         h.send(released(KeyCode::Char('x')));
         h.step().await;
         assert_eq!(h.held(), held.name());
-        h.press(KeyCode::F(5)).await;
+        h.press(KeyCode::Other).await;
         assert_eq!(h.held(), "None", "{held:?}");
     }
 }
@@ -786,7 +784,7 @@ async fn other_mouse_events_change_nothing() {
             before,
             "{held:?}"
         );
-        h.press(KeyCode::F(5)).await;
+        h.press(KeyCode::Other).await;
     }
 }
 
@@ -804,7 +802,7 @@ async fn a_press_on_a_text_box_focuses_it() {
             let text = limit.text();
             (text.value().to_owned(), text.cursor())
         });
-        let pattern = &h.app().pattern;
+        let pattern = h.app().pattern();
         (pattern.value().to_owned(), pattern.cursor(), limit)
     };
     let before = texts(&h);
@@ -847,12 +845,12 @@ async fn a_click_on_the_button_opens_the_sheet() {
             h.focus_on(focus).await;
             h.hold(held).await;
             assert_eq!(h.mouse(LEFT_DOWN, button).await, Flow::Continue);
-            assert!(h.app().sheet.is_some(), "{focus:?} {held:?}");
+            assert!(h.app().sheet().is_some(), "{focus:?} {held:?}");
             assert_eq!((h.app().focus(), h.held()), (Focus::Download, "None"));
             h.mouse(LEFT_UP, button).await;
-            assert!(h.app().sheet.is_some(), "{focus:?} {held:?}");
+            assert!(h.app().sheet().is_some(), "{focus:?} {held:?}");
             h.press(KeyCode::Esc).await;
-            assert!(h.app().sheet.is_none());
+            assert!(h.app().sheet().is_none());
             assert_eq!(h.app().focus(), Focus::Download);
         }
     }
@@ -862,7 +860,7 @@ async fn a_click_on_the_button_opens_the_sheet() {
     h.clear_line().await;
     h.focus_on(Focus::Results).await;
     h.click(button).await;
-    assert!(h.app().sheet.is_none());
+    assert!(h.app().sheet().is_none());
     assert_eq!(h.app().focus(), Focus::Pattern);
 }
 
@@ -976,7 +974,7 @@ async fn the_copy_notice_fits_80_columns_and_goes_with_the_selection() {
         let want = "to the clipboard · not there? Shift+drag (iTerm2: Option+drag)";
         assert_eq!(hint_line(&h), format!("{sent}{want}"));
     }
-    h.press(KeyCode::F(5)).await;
+    h.press(KeyCode::Other).await;
     assert_eq!(hint_line(&h), hints);
     // As many lines as any screen has.
     let words = crate::tui::select::copy_words(Notice::Sent { lines: 999 });
@@ -1259,7 +1257,7 @@ async fn mouse_table_is_exhaustive() {
                 }
                 if place == Place::UnderSheet {
                     h.press(KeyCode::Char('d')).await;
-                    assert!(h.app().sheet.is_some());
+                    assert!(h.app().sheet().is_some());
                 }
                 let at = match place {
                     Place::Pressed | Place::UnderSheet => (KEY_LEFT, RESULTS_TOP),
@@ -1284,7 +1282,7 @@ async fn mouse_table_is_exhaustive() {
                     "{case}: no test {test}"
                 );
                 let opens = matches!(place, Place::DownloadButton | Place::UnderSheet);
-                assert_eq!(h.app().sheet.is_some(), opens, "{case}");
+                assert_eq!(h.app().sheet().is_some(), opens, "{case}");
                 if opens {
                     h.press(KeyCode::Esc).await;
                 }
@@ -1297,11 +1295,11 @@ async fn mouse_table_is_exhaustive() {
 
     // Row 26a in every phase.
     for kind in PHASES {
-        let (mut p, _release) = in_phase(kind).await;
+        let (mut p, _release) = Harness::in_phase(kind).await;
         for event in [LEFT_DOWN, LEFT_DRAG, LEFT_UP, K::ScrollDown, K::Moved] {
             p.mouse(event, (KEY_LEFT, RESULTS_TOP)).await;
         }
         assert_eq!(phase(&p), format!("{kind:?}"));
-        assert!(!p.app().view.typing(), "{kind:?}");
+        assert!(!p.app().view().typing(), "{kind:?}");
     }
 }
