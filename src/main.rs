@@ -188,19 +188,7 @@ enum Command {
     /// If you have suggestions for improving s3glob's parallelism,
     /// please feel free to open an issue at https://github.com/quodlibetor/s3glob/issues
     #[clap(verbatim_doc_comment)]
-    Parallelism {
-        #[clap(short, hide = true)]
-        region: bool,
-
-        #[clap(short, hide = true)]
-        delimiter: bool,
-
-        #[clap(short, hide = true)]
-        verbose: bool,
-
-        #[clap(short, hide = true)]
-        no_sign_requests: bool,
-    },
+    Parallelism,
 
     /// Serve glob queries over a Unix socket, from one shared cache
     ///
@@ -559,7 +547,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
     }
     let pat = match &opts.command {
         Command::List { pattern, .. } | Command::Download { pattern, .. } => pattern,
-        Command::Parallelism { .. } => {
+        Command::Parallelism => {
             progressln!("This is just for documentation, run instead: s3glob help parallelism");
             return Ok(());
         }
@@ -945,7 +933,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
             }
             failures.finish(run_end, "download", reader_gone)?;
         }
-        Command::Parallelism { .. } => {
+        Command::Parallelism => {
             progressln!("This is just for documentation, run instead: s3glob help parallelism");
         }
         #[cfg(unix)]
@@ -1241,6 +1229,7 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use aws_sdk_s3::types::Object;
+    use clap::CommandFactory as _;
     use rstest::rstest;
 
     use super::*;
@@ -1320,6 +1309,25 @@ mod tests {
         let prefix = "test/";
         let result = format_user("bkt", &PrefixResult::Prefix(prefix.to_owned()), &fmt);
         assert_eq!(result, expected);
+    }
+
+    /// A subcommand's own option may not take a global option's name: clap
+    /// then reads one as the other's type, and panics.
+    #[rstest]
+    #[case(&["ls", "s3://b/*"])]
+    #[case(&["dl", "s3://b/*", "."])]
+    #[case(&["parallelism"])]
+    #[case(&["tui", "b"])]
+    #[cfg_attr(unix, case(&["daemon", "--socket", "s", "--bucket", "b"]))]
+    fn every_subcommand_parses(#[case] args: &[&str]) {
+        let all: Vec<String> = Opts::command()
+            .get_subcommands()
+            .map(|c| c.get_name().to_owned())
+            .collect();
+        let tested = ["ls", "dl", "parallelism", "tui", "daemon"];
+        assert!(all.iter().all(|c| tested.contains(&c.as_str())), "{all:?}");
+        let opts = Opts::try_parse_from(["s3glob"].iter().chain(args));
+        assert!(opts.is_ok(), "{:?}", opts.err());
     }
 
     #[test]
