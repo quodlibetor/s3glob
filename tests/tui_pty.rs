@@ -144,7 +144,8 @@ impl Tui {
         let home = TempDir::new().unwrap();
         let s3 = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", s3.local_addr().unwrap());
-        let mut command = Command::new(env!("CARGO_BIN_EXE_s3glob"));
+        // Not `env!`: CI runs these from an archive, where the path differs.
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin("s3glob"));
         command
             .args(["tui", "bucket"])
             .env_clear()
