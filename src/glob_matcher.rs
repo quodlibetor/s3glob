@@ -43,8 +43,7 @@ pub(crate) const GLOB_CHARS: &[char] = &['*', '?', '[', '{'];
 /// `text` as a pattern that matches it literally: each of `GLOB_CHARS`
 /// becomes a one-character class (`*` → `[*]`, `[` → `[[]`), which the
 /// parser reads as a literal, since it has no escape character.
-///
-/// Contract: the delimiter is not one of `GLOB_CHARS`.
+/// That holds for the delimiter too: a bracketed delimiter is the delimiter.
 pub(crate) fn escape_literal(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
@@ -266,6 +265,7 @@ impl S3GlobMatcher {
     /// The full regex: every part's regex, then an optional delimiter, so
     /// a pattern that names `x` also accepts the common prefix `x/`.
     fn build_full_regex(part_res: &[String], delimiter: char) -> String {
+        let delimiter = glob::literal_regex(&delimiter.to_string());
         format!("^{}{delimiter}?$", part_res.concat())
     }
 
@@ -1334,9 +1334,9 @@ fn part_regexes(parts: &[glob::Glob], delimiter: char, cross_delim: bool) -> Vec
         .enumerate()
         .map(|(i, part)| {
             if i > 0 && parts[i - 1].is_recursive() && part.is(&d) {
-                format!("{delimiter}?")
+                format!("{}?", glob::literal_regex(&d))
             } else if is_whole_component(parts, i, delimiter) {
-                format!("[^{delimiter}]+")
+                format!("{}+", glob::not_in_regex([delimiter]))
             } else {
                 part.re_string(&d, cross_delim)
             }
@@ -1345,7 +1345,7 @@ fn part_regexes(parts: &[glob::Glob], delimiter: char, cross_delim: bool) -> Vec
 }
 
 /// True if `parts[i]` is a `*` (written, or the `SyntheticAny` after a
-/// trailing delimiter) with a boundary on each side in the pattern text,
+/// trailing delimiter) with a boundary on each side in the parsed parts,
 /// so it may not match an empty component.
 ///
 /// A left boundary is the pattern's start or a `Choice` whose every
@@ -3605,7 +3605,17 @@ mod tests {
     /// `(kind key)` of every match of `glob` over `keys`, sorted, through
     /// the real engine in the given `cross_delim` mode.
     async fn list_in_mode(glob: &str, keys: &[&str], cross_delim: bool) -> Result<Vec<String>> {
-        let scanner = S3GlobMatcher::parse(glob.to_string(), "/", cross_delim)?;
+        list_with_delimiter('/', glob, keys, cross_delim).await
+    }
+
+    /// [`list_in_mode`] with any delimiter.
+    async fn list_with_delimiter(
+        delimiter: char,
+        glob: &str,
+        keys: &[&str],
+        cross_delim: bool,
+    ) -> Result<Vec<String>> {
+        let scanner = S3GlobMatcher::parse(glob.to_string(), &delimiter.to_string(), cross_delim)?;
         let fake = FakeKeyspace::new(keys.iter().copied(), 1000);
         let mut run = scanner
             .get_objects_keep_going(S3Engine::new(Direct::new(fake)))
@@ -3801,6 +3811,66 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        Ok(())
+    }
+
+    /// ARCHITECTURE.md § *The delimiter is any one character*: a delimiter
+    /// special to a regex is that character alone, and one special to a
+    /// glob is the delimiter when it is in brackets. The output is the same
+    /// in both `cross_delim` modes.
+    #[tokio::test]
+    async fn a_bracketed_delimiter_is_the_delimiter() -> Result<()> {
+        type Row = (
+            char,
+            &'static str,
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let rows: &[Row] = &[
+            (
+                '.',
+                "a*",
+                &["ab", "ab.c", "abX"],
+                &["OBJ ab", "OBJ abX", "PRE ab."],
+            ),
+            ('.', "*.b", &["a.b", "a.bX", "aXb"], &["OBJ a.b"]),
+            ('|', "a*", &["ab", "ab|c", "zz"], &["OBJ ab", "PRE ab|"]),
+            ('|', "*|b", &["a|b", "a", "b", "zz"], &["OBJ a|b"]),
+            (
+                '*',
+                "foo[*]*",
+                &["foo*", "foo*a", "foo*a*b", "foob"],
+                &["OBJ foo*a", "PRE foo*a*"],
+            ),
+            (
+                '*',
+                "foo[*]",
+                &["foo*", "foo*a", "foo*a*b", "foob"],
+                &["OBJ foo*a", "PRE foo*a*"],
+            ),
+            ('*', "foo*", &["foo*a", "foob"], &["OBJ foob", "PRE foo*"]),
+            ('*', "**[*]*", &["a", "x*b"], &["OBJ a", "OBJ x*b"]),
+            (
+                '[',
+                "foo[[]*",
+                &["foo[", "foo[a", "foo[a[b", "foob"],
+                &["OBJ foo[a", "PRE foo[a["],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (delimiter, glob, keys, want) in rows {
+            for cross_delim in [false, true] {
+                let got = list_with_delimiter(*delimiter, glob, keys, cross_delim).await?;
+                if got != *want {
+                    wrong.push(format!(
+                        "{glob:?} over {keys:?} by {delimiter:?} (cross_delim {cross_delim}): got {got:?}, want {want:?}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // `[!` starts a negated class, whatever the delimiter.
+        assert!(S3GlobMatcher::parse("foo[!]".to_owned(), "!", true).is_err());
         Ok(())
     }
 

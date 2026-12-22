@@ -26,8 +26,9 @@
 //!
 //! Limitation: **the oracle uses the matcher's own compiled regex** (via
 //! `matches_key`). A bug in the regex builder that's symmetric on both
-//! sides won't be caught here; only example-based unit tests guard the
-//! regex builder.
+//! sides won't be caught here. `prop_renaming_the_delimiter_changes_nothing`,
+//! `prop_a_negated_class_matches_what_it_does_not_hold` and the
+//! example-based unit tests guard the regex builder.
 //!
 //! Failure regressions are persisted to
 //! `proptest-regressions/glob_matcher/proptests.txt` when a property
@@ -113,9 +114,8 @@ fn brace_alts_strategy(delim: char) -> impl Strategy<Value = Vec<String>> {
     prop::collection::vec(brace_alt_strategy(delim), 2..=3)
 }
 
-/// Delimiters chosen to avoid clashing with the alphabet, glob metacharacters
-/// (`*?[{`), the brace separator (`,`), or anything that needs escaping inside
-/// a regex character class.
+/// Delimiters no part of a pattern or a regex treats specially. The
+/// committed seeds replay this strategy; [`SPECIAL`] has the others.
 fn delimiter_strategy() -> impl Strategy<Value = char> {
     prop::sample::select(vec!['/', ':'])
 }
@@ -315,6 +315,97 @@ fn overlap_case_strategy() -> impl Strategy<Value = Case> {
                 },
             )
     })
+}
+
+/// Every character special to the glob parser or to the regex crate.
+const SPECIAL: &[char] = &[
+    '*', '?', '[', '{', ']', '}', ',', '!', '-', '.', '|', '^', '\\', '$', '(', '+', '&', '~', '#',
+];
+
+/// A piece of a pattern whose text depends on the delimiter it is written
+/// for. A [`Tok`] here holds the delimiter as `/`, and only in a brace.
+#[derive(Debug, Clone)]
+enum DelimTok {
+    Plain(Tok),
+    /// The delimiter, in brackets only if it needs them.
+    Bare,
+    /// The delimiter in brackets, where `!` alone can't be.
+    Bracketed,
+    /// A class of the delimiter and another character.
+    ClassWith(char),
+    NegClassWith(char),
+}
+
+impl DelimTok {
+    /// The text for delimiter `d`. An alternative can't hold a `,` or `}`,
+    /// so with one of those as the delimiter a brace that would is `None`.
+    fn render(&self, d: char) -> Option<String> {
+        Some(match self {
+            Self::Plain(Tok::Brace(alts)) => {
+                if matches!(d, ',' | '}') && alts.iter().any(|a| a.contains('/')) {
+                    return None;
+                }
+                let alts = alts.iter().map(|a| rename(a, d)).collect();
+                Tok::Brace(alts).render()
+            }
+            Self::Plain(tok) => tok.render(),
+            Self::Bare => super::escape_literal(&d.to_string()),
+            Self::Bracketed if d == '!' => d.to_string(),
+            Self::Bracketed => format!("[{d}]"),
+            // A `!` in first place would negate the class.
+            Self::ClassWith(c) if d == '!' => format!("[{c}{d}]"),
+            Self::ClassWith(c) => format!("[{d}{c}]"),
+            Self::NegClassWith(c) => format!("[!{d}{c}]"),
+        })
+    }
+}
+
+fn delim_tok_strategy() -> impl Strategy<Value = DelimTok> {
+    prop_oneof![
+        6 => tok_strategy('/')
+            .prop_filter("the delimiter has its own tokens", |t| !matches!(t, Tok::Delim(_)))
+            .prop_map(DelimTok::Plain),
+        2 => Just(DelimTok::Bare),
+        2 => Just(DelimTok::Bracketed),
+        1 => alpha_char_strategy().prop_map(DelimTok::ClassWith),
+        1 => alpha_char_strategy().prop_map(DelimTok::NegClassWith),
+    ]
+}
+
+/// `text` with `d` for the delimiter `/`.
+fn rename(text: &str, d: char) -> String {
+    text.replace('/', &d.to_string())
+}
+
+/// One case written twice: with the delimiter `/`, and with one of
+/// [`SPECIAL`].
+fn renamed_cases_strategy() -> impl Strategy<Value = (Case, Case)> {
+    (
+        prop::collection::vec(delim_tok_strategy(), 1..=6),
+        bucket_strategy('/'),
+        1usize..=4,
+        any::<bool>(),
+        prop::sample::select(SPECIAL),
+    )
+        .prop_filter_map(
+            "an alternative can't hold this delimiter",
+            |(toks, bucket, page_size, cross_delim, special)| {
+                let case = |delim: char| {
+                    Some(Case {
+                        delim,
+                        cross_delim,
+                        pattern: toks
+                            .iter()
+                            .map(|t| t.render(delim))
+                            .collect::<Option<_>>()?,
+                        bucket: bucket.iter().map(|k| rename(k, delim)).collect(),
+                        page_size,
+                        limit: LimitCase::Default,
+                    })
+                };
+                Some((case('/')?, case(special)?))
+            },
+        )
 }
 
 fn run_async<F: std::future::Future>(fut: F) -> F::Output {
@@ -705,6 +796,19 @@ proptest! {
         check_case(&case)?;
     }
 
+    /// `not_in_regex(set)` matches exactly the characters `set` lacks.
+    #[test]
+    fn prop_a_negated_class_matches_what_it_does_not_hold(
+        set in prop::collection::vec(
+            prop_oneof![prop::sample::select(SPECIAL), alpha_char_strategy()], 1..=5),
+    ) {
+        let re = regex::Regex::new(&format!("^{}$", super::glob::not_in_regex(set.iter().copied())))
+            .map_err(|e| TestCaseError::fail(format!("{set:?}: {e}")))?;
+        for c in SPECIAL.iter().chain(ALPHA) {
+            prop_assert_eq!(re.is_match(&c.to_string()), !set.contains(c), "{:?} {:?}", set, c);
+        }
+    }
+
     /// [`check_case`] over overlapping alternatives followed by a scan,
     /// where a listing covers what a later step reaches again.
     #[test]
@@ -712,6 +816,43 @@ proptest! {
         messaging::silence_for_tests();
         check_case(&case)?;
     }
+}
+
+/// Which character is the delimiter changes nothing: a pattern and keys
+/// written with a special one list what they do written with `/`, and both
+/// equal the oracle. Unlike the oracle, the `/` run renders no special
+/// character, so a wrongly rendered one shows as a difference.
+#[test]
+fn prop_renaming_the_delimiter_changes_nothing() {
+    messaging::silence_for_tests();
+    let mut runner = TestRunner::new(ProptestConfig {
+        source_file: Some(file!()),
+        ..crate::proptest_support::config(256)
+    });
+    let (cases, with_output) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let result = runner.run(&renamed_cases_strategy(), |(slash, special)| {
+        check_case(&slash)?;
+        check_case(&special)?;
+        let expected: Multiset = run(&matcher(&slash, None)?, &slash)?
+            .entries
+            .into_iter()
+            .map(|((kind, key), n)| ((kind, rename(&key, special.delim)), n))
+            .collect();
+        let actual = run(&matcher(&special, None)?, &special)?.entries;
+        cases.fetch_add(1, Ordering::Relaxed);
+        with_output.fetch_add(usize::from(!expected.is_empty()), Ordering::Relaxed);
+        prop_assert_eq!(actual, expected, "{:?}\n{:?}", special, slash);
+        Ok(())
+    });
+    if let Err(e) = result {
+        panic!("{e}");
+    }
+    // About a quarter have output; a tenth is far below that spread.
+    let (cases, with_output) = (cases.into_inner(), with_output.into_inner());
+    assert!(
+        with_output * 10 >= cases && with_output > 0,
+        "only {with_output} of {cases} cases list anything"
+    );
 }
 
 /// The populations `full_pipeline_equals_oracle` relies on exist: over a
@@ -989,26 +1130,31 @@ fn check_one_result(
 // ---------------------------------------------------------------------
 
 /// Every character the parser treats specially anywhere, plus letters and
-/// the delimiter.
+/// the usual delimiter.
 const PICK_ALPHABET: &[char] = &['a', 'b', '/', '*', '?', '[', ']', '{', '}', ',', '!', '-'];
+
+/// The usual delimiter, `GLOB_CHARS`, and what else is special in a class.
+const PICK_DELIMITERS: &[char] = &['/', '*', '?', '[', '{', ']', '!', '^', '-'];
 
 /// A key holding at least one of `GLOB_CHARS`: a run of the alphabet, one
 /// glob character, another run, and sometimes a final delimiter (a common
 /// prefix or a folder marker).
-fn pick_key() -> impl Strategy<Value = String> {
-    let run = prop::collection::vec(prop::sample::select(PICK_ALPHABET), 0..6);
+fn pick_key(delimiter: char) -> impl Strategy<Value = String> {
+    let mut alphabet = PICK_ALPHABET.to_vec();
+    alphabet.push(delimiter);
+    let run = prop::collection::vec(prop::sample::select(alphabet), 0..6);
     (
         run.clone(),
         prop::sample::select(super::GLOB_CHARS),
         run,
         any::<bool>(),
     )
-        .prop_map(|(before, glob, after, folder)| {
+        .prop_map(move |(before, glob, after, folder)| {
             let mut key: String = before.into_iter().collect();
             key.push(glob);
             key.extend(after);
-            if folder && !key.ends_with('/') {
-                key.push('/');
+            if folder && !key.ends_with(delimiter) {
+                key.push(delimiter);
             }
             key
         })
@@ -1016,7 +1162,7 @@ fn pick_key() -> impl Strategy<Value = String> {
 
 /// The key and keys near it: the key with each glob character made a
 /// letter, one shorter, one longer, and one, two and three levels below.
-fn near_keys(key: &str) -> Vec<String> {
+fn near_keys(key: &str, d: char) -> Vec<String> {
     let mut near = vec![
         key.to_owned(),
         key.chars()
@@ -1029,9 +1175,9 @@ fn near_keys(key: &str) -> Vec<String> {
             })
             .collect(),
         format!("{key}x"),
-        format!("{key}/"),
-        format!("{key}/x"),
-        format!("{key}/x/y"),
+        format!("{key}{d}"),
+        format!("{key}{d}x"),
+        format!("{key}{d}x{d}y"),
     ];
     let mut shorter = key.to_owned();
     shorter.pop();
@@ -1046,15 +1192,16 @@ fn near_keys(key: &str) -> Vec<String> {
 /// delimiter (the matcher's rule for a literal pattern); for one ending in
 /// it, one or more non-delimiter characters below it, then at most one
 /// delimiter: the appended `*` is a whole component, so the folder itself
-/// (`k/`) and an empty component under it (`k//`) don't match.
-fn picked_should_match(key: &str, near: &str) -> bool {
-    if key.ends_with('/') {
+/// (`k/`) and an empty component under it (`k//`) don't match. `/` here is
+/// `delimiter`.
+fn picked_should_match(key: &str, near: &str, delimiter: char) -> bool {
+    if key.ends_with(delimiter) {
         near.strip_prefix(key).is_some_and(|rest| {
-            let rest = rest.strip_suffix('/').unwrap_or(rest);
-            !rest.is_empty() && !rest.contains('/')
+            let rest = rest.strip_suffix(delimiter).unwrap_or(rest);
+            !rest.is_empty() && !rest.contains(delimiter)
         })
     } else {
-        near == key || near.strip_prefix(key) == Some("/")
+        near == key || near.strip_suffix(delimiter) == Some(key)
     }
 }
 
@@ -1065,26 +1212,30 @@ proptest! {
     /// exactly the key (and `*` when the key ends with the delimiter), and
     /// matches exactly the key among its near keys.
     #[test]
-    fn pattern_for_match_matches_exactly_its_key(key in pick_key(), cross_delim in any::<bool>()) {
+    fn pattern_for_match_matches_exactly_its_key(
+        (delimiter, key) in prop::sample::select(PICK_DELIMITERS)
+            .prop_flat_map(|d| (Just(d), pick_key(d))),
+        cross_delim in any::<bool>(),
+    ) {
         prop_assert!(key.contains(super::GLOB_CHARS), "the population holds glob characters: {key}");
-        let result = if key.ends_with('/') {
+        let result = if key.ends_with(delimiter) {
             super::PrefixResult::Prefix(key.clone())
         } else {
             super::PrefixResult::Object(crate::bucket::s3_object_for_test(
                 aws_sdk_s3::types::Object::builder().key(&key).build(),
             ))
         };
-        let pattern = super::pattern_for_match(&result, '/');
-        let matcher = S3GlobMatcher::parse(pattern.clone(), "/", cross_delim)
+        let pattern = super::pattern_for_match(&result, delimiter);
+        let matcher = S3GlobMatcher::parse(pattern.clone(), &delimiter.to_string(), cross_delim)
             .map_err(|e| TestCaseError::fail(format!("{pattern} for {key:?}: {e:#}")))?;
         match matcher.parts.as_slice() {
-            [super::glob::Glob::Choice { allowed, .. }] if !key.ends_with('/') => {
+            [super::glob::Glob::Choice { allowed, .. }] if !key.ends_with(delimiter) => {
                 prop_assert_eq!(allowed, &vec![key.clone()], "{}", pattern);
             }
             [
                 super::glob::Glob::Choice { allowed, .. },
                 super::glob::Glob::Any { raw, not: None },
-            ] if key.ends_with('/') => {
+            ] if key.ends_with(delimiter) => {
                 prop_assert_eq!(allowed, &vec![key.clone()], "{}", pattern);
                 prop_assert_eq!(raw.as_str(), "*", "{}", pattern);
             }
@@ -1093,11 +1244,11 @@ proptest! {
                 return Err(TestCaseError::fail(format!("{pattern} for {key:?} parsed to {parts:?}")));
             }
         }
-        for near in near_keys(&key) {
+        for near in near_keys(&key, delimiter) {
             prop_assert_eq!(
                 matcher.matches_key(&near),
-                picked_should_match(&key, &near),
-                "{} for {:?} against {:?}", pattern, key, near
+                picked_should_match(&key, &near, delimiter),
+                "{} for {:?} against {:?} by {:?}", pattern, key, near, delimiter
             );
         }
     }

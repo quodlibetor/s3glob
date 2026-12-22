@@ -127,6 +127,16 @@ Glob syntax supported:
   everything inside that directory: `s3glob ls 'foo/'` lists what is inside
   `foo/`, like `foo/*`. To name the directory `foo/` itself, use `foo`.
 
+To match one of `*`, `?`, `[` or `{` itself, put it in brackets: `a[*]b`
+matches `a*b`, and `[[]a]` matches `[a]`. Brackets are the only escape: a
+backslash is an ordinary character. Inside braces every character but `,` and
+`}` is already plain, so `{a*b,c}` matches `a*b` or `c`.
+
+`--delimiter` takes any one character. If it is one of those four it keeps its
+glob meaning, and in brackets it is the delimiter: with `--delimiter '*'`,
+`logs[*]a*` matches `logs*abc`, as `logs/a*` matches `logs/abc` with the
+default.
+
 ### Differences from standard glob and globset
 
 `s3glob`'s syntax overlaps with traditional Unix glob, but with a few

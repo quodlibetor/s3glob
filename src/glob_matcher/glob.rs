@@ -3,6 +3,24 @@ use itertools::Itertools as _;
 
 use super::prefix_join;
 
+/// The regex that matches `text` as it is.
+///
+/// This and [`not_in_regex`] are the only ways pattern text and the
+/// delimiter get into a regex. ARCHITECTURE.md § *One rendering of each
+/// part*.
+pub(super) fn literal_regex(text: &str) -> String {
+    regex::escape(text)
+}
+
+/// The regex that matches one character not in `chars`, which must not be
+/// empty: a regex class needs a member.
+pub(super) fn not_in_regex(chars: impl IntoIterator<Item = char>) -> String {
+    // The escapes `regex::escape` writes hold inside a class too, where they
+    // also keep `&&`, `--` and `~~` from being set operators.
+    let members: String = chars.into_iter().collect();
+    format!("[^{}]", regex::escape(&members))
+}
+
 /// A single part of a glob pattern
 ///
 /// Note that the compiled regexes are designed to match against an _entire_ path segment
@@ -75,35 +93,35 @@ impl Glob {
                 not: alternatives,
             } => match (&**raw, alternatives) {
                 (_, Some(alts)) => {
-                    let chars = alts.iter().collect::<String>();
+                    let members = alts.iter().copied();
                     if cross_delim {
-                        format!("[^{chars}]")
+                        not_in_regex(members)
                     } else {
-                        format!("[^{chars}{delimiter}]")
+                        not_in_regex(members.chain(delimiter.chars()))
                     }
                 }
                 ("?", _) => {
                     if cross_delim {
                         ".".to_string()
                     } else {
-                        format!("[^{delimiter}]")
+                        not_in_regex(delimiter.chars())
                     }
                 }
-                ("*", _) => format!("[^{delimiter}]*"),
+                ("*", _) => format!("{}*", not_in_regex(delimiter.chars())),
                 (_, _) => panic!("invalid any pattern: {raw}"),
             },
             Glob::Choice { allowed, .. } => {
                 if allowed.is_empty() {
                     "".to_string()
                 } else if allowed.len() == 1 {
-                    regex::escape(&allowed[0])
+                    literal_regex(&allowed[0])
                 } else {
-                    let re_alts = allowed.iter().map(|a| regex::escape(a)).join("|");
+                    let re_alts = allowed.iter().map(|a| literal_regex(a)).join("|");
                     format!("({})", re_alts)
                 }
             }
             Glob::Recursive => ".*".to_string(),
-            Glob::SyntheticAny => format!("[^{delimiter}]*"),
+            Glob::SyntheticAny => format!("{}*", not_in_regex(delimiter.chars())),
         }
     }
 

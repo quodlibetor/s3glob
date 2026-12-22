@@ -327,6 +327,11 @@ struct Opts {
     ///
     /// and then will list all the objects in these prefixes, filtering them
     /// with the remainder of the pattern.
+    ///
+    /// Any one character works. One that is glob syntax (`*`, `?`, `[` or `{`)
+    /// keeps its glob meaning in the pattern; write it in brackets to mean the
+    /// delimiter: with `--delimiter '*'`, `logs[*]a*` is what `logs/a*` is with
+    /// the default.
     #[clap(short, long, default_value = "/", global = true)]
     delimiter: char,
 
