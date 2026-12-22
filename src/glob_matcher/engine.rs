@@ -72,7 +72,8 @@ pub trait Engine: Send + Sync + 'static {
     ///
     /// For each prefix in `presult`, emit either an Object (if it is a real
     /// key) or a Prefix (if it is a logical prefix only). Prefix output is
-    /// canonicalized to end with `delimiter`. Empty prefixes are skipped.
+    /// canonicalized to end with `delimiter`. The empty prefix is no key, but
+    /// it may be a folder: the one named `delimiter` alone.
     /// Already-matched objects in `presult.objects` are filtered through
     /// `matcher` and emitted as Objects. Used when the pattern is
     /// "complete" (no `**`).
@@ -330,9 +331,6 @@ impl<L: ListingSource> Engine for S3Engine<L> {
         permit: Arc<Semaphore>,
     ) -> Result<()> {
         for prefix in &presult.prefixes {
-            if prefix.is_empty() {
-                continue;
-            }
             // just get the object info for each prefix
             let permit = permit.clone().acquire_owned().await;
             let engine = self.clone();
@@ -355,7 +353,12 @@ impl<L: ListingSource> Engine for S3Engine<L> {
                 // also a directory.
                 // simple_append's loose verification can produce phantom
                 // prefixes which are neither.
-                let head = engine.source.head_object(&prefix).await;
+                let head = if prefix.is_empty() {
+                    // No key is empty, and S3 refuses the request.
+                    Ok(None)
+                } else {
+                    engine.source.head_object(&prefix).await
+                };
                 let directory_form = format!("{prefix}{delimiter}");
                 let dir_check = engine.source.any_key_under(&directory_form).await;
                 drop(permit);
@@ -589,9 +592,6 @@ impl Engine for MockS3Engine {
         _permit: Arc<Semaphore>,
     ) -> Result<()> {
         for prefix in &presult.prefixes {
-            if prefix.is_empty() {
-                continue;
-            }
             // Prefixes ending with delimiter are verified directories
             // from Engine::scan_prefixes
             if prefix.ends_with(delimiter) {

@@ -118,7 +118,8 @@ Glob syntax supported:
   with the same `--no-cross-delim` rule for the negated form.
 - `{a,b,c}` matches any of the comma-separated options (but nested globs are not
   supported). Empty alternatives are allowed: `{a,}` matches either `a` or
-  the empty string.
+  the empty string. Matching the empty string names the folder `/`, if any key
+  starts with `/`.
 - `**` matches any number of characters, including the delimiter. At a `**`,
   `s3glob` discovers sub-prefixes via a bounded breadth-first walk so it can
   list them in parallel; if your bucket shape isn't suited to that, pass

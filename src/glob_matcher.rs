@@ -1883,7 +1883,7 @@ mod tests {
     use super::*;
     use crate::glob_matcher::engine::MockS3Engine;
     use crate::listing::Direct;
-    use crate::listing::fake::FakeKeyspace;
+    use crate::listing::fake::{FakeKeyspace, FakeRequest};
     use crate::{assert_scanner_part, setup_logging};
     use tracing::info;
 
@@ -3611,9 +3611,12 @@ mod tests {
     ) -> Result<Vec<String>> {
         let scanner = S3GlobMatcher::parse(glob.to_string(), &delimiter.to_string(), cross_delim)?;
         let fake = FakeKeyspace::new(keys.iter().copied(), 1000);
-        let mut run = scanner
-            .get_objects_keep_going(S3Engine::new(Direct::new(fake)))
-            .await?;
+        let engine = S3Engine::new(Direct::new(fake));
+        drain(scanner.get_objects_keep_going(engine).await?).await
+    }
+
+    /// `(kind key)` of every match of `run`, sorted; an error if it had one.
+    async fn drain(mut run: TestRun) -> Result<Vec<String>> {
         let mut got = Vec::new();
         while let Some(batch) = run.rx.recv().await {
             got.extend(
@@ -3791,9 +3794,8 @@ mod tests {
                 }
             }
         }
-        // A key starting with the delimiter never reaches the pipeline's
-        // output for `*{/a,}` (task 027's Divergence names that loss), so
-        // the empty right alternative is checked on the regex itself.
+        // The empty right alternative again, on the matcher itself, so a
+        // loss in discovery can't hide a wrong match.
         for cross_delim in [false, true] {
             let m = S3GlobMatcher::parse("*{/a,}".to_owned(), "/", cross_delim)?;
             for key in ["/a", "/"] {
@@ -3805,6 +3807,81 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        Ok(())
+    }
+
+    /// ARCHITECTURE.md § *An empty alternative matches an empty name*, in
+    /// both engines' `get_exact`.
+    #[tokio::test]
+    async fn an_empty_alternative_matches_the_folder_with_an_empty_name() -> Result<()> {
+        type Row = (
+            &'static str,
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let rows: &[Row] = &[
+            ("{bac,}", &["/b"], &["PRE /"]),
+            ("{bac,}", &["/"], &["PRE /"]),
+            ("{bac,}", &["//b"], &["PRE /"]),
+            ("{bac,}", &["b"], &[]),
+            ("{bac,}", &["/b", "bac"], &["OBJ bac", "PRE /"]),
+            ("{}", &["/b"], &["PRE /"]),
+            ("", &["/b"], &["PRE /"]),
+            // A whole `*` never matches an empty name, and a recursive
+            // pattern outputs keys only.
+            ("*", &["/b"], &[]),
+            ("**", &["/b"], &["OBJ /b"]),
+        ];
+        let mut wrong = Vec::new();
+        for (glob, keys, want) in rows {
+            for cross_delim in [false, true] {
+                let real = list_in_mode(glob, keys, cross_delim).await?;
+                let mock = MockS3Engine::new(keys.iter().map(|k| (*k).to_owned()).collect());
+                let scanner = S3GlobMatcher::parse((*glob).to_owned(), "/", cross_delim)?;
+                let mock = drain(scanner.get_objects_keep_going(mock).await?).await?;
+                for (engine, got) in [("S3Engine", real), ("MockS3Engine", mock)] {
+                    if got != *want {
+                        wrong.push(format!(
+                            "{engine}: {glob:?} over {keys:?} (cross_delim {cross_delim}): got {got:?}, want {want:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        Ok(())
+    }
+
+    /// The check for the folder with an empty name is one listing and no
+    /// head of `""`, and its failure costs only that folder.
+    #[tokio::test]
+    async fn the_empty_candidate_is_checked_like_the_others() -> Result<()> {
+        let scanner = S3GlobMatcher::parse("{bac,}".to_owned(), "/", false)?;
+        let run = async |fake: &FakeKeyspace| {
+            let engine = S3Engine::new(Direct::new(fake.clone()));
+            Ok::<_, anyhow::Error>(
+                collect_list(scanner.get_objects_keep_going(engine).await?).await,
+            )
+        };
+
+        let fake = FakeKeyspace::new(["/b", "bac"], 1000);
+        check!(run(&fake).await? == (vec!["/".to_owned(), "bac".to_owned()], 0));
+        let (mut heads, mut folder_checks) = (Vec::new(), Vec::new());
+        for request in fake.requests() {
+            match request {
+                FakeRequest::Head(key) => heads.push(key),
+                FakeRequest::List(page) if page.prefix == "/" => folder_checks.push(page),
+                FakeRequest::List(_) => {}
+            }
+        }
+        check!(heads == vec!["bac"]);
+        check!(folder_checks.len() == 1);
+        check!(folder_checks[0].max_keys == Some(1));
+
+        let fake = FakeKeyspace::new(["/b", "bac"], 1000);
+        fake.fail_page("/", None, Some(1), 0);
+        check!(run(&fake).await? == (vec!["bac".to_owned()], 1));
+        check!(fake.pending_faults() == 0);
         Ok(())
     }
 

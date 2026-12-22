@@ -432,90 +432,6 @@ fn logical_universe(bucket: &[String], delimiter: char) -> BTreeSet<String> {
     universe
 }
 
-/// The untriaged allowlist: a disagreement between the pipeline and the
-/// regex oracle that is a known, filed loss, named by the task that owns
-/// it. Shrink-only: when a task lands, delete its arm, and
-/// [`untriaged_losses_stay_parked`] fails until you do.
-///
-/// The shape is an empty *edge* component. A key with an empty middle
-/// component (`a//b`) is never excused: that is the shape the `*` rule
-/// (ARCHITECTURE.md § *Glob semantics*) is about, and every property
-/// asserts it here.
-fn untriaged_loss(entity: &str, delimiter: char) -> Option<&'static str> {
-    if has_empty_middle_component(entity, delimiter) {
-        return None;
-    }
-    if entity.starts_with(delimiter) {
-        // An empty candidate (`{x,}` at part 0) is skipped by `get_exact`,
-        // so its directory form `/` is never checked.
-        return Some("035");
-    }
-    None
-}
-
-/// True if `entity` has an empty component with a non-empty one after it:
-/// two delimiters in a row that are not in the run that ends the entity.
-fn has_empty_middle_component(entity: &str, delimiter: char) -> bool {
-    let doubled = format!("{delimiter}{delimiter}");
-    entity.trim_end_matches(delimiter).contains(&doubled)
-}
-
-/// The share of cases that may need the untriaged allowlist: a few, plus
-/// one in fifty. Measured at about 5 per 1000 cases for the
-/// `check_case` properties and none for `find_prefixes` at
-/// `PROPTEST_CASES=1000`; a rise well past that means a new loss is
-/// hiding behind an old arm.
-const UNTRIAGED_SLACK: usize = 5;
-const UNTRIAGED_ONE_IN: usize = 50;
-
-/// How often one property excused a disagreement, across the cases this
-/// process has run.
-struct Untriaged {
-    runs: AtomicUsize,
-    excused_runs: AtomicUsize,
-}
-
-impl Untriaged {
-    const fn new() -> Self {
-        Untriaged {
-            runs: AtomicUsize::new(0),
-            excused_runs: AtomicUsize::new(0),
-        }
-    }
-}
-
-static CHECK_CASE_UNTRIAGED: Untriaged = Untriaged::new();
-static FIND_PREFIXES_UNTRIAGED: Untriaged = Untriaged::new();
-
-/// The allowlist's guards, run by every property for every case: no
-/// entity with an empty middle component is ever excused, and the cases
-/// with an excused disagreement stay a small share of those run.
-fn guard_untriaged(
-    universe: &BTreeSet<String>,
-    delimiter: char,
-    excused: usize,
-    counts: &Untriaged,
-) -> Result<(), TestCaseError> {
-    for entity in universe {
-        if has_empty_middle_component(entity, delimiter) {
-            prop_assert!(
-                untriaged_loss(entity, delimiter).is_none(),
-                "the untriaged allowlist excuses {entity:?}, which has an empty middle component"
-            );
-        }
-    }
-    let cases = counts.runs.fetch_add(1, Ordering::Relaxed) + 1;
-    let excused_cases = counts
-        .excused_runs
-        .fetch_add(usize::from(excused > 0), Ordering::Relaxed)
-        + usize::from(excused > 0);
-    prop_assert!(
-        excused_cases <= UNTRIAGED_SLACK + cases / UNTRIAGED_ONE_IN,
-        "{excused_cases} of {cases} cases needed the untriaged allowlist"
-    );
-    Ok(())
-}
-
 /// Strip a single trailing delimiter so `"b"` and `"b/"` compare equal.
 fn normalize(s: &str, delimiter: char) -> &str {
     s.strip_suffix(delimiter).unwrap_or(s)
@@ -653,16 +569,8 @@ fn check_case(case: &Case) -> Result<Outcome, TestCaseError> {
         repeats(&full.entries),
     );
     let actual: BTreeSet<String> = full.entries.keys().map(|(_, key)| key.clone()).collect();
-    let (excused, missing): (Vec<&String>, Vec<&String>) = oracle
-        .difference(&actual)
-        .partition(|e| untriaged_loss(e, case.delim).is_some());
+    let missing: Vec<&String> = oracle.difference(&actual).collect();
     let extra: Vec<&String> = actual.difference(&oracle).collect();
-    guard_untriaged(
-        &logical_universe(&case.bucket, case.delim),
-        case.delim,
-        excused.len(),
-        &CHECK_CASE_UNTRIAGED,
-    )?;
     prop_assert!(
         missing.is_empty() && extra.is_empty(),
         "full pipeline output disagrees with oracle\n  case: {case:?}\n  missing: {missing:?}\n  extra:   {extra:?}",
@@ -758,22 +666,7 @@ proptest! {
             .filter(|s| !s.is_empty())
             .collect();
 
-        // A missing entity is excused when some matching entity that
-        // normalizes to it is an untriaged loss.
-        let (excused, missing): (Vec<&String>, BTreeSet<&String>) = {
-            let mut excused = Vec::new();
-            let mut missing = BTreeSet::new();
-            for m in oracle.difference(&actual) {
-                let parked = universe.iter().any(|e| {
-                    matcher.matches_key(e)
-                        && normalize(e, delim) == m.as_str()
-                        && untriaged_loss(e, delim).is_some()
-                });
-                if parked { excused.push(m) } else { missing.insert(m); }
-            }
-            (excused, missing)
-        };
-        guard_untriaged(&universe, delim, excused.len(), &FIND_PREFIXES_UNTRIAGED)?;
+        let missing: Vec<&String> = oracle.difference(&actual).collect();
         prop_assert!(
             missing.is_empty(),
             "find_prefixes dropped entities the regex oracle says match\n  case:    {:?}\n  actual:  {:?}\n  oracle:  {:?}\n  missing: {:?}",
@@ -1243,44 +1136,5 @@ proptest! {
                 "{} for {:?} against {:?} by {:?}", pattern, key, near, delimiter
             );
         }
-    }
-}
-
-/// The arm of [`untriaged_loss`] still parks a real loss: its shrunk
-/// case's entity matches the regex and the pipeline still misses it. When
-/// a task fixes its loss, this fails; delete that arm and its case.
-#[test]
-fn untriaged_losses_stay_parked() {
-    messaging::silence_for_tests();
-    /// (task, delimiter, cross_delim, pattern, keys, the missed entity)
-    type Parked = (
-        &'static str,
-        char,
-        bool,
-        &'static str,
-        &'static [&'static str],
-        &'static str,
-    );
-    let parked: &[Parked] = &[("035", '/', false, "{bac,}", &["/b"], "/")];
-    for (task, delim, cross_delim, pattern, keys, entity) in parked {
-        let case = Case {
-            delim: *delim,
-            cross_delim: *cross_delim,
-            pattern: (*pattern).to_owned(),
-            bucket: keys.iter().map(|k| (*k).to_owned()).collect(),
-            page_size: 1,
-            limit: LimitCase::Default,
-        };
-        let m = matcher(&case, None).unwrap();
-        assert!(
-            m.matches_key(entity),
-            "{task}: {pattern} no longer matches {entity:?}"
-        );
-        let out = run(&m, &case).unwrap();
-        assert!(
-            !out.entries.keys().any(|(_, k)| k == entity),
-            "task {task} is fixed: {pattern} over {keys:?} now reports {entity:?}; delete its arm of untriaged_loss"
-        );
-        assert_eq!(untriaged_loss(entity, *delim), Some(*task));
     }
 }
