@@ -3730,12 +3730,14 @@ is open, every key goes to `input::handle_sheet_key` instead
 `limit` the limit control as an `Option<&mut LimitBox>`, `None` while
 hidden. `panes` is a `Panes { results_at, results, history }`, what the panes
 hold as far as a key's meaning turns on it. `results_at` is a `ResultsAt`,
-`FirstRow` or `Below`: `FirstRow` when the results' selection is on the first
-row or there are no rows. `results` is a `ResultsShow`, `Search` or
-`MarkedList`, and `history` a `HistoryAt`, `Query` or `Marked`, for the
-selected entry (*Marking files § The marked list*). The driver makes it on
+`FirstRow`, `Below` or `OffScreen`: `FirstRow` when the results' selection is
+on the first row or there are no rows, and `OffScreen` when the wheel has left
+the selected row outside the window, the first row included. `results` is a
+`ResultsShow`, `Search` or `MarkedList`, and `history` a `HistoryAt`, `Query`
+or `Marked`, for the selected entry (*Marking files § The marked list*), or
+`OffScreen`, whichever that entry is. The driver makes it on
 each call (`QueryView::panes`), since `handle_key` holds no query state; its
-fields are two-variant enums rather than `bool`s, so a call site cannot pass
+fields are enums rather than `bool`s, so a call site cannot pass
 one the wrong way round unseen. `focus` is the `StoredFocus` (*The limit
 control*).
 
@@ -3743,6 +3745,7 @@ control*).
 | --- | --- | --- | --- |
 | any key whose kind is not `Press` | any | unchanged | `Nothing` (some terminals also report releases; a key acts once) |
 | Ctrl-C | any | unchanged | `Quit(Now)` |
+| a key that acts on the selected row (below), that row off screen | `Results`, `History` | unchanged | `Show(pane)`, and nothing else: the rows below don't apply |
 | Tab | `Results` | unchanged | `Pick(Then::Run)` |
 | Tab | `Pattern`, `Limit`, `Download`, `History` | `next()` | `Nothing` |
 | Shift-Tab (`BackTab`) | any | `prev()` | `Nothing` |
@@ -3768,7 +3771,7 @@ control*).
 | Down or Up with Shift and no other modifier, whatever `results_at` is | `Results` | unchanged | `Mark(RunDown)`, `Mark(RunUp)` |
 | Esc | `Results` | unchanged | `Back` (*Marking files*, E1 to E5) |
 | any other Up, or `k`, `results_at` is `FirstRow` | `Results` | `Pattern` | `Nothing` |
-| any other Up, or `k`, with `results_at` `Below`, any other Down, `j`, PgUp, PgDn, Home, End | `Results` | unchanged | `Move(Pane::Results, m)` |
+| any other Up, or `k`, with `results_at` `Below` or `OffScreen`, any other Down, `j`, PgUp, PgDn, Home, End | `Results` | unchanged | `Move(Pane::Results, m)` |
 | Enter | `Results` | `Pattern` | `Pick(Then::Edit)` |
 | Right | `Results` | `History` | `Nothing` |
 | `d`, `ResultsShow` is `MarkedList` | `Results` | unchanged | `OpenMarkedSheet` |
@@ -3787,6 +3790,50 @@ control*).
 | `x` | `History` | unchanged | `CancelDownloads` |
 | any other printable character, with no modifier but Shift | `History` | `Pattern` | as in the results, so `Edited` |
 | any other key | `History` | unchanged | `Nothing` |
+
+**No key acts on a selected row that is off screen.** The wheel moves the
+window and leaves the selection (*The mouse § The wheel*), so the row can be
+anywhere. A key that acts on it then only brings it back into the window, and
+the next press does what the key does. A key that moves the selection does so at
+once, from the selected row and not from the window, and shows the row it lands
+on: moving harms nothing. Any other key acts as ever.
+
+| Key, the pane's selected row off screen | In the results, a search's or the marked list | In the history |
+| --- | --- | --- |
+| Up, Down, `k`, `j` | moves one from the selected row and shows the row it lands on. Up on the first row shows that row, and doesn't leave for the pattern box | the same, by entries |
+| PgUp, PgDn | moves a page from the selected row, wherever the window is, and shows the row it lands on | the same |
+| Home, End | selects the first or the last row and shows it | the same |
+| Space | shows the row; marks nothing | text |
+| Shift+Down, Shift+Up | shows the row; marks nothing and doesn't move, since a run marks the row it starts on | moves, as without Shift |
+| Tab | shows the row; runs nothing | `next()` |
+| Enter | shows the row; the focus stays | shows the entry; the focus stays |
+| `r` | text | shows the entry |
+| `x` | text | shows the entry; cancels nothing |
+| `d` | as ever: it is about the search or the marks, and with an empty pattern it goes to the pattern box. The window stays. The sheet's "selected row" shows the key it means, whole or its end, before Enter takes it | shows the entry; opens nothing |
+| Esc, `q`, Ctrl-C, Shift-Tab, Left, Right, text | as ever; the window stays | as ever; the window stays |
+
+`handle_key` decides it in one place, after its `match`:
+`KeyOutcome::needs_row(&self) -> Option<Pane>` is an exhaustive `match` that
+says which pane's selected row an outcome acts on. When that pane
+is `OffScreen`, `handle_key` puts the focus back and returns `Show(pane)`
+instead. An outcome that needs a row has changed nothing but the focus by then:
+the text is the driver's to change (rows 31, 33, 35, 36 and 41). The `match`
+reads `HistoryAt::OffScreen` as `Query`, whichever the entry is, so Enter, `r`,
+`d` and `x` give the four outcomes below, each of which needs the row.
+
+| `KeyOutcome` | `needs_row` |
+| --- | --- |
+| `Pick`, `Mark(ToggleAndDown)`, `Mark(RunDown)`, `Mark(RunUp)` | the results |
+| `Recall`, `Rerun`, `OpenSheetForEntry`, `CancelDownloads` | the history |
+| every other | none |
+
+`ShowMarked` never comes from an entry off screen, and `OpenMarkedSheet` only
+from `d` in the marked list, which is about all the marks: the history gives
+them for `HistoryAt::Marked` alone. `Mark(Toggle)` needs no row, since only a
+click gives it and a clicked row is on screen. Neither does a `Move`:
+`Scroll::moved` counts from the selected row and shows the result. Up on the
+first row needs no rule of its own: `results_at` is `OffScreen` and not
+`FirstRow`, so it is a `Move`, which stops at the first row and shows it.
 
 `m` is a `Move`: `Up`, `Down`, `PageUp`, `PageDown`, `Home` or `End`
 (*Results and history scrolling*). `Then` is `Run` or `Edit`. An empty
@@ -3844,16 +3891,17 @@ that names the wrong control for what is shown, fails. The words, with
 | `Download`, control shown | "Enter: download" · "←: pattern" ⇒ `Pattern` · "Tab or →: raise the limit" ⇒ `Limit` · "q quit" |
 | `Results`, a search, no marks | "↑↓ j k: move" · "Space: mark" · "Tab: run" · "Enter: edit" · "d: download" · "q quit" |
 | `Results`, a search, with marks | "Space: mark" · "Shift+↑↓: mark run" · "Esc: clear marks" · "d: download" · "q quit" |
+| `Results`, the selected row off screen, whatever they show | "↑↓ j k: move" · "Space Tab Enter: show selected row" · "d: download" · "q quit" |
 | `Results`, the marked list | "Space: unmark" · "Tab: run" · "Enter: edit" · "d: download" · "Esc: back" · "q quit" |
 | `History`, on the Marked entry | "↑↓ j k: move" · "Enter: show marked" · "d: download", or "x: cancel download" while one is live · "q quit" |
+| `History`, the selected entry off screen | "↑↓ j k: move" · "Enter r d x: show selected entry" · "←: results" ⇒ `Results` · "q quit" |
 | `History`, no live download on the selected entry | "↑↓ j k: move" · "Enter: recall" · "r: rerun" · "d: download" · "←: results" ⇒ `Results` · "q quit" |
 | `History`, a live one | "↑↓ j k: move" · "Enter: recall" · "r: rerun" · "x: cancel download" · "q quit" |
 | the sheet, by field | "Enter: download", only when the plan is `Ok` · "↑↓: field" · "← →: change", except in To and in What with one choice · "type: new glob", except in To · "Esc: back" |
 
 The history's words depend on the selected entry and whether it has a live
 download, and the results' on what they show and whether there are marks, so
-the function is `hints(Focus, LimitShown, HistoryAt, LiveDownload,
-ResultsShow, HasMarks)`, all but the first two-variant enums. `sheet::hints`
+the function is `hints(Focus, LimitShown, Panes, LiveDownload, HasMarks)`. `sheet::hints`
 takes the field, whether the plan is `Ok` and What's choices, and gives
 `Hint`s too.
 `KeyClass` has a class each for `D`, `X`, `Esc`, `Space`, `ShiftUp` and
@@ -4275,6 +4323,7 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 29 | any | the terminal's event stream errors | — | ends the loop with the error; `tui::run` restores the terminal, stops the live downloads (D11), then returns it | — | `an_input_error_ends_the_loop_with_it`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file` |
 | 29a | any | a `Stop`: SIGHUP, SIGINT, SIGTERM, or the terminal's input ended (*The terminal § Ending without a key*), the sheet open or not | — | ends the loop with an error that names it; then as row 29 | — | `a_stop_ends_the_loop_with_its_reason`, `a_stop_during_a_download_leaves_no_partial_file` |
 | 30 | any | `Move(pane, m)` | — | moves that pane's scroll by `m` (*Results and history scrolling*); no query effect | unchanged | results: `the_results_scroll_and_the_more_line_counts_only_rows_below`; history: `the_history_lists_queries_newest_first_and_enter_recalls_one` |
+| 30a | any | `Show(pane)` | (the wheel left that pane's selected row off screen) | brings it into the window with `Scroll::show`; no query effect | unchanged | `a_key_shows_an_off_screen_row_before_it_acts` |
 | 31 | any | `Recall` | the history is non-empty | stores the selected entry's id as the history's selection; `LineBox::replace` sets the pattern's text to its glob, cursor at the end; deadline = now + `DEBOUNCE`, as for an edit, so row 7 issues nothing when it equals the last issued pattern | unchanged | `the_history_lists_queries_newest_first_and_enter_recalls_one` |
 | 32 | any | `Recall` | the history is empty | nothing (`handle_key` has already moved focus to the pattern) | unchanged | `recall_and_rerun_on_an_empty_history_do_nothing` |
 | 33 | any | `Rerun` | the history is non-empty | `LineBox::replace` sets the pattern's text to the selected entry's glob, cursor at the end; issue, as for Enter (row 10). It stores the entry's id as the history's selection. The session moves that entry to the top as its new run starts, and the selection follows it by id | `Running` | `an_incomplete_entry_is_marked_and_r_resumes_it_from_the_cache` |
@@ -4877,16 +4926,26 @@ fields, runs and folding is of the others.
 so it stays on its entry as new entries arrive above it, and follows an
 entry that `r` moves to the top. It is written only by a `Move` (row 30), a
 `Recall` (row 31), a `Rerun` (row 33), a `d` in the history (row 41), a
-download's start (D1), a click on its row or a wheel that moves the
-selection (*The mouse*), each storing the entry it acted on. Until one of
-those happens it is `Newest`, the newest query's entry, below the Marked
+download's start (D1) and a click on its row (*The mouse*), each storing the
+entry it acted on. The wheel never writes it, and `Show` doesn't either. Until
+one of those happens it is `Newest`, the newest query's entry, below the Marked
 one, worked out again at every refresh: a new query's entry, arriving on
 top, becomes the selection. An id that is no longer listed, because `fold`
 removed its entry, and `Marked` once that entry has gone, also select the
 newest query's. The selected entry is drawn reversed while the history has
 focus. Enter recalls the selected glob into the pattern box (row 31); `r`
 issues it at once (row 33). Starting a download selects its glob's entry, or
-the Marked one, and moves focus there (D1).
+the Marked one, moves focus there and shows the entry, wherever the wheel had
+left the window (D1).
+
+**The wheel doesn't choose an entry.** So a `Newest` selection stays `Newest`
+while the window is elsewhere. A new query's entry becomes the selection, as it
+does without the wheel, and the window stays where it was turned to. The next
+key that acts on the entry shows the new one, and a move starts from it. No
+other refresh moves that window either, be it a re-run that moves an entry to
+the top, a fold, or the Marked entry coming or going, until the selected entry
+comes back into the window by itself, after which it is followed. What stays is the window's place in the list, not its
+entries, so one more entry above it moves the lines down by one.
 
 With no entries the pane says "No queries yet".
 
@@ -4945,8 +5004,9 @@ and dim, can be marked like any others: `Rows` hold their search's
 A refusal is `QueryView::mark_refused`, worded by
 `status::mark_refusal_words` on the status block's second line in place of
 the key hints: "only files can be marked · Tab: list what is under this
-prefix". The next key press or press of the left button takes it away. The
-notice of a copy wants the same line, and the two never meet: each press
+prefix". The next key press or press of the left button takes it away, and so
+does the wheel when it leaves the refused row off screen: the words are about
+the selected row, and Tab would then only show it. The notice of a copy wants the same line, and the two never meet: each press
 that can end in a refusal drops the copied text first.
 
 **A mark keeps the size and date from when it was made**, whatever a later
@@ -4983,7 +5043,8 @@ Marked entry.
 `QueryView::mark(Marking)` applies one, from `KeyOutcome::Mark` (query row
 45). "The row" is the selected one, or the clicked one, of what the results
 show: a search's rows or the marked list. "Moves" is `Scroll::moved`, so the
-last row has nothing below it and the view follows.
+last row has nothing below it and the view follows. A key gets here only with
+the selected row on screen (*Focus and keys*).
 
 | # | `Marking` | An unmarked file | A marked file | A prefix (never in the marked list) | No row |
 | --- | --- | --- | --- | --- | --- |
@@ -5575,7 +5636,11 @@ Space in the results is such a command.
   open the sheet from it.
 - `d`, Enter starts from the results and the history, and so do `jd`, `kd`,
   in the results Space then `d`, and in the history `rd` and `xd`: they are a
-  move, a mark, a re-run or a cancel, then the short path. When the box's
+  move, a mark, a re-run or a cancel, then the short path. With the selected
+  row off screen (*Focus and keys*) Space marks nothing, `r` re-runs nothing
+  and `x` cancels nothing: each only shows the row, and `d` then takes what the
+  sheet says, usually all the matches. In the history `d` itself only shows the
+  entry then, so `d`, Enter starts nothing and `dd`, Enter does. When the box's
   glob has marks already, `d` in the results takes every mark there is, those
   made for other globs included, as the sheet says. When all the marks were
   made for other globs, none of these strings takes them, unless it marks a
@@ -5701,7 +5766,7 @@ query stays current through `Ending`, and its feeds wait for the outcome
 
 | # | State | Event | Guard | Does | To | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| D1 | — | `StartDownload(request)` | — | for a glob, `Session::keep_entry(glob)`, and selects the entry it returns; for marked files, selects the Marked entry; `begin`; queues every object; drops the queue unless the set is growing; keeps To, Paths and Flatten for the next sheet | `Live`, `Fixed` or `Growing` | `download_from_the_matches_writes_the_files_and_shows_them_on_the_entry` |
+| D1 | — | `StartDownload(request)` | — | for a glob, `Session::keep_entry(glob)`, and selects the entry it returns; for marked files, selects the Marked entry; `begin`; then shows the entry it selected, its index worked out first, since the download can bring the Marked entry; queues every object; drops the queue unless the set is growing; keeps To, Paths and Flatten for the next sheet | `Live`, `Fixed` or `Growing` | `download_from_the_matches_writes_the_files_and_shows_them_on_the_entry` |
 | D2 | — | Enter in the sheet | the plan is `Err` | nothing | — | `the_sheet_says_why_it_cannot_start` |
 | D3 | `Live` | progress frame | the run is not over | `Downloads::drain` into the tally | `Live` | `progress_shows_on_the_entry_while_a_body_is_held` |
 | D4 | `Live` | a file fails, seen by a drain | `KeepGoing` | counted, first message kept; the rest go on | `Live` | `a_failed_file_is_counted_and_the_rest_are_saved` |
@@ -5879,7 +5944,10 @@ a byte count) and never on elapsed time.
   pressed on the first row, which leaves for the pattern box; from the
   history `([jkrx]|dq)*d`; from the pattern box, the limit control and the
   button none. A start outside the list fails, and so does a listed string
-  that starts nothing.
+  that starts nothing. The strings also run from the results and from the
+  history with the wheel having left the selected row off screen. There a Space
+  in the results only shows the row, and so does the history's first `d`, `r`
+  or `x`, so `d`, Enter starts nothing there.
 - `opening_the_sheet_issues_the_pattern_in_the_box`: within the debounce,
   and after Enter picked a match; the sheet never counts the earlier rows.
 - `what_starts_is_what_the_sheet_showed`: for each What, path mode and
@@ -5942,7 +6010,8 @@ the history onto the Marked entry, when there is one, and the snapshot's
 entries. Each keeps a `Scroll`:
 
 ```text
-Scroll = { selected: usize, offset: usize }   index of the selection; first index shown
+Scroll = { selected: usize, offset: usize, keeps: Keeps }   index of the selection; first index shown
+Keeps  = Selection | Window                   what stays in view when the list or the height changes
 Window = { offset: usize, shown: usize, more: usize }
 Move   = Up | Down | PageUp | PageDown | Home | End
 ```
@@ -5950,15 +6019,36 @@ Move   = Up | Down | PageUp | PageDown | Home | End
 The marked list has its own (*Marking files*). The search results' `Scroll`
 lives in `Rows`, so it belongs to the rows' owner: rows that change hands
 (rows 12 and 17 of the query table) start at `Scroll::TOP` (`selected` 0,
-`offset` 0), and an emptied pattern drops it with the rows. That is how **a
+`offset` 0, `keeps` `Selection`), and an emptied pattern drops it with the rows. That is how **a
 new query resets the selection to the top**: when its rows replace the old
 ones, at its first match or its end, not at the moment it is issued, so the
 dim previous rows keep their place until then. The history's `Scroll` lives
-in `QueryView` beside the `HistorySelected`. Before each follow, its
-`selected` is set to that entry's index in the pane's list: the snapshot,
+in `QueryView` beside the `HistorySelected`. `Scroll::follow_at(self,
+selected, len, height)` sets its `selected` to that entry's index in the pane's
+list, then follows: the snapshot,
 after the Marked entry when there is one. `Newest` and an unlisted id are
 the snapshot's first. After a move, the id becomes the entry at the new
 index (*History § Selection*).
+
+**A pane keeps its selection in view until the wheel takes the window away
+from it.** In a pane with height and items, `keeps` is `Window` exactly while
+the selected item is outside the window, and only the wheel can put it there.
+With no height or no items it is `Selection`. While it is `Selection`, `follow`
+moves the window as little as shows the selection; while it is `Window`,
+`follow` leaves the window where it is. `keeps` is private to
+`tui::scroll`, so a `Scroll` is made only there, and each function that returns
+one sets it afresh, from whether the selected item is shown. So nobody clears it: a selection that comes
+into the window, by the wheel, a taller pane or its entry moving there, is
+followed again.
+
+It is stored, though it could be read off the other two at any moment, because
+`follow` needs the answer from *before* the change and is given the length and
+height from after it. When the count line first appears over the selected last
+row, or a shorter pane cuts it off, the selection is outside the new window
+just as one the wheel left is, and only one of the two is to be followed. The
+alternative, handing `follow` the old length and height, needs every caller to
+keep them, and for the history a change to the marks has already changed the
+length by then.
 
 **`Scroll::follow(self, len, height) -> Scroll` is the one decider for
 the visible window**, and `Scroll::window(self, len, height) -> Window`
@@ -5970,26 +6060,41 @@ capacity in items: inner rows for the results, inner rows divided by two
   more than `height` items lie at or after `o` (the last row is spent on
   the "… and N more" line), and `height` otherwise.
 - `selected` is clamped to `len − 1` (0 when empty).
+- While `keeps` is `Window`, the offset stays, or becomes `len − 1` when the
+  list has shrunk past it. The rest is for `Selection`, and for a `height` of 0,
+  where no window is left to keep.
 - If `selected < offset`, the offset becomes `selected`. If `selected`
   is at or past `offset + capacity(offset)`, the offset becomes the
   smallest `o` with `selected < o + capacity(o)`. Otherwise the offset
   stays. So the view moves only as far as it must to keep the selection
   in it, and never moves on its own; only the wheel moves it otherwise.
-  With `height` 0 nothing is shown and the offset becomes `selected`.
+  With `height` 0 nothing is shown, the offset becomes `selected` and `keeps`
+  `Selection`, so no key waits for a row that can't be shown.
 - `shown` is `min(capacity(offset), len − offset)`, and `more` is
-  `len − offset − shown`: **only the items below the window**. Nothing
-  above the window is counted; the results title carries the total.
+  `len − offset − shown`: **only the items below the window**, wherever the
+  selection is. Nothing above the window is counted; the results title carries
+  the total.
+
+**Nothing on the pane says that its selected row is off screen.** No row is
+drawn reversed, and while the pane has focus the key hints say which keys show
+it (*Focus and keys § Key hints*). A pane without focus never shows its
+selection.
+
+`Scroll::show(self, len, height) -> Scroll` follows as `Selection` does,
+whatever `keeps` was. **Whatever chooses a row shows it**: a move, a click and a
+download's start.
 
 `Scroll::moved(self, m, len, height) -> Scroll` applies a move, then
-follows: `Up` and `Down` step one; `PageUp` and `PageDown` step
-`max(1, height − 1)`; `Home` is 0 and `End` is `len − 1`; every step
+shows: `Up` and `Down` step one; `PageUp` and `PageDown` step
+`max(1, height − 1)`, counted from the selected row and not from the window; `Home` is 0 and `End` is `len − 1`; every step
 saturates at the ends, and with `len` 0 nothing moves. `End` selects the
 last row there is now; rows that arrive later land below it, and the
 selection stays where it is (there is no follow-the-tail mode).
 
 Who calls them:
 
-- `apply` calls `moved` for a `Move` key (row 30) and `scrolled` for the
+- `apply` calls `moved` for a `Move` key (row 30), `show` for a `Show`
+  (row 30a) and for a download's start (D1), `scrolled` for the
   wheel (*The mouse § The wheel*), and `select` for a click on a row, and
   stores the result;
   calls `follow` for both panes on a resize (row 25), for the results
@@ -6000,12 +6105,30 @@ Who calls them:
   in, and draws `shown` items from `offset`, the selected one reversed
   while its pane has focus, then, when `more > 0`, "… and N more" (the
   history: "… and N older").
+- What each event does to `keeps` follows from the rule, and is no rule of its
+  own:
+
+  | Event | The selected row on screen | The wheel left it off screen |
+  | --- | --- | --- |
+  | the wheel over the pane | `Window` if it leaves the window | `Selection` if it is back in the window |
+  | a move | shows the row it lands on | the same, so `Selection` |
+  | a key that acts on the row | acts, and follows | shows it, so `Selection` |
+  | a click on a row, a download's start (the history) | shows the chosen row | the same |
+  | Down in the pattern box or the limit control | Home, in the results | the same |
+  | any other key, a focus change, the sheet opening or closing, a tick, a finish | nothing | nothing |
+  | more rows of the same query, the count line's first appearance included | follows | the window stays |
+  | another query's rows, a re-run's included; an emptied pattern | the top (new `Rows`) | the same |
+  | a resize | follows | the window stays; `Selection` if a taller pane now shows the row |
+  | a history refresh: a new entry, one moved to the top, a fold, the Marked entry coming or going, a recall's query | follows the entry to its new index | the window stays; `Selection` if the entry's new index is in it |
+  | Enter on the Marked entry | the list, from the top | the same: a new `MarkedList` |
+  | the marked list is left | the search's rows, with their own `Scroll` | the same |
+
 - **Arriving rows keep the selection on its row.** Rows that keep their
   owner only grow at the end. `Rows::items` is private, and its only
   writers are the constructor and the append in row 13. So the selected
   index still names the same row. Row 13 follows the scroll after the
   append and stores the result, so the offset moves only when `follow`
-  must move it. **Arriving rows keep the selected row visible, and on
+  must move it. **Arriving rows keep a visible selected row visible, and on
   its line, except once.** That is when the count line first appears
   under a view that showed the last row: the window moves down one, so
   the selection stays above the count line. That shift is stored, so the
@@ -6142,7 +6265,7 @@ cell is "under the open sheet", whatever it holds.
 | drag, in the pane or out of it | any | nothing (M5) | `Dragging`, extended to the nearest run (M7), or `None` when the press had no run (M17) | extends (M7) | nothing (M5) |
 | release, same cell as the press | — | nothing (M5) | **a click**: `None`, and the row is selected and its pane focused (M8); in the results' mark column, its mark also changes (M20) | as M9: a drag that came back is still a drag | nothing (M5) |
 | release, in the pane or out of it | any | nothing (M5) | as a drag to there (M7, M17), then M9: a terminal that reports no drags still selects | extends to there, then `Copied` and `Flow::Copy` (M9), or `None` when the text is only spaces (M10) | nothing (M5) |
-| wheel up or down | over a pane, border included | scrolls that pane (M11) | scrolls; the lines moved, so `None`: the click is lost (M12) | as M12: nothing is copied | as M12 |
+| wheel up or down | over a pane, border included | scrolls that pane's window; its selected row stays selected (M11) | scrolls; the lines moved, so `None`: the click is lost (M12) | as M12: nothing is copied | as M12 |
 | wheel up or down | over a pane already at that end | nothing | unchanged (M13) | as M13 | as M13 |
 | wheel up or down | not over a pane | nothing (M14) | unchanged | unchanged | unchanged |
 | the right or middle button, pointer motion, a sideways wheel | any | nothing (M15) | unchanged | unchanged | unchanged |
@@ -6162,7 +6285,8 @@ the pattern (query rows 39 and 40).
 | M7, M9 | `a_drag_selects_and_the_release_copies_it`: forwards, backwards and over several rows, the highlight in the buffer and the text of `Flow::Copy`; and with no drag report between press and release. The focus and both panes' selected rows are unchanged |
 | M7, M9 outside | `a_drag_out_of_the_pane_stays_in_it`: past each edge, over the other pane, released there |
 | M10, M17 | `a_drag_over_no_text_copies_nothing`: a key of spaces, and a pane too narrow to show a key |
-| M11, M14 | `the_wheel_scrolls_the_pane_under_the_pointer`: the focused pane and the other one, both directions and both ends, and over the pattern box, where nothing moves |
+| M11, M14 | `the_wheel_scrolls_the_pane_under_the_pointer`: the focused pane and the other one, both directions and both ends, and over the pattern box, where nothing moves. The selected key and entry are the same after every turn. Mutation: `scrolled` clamps the selection into the window |
+| M11, and what comes after it | `the_window_stays_where_the_wheel_left_it`, `a_key_shows_an_off_screen_row_before_it_acts` (*Tests*) |
 | M12, M13 | `a_selection_lasts_while_its_lines_stay_put` |
 | M15 | `other_mouse_events_change_nothing`, from each state |
 | M18 | `a_click_on_the_button_opens_the_sheet`: from every focus and with text selected, at the button's corners and not one cell outside; with an empty pattern it focuses the pattern box; the release that follows does nothing; Esc leaves the focus on the button |
@@ -6242,22 +6366,23 @@ button is down or something is selected.
 
 #### The wheel
 
+**The wheel moves the window and never the selection**: people select a path,
+not a place on the screen. This holds in the results, the marked list and the
+history.
+
 `Scroll::scrolled(self, w: Wheel, len, height) -> Scroll` moves the
-**window**: `w` is `Up(n)` or `Down(n)`, the offset moves by `n` items and
+offset: `w` is `Up(n)` or `Down(n)`, the offset moves by `n` items and
 stops at 0 and at the smallest offset that shows the last item. A pane that
 grew can already be past that one; there `Down` moves nothing, since the
-last item shows, and `Up` moves by `n`. The row
-selection is then moved by as little as keeps it inside the window. Moving
-the selection alone, as terminals that turn the wheel into arrow keys do,
-would show nothing until it reached the pane's edge, and nothing at all in
-a pane without focus. `follow` finds the result already valid, so the
-invariant that the selection is in the window holds. `n` is 3 rows: 3
+last item shows, and `Up` moves by `n`. `selected` stays, and `keeps` says
+whether it is still shown (*Results and history scrolling*). `n` is 3 rows: 3
 matches, or 1 history entry of two rows.
 
-When the wheel moves the history's row selection, the entry it lands on is
-stored as a `Move` stores it (row 30). Otherwise the next refresh would
-follow the newest entry and scroll back to the top. A wheel that leaves
-the selection in place stores nothing.
+The wheel doesn't write the history's `HistorySelected`. The refresh after
+every input leaves the window alone because `keeps` is `Window`, so there is
+nothing to store.
+
+A key that acts on a row the wheel left behind shows it first (*Focus and keys*).
 
 #### Copying
 
@@ -6634,8 +6759,11 @@ process-global; its tests rely on nextest's one process per test.
 | The keyboard protocol the TUI pushes is popped on every way out | `TerminalGuard` records the push and `restore_once` pops it, on return, on drop and in the panic hook; the protocol's per-screen stack drops it with the alternate screen anyway. `a_signal_ends_the_tui_and_restores_the_terminal` |
 | Once the TUI holds the terminal, the first stop signal, and the end of the terminal's input, end it as an error does, unless its thread is blocked: the terminal restored, the downloads stopped, exit 1 | `Stops`, first in `next_input`'s select, and row 29a; the tests in `tests/tui_pty.rs`, `a_stop_during_a_download_leaves_no_partial_file` |
 | A TUI whose thread is blocked ends within `END_WITHIN` of the first stop signal, and at once on a second SIGINT or SIGTERM | both are decided in the signal handler; `one_signal_ends_a_blocked_tui_in_time`, `a_second_signal_ends_a_tui_that_is_blocked` |
-| The selection is always inside the window, and "… N more" counts only items below it | `Scroll::follow` and `Scroll::scrolled` are the only writers of an offset (`moved` and `select` go through `follow`), and `follow` leaves what `scrolled` returns alone; `scroll_follow_matches_the_brute_force_window`, a property test of all four against an oracle that tries every offset |
-| Arriving rows keep the selected row visible, and on its line, except once: when the count line first appears under a view that showed the last row, the window moves down one so the selection stays above it | `Rows::items` is private and only appended to while its owner is unchanged; row 13 follows the scroll after the append and stores it, so a move starts from the drawn window. `arriving_rows_keep_the_selected_row_in_place` checks both: a mid-list selection keeps its line exactly, and the bottom case shifts by exactly one with the selection still visible, then Up moves the highlight one line with the content unchanged |
+| In a pane with height, the selection is inside the window unless the wheel left it outside, and "… N more" counts only items below the window | type: `Scroll`'s `keeps` is private to `tui::scroll`, where every function that returns a `Scroll` sets it from whether the selection is shown, and `follow` keeps a shown one shown; `scroll_follow_matches_the_brute_force_window`, a property test of all of them against an oracle that tries every offset and has no `keeps` |
+| The wheel never changes what is selected | `scrolled` returns the `selected` it was given, clamped to the list, and `QueryView::wheel` writes nothing else; the same property, and `the_wheel_scrolls_the_pane_under_the_pointer` |
+| A window the wheel moved stays until the wheel, a key that moves the selection or acts on it, a click on a row, a download's start (the history) or other rows move it, the list shrinks past it, the pane has no height, or the selected row comes back into the window, after which it is followed | `follow` under `Keeps::Window`; `the_window_stays_where_the_wheel_left_it` |
+| No key acts on a selected row that is off screen, but for Enter on the sheet's "selected row", whose key the sheet shows | `KeyOutcome::needs_row`, an exhaustive `match` that `handle_key` asks last, for every outcome; `key_table_is_exhaustive` over `OffScreen` in both panes, `a_key_shows_an_off_screen_row_before_it_acts` |
+| Arriving rows keep a visible selected row visible, and on its line, except once: when the count line first appears under a view that showed the last row, the window moves down one so the selection stays above it | `Rows::items` is private and only appended to while its owner is unchanged; row 13 follows the scroll after the append and stores it, so a move starts from the drawn window. `arriving_rows_keep_the_selected_row_in_place` checks both: a mid-list selection keeps its line exactly, and the bottom case shifts by exactly one with the selection still visible, then Up moves the highlight one line with the content unchanged |
 | Only Space, a click in the mark column and a confirmed clear remove a mark | `Marks`' fields are private to `tui::marks`, and `QueryView::mark` and E1 are the only callers that remove; `a_mark_outlives_its_search`, `a_marked_download_lives_on_the_marked_entry` |
 | Only an object can be marked | type: `Marks::add` takes the `&S3Object` that `marks::can_mark` returns; `mark_table_is_exhaustive` |
 | The marks' count, size, lead and common directory are those of the marked files | `prop_marks_match_a_from_scratch_count` |
@@ -6706,8 +6834,10 @@ process-global; its tests rely on nextest's one process per test.
 | Which entries the history removes | `History::fold`, through the private `Entry::settled` and `Entry::empty` (H9) | `Recorder::end` and the `Recorder`'s `Drop`, after each run's end |
 | Whether a run is incomplete | `RunState::of(&RunOutcome)` | `Recorder::end` (H5) and the `Recorder`'s `Drop` (H6); the TUI's wording through `status::history_state` |
 | An entry's words, and task 007's slot | `status::history_state` | `render` |
-| The visible window of a list, and what "… N more" counts | `Scroll::follow`, read through `Scroll::window`; `Scroll::moved` for a move | `Driver::apply` (moves, resizes, history refreshes) and `render` (both panes) |
-| Where the wheel leaves a pane's window and row selection | `Scroll::scrolled` | `Driver::apply` |
+| The visible window of a list, and what "… N more" counts | `Scroll::follow`, read through `Scroll::window`; `Scroll::moved` for a move, `Scroll::show` for a chosen row | `Driver::apply` (moves, resizes, history refreshes) and `render` (both panes) |
+| Where the wheel leaves a pane's window | `Scroll::scrolled` | `Driver::apply` |
+| Whether a pane's selected row is off screen | `Scroll`'s `keeps`, read through `Scroll::off_screen` | `QueryView::panes`, for `handle_key` and the hints |
+| Which keys act on the selected row, and so need it on screen | `KeyOutcome::needs_row` | `handle_key` |
 | The row a click selects | `Scroll::select`, for the line `Selection::on_mouse` returns | `Driver::apply` |
 | What a button event does to the text selection | `Selection::on_mouse` | `Driver::apply` |
 | Whether a selection still stands | `Selection::check` | `Driver::apply`, after every input |
@@ -6784,7 +6914,7 @@ test `Clock` shared by the cache and the driver.
   changes the text and one that only moves the cursor, and Up and `k`
   with the results' selection on the first row and below it, so
   each field of `Panes` is a dimension of the guard, through an exhaustive
-  `match` over it; `LimitShown` is another, and with it shown the box's text is
+  `match` over it, `OffScreen` in each pane included; `LimitShown` is another, and with it shown the box's text is
   accepted or refused, and the cursor at its start, inside it or at its
   end), and asserts the focus each key leaves and the `KeyOutcome` it
   returns, so a new control or key row fails until it is classified. It
@@ -6793,6 +6923,38 @@ test `Clock` shared by the cache and the driver.
   checks the hints: every class `input::hints(focus, shown)` names does
   something in that focus, and lands on the control the hint names
   (*Focus and keys § Key hints*).
+- The wheel's, through the driver:
+  - `the_window_stays_where_the_wheel_left_it`: in a search's rows, the marked
+    list and the history, with the selected row above the window and below it.
+    After each of a tick, a finish, arriving rows (the count line's first
+    appearance included), a resize, a new query's entry, a re-run that moves an
+    entry to the top, a fold, and the Marked entry coming and going, the offset
+    is the one the wheel gave, and the same path or entry is selected; with
+    nothing chosen in the history, the newest query's. Once the wheel has
+    brought the row back, arriving rows and a shorter pane keep it in view. So
+    they do once the row has come back by itself: a new query's entry pushes
+    the selected one into the window, and then its glob is run again; a taller
+    terminal shows the row, and then a shorter one.
+    Mutations: `follow` ignores `keeps`; the wheel stores the entry it finds,
+    which the new query's case catches; `follow` doesn't set `keeps` afresh.
+  - `a_key_shows_an_off_screen_row_before_it_acts`: every row of the off-screen
+    key table (*Focus and keys*) that only shows the row, in the lists it is
+    for. After the first press the
+    row is drawn reversed, and the selected row, the marks, the pattern, the
+    focus, the downloads and the request log are as they were; the second press
+    does what the key does. `d` in the results opens the sheet, whose "selected row" names the
+    key, and Esc finds the window where it was. Mutations: `needs_row` gives
+    `None` for one outcome (one run for each); `handle_key` doesn't put the
+    focus back, which Enter catches.
+  - `a_move_starts_from_the_selected_row_wherever_the_window_is`: each `Move`
+    key in all three lists, with the selected row above the window and below
+    it. One press lands where it does with the row on screen, a page included,
+    and the row it lands on is drawn reversed. Up with the first row off screen
+    shows it and keeps the focus in the results; a second Up leaves. Mutations:
+    `moved` counts from the offset; `moved` doesn't show; `needs_row` names a
+    pane for `Move`; `panes` gives `FirstRow` for a first row off screen.
+  - `a_started_download_shows_its_entry`: with the history's window turned away,
+    for a glob and for marked files. Mutation: D1 only stores the selection.
 - `line_editing_keys_do_what_they_say`: the table test of the line-editing
   keymap, in `tui::line_edit`'s unit tests, at the lowest layer that sees
   it (a `LineBox`, no driver). Its rows are one plain list, `rows()`;
@@ -6949,9 +7111,22 @@ test `Clock` shared by the cache and the driver.
     and clicks. After a wheel step the offset equals the oracle's, which
     tries every offset up to the first that shows the last item (or up to
     the previous offset, when that is further) and keeps
-    the one nearest the previous offset moved by `n`; the selection is the
-    shown item nearest the previous one; and `follow` changes nothing. A
+    the one nearest the previous offset moved by `n`; the selection is
+    unchanged; and `follow` changes nothing. A
     click on any shown item selects it and leaves the offset.
+    Further steps change the length, the height and, as a history refresh
+    does, the selected index, each followed by `follow`, and one is `show`.
+    **The oracle has no `keeps`.** It holds the length and height from before
+    the step and asks, by the window's definition written out, whether the
+    selection was shown. If it was, or the pane had or has no height, or had no
+    items, the offset is the
+    nearest that shows it. If not, it is the previous one, cut to the last
+    item. After every step `off_screen` equals whether the selection is outside
+    the window, by the same definition, and is false with no height or no items. Three counters make sure that steps of
+    each kind ran with the selection above the window, below it and in it.
+    Mutations: `follow` always follows; `follow` never does after a wheel;
+    `follow` judges by the new length and height, which the count line's first
+    appearance catches; `scrolled` clamps the selection.
 - `pattern_for_match_matches_exactly_its_key`, beside the parser's
   property tests (*Focus and keys § Picking a match*), plus
   `pattern_for_match_appends_a_star_to_a_prefix_only`, a unit test of
@@ -7000,8 +7175,8 @@ test `Clock` shared by the cache and the driver.
 - `tui::marks`: `Marks`, `Mark`, `Source`, `MarkedList`, `Marking` and
   `MarkRefusal`: the marked files, and what is worked out from them.
 - `tui::clipboard`: `Env`, `mode` and `copy`, the one way to the clipboard.
-- `tui::scroll`: `Scroll`, `Window`, `Move` and `Wheel`; `follow`,
-  `window`, `moved`, `select` and `scrolled`. Pure, with no ratatui
+- `tui::scroll`: `Scroll`, `Window`, `Move` and `Wheel`; `follow`, `follow_at`,
+  `show`, `window`, `moved`, `select`, `scrolled` and `off_screen`. Pure, with no ratatui
   types, so its property test needs no terminal.
 - `tui::driver`: `Driver`, the session, the current and finishing
   queries; `next_input` and `apply`; and `QueryView` (`Phase`, `Rows` with
