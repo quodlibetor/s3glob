@@ -4130,8 +4130,8 @@ s3glob tui <bucket>[/<glob>] [global flags]
 
 The argument takes the forms `ls` and `dl` take (`bucket/glob`,
 `s3://bucket/glob`) and also a bare bucket (`bucket`, `bucket/`,
-`s3://bucket`, `s3://bucket/`). `main`'s `split_pattern` is the one
-function that splits it, for all three commands; `ls` and `dl` refuse
+`s3://bucket`, `s3://bucket/`). `options::split_pattern` is the one
+function that splits it, for every command and the GUI; `ls` and `dl` refuse
 a bare bucket without a `/` after it. A non-empty glob is the pattern
 box's first text and is issued at once (row 38).
 

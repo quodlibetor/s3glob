@@ -3,11 +3,13 @@
 
 use std::num::{NonZeroU16, NonZeroUsize};
 
+use anyhow::{Result, bail};
 use clap::builder::BoolishValueParser;
 use clap::{ArgAction, Args};
 
 use crate::bucket;
 use crate::glob_matcher::GlobOptions;
+use crate::messaging::MessageLevel;
 use crate::run_control::ErrorPolicy;
 
 #[derive(Debug, Args)]
@@ -51,7 +53,7 @@ pub struct GlobalOpts {
     /// If you want more control you can set the S3GLOB_LOG env var
     /// using rust-tracing's EnvFilter syntax.
     #[clap(short, long, global = true, action = ArgAction::Count, verbatim_doc_comment)]
-    pub verbose: u8,
+    pub(crate) verbose: u8,
 
     /// Be more quiet, specify multiple times to increase quietness
     ///
@@ -60,7 +62,7 @@ pub struct GlobalOpts {
     ///
     /// This overrides the --verbose flag if both are set.
     #[clap(short, long, global = true, action = ArgAction::Count, verbatim_doc_comment)]
-    pub quiet: u8,
+    pub(crate) quiet: u8,
 
     /// Do not provide your credentials when issuing requests
     ///
@@ -333,10 +335,62 @@ impl GlobalOpts {
             ErrorPolicy::KeepGoing
         }
     }
+
+    /// The log filter that `-v` and `-q` ask for, if they do.
+    pub fn log_directive(&self) -> Option<&'static str> {
+        if self.quiet >= 2 {
+            return Some("s3glob=error");
+        }
+        match self.verbose {
+            0 => None,
+            1 => Some("s3glob=debug"),
+            2 => Some("s3glob=trace"),
+            _ => Some("trace"),
+        }
+    }
+
+    pub fn message_level(&self) -> MessageLevel {
+        match self.quiet {
+            0 => MessageLevel::Normal,
+            1 => MessageLevel::Quiet,
+            _ => MessageLevel::VeryQuiet,
+        }
+    }
+}
+
+/// Why an argument is no bucket and glob.
+pub const BAD_PATTERN: &str =
+    "pattern must have a <bucket>/<pattern> format, with an optional s3:// prefix";
+
+/// A bucket and glob argument, as every command that lists takes it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PatternArg {
+    pub bucket: String,
+    /// `None` when the argument named only the bucket, with no `/` after
+    /// it; `bucket/` has the empty glob. `ls` and `dl` need a glob, and an
+    /// app opens with an empty pattern box.
+    pub glob: Option<String>,
+}
+
+/// Split `[s3://]<bucket>[/<glob>]`; the one place that does, so the
+/// commands agree on every form. An empty bucket is an error.
+pub fn split_pattern(arg: &str) -> Result<PatternArg> {
+    let rest = arg.strip_prefix("s3://").unwrap_or(arg);
+    let (bucket, glob) = match rest.split_once('/') {
+        Some((bucket, glob)) => (bucket, Some(glob)),
+        None => (rest, None),
+    };
+    if bucket.is_empty() {
+        bail!(BAD_PATTERN);
+    }
+    Ok(PatternArg {
+        bucket: bucket.to_owned(),
+        glob: glob.map(str::to_owned),
+    })
 }
 
 /// `--page-size`: 1 to [`bucket::S3_MAX_KEYS`].
-fn parse_page_size(arg: &str) -> Result<NonZeroU16, String> {
+fn parse_page_size(arg: &str) -> std::result::Result<NonZeroU16, String> {
     let n: NonZeroU16 = arg
         .parse()
         .map_err(|e| format!("{arg:?} is not a page size: {e}"))?;

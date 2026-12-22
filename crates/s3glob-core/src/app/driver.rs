@@ -37,6 +37,7 @@ use crate::download::CommonDir;
 use crate::glob_matcher::{GlobOptions, LiteralLead, PrefixResult, pattern_for_match};
 use crate::listing::PageSource;
 use crate::object::S3Object;
+use crate::options::GlobalOpts;
 use crate::query_log::{self, Place, QueryLog};
 use crate::run_control::{ErrorPolicy, Lost, RunControl};
 use crate::session::history::{EntryId, Past};
@@ -952,6 +953,28 @@ pub struct Config {
     pub error_policy: ErrorPolicy,
     /// The query log, `query_log::path`; `None` keeps no history across runs.
     pub log: Option<PathBuf>,
+}
+
+impl Config {
+    /// What the global options say, for `objects`, the bucket named `bucket`.
+    /// `log` is the program's to give, so that no test reaches the person's.
+    pub fn new(
+        opts: &GlobalOpts,
+        bucket: String,
+        objects: Bucket,
+        glob: String,
+        log: Option<PathBuf>,
+    ) -> Self {
+        Config {
+            bucket,
+            objects,
+            max_parallelism: opts.max_parallelism,
+            glob,
+            glob_options: opts.glob_options(),
+            error_policy: opts.error_policy(),
+            log,
+        }
+    }
 }
 
 /// A query's finish, resolved.

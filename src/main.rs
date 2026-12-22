@@ -13,9 +13,9 @@ use s3glob::glob_matcher::{
     ListResult, ListingError, MatchSender, PrefixLimit, PrefixResult, S3Engine,
 };
 use s3glob::logging::setup_logging;
-use s3glob::messaging::{MESSAGE_LEVEL, MessageLevel};
+use s3glob::messaging::{MESSAGE_LEVEL, error_lines};
 use s3glob::object::{RestoreStatus, S3Object, fmt_rfc3339};
-use s3glob::options::GlobalOpts;
+use s3glob::options::{BAD_PATTERN, GlobalOpts, PatternArg, split_pattern};
 use s3glob::path_mode::PathMode;
 use s3glob::run_control::{FailureKind, Lost, ReportOutcome, RunControl, RunEnd, StopCause};
 use serde::Serialize;
@@ -390,14 +390,8 @@ fn main() {
         }
     }));
     let opts = Opts::parse();
-    setup_logging(log_directive(opts.global.verbose, opts.global.quiet));
-    let level = if opts.global.quiet >= 2 {
-        MessageLevel::VeryQuiet
-    } else if opts.global.quiet == 1 {
-        MessageLevel::Quiet
-    } else {
-        MessageLevel::Normal
-    };
+    setup_logging(opts.global.log_directive());
+    let level = opts.global.message_level();
     let _ = MESSAGE_LEVEL.set(level);
     if matches!(opts.command, Command::Tui { .. }) {
         // The TUI owns the terminal: no bar may draw on stderr.
@@ -417,20 +411,8 @@ fn main() {
         }
         if let Err(err) = result {
             // TODO: Separate user error from internal error?
-            message_err!("Error: {}", err);
-            let mut err = err.source();
-            let mut count = 0;
-            let mut prev_msg = String::new();
-            while let Some(e) = err {
-                if e.to_string() != prev_msg {
-                    message_err!("  : {}", e);
-                    prev_msg = e.to_string();
-                }
-                err = e.source();
-                count += 1;
-                if count > 10 {
-                    break;
-                }
+            for line in error_lines(&err) {
+                message_err!("{line}");
             }
             std::process::exit(1);
         }
@@ -466,36 +448,6 @@ async fn run_daemon(
     .await
 }
 
-const BAD_PATTERN: &str =
-    "pattern must have a <bucket>/<pattern> format, with an optional s3:// prefix";
-
-/// A bucket and glob argument, as `ls`, `dl` and `tui` take it.
-#[derive(Debug, PartialEq, Eq)]
-struct PatternArg {
-    bucket: String,
-    /// `None` when the argument named only the bucket, with no `/` after
-    /// it; `bucket/` has the empty glob. `ls` and `dl` need a glob, and
-    /// `tui` opens with an empty pattern box.
-    glob: Option<String>,
-}
-
-/// Split `[s3://]<bucket>[/<glob>]`; the one place that does, so the three
-/// commands agree on every form. An empty bucket is an error.
-fn split_pattern(arg: &str) -> Result<PatternArg> {
-    let rest = arg.strip_prefix("s3://").unwrap_or(arg);
-    let (bucket, glob) = match rest.split_once('/') {
-        Some((bucket, glob)) => (bucket, Some(glob)),
-        None => (rest, None),
-    };
-    if bucket.is_empty() {
-        bail!(BAD_PATTERN);
-    }
-    Ok(PatternArg {
-        bucket: bucket.to_owned(),
-        glob: glob.map(str::to_owned),
-    })
-}
-
 /// The bucket and glob `ls` and `dl` list, which refuse a bare bucket.
 fn split_for_listing(arg: &str) -> Result<(String, String)> {
     let PatternArg { bucket, glob } = split_pattern(arg)?;
@@ -524,15 +476,7 @@ async fn run_tui(opts: &Opts, pattern: &str, retrier: &mut Option<retry::Retrier
     let log = s3glob::query_log::path(&opts.global);
     tui::run(
         cache,
-        tui::Config {
-            bucket,
-            objects: s3_bucket,
-            max_parallelism: opts.global.max_parallelism,
-            glob,
-            glob_options: opts.global.glob_options(),
-            error_policy: opts.global.error_policy(),
-            log,
-        },
+        tui::Config::new(&opts.global, bucket, s3_bucket, glob, log),
         tui::ClipboardEnv::read(),
         clock,
     )
@@ -1216,18 +1160,6 @@ fn format_user(bucket: &str, obj: &PrefixResult, tokens: &[FormatToken]) -> Stri
         }
     }
     result
-}
-
-fn log_directive(loglevel: u8, quiet: u8) -> Option<&'static str> {
-    if quiet >= 2 {
-        return Some("s3glob=error");
-    }
-    match loglevel {
-        0 => None,
-        1 => Some("s3glob=debug"),
-        2 => Some("s3glob=trace"),
-        _ => Some("trace"),
-    }
 }
 
 #[cfg(test)]
