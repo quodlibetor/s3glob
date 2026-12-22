@@ -111,6 +111,9 @@ pub(crate) enum KeyOutcome {
     RunNow,
     /// Move a pane's selection.
     Move(Pane, Move),
+    /// A key that acts on a pane's selected row, which the wheel has left
+    /// off screen: bring it back, and do nothing else.
+    Show(Pane),
     /// Enter in the history: put the selected glob in the pattern box.
     Recall,
     /// `r` in the history: issue the selected glob now.
@@ -143,12 +146,47 @@ pub(crate) enum KeyOutcome {
     Quit(Quit),
 }
 
-/// Where the results' selection is, for Up's row: on the first row (or
-/// there are no rows), Up leaves the results for the pattern box.
+impl KeyOutcome {
+    /// The pane whose selected row this acts on, which must then be on
+    /// screen. A move only starts from the row, and shows where it lands.
+    fn needs_row(&self) -> Option<Pane> {
+        match self {
+            KeyOutcome::Pick(Then::Run | Then::Edit)
+            | KeyOutcome::Mark(Marking::ToggleAndDown | Marking::RunDown | Marking::RunUp) => {
+                Some(Pane::Results)
+            }
+            KeyOutcome::Recall
+            | KeyOutcome::Rerun
+            | KeyOutcome::OpenSheetForEntry
+            | KeyOutcome::CancelDownloads => Some(Pane::History),
+            KeyOutcome::Nothing
+            | KeyOutcome::Edited
+            | KeyOutcome::RunNow
+            | KeyOutcome::Move(_, _)
+            | KeyOutcome::Show(_)
+            | KeyOutcome::Raise(_)
+            // Whoever gives this has the row on screen, as a click does.
+            | KeyOutcome::Mark(Marking::Toggle)
+            | KeyOutcome::Back
+            // Whoever gives these two has the Marked entry on screen:
+            // `HistoryAt::Marked` says so.
+            | KeyOutcome::ShowMarked
+            | KeyOutcome::OpenMarkedSheet
+            | KeyOutcome::OpenSheet
+            | KeyOutcome::StartDownload(_)
+            | KeyOutcome::Quit(_) => None,
+        }
+    }
+}
+
+/// Where the results' selection is: on the first row (or there are no
+/// rows), Up leaves the results for the pattern box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResultsAt {
     FirstRow,
     Below,
+    /// Any row, the first included, that the wheel has left off screen.
+    OffScreen,
 }
 
 /// What the results pane shows.
@@ -165,6 +203,8 @@ pub(crate) enum HistoryAt {
     Query,
     /// The marked files' entry.
     Marked,
+    /// Either, left off screen by the wheel.
+    OffScreen,
 }
 
 /// What the panes hold, as far as a key's meaning turns on it.
@@ -173,6 +213,16 @@ pub(crate) struct Panes {
     pub(crate) results_at: ResultsAt,
     pub(crate) results: ResultsShow,
     pub(crate) history: HistoryAt,
+}
+
+impl Panes {
+    /// Whether the wheel has left `pane`'s selected row off screen.
+    fn off_screen(self, pane: Pane) -> bool {
+        match pane {
+            Pane::Results => self.results_at == ResultsAt::OffScreen,
+            Pane::History => self.history == HistoryAt::OffScreen,
+        }
+    }
 }
 
 /// Apply `key` to the focus and the pattern (ARCHITECTURE.md § TUI § Focus
@@ -186,7 +236,30 @@ pub(crate) struct Panes {
 /// where they have no other use. A key that changes the pattern is
 /// `Edited`; one that only moves the cursor, or edits the limit control, is
 /// `Nothing`. `limit` is the limit control, `None` while it is hidden.
+///
+/// In a pane with height, no key acts on a selected row that is off screen:
+/// it only shows the row, and the next press acts.
 pub(crate) fn handle_key(
+    focus: &mut StoredFocus,
+    pattern: &mut LineBox,
+    limit: Option<&mut LimitBox>,
+    panes: Panes,
+    key: KeyEvent,
+) -> KeyOutcome {
+    let at = focus.get(LimitShown::of(limit.as_deref()));
+    let outcome = key_outcome(focus, pattern, limit, panes, key);
+    match outcome.needs_row() {
+        Some(pane) if panes.off_screen(pane) => {
+            // All that such an outcome has changed.
+            focus.set(at);
+            KeyOutcome::Show(pane)
+        }
+        Some(_) | None => outcome,
+    }
+}
+
+/// What `key` does with every selected row on screen.
+fn key_outcome(
     focus: &mut StoredFocus,
     pattern: &mut LineBox,
     limit: Option<&mut LimitBox>,
@@ -304,7 +377,7 @@ pub(crate) fn handle_key(
                         return KeyOutcome::ShowMarked;
                     }
                     // Focus moves even with no entry to recall.
-                    HistoryAt::Query => {
+                    HistoryAt::Query | HistoryAt::OffScreen => {
                         focus.set(Focus::Pattern);
                         return KeyOutcome::Recall;
                     }
@@ -312,12 +385,12 @@ pub(crate) fn handle_key(
                 KeyCode::Char('r') => match history {
                     // It is no query, and `r` is a command all the same.
                     HistoryAt::Marked => {}
-                    HistoryAt::Query => return KeyOutcome::Rerun,
+                    HistoryAt::Query | HistoryAt::OffScreen => return KeyOutcome::Rerun,
                 },
                 KeyCode::Char('d') if key.modifiers.is_empty() => {
                     return match history {
                         HistoryAt::Marked => KeyOutcome::OpenMarkedSheet,
-                        HistoryAt::Query => KeyOutcome::OpenSheetForEntry,
+                        HistoryAt::Query | HistoryAt::OffScreen => KeyOutcome::OpenSheetForEntry,
                     };
                 }
                 KeyCode::Char('x') if key.modifiers.is_empty() => {
@@ -579,12 +652,16 @@ pub(crate) enum HasMarks {
 pub(crate) fn hints(
     focus: Focus,
     limit: LimitShown,
-    history: HistoryAt,
+    panes: Panes,
     live: LiveDownload,
-    results: ResultsShow,
     marks: HasMarks,
 ) -> &'static [Hint] {
     use KeyClass as K;
+    let Panes {
+        results_at,
+        results,
+        history,
+    } = panes;
     // The paging keys move too; naming them would cut the line at 80
     // columns.
     const MOVES: Hint = Hint::acts(&[K::Up, K::Down, K::J, K::K], "↑↓ j k: move");
@@ -599,6 +676,15 @@ pub(crate) fn hints(
     const EDIT: Hint = Hint::acts(&[K::Enter], "Enter: edit");
     const MARK: Hint = Hint::acts(&[K::Space], "Space: mark");
     const SHOW: Hint = Hint::goes(&[K::Enter], "Enter: show marked", Focus::Results);
+    const SHOW_ROW: Hint = Hint::acts(
+        &[K::Space, K::Tab, K::Enter],
+        "Space Tab Enter: show selected row",
+    );
+    const SHOW_ENTRY: Hint = Hint::acts(
+        &[K::Enter, K::R, K::D, K::X],
+        "Enter r d x: show selected entry",
+    );
+    const TO_RESULTS: Hint = Hint::goes(&[K::Left], "←: results", Focus::Results);
     const TO_PATTERN: Hint = Hint::goes(&[K::Left], "←: pattern", Focus::Pattern);
     const TAB_TO_RESULTS: Hint = Hint::goes(&[K::Tab], "Tab: results", Focus::Results);
     match focus {
@@ -640,6 +726,9 @@ pub(crate) fn hints(
                 }
             }
         },
+        Focus::Results if results_at == ResultsAt::OffScreen => {
+            const { &[MOVES, SHOW_ROW, DOWNLOAD, Q_QUITS] }
+        }
         Focus::Results => match (results, marks) {
             (ResultsShow::Search, HasMarks::No) => {
                 const { &[MOVES, MARK, RUN, EDIT, DOWNLOAD, Q_QUITS] }
@@ -669,19 +758,13 @@ pub(crate) fn hints(
             }
         },
         Focus::History => match (history, live) {
+            (HistoryAt::OffScreen, LiveDownload::Yes | LiveDownload::No) => {
+                const { &[MOVES, SHOW_ENTRY, TO_RESULTS, Q_QUITS] }
+            }
             (HistoryAt::Marked, LiveDownload::No) => const { &[MOVES, SHOW, DOWNLOAD, Q_QUITS] },
             (HistoryAt::Marked, LiveDownload::Yes) => const { &[MOVES, SHOW, CANCEL, Q_QUITS] },
             (HistoryAt::Query, LiveDownload::No) => {
-                const {
-                    &[
-                        MOVES,
-                        RECALL,
-                        RERUN,
-                        DOWNLOAD,
-                        Hint::goes(&[K::Left], "←: results", Focus::Results),
-                        Q_QUITS,
-                    ]
-                }
+                const { &[MOVES, RECALL, RERUN, DOWNLOAD, TO_RESULTS, Q_QUITS] }
             }
             (HistoryAt::Query, LiveDownload::Yes) => {
                 const { &[MOVES, RECALL, RERUN, CANCEL, Q_QUITS] }

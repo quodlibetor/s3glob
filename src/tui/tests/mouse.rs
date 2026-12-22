@@ -515,44 +515,46 @@ async fn the_wheel_scrolls_the_pane_under_the_pointer() {
     let results = (0, RESULTS_TOP - 1);
     let history = (HISTORY_LEFT, RESULTS_TOP + 3);
     let of = |scroll: Scroll| (scroll.offset, scroll.selected);
+    // One down in each, so that no selection is at an end of its list.
+    for pane in [Focus::Results, Focus::History] {
+        h.focus_on(pane).await;
+        h.press(KeyCode::Down).await;
+    }
+    let entry = h.selected_glob();
     for focus in [Focus::Pattern, Focus::Results, Focus::History] {
         h.focus_on(focus).await;
         h.mouse(ScrollDown, results).await;
-        assert_eq!(of(h.scrolls().0.unwrap()), (3, 3), "{focus:?}");
-        assert_eq!(of(h.scrolls().1), (0, 0), "{focus:?}");
+        assert_eq!(of(h.scrolls().0.unwrap()), (3, 1), "{focus:?}");
+        assert_eq!(of(h.scrolls().1), (0, 1), "{focus:?}");
         h.mouse(ScrollDown, results).await;
-        assert_eq!(of(h.scrolls().0.unwrap()), (6, 6));
+        assert_eq!(of(h.scrolls().0.unwrap()), (6, 1));
         h.mouse(ScrollUp, results).await;
-        assert_eq!(of(h.scrolls().0.unwrap()), (3, 6), "still in the window");
+        assert_eq!(of(h.scrolls().0.unwrap()), (3, 1));
         for _ in 0..20 {
             h.mouse(ScrollDown, results).await;
         }
-        assert_eq!(of(h.scrolls().0.unwrap()), (13, 13), "the last row shows");
+        assert_eq!(of(h.scrolls().0.unwrap()), (13, 1), "the last row shows");
         assert!(row(&h.drawn(), RESULTS_TOP + RESULTS_ROWS - 1).contains("k/39"));
         for _ in 0..20 {
             h.mouse(ScrollUp, results).await;
         }
-        assert_eq!(h.scrolls().0.unwrap().offset, 0);
+        assert_eq!(of(h.scrolls().0.unwrap()), (0, 1));
 
         // An entry a turn. The window stays through the refresh of a tick.
         h.mouse(ScrollDown, history).await;
         h.mouse(ScrollDown, history).await;
         assert_eq!(h.step().await.input, "tick");
-        assert_eq!(of(h.scrolls().1), (2, 2), "{focus:?}");
+        assert_eq!(of(h.scrolls().1), (2, 1), "{focus:?}");
         for _ in 0..30 {
             h.mouse(ScrollDown, history).await;
         }
-        assert_eq!(h.scrolls().1.offset, entries - 13);
+        assert_eq!(of(h.scrolls().1), (entries - 13, 1));
         for _ in 0..30 {
             h.mouse(ScrollUp, history).await;
         }
-        assert_eq!(h.scrolls().1.offset, 0);
+        assert_eq!(of(h.scrolls().1), (0, 1));
+        assert_eq!(h.selected_glob(), entry);
         assert_eq!(h.app().focus(), focus);
-        // Back to the first items for the next focus.
-        h.focus_on(Focus::Results).await;
-        h.press(KeyCode::Home).await;
-        h.focus_on(Focus::History).await;
-        h.press(KeyCode::Home).await;
     }
     let before = h.scrolls();
     for at in [(5, 1), (WIDTH - 3, 1), (5, HEIGHT - 2)] {

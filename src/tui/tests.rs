@@ -3,12 +3,13 @@
 //! exhaustiveness guard over (phase, input, guard case). Each drives a
 //! `Driver` through its real `next_input` and `apply` over a `Session` on a
 //! `Cache` over the fake keyspace, on a paused tokio clock. The mouse's
-//! are in [`mouse`], the downloads' in [`download`] and the marked files' in
-//! [`marks`].
+//! are in [`mouse`], what the wheel leaves behind in [`wheel`], the
+//! downloads' in [`download`] and the marked files' in [`marks`].
 
 mod download;
 mod marks;
 mod mouse;
+mod wheel;
 
 use std::collections::BTreeSet;
 use std::io;
@@ -1880,7 +1881,7 @@ fn key_row(
     };
     let at_top = match panes.results_at {
         ResultsAt::FirstRow => true,
-        ResultsAt::Below => false,
+        ResultsAt::Below | ResultsAt::OffScreen => false,
     };
     let past_download = match shown {
         LimitShown::Yes => F::Limit,
@@ -1890,6 +1891,19 @@ fn key_row(
         LimitShown::Yes => F::Limit,
         LimitShown::No => F::Download,
     };
+    // A selected row that the wheel left off screen is only shown.
+    match (focus, class) {
+        (F::Results, K::Tab | K::Enter | K::Space | K::ShiftUp | K::ShiftDown)
+            if panes.results_at == ResultsAt::OffScreen =>
+        {
+            return (focus, O::Show(Pane::Results));
+        }
+        (F::History, K::Enter | K::R | K::D | K::X) if panes.history == HistoryAt::OffScreen => {
+            return (focus, O::Show(Pane::History));
+        }
+        _ => {}
+    }
+    let off = "returned above";
     match (focus, class) {
         (_, K::Release) => (focus, O::Nothing),
         (_, K::CtrlC) => (focus, O::Quit(Quit::Now)),
@@ -2025,10 +2039,12 @@ fn key_row(
         (F::History, K::Enter) => match panes.history {
             HistoryAt::Query => (F::Pattern, O::Recall),
             HistoryAt::Marked => (F::Results, O::ShowMarked),
+            HistoryAt::OffScreen => unreachable!("{off}"),
         },
         (F::History, K::R) => match panes.history {
             HistoryAt::Query => (F::History, O::Rerun),
             HistoryAt::Marked => (F::History, O::Nothing),
+            HistoryAt::OffScreen => unreachable!("{off}"),
         },
         (F::Results, K::D) => match panes.results {
             ResultsShow::Search => (F::Results, O::OpenSheet),
@@ -2037,6 +2053,7 @@ fn key_row(
         (F::History, K::D) => match panes.history {
             HistoryAt::Query => (F::History, O::OpenSheetForEntry),
             HistoryAt::Marked => (F::History, O::OpenMarkedSheet),
+            HistoryAt::OffScreen => unreachable!("{off}"),
         },
         (F::History, K::X) => (F::History, O::CancelDownloads),
         (F::Results, K::R | K::X)
@@ -2062,9 +2079,9 @@ const HAS_MARKS: [HasMarks; 2] = [HasMarks::No, HasMarks::Yes];
 /// Every value of `Panes`.
 fn all_panes() -> Vec<Panes> {
     let mut all = Vec::new();
-    for results_at in [ResultsAt::FirstRow, ResultsAt::Below] {
+    for results_at in [ResultsAt::FirstRow, ResultsAt::Below, ResultsAt::OffScreen] {
         for results in RESULTS_SHOW {
-            for history in [HistoryAt::Query, HistoryAt::Marked] {
+            for history in [HistoryAt::Query, HistoryAt::Marked, HistoryAt::OffScreen] {
                 all.push(Panes {
                     results_at,
                     results,
@@ -2078,14 +2095,9 @@ fn all_panes() -> Vec<Panes> {
 
 /// The hints of `focus` with a download running or not, and marks or none.
 fn every_hint(focus: Focus, shown: LimitShown, panes: Panes) -> Vec<&'static [Hint]> {
-    let Panes {
-        results_at: _,
-        results,
-        history,
-    } = panes;
     LIVE_DOWNLOAD
         .into_iter()
-        .flat_map(|live| HAS_MARKS.map(|marks| hints(focus, shown, history, live, results, marks)))
+        .flat_map(|live| HAS_MARKS.map(|marks| hints(focus, shown, panes, live, marks)))
         .collect()
 }
 
@@ -2329,6 +2341,7 @@ enum Case {
     EnterEmpty,
     MoveResults,
     MoveHistory,
+    Show,
     RecallNonEmpty,
     RecallEmpty,
     RerunNonEmpty,
@@ -2372,13 +2385,15 @@ enum Case {
     Tick,
 }
 
-fn key_outcomes() -> [KeyOutcome; 20] {
+fn key_outcomes() -> [KeyOutcome; 22] {
     [
         KeyOutcome::Nothing,
         KeyOutcome::Edited,
         KeyOutcome::RunNow,
         KeyOutcome::Move(Pane::Results, Move::Up),
         KeyOutcome::Move(Pane::History, Move::Up),
+        KeyOutcome::Show(Pane::Results),
+        KeyOutcome::Show(Pane::History),
         KeyOutcome::Recall,
         KeyOutcome::Rerun,
         KeyOutcome::Pick(Then::Run),
@@ -2404,6 +2419,7 @@ fn key_cases(outcome: KeyOutcome) -> Vec<Case> {
         KeyOutcome::RunNow => vec![Case::EnterNonEmpty, Case::EnterEmpty],
         KeyOutcome::Move(Pane::Results, _) => vec![Case::MoveResults],
         KeyOutcome::Move(Pane::History, _) => vec![Case::MoveHistory],
+        KeyOutcome::Show(Pane::Results | Pane::History) => vec![Case::Show],
         KeyOutcome::Recall => vec![Case::RecallNonEmpty, Case::RecallEmpty],
         KeyOutcome::Rerun => vec![Case::RerunNonEmpty, Case::RerunEmpty],
         KeyOutcome::Pick(Then::Run) => vec![Case::PickRunRows, Case::PickRunNoRows],
@@ -2691,6 +2707,11 @@ fn classified() -> Vec<(PhaseKind, Case, &'static str)> {
         &all,
         C::MoveHistory,
         "the_history_lists_queries_newest_first_and_enter_recalls_one",
+    );
+    each(
+        &all,
+        C::Show,
+        "a_key_shows_an_off_screen_row_before_it_acts",
     );
     each(
         &all,

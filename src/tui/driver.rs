@@ -431,7 +431,7 @@ pub(crate) struct QueryView {
     /// The history's window; its `selected` is `history_selected`'s index.
     history_scroll: Scroll,
     /// The selected item, written only by a move, a recall, a re-run, a
-    /// download, a click, or a wheel that moves it.
+    /// download or a click.
     history_selected: HistorySelected,
     marks: Marks,
     /// The marked files, while the results show them in place of the rows.
@@ -563,6 +563,9 @@ impl QueryView {
     }
 
     pub(crate) fn history_at(&self) -> HistoryAt {
+        if self.history_scroll.off_screen() {
+            return HistoryAt::OffScreen;
+        }
         match self.selected_item() {
             Some(HistoryItem::Marked) => HistoryAt::Marked,
             Some(HistoryItem::Query(_)) | None => HistoryAt::Query,
@@ -724,11 +727,8 @@ impl QueryView {
             // It is first while it is there, and else the newest query is.
             HistorySelected::Marked => 0,
         };
-        self.history_scroll = Scroll {
-            selected,
-            offset: self.history_scroll.offset,
-        }
-        .follow(self.history_len(), self.height(Pane::History));
+        let (len, height) = (self.history_len(), self.height(Pane::History));
+        self.history_scroll = self.history_scroll.follow_at(selected, len, height);
     }
 
     /// Change a pane's scroll by `change`, given its scroll, its length and
@@ -776,23 +776,30 @@ impl QueryView {
         }
     }
 
-    /// Scroll a pane by the wheel.
+    /// Bring a pane's selected row into its window.
+    fn show(&mut self, pane: Pane) {
+        self.scroll_pane(pane, Scroll::show);
+    }
+
+    /// Scroll a pane by the wheel, which leaves the selection where it is.
     fn wheel(&mut self, pane: Pane, wheel: Wheel) {
-        let entry = self.history_scroll.selected;
         self.scroll_pane(pane, |scroll, len, height| {
             scroll.scrolled(wheel, len, height)
         });
-        // Else the next refresh would follow the newest entry back to the
-        // top.
-        if self.history_scroll.selected != entry {
-            self.store_selected_entry();
+        // The refusal is about the selected row, and Tab, which its words
+        // name, would now only show that.
+        if self.results_scroll().off_screen() {
+            self.mark_refused = None;
         }
     }
 
     /// What the panes hold, as far as the keys' meaning turns on it.
-    fn panes(&self) -> Panes {
+    pub(crate) fn panes(&self) -> Panes {
+        let scroll = self.results_scroll();
         Panes {
-            results_at: if self.results_scroll().selected > 0 && self.results_len() > 0 {
+            results_at: if scroll.off_screen() {
+                ResultsAt::OffScreen
+            } else if scroll.selected > 0 && self.results_len() > 0 {
                 ResultsAt::Below
             } else {
                 ResultsAt::FirstRow
@@ -1218,6 +1225,7 @@ impl<S: PageSource> Driver<S> {
             },
             KeyOutcome::Nothing => {}
             KeyOutcome::Move(pane, step) => self.app.view.move_in(pane, step),
+            KeyOutcome::Show(pane) => self.app.view.show(pane),
             // Recall acts as an edit: the debounce issues it unless it is
             // the last issued pattern (row 7).
             KeyOutcome::Recall => {
@@ -1314,6 +1322,10 @@ impl<S: PageSource> Driver<S> {
         };
         if let Some(selected) = selected {
             self.app.view.history_selected = selected;
+            // Where the download is followed, wherever the wheel had left
+            // the window. The index comes first.
+            self.app.view.follow_history();
+            self.app.view.show(Pane::History);
         }
         self.sheet_settings = request.settings.clone();
         self.app.view.downloads.push(Download::start(

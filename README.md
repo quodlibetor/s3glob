@@ -71,7 +71,10 @@ them, where Space unmarks one, and `d` downloads them all. Esc, twice, in the
 results clears every mark. Downloading leaves them marked.
 
 In the results and the history, click a row to select it, turn the wheel to
-scroll, and drag to select text, which is copied when you let go. Hold Shift
+scroll, and drag to select text, which is copied when you let go. The wheel
+leaves the selected row selected, on screen or not: the arrows and the paging
+keys move from it, and a key that acts on it, such as Space or Enter, first
+brings it back into view and acts on the next press. Hold Shift
 (Option in iTerm2) to use the terminal's own mouse instead: Shift+drag selects
 anything on the screen, and a middle click pastes only with Shift.
 

@@ -1951,6 +1951,21 @@ async fn sheet_key_table_is_exhaustive() {
     }
 }
 
+/// As [`listed_start`], where the wheel has left the selected row, the
+/// first, off screen: a key that acts on it only shows it.
+fn listed_start_off_screen(focus: Focus, text: &str, rows: usize) -> bool {
+    match (focus, text.chars().next()) {
+        (Focus::Results, Some(' ' | 'k')) | (Focus::History, Some('d' | 'r' | 'x')) => {
+            listed_start(focus, &text[1..], rows)
+        }
+        // The sheet opens over the window and leaves it where it was.
+        (Focus::Results, Some('d')) if text.starts_with("dq") => {
+            listed_start_off_screen(focus, &text[2..], rows)
+        }
+        _ => listed_start(focus, text, rows),
+    }
+}
+
 /// Whether the design lists `text` as typed text that a following Enter
 /// turns into a download, from `focus` with the first of `rows` selected:
 /// `([jk ]|dq)*d` from the results, less those whose `k` is on the first
@@ -1992,12 +2007,24 @@ async fn only_the_listed_strings_start_a_download() {
     const LETTERS: [char; 8] = ['d', 'j', 'k', 'q', 'r', 'x', 'a', ' '];
     const ROWS: [&str; 3] = ["foo/missing-1", "foo/missing-2", "foo/missing-3"];
     let dir = TempDir::new().unwrap();
-    let mut started = 0;
-    for from in Focus::ALL {
+    let mut started = [0, 0];
+    let on_screen = Focus::ALL.map(|from| (from, false));
+    let off_screen = [(Focus::Results, true), (Focus::History, true)];
+    for (from, off) in on_screen.into_iter().chain(off_screen) {
+        let listed = if off {
+            listed_start_off_screen
+        } else {
+            listed_start
+        };
         let mut texts = vec![String::new()];
         while let Some(text) = texts.pop() {
-            let case = format!("{text:?} from {from:?}");
+            let case = format!("{text:?} from {from:?}, off screen: {off}");
             let (mut h, _fake) = Harness::fake(&ROWS, 100);
+            if off {
+                // An older entry, to turn the history to.
+                h.list("foo/m*").await;
+                h.clear_line().await;
+            }
             h.driver.set_destination(dir.path().to_str().unwrap());
             h.type_text("foo/*").await;
             h.press(KeyCode::Enter).await;
@@ -2009,6 +2036,16 @@ async fn only_the_listed_strings_start_a_download() {
             }
             h.run_to_end().await;
             h.focus_on(from).await;
+            if off {
+                // Two rows of the three, and one entry of the two.
+                h.resize(WIDTH, 11).await;
+                for x in [5, WIDTH - 5] {
+                    h.mouse(MouseEventKind::ScrollDown, (x, RESULTS_TOP)).await;
+                }
+                let view = &h.app().view;
+                assert!(view.results_scroll().off_screen());
+                assert!(view.history_scroll().off_screen());
+            }
             let mut quit = false;
             for c in text.chars() {
                 quit |= h.press(KeyCode::Char(c)).await.flow == Flow::Quit;
@@ -2025,8 +2062,8 @@ async fn only_the_listed_strings_start_a_download() {
             if !quit {
                 h.press(KeyCode::Enter).await;
                 let starts = !h.app().view.downloads().is_empty();
-                assert_eq!(starts, listed_start(from, &text, ROWS.len()), "{case}");
-                started += usize::from(starts);
+                assert_eq!(starts, listed(from, &text, ROWS.len()), "{case}");
+                started[usize::from(off)] += usize::from(starts);
             }
             let ends = quit || (typed && from != Focus::Pattern);
             if text.chars().count() == 3 {
@@ -2037,7 +2074,7 @@ async fn only_the_listed_strings_start_a_download() {
                 if ends {
                     for last in std::iter::once(String::new()).chain(LETTERS.map(String::from)) {
                         let longer = format!("{longer}{last}");
-                        assert!(!listed_start(from, &longer, ROWS.len()), "{longer:?}");
+                        assert!(!listed(from, &longer, ROWS.len()), "{longer:?}");
                     }
                 } else {
                     texts.push(longer);
@@ -2045,5 +2082,5 @@ async fn only_the_listed_strings_start_a_download() {
             }
         }
     }
-    assert!(started > 0);
+    assert!(started.iter().all(|&n| n > 0), "{started:?}");
 }

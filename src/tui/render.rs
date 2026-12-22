@@ -677,9 +677,8 @@ pub(crate) fn current_hints(app: &App) -> &'static [input::Hint] {
         None => input::hints(
             app.focus(),
             LimitShown::of(app.limit_box()),
-            app.view.history_at(),
+            app.view.panes(),
             LiveDownload::of(app.view.selected_download().as_ref()),
-            app.view.results_show(),
             if app.view.marks().is_empty() {
                 HasMarks::No
             } else {

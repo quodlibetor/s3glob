@@ -33,7 +33,7 @@ impl<S: PageSource> Harness<S> {
         assert_eq!(self.app().focus(), Focus::Results);
     }
 
-    async fn class(&mut self, class: KeyClass) {
+    pub(super) async fn class(&mut self, class: KeyClass) {
         self.send(Event::Key(class.example()));
         self.step().await;
     }
@@ -48,7 +48,7 @@ impl<S: PageSource> Harness<S> {
 
     /// Type `glob` in place of the pattern, which is never empty on the way,
     /// and list it.
-    async fn search(&mut self, glob: &str) {
+    pub(super) async fn search(&mut self, glob: &str) {
         self.issue(glob).await;
         self.run_to_end().await;
     }
@@ -74,7 +74,7 @@ impl<S: PageSource> Harness<S> {
         self.run_to_end().await;
     }
 
-    fn marked(&self) -> Vec<&str> {
+    pub(super) fn marked(&self) -> Vec<&str> {
         self.app()
             .view
             .marks()
@@ -725,6 +725,27 @@ async fn a_prefix_cannot_be_marked_and_says_so() {
     h.mouse(LEFT_DOWN, (5, HEIGHT - 2)).await;
     assert_eq!(h.hint_line(), hints);
     assert!(h.marked().is_empty());
+
+    // The words go once the wheel has left the row off screen, where Tab
+    // would only show it.
+    let mut rows = vec![prefix("e/00/"), prefix("e/01/")];
+    rows.extend((2..40).map(|i| file(&format!("e/{i:02}"), 1)));
+    h.search_finds("e/*", rows).await;
+    h.focus_on(Focus::Results).await;
+    h.press(KeyCode::Down).await;
+    h.press(SPACE).await;
+    h.mouse(MouseEventKind::ScrollUp, (5, RESULTS_TOP)).await;
+    assert_eq!(h.hint_line(), WORDS, "the row is on screen");
+    h.mouse(MouseEventKind::ScrollDown, (HISTORY_LEFT, RESULTS_TOP))
+        .await;
+    assert_eq!(h.hint_line(), WORDS, "the other pane");
+    h.mouse(MouseEventKind::ScrollDown, (5, RESULTS_TOP)).await;
+    assert!(
+        h.hint_line().contains("Tab Enter: show selected row"),
+        "{}",
+        h.hint_line()
+    );
+    assert_eq!(h.app().view.mark_refused(), None);
 }
 
 /// M20.
