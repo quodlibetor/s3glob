@@ -5069,7 +5069,8 @@ holds a bounded buffer of the last `CAPTURE_LINES` lines:
   `progressln!`) writes through `stderr_capture`'s writer. For `tui`,
   `main` initialises `progress` hidden, so `find_prefixes`'s indicatif
   spinner, which every query makes, is `ProgressBar::hidden()` and draws
-  nothing;
+  nothing, and `progressln!` prints nothing, so quitting doesn't leave a
+  line in the shell for each query;
 - `TerminalGuard::enter` starts the capture, and restoring the terminal
   ends it and writes the buffer to stderr, oldest first, after a line
   saying how many older lines were dropped if any were. On a panic of the

@@ -8,6 +8,8 @@ use crate::messaging::{self, MessageLevel};
 
 pub(crate) struct Progress {
     multi: Option<MultiProgress>,
+    /// Whether [`Progress::log`] prints.
+    notices: bool,
 }
 
 static PROGRESS: OnceLock<Progress> = OnceLock::new();
@@ -20,17 +22,27 @@ pub(crate) fn init(level: MessageLevel) {
     } else {
         None
     };
-    let _ = PROGRESS.set(Progress { multi });
+    let _ = PROGRESS.set(Progress {
+        multi,
+        notices: true,
+    });
 }
 
-/// No bar draws and every message still goes through `stderr_capture`: for
-/// a surface that owns the terminal.
+/// For a surface that owns the terminal: no bar draws, and [`Progress::log`]
+/// prints nothing, since what it says is about one command's one query. An
+/// error still goes through `stderr_capture`.
 pub(crate) fn init_hidden() {
-    let _ = PROGRESS.set(Progress { multi: None });
+    let _ = PROGRESS.set(Progress {
+        multi: None,
+        notices: false,
+    });
 }
 
 pub(crate) fn get() -> &'static Progress {
-    PROGRESS.get_or_init(|| Progress { multi: None })
+    PROGRESS.get_or_init(|| Progress {
+        multi: None,
+        notices: true,
+    })
 }
 
 /// RAII guard that calls `finish_and_clear()` on the contained bar when
@@ -65,7 +77,8 @@ impl Progress {
         }
     }
 
-    /// Print a discrete progress message to stderr (suppressed by `-q`).
+    /// Print a discrete progress message to stderr (suppressed by `-q`, and
+    /// after [`init_hidden`]).
     ///
     /// `MultiProgress::println` is silent when the draw target is hidden
     /// (non-TTY stderr) and unreliable after all bars have been cleared,
@@ -73,7 +86,7 @@ impl Progress {
     /// `multi.suspend` keeps the active bars from corrupting the line in
     /// the common TTY case.
     pub(crate) fn log(&self, msg: impl fmt::Display) {
-        if !messaging::louder_than(MessageLevel::Quiet) {
+        if !self.notices || !messaging::louder_than(MessageLevel::Quiet) {
             return;
         }
         self.print(msg);
@@ -136,4 +149,22 @@ pub(crate) fn downloads_count_style() -> ProgressStyle {
 pub(crate) fn downloads_bytes_style() -> ProgressStyle {
     ProgressStyle::with_template("  {bytes:>10} transferred ({binary_bytes_per_sec})")
         .expect("static template")
+}
+
+#[cfg(test)]
+mod tests {
+    use assert2::check;
+
+    use super::*;
+
+    /// The TUI runs many queries, and each logs its counts: held until it
+    /// quits, they would fill the shell. An error is still shown.
+    #[test]
+    fn a_hidden_progress_prints_errors_and_no_notices() {
+        crate::stderr_capture::sink_to_buffer();
+        init_hidden();
+        progressln!("Discovered matches: 3");
+        get().error("throttled");
+        check!(crate::stderr_capture::sink_contents() == "throttled\n");
+    }
 }
