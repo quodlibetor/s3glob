@@ -6,7 +6,7 @@
 //! S3-compatible reference in the integration suite.
 //!
 //! The find-prefixes property: for any pattern P and bucket B, every entity
-//! in `keys ∪ logical_prefixes(keys)` that the matcher's compiled regex says
+//! in `keys ∪ logical_prefixes(keys)` that the pattern's `EntityMatcher` says
 //! matches must appear in `find_prefixes`' output. Its comparison
 //! normalizes trailing delimiters (`"b"` ≡ `"b/"`) and strips the empty
 //! string: `find_prefixes` returns loose internal candidates that
@@ -24,11 +24,12 @@
 //! `prefix_limit_populations` checks that both kinds of run, and runs that
 //! reach the `**` expansion cap, actually occur.
 //!
-//! Limitation: **the oracle uses the matcher's own compiled regex** (via
-//! `matches_key`). A bug in the regex builder that's symmetric on both
-//! sides won't be caught here. `prop_renaming_the_delimiter_changes_nothing`,
+//! Limitation: **the oracle uses the matcher's own `EntityMatcher`** (via
+//! `matches_key`). A bug in it or in the regex builder that's symmetric on
+//! both sides won't be caught here.
+//! `prop_renaming_the_delimiter_changes_nothing`,
 //! `prop_a_negated_class_matches_what_it_does_not_hold` and the
-//! example-based unit tests guard the regex builder.
+//! example-based unit tests guard those.
 //!
 //! Failure regressions are persisted to
 //! `proptest-regressions/glob_matcher/proptests.txt` when a property
@@ -436,20 +437,13 @@ fn logical_universe(bucket: &[String], delimiter: char) -> BTreeSet<String> {
 /// it. Shrink-only: when a task lands, delete its arm, and
 /// [`untriaged_losses_stay_parked`] fails until you do.
 ///
-/// Both shapes are empty *edge* components. A key with an empty middle
+/// The shape is an empty *edge* component. A key with an empty middle
 /// component (`a//b`) is never excused: that is the shape the `*` rule
 /// (ARCHITECTURE.md § *Glob semantics*) is about, and every property
 /// asserts it here.
-fn untriaged_loss(entity: &str, delimiter: char, cross_delim: bool) -> Option<&'static str> {
+fn untriaged_loss(entity: &str, delimiter: char) -> Option<&'static str> {
     if has_empty_middle_component(entity, delimiter) {
         return None;
-    }
-    let doubled = format!("{delimiter}{delimiter}");
-    if cross_delim && entity.ends_with(&doubled) {
-        // A `?` or `[!x]` that takes a delimiter matches `p/`; the key
-        // `p//` matches too, through the trailing `delimiter?`, and nothing
-        // lists beneath `p/` to find it. `p` may itself end in delimiters.
-        return Some("034");
     }
     if entity.starts_with(delimiter) {
         // An empty candidate (`{x,}` at part 0) is skipped by `get_exact`,
@@ -499,14 +493,13 @@ static FIND_PREFIXES_UNTRIAGED: Untriaged = Untriaged::new();
 fn guard_untriaged(
     universe: &BTreeSet<String>,
     delimiter: char,
-    cross_delim: bool,
     excused: usize,
     counts: &Untriaged,
 ) -> Result<(), TestCaseError> {
     for entity in universe {
         if has_empty_middle_component(entity, delimiter) {
             prop_assert!(
-                untriaged_loss(entity, delimiter, cross_delim).is_none(),
+                untriaged_loss(entity, delimiter).is_none(),
                 "the untriaged allowlist excuses {entity:?}, which has an empty middle component"
             );
         }
@@ -662,12 +655,11 @@ fn check_case(case: &Case) -> Result<Outcome, TestCaseError> {
     let actual: BTreeSet<String> = full.entries.keys().map(|(_, key)| key.clone()).collect();
     let (excused, missing): (Vec<&String>, Vec<&String>) = oracle
         .difference(&actual)
-        .partition(|e| untriaged_loss(e, case.delim, case.cross_delim).is_some());
+        .partition(|e| untriaged_loss(e, case.delim).is_some());
     let extra: Vec<&String> = actual.difference(&oracle).collect();
     guard_untriaged(
         &logical_universe(&case.bucket, case.delim),
         case.delim,
-        case.cross_delim,
         excused.len(),
         &CHECK_CASE_UNTRIAGED,
     )?;
@@ -723,7 +715,7 @@ proptest! {
         ..crate::proptest_support::config(256)
     })]
 
-    /// Every entity in `keys ∪ logical_prefixes` that the regex says matches
+    /// Every entity in `keys ∪ logical_prefixes` that the pattern matches
     /// must appear in `find_prefixes`' output (no false negatives).
     ///
     /// We deliberately do *not* assert equality here. `find_prefixes` is
@@ -775,13 +767,13 @@ proptest! {
                 let parked = universe.iter().any(|e| {
                     matcher.matches_key(e)
                         && normalize(e, delim) == m.as_str()
-                        && untriaged_loss(e, delim, case.cross_delim).is_some()
+                        && untriaged_loss(e, delim).is_some()
                 });
                 if parked { excused.push(m) } else { missing.insert(m); }
             }
             (excused, missing)
         };
-        guard_untriaged(&universe, delim, case.cross_delim, excused.len(), &FIND_PREFIXES_UNTRIAGED)?;
+        guard_untriaged(&universe, delim, excused.len(), &FIND_PREFIXES_UNTRIAGED)?;
         prop_assert!(
             missing.is_empty(),
             "find_prefixes dropped entities the regex oracle says match\n  case:    {:?}\n  actual:  {:?}\n  oracle:  {:?}\n  missing: {:?}",
@@ -1254,7 +1246,7 @@ proptest! {
     }
 }
 
-/// Each arm of [`untriaged_loss`] still parks a real loss: its shrunk
+/// The arm of [`untriaged_loss`] still parks a real loss: its shrunk
 /// case's entity matches the regex and the pipeline still misses it. When
 /// a task fixes its loss, this fails; delete that arm and its case.
 #[test]
@@ -1269,11 +1261,7 @@ fn untriaged_losses_stay_parked() {
         &'static [&'static str],
         &'static str,
     );
-    let parked: &[Parked] = &[
-        ("034", ':', true, "[!a]", &["::"], "::"),
-        ("034", ':', true, "*:?", &["a:::"], "a:::"),
-        ("035", '/', false, "{bac,}", &["/b"], "/"),
-    ];
+    let parked: &[Parked] = &[("035", '/', false, "{bac,}", &["/b"], "/")];
     for (task, delim, cross_delim, pattern, keys, entity) in parked {
         let case = Case {
             delim: *delim,
@@ -1293,6 +1281,6 @@ fn untriaged_losses_stay_parked() {
             !out.entries.keys().any(|(_, k)| k == entity),
             "task {task} is fixed: {pattern} over {keys:?} now reports {entity:?}; delete its arm of untriaged_loss"
         );
-        assert_eq!(untriaged_loss(entity, *delim, *cross_delim), Some(*task));
+        assert_eq!(untriaged_loss(entity, *delim), Some(*task));
     }
 }

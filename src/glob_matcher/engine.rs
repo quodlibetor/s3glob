@@ -20,6 +20,7 @@ use crate::{S3Object, add_atomic, progressln};
 #[cfg(test)]
 use aws_sdk_s3::types::Object;
 
+use super::entity::EntityMatcher;
 use super::listed::{KeyPath, ListedLevels};
 use super::{LiveStatus, MatchSender, PrefixResult, PrefixSearchResult};
 
@@ -80,7 +81,7 @@ pub trait Engine: Send + Sync + 'static {
         presult: PrefixSearchResult,
         delimiter: char,
         status: &LiveStatus,
-        matcher: &regex::Regex,
+        matcher: &EntityMatcher,
         tx: &MatchSender,
         permit: Arc<Semaphore>,
     ) -> Result<()>;
@@ -91,7 +92,7 @@ pub trait Engine: Send + Sync + 'static {
     async fn get_all_children(
         &self,
         presult: PrefixSearchResult,
-        matcher: Arc<regex::Regex>,
+        matcher: Arc<EntityMatcher>,
         status: &LiveStatus,
         tx: &MatchSender,
         permit: Arc<Semaphore>,
@@ -113,7 +114,7 @@ impl<L: ListingSource> S3Engine<L> {
 async fn list_matching_objects<L: ListingSource>(
     engine: S3Engine<L>,
     prefix: String,
-    matcher: Arc<regex::Regex>,
+    matcher: Arc<EntityMatcher>,
     listed: Arc<ListedLevels>,
     total_objects: Arc<AtomicUsize>,
     tx: MatchSender,
@@ -324,7 +325,7 @@ impl<L: ListingSource> Engine for S3Engine<L> {
         presult: PrefixSearchResult,
         delimiter: char,
         status: &LiveStatus,
-        matcher: &regex::Regex,
+        matcher: &EntityMatcher,
         tx: &MatchSender,
         permit: Arc<Semaphore>,
     ) -> Result<()> {
@@ -410,7 +411,7 @@ impl<L: ListingSource> Engine for S3Engine<L> {
     async fn get_all_children(
         &self,
         presult: PrefixSearchResult,
-        matcher: Arc<regex::Regex>,
+        matcher: Arc<EntityMatcher>,
         status: &LiveStatus,
         tx: &MatchSender,
         permit: Arc<Semaphore>,
@@ -583,7 +584,7 @@ impl Engine for MockS3Engine {
         presult: PrefixSearchResult,
         delimiter: char,
         _status: &LiveStatus,
-        matcher: &regex::Regex,
+        matcher: &EntityMatcher,
         tx: &MatchSender,
         _permit: Arc<Semaphore>,
     ) -> Result<()> {
@@ -629,7 +630,7 @@ impl Engine for MockS3Engine {
     async fn get_all_children(
         &self,
         presult: PrefixSearchResult,
-        matcher: Arc<regex::Regex>,
+        matcher: Arc<EntityMatcher>,
         _status: &LiveStatus,
         tx: &MatchSender,
         _permit: Arc<Semaphore>,

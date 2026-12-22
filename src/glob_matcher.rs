@@ -15,6 +15,9 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::{debug, trace, warn};
 
+mod entity;
+use entity::EntityMatcher;
+
 mod engine;
 pub use engine::{Engine, S3Engine};
 
@@ -97,10 +100,10 @@ pub struct S3GlobMatcher {
     delimiter: char,
     parts: Vec<glob::Glob>,
     /// Each part's regex, in order, rendered once over the whole pattern
-    /// by [`part_regexes`]. The full regex and every partial regex
+    /// by [`part_regexes`]. The [`EntityMatcher`] and every partial regex
     /// discovery builds are made of these.
     part_res: Vec<String>,
-    regex: Regex,
+    entity: EntityMatcher,
     max_parallelism: usize,
     min_prefixes: usize,
     max_prefixes: NonZeroUsize,
@@ -230,13 +233,13 @@ impl S3GlobMatcher {
         let is_complete = new_parts.iter().all(|p| !p.is_recursive());
         let delimiter = delimiter.chars().next().unwrap();
         let part_res = part_regexes(&new_parts, delimiter, cross_delim);
-        let regex = Regex::new(&Self::build_full_regex(&part_res, delimiter)).unwrap();
+        let entity = EntityMatcher::new(&part_res, delimiter).context("Compiling pattern")?;
         Ok(S3GlobMatcher {
             raw,
             delimiter,
             parts: new_parts,
             part_res,
-            regex,
+            entity,
             max_parallelism: 500,
             min_prefixes: DESIRED_MIN_PREFIXES,
             max_prefixes: DEFAULT_MAX_PREFIXES,
@@ -252,21 +255,14 @@ impl S3GlobMatcher {
         self.max_parallelism = max_parallelism;
     }
 
-    /// True if `key` matches this pattern's compiled regex.
+    /// True if `key`, a key or a common prefix, matches this pattern.
     ///
     /// This is the brute-force oracle equivalent of the prefix-enumeration
     /// algorithm in [`Self::find_prefixes`]: it skips all the S3-listing
-    /// optimizations and simply checks the key against the full pattern regex.
+    /// optimizations and simply asks the pattern's [`EntityMatcher`].
     #[cfg(test)]
     pub(crate) fn matches_key(&self, key: &str) -> bool {
-        self.regex.is_match(key)
-    }
-
-    /// The full regex: every part's regex, then an optional delimiter, so
-    /// a pattern that names `x` also accepts the common prefix `x/`.
-    fn build_full_regex(part_res: &[String], delimiter: char) -> String {
-        let delimiter = glob::literal_regex(&delimiter.to_string());
-        format!("^{}{delimiter}?$", part_res.concat())
+        self.entity.is_match(key)
     }
 
     /// Find all S3 prefixes that could match this pattern
@@ -770,11 +766,10 @@ impl S3GlobMatcher {
             None => prefixes.into_set(),
         };
         if self.is_complete {
-            // Every prefix in the final result must match the full regex
-            // (including the trailing `[delim]?$`). The Any handler scans
-            // subprefixes and adds them all without verifying, this is the
-            // last place we check.
-            candidates.retain(|p| self.regex.is_match(p));
+            // Every prefix in the final result must match the whole
+            // pattern. The Any handler scans subprefixes and adds them all
+            // without verifying, this is the last place we check.
+            candidates.retain(|p| self.entity.is_match(p));
         }
         let HeldOutput {
             objects,
@@ -859,7 +854,7 @@ impl S3GlobMatcher {
                 .chain(
                     stopped_scan_prefixes
                         .into_iter()
-                        .filter(|p| self.regex.is_match(p)),
+                        .filter(|p| self.entity.is_match(p)),
                 )
                 .collect()
         } else {
@@ -952,19 +947,18 @@ impl S3GlobMatcher {
         let total_prefixes = presult.prefixes.len();
         let max_candidate_prefixes = presult.max_candidate_prefixes;
         let covered = presult.listed.counts();
-        let re = self.regex.clone();
-        debug!(regex = %re.as_str(), "full regex");
+        debug!(regex = %self.entity.debug_text(), "full regex");
         if tx.token().is_cancelled() {
             debug!("run stopped during discovery, listing nothing more");
         } else {
             let permit = Arc::new(Semaphore::new(self.max_parallelism));
             if self.is_complete() {
                 engine
-                    .get_exact(presult, self.delimiter, &status, &re, &tx, permit)
+                    .get_exact(presult, self.delimiter, &status, &self.entity, &tx, permit)
                     .await?;
             } else {
                 engine
-                    .get_all_children(presult, Arc::new(re), &status, &tx, permit)
+                    .get_all_children(presult, Arc::new(self.entity.clone()), &status, &tx, permit)
                     .await?;
             }
         }
@@ -996,13 +990,13 @@ impl S3GlobMatcher {
     ) -> impl Iterator<Item = String> + 'a {
         scanned
             .iter()
-            .filter(|p| p.ends_with(self.delimiter) && self.regex.is_match(p))
+            .filter(|p| p.ends_with(self.delimiter) && self.entity.is_match(p))
             .cloned()
     }
 
-    /// True if `obj`'s key matches the full compiled regex.
+    /// True if `obj`'s key matches the whole pattern.
     fn match_obj(&self, obj: &S3Object) -> bool {
-        self.regex.is_match(&obj.key)
+        self.entity.is_match(&obj.key)
     }
 
     /// True if the `**` expansion should send `obj`: it matches, and no
@@ -1318,7 +1312,7 @@ fn missing_prefixes_message(
     Some(message.join("\n"))
 }
 
-/// Each part's regex, in order: the one rendering the full regex and
+/// Each part's regex, in order: the one rendering [`EntityMatcher`] and
 /// discovery's partial regexes are built from. ARCHITECTURE.md § *Glob
 /// semantics* has the rule.
 ///
@@ -3727,8 +3721,8 @@ mod tests {
                 &["OBJ root.txt", "PRE dir/"],
                 &["OBJ root.txt", "PRE dir/"],
             ),
-            // The `*` takes `a` and the optional delimiter after `**` lets
-            // the trailing `delimiter?` take the `/`.
+            // The delimiter after `**` is optional, so the `*` takes `a`,
+            // and the match may be a folder.
             (
                 "star_after_recursive_delimiter",
                 "**/*",
@@ -3806,6 +3800,80 @@ mod tests {
                 if m.matches_key(key) {
                     wrong.push(format!(
                         "empty_alternative_right_regex: \"*{{/a,}}\" matches {key:?} (cross_delim {cross_delim})"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        Ok(())
+    }
+
+    /// ARCHITECTURE.md § *A match may be a folder, once*: the table there.
+    /// `(off, on)` is the output in each `cross_delim` mode. The oracle
+    /// can't check this rule, since it reads the same `EntityMatcher`.
+    #[tokio::test]
+    async fn a_match_may_be_a_folder_once() -> Result<()> {
+        type Row = (
+            &'static str,
+            &'static [&'static str],
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let rows: &[Row] = &[
+            (
+                "a",
+                &["a", "a/", "a//"],
+                &["OBJ a", "PRE a/"],
+                &["OBJ a", "PRE a/"],
+            ),
+            // A part that takes the delimiter has already named the folder.
+            ("[!x]", &["//"], &[], &["PRE /"]),
+            ("*/?", &["a///"], &[], &["PRE a//"]),
+            ("a?", &["a//"], &[], &["PRE a/"]),
+            ("a??", &["a//"], &[], &["PRE a//"]),
+            ("a?*", &["a//x"], &[], &["PRE a/"]),
+            // So has a part that matches nothing after a delimiter.
+            ("a{/,}*", &["a//x"], &["PRE a/"], &["PRE a/"]),
+            ("a/{x,}", &["a//x"], &["PRE a/"], &["PRE a/"]),
+            ("{a/,b}*", &["a//x"], &["PRE a/"], &["PRE a/"]),
+            ("{a/,b}", &["a//x"], &["PRE a/"], &["PRE a/"]),
+            // A whole `*` never ends in the delimiter. S3 rolls the marker key
+            // `a/b/` up into the common prefix.
+            (
+                "a/",
+                &["a/", "a//", "a/b/", "a/b//"],
+                &["PRE a/b/"],
+                &["PRE a/b/"],
+            ),
+            (
+                "a/*",
+                &["a/", "a//", "a/b/", "a/b//"],
+                &["PRE a/b/"],
+                &["PRE a/b/"],
+            ),
+            // `**` takes any number of delimiters.
+            (
+                "a/**",
+                &["a/", "a//", "a/b//"],
+                &["OBJ a/", "OBJ a//", "OBJ a/b//"],
+                &["OBJ a/", "OBJ a//", "OBJ a/b//"],
+            ),
+            (
+                "a/**/",
+                &["a/", "a//", "a/b//"],
+                &["OBJ a/", "OBJ a//", "OBJ a/b//"],
+                &["OBJ a/", "OBJ a//", "OBJ a/b//"],
+            ),
+            ("**/*", &["a/", "a//"], &["OBJ a/"], &["OBJ a/"]),
+            ("**b?", &["b/", "b//"], &[], &["OBJ b/"]),
+        ];
+        let mut wrong = Vec::new();
+        for (glob, keys, off, on) in rows {
+            for (cross_delim, want) in [(false, off), (true, on)] {
+                let got = list_in_mode(glob, keys, cross_delim).await?;
+                if got != *want {
+                    wrong.push(format!(
+                        "{glob:?} over {keys:?} (cross_delim {cross_delim}): got {got:?}, want {want:?}"
                     ));
                 }
             }
