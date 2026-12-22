@@ -5,8 +5,9 @@
 //! text box shows), [`input`] maps keys and clicks onto it, [`select`]
 //! holds the text selected with the mouse and [`clipboard`] sends it,
 //! [`limit`] is the limit control's number, [`sheet`] what a download will
-//! take and [`downloads`] the ones started, [`driver`] runs the queries and
-//! [`status`] words their state, [`stop`] says when a signal or the end of
+//! take and [`downloads`] the ones started, [`driver`] runs the queries,
+//! [`screen`] turns the terminal's events into its inputs, [`status`] words
+//! their state, [`stop`] says when a signal or the end of
 //! the input must end the TUI; this module owns the terminal and the event
 //! loop.
 
@@ -21,6 +22,7 @@ mod line_edit;
 mod line_view;
 mod marks;
 mod render;
+mod screen;
 mod scroll;
 mod select;
 mod sheet;
@@ -55,7 +57,7 @@ use tui_panel_select::ClipboardMode;
 
 pub(crate) use clipboard::Env as ClipboardEnv;
 pub(crate) use driver::Config;
-use driver::{Driver, Flow};
+use screen::{Flow, Screen};
 use stop::{Stop, Stops};
 
 use crate::cache::Cache;
@@ -70,6 +72,7 @@ use crate::session::Clock;
 pub(crate) async fn run<S: PageSource>(
     cache: Arc<Cache<S>>,
     config: Config,
+    clipboard: ClipboardEnv,
     clock: Arc<dyn Clock>,
 ) -> Result<()> {
     // Before the terminal is changed: a signal's default action would leave
@@ -79,12 +82,12 @@ pub(crate) async fn run<S: PageSource>(
     stops.entered();
     let terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     let size = terminal.size()?;
-    let driver = Driver::new(cache, config, size);
+    let screen = Screen::new(cache, config, clipboard, size);
     let restore = || guard.restore();
     run_on(
         terminal,
         restore,
-        driver,
+        screen,
         EventStream::new(),
         stops,
         &*clock,
@@ -99,7 +102,7 @@ pub(crate) async fn run<S: PageSource>(
 async fn run_on<B, S, E, T>(
     mut terminal: Terminal<B>,
     restore: impl FnOnce() -> io::Result<()>,
-    mut driver: Driver<S>,
+    mut screen: Screen<S>,
     mut events: E,
     mut stops: T,
     clock: &dyn Clock,
@@ -113,7 +116,7 @@ where
 {
     let ended = event_loop(
         &mut terminal,
-        &mut driver,
+        &mut screen,
         &mut events,
         &mut stops,
         clock,
@@ -126,7 +129,7 @@ where
         std::mem::forget(terminal);
     }
     let restored = restore();
-    driver.stop_downloads().await;
+    screen.stop_downloads().await;
     ended?;
     restored?;
     Ok(())
@@ -134,7 +137,7 @@ where
 
 async fn event_loop<B, S, E, T>(
     terminal: &mut Terminal<B>,
-    driver: &mut Driver<S>,
+    screen: &mut Screen<S>,
     events: &mut E,
     stops: &mut T,
     clock: &dyn Clock,
@@ -147,9 +150,9 @@ where
     T: Stream<Item = Stop> + Unpin,
 {
     loop {
-        terminal.draw(|frame| render::draw(frame, driver.app(), clock.now()))?;
-        let input = driver.next_input(events, stops).await;
-        match driver.apply(input)? {
+        terminal.draw(|frame| screen.draw(frame, clock.now()))?;
+        let input = screen.next_input(events, stops).await;
+        match screen.apply(input)? {
             Flow::Continue => {}
             // Between frames: the sequence it may write to stdout can't land
             // inside one.

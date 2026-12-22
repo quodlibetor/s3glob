@@ -1,9 +1,9 @@
 //! The layout, the keys, and the query state machine: one test per row
 //! of ARCHITECTURE.md § TUI § Queries' transition table, with an
 //! exhaustiveness guard over (phase, input, guard case). Each drives a
-//! `Driver` through its real `next_input` and `apply` over a `Session` on a
-//! `Cache` over the fake keyspace, on a paused tokio clock. The mouse's
-//! are in [`mouse`], what the wheel leaves behind in [`wheel`], the
+//! `Screen` and its `Driver` through the real `next_input` and `apply` over a
+//! `Session` on a `Cache` over the fake keyspace, on a paused tokio clock. The
+//! mouse's are in [`mouse`], what the wheel leaves behind in [`wheel`], the
 //! downloads' in [`download`] and the marked files' in [`marks`].
 
 mod download;
@@ -31,7 +31,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::clipboard;
-use super::driver::{Config, DEBOUNCE, Driver, Finished, Flow, Input, Matched, Phase, PhaseView};
+use super::driver::{self, Config, DEBOUNCE, Finished, Matched, Phase, PhaseView};
 use super::input::{
     HasMarks, Hint, HistoryAt, KEY_CLASSES, KeyClass, KeyOutcome, LiveDownload, Pane, Panes, Quit,
     ResultsAt, ResultsShow, StoredFocus, Then, handle_key, hints,
@@ -42,7 +42,8 @@ use super::keys::tests::event_of;
 use super::limit::LimitBox;
 use super::line_edit::LineBox;
 use super::marks::Marking;
-use super::render::draw;
+use super::render::{TextSelection, draw};
+use super::screen::{Flow, Input, Screen};
 use super::scroll::{Move, Scroll};
 use super::sheet::StartRequest;
 use super::state::{App, Focus, LimitShown};
@@ -72,7 +73,9 @@ fn render_at(app: &App, now: ListedAt) -> Buffer {
 
 fn render_wide(app: &App, now: ListedAt, width: u16) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, HEIGHT)).unwrap();
-    terminal.draw(|frame| draw(frame, app, now)).unwrap();
+    terminal
+        .draw(|frame| draw(frame, app, TextSelection::default(), now))
+        .unwrap();
     terminal.backend().buffer().clone()
 }
 
@@ -240,7 +243,9 @@ fn a_long_wide_pattern_keeps_the_cursor_inside_the_box() {
     for c in "日本語のパターンはとても長いです".chars() {
         press(&mut app, KeyCode::Char(c));
     }
-    terminal.draw(|frame| draw(frame, &app, at(0))).unwrap();
+    terminal
+        .draw(|frame| draw(frame, &app, TextSelection::default(), at(0)))
+        .unwrap();
     let pattern_right = 30 - 12 - 1;
     let cursor = terminal.get_cursor_position().unwrap();
     assert!(cursor.x < pattern_right, "{cursor:?}");
@@ -286,7 +291,7 @@ fn glob_options(max_prefixes: usize) -> GlobOptions {
 const KEYS: [&str; 4] = ["foo/a", "foo/b", "foo/c", "bar/x"];
 
 struct Harness<S: PageSource> {
-    driver: Driver<S>,
+    screen: Screen<S>,
     keys: UnboundedSender<io::Result<Event>>,
     events: UnboundedReceiver<io::Result<Event>>,
     stop: UnboundedSender<Stop>,
@@ -312,14 +317,22 @@ fn input_name(input: &Input) -> &'static str {
         Input::Terminal(_) => "terminal",
         Input::TerminalEnded => "terminal_ended",
         Input::TerminalError(_) => "terminal_error",
-        Input::Deadline => "deadline",
-        Input::Query(QueryEvent::Matches(_)) => "matches",
-        Input::Query(QueryEvent::ListingFailed { .. }) => "listing_failed",
-        Input::Query(QueryEvent::LimitReached(_)) => "limit_reached",
-        Input::StreamEnded => "stream_ended",
-        Input::Finished(_) => "finished",
-        Input::Progress => "progress",
-        Input::Tick => "tick",
+        Input::Driver(driver::Input::Deadline) => "deadline",
+        Input::Driver(driver::Input::Query(QueryEvent::Matches(_))) => "matches",
+        Input::Driver(driver::Input::Query(QueryEvent::ListingFailed { .. })) => "listing_failed",
+        Input::Driver(driver::Input::Query(QueryEvent::LimitReached(_))) => "limit_reached",
+        Input::Driver(driver::Input::StreamEnded) => "stream_ended",
+        Input::Driver(driver::Input::Finished(_)) => "finished",
+        Input::Driver(driver::Input::Progress) => "progress",
+        Input::Driver(driver::Input::Tick) => "tick",
+        Input::Driver(
+            driver::Input::Key { .. }
+            | driver::Input::Press
+            | driver::Input::Click(_)
+            | driver::Input::Wheel { .. }
+            | driver::Input::Viewport(_)
+            | driver::Input::Other,
+        ) => unreachable!("the driver doesn't wait for these"),
     }
 }
 
@@ -456,7 +469,7 @@ impl<S: PageSource> Harness<S> {
         let clock = Arc::new(TestClock(AtomicU64::new(1000)));
         let cache = Arc::new(cache(Arc::clone(&clock) as Arc<dyn Clock>));
         let s3 = FakeS3::default();
-        let driver = Driver::new(
+        let screen = Screen::new(
             Arc::clone(&cache),
             Config {
                 bucket: bucket.to_owned(),
@@ -465,14 +478,14 @@ impl<S: PageSource> Harness<S> {
                 glob: glob.to_owned(),
                 glob_options,
                 error_policy,
-                clipboard: clipboard::Env::plain(),
             },
+            clipboard::Env::plain(),
             ratatui::layout::Size::new(WIDTH, HEIGHT),
         );
         let (keys, events) = unbounded();
         let (stop, stops) = unbounded();
         Harness {
-            driver,
+            screen,
             keys,
             events,
             stop,
@@ -484,7 +497,7 @@ impl<S: PageSource> Harness<S> {
     }
 
     fn app(&self) -> &App {
-        self.driver.app()
+        self.screen.app()
     }
 
     fn send(&self, event: Event) {
@@ -497,11 +510,11 @@ impl<S: PageSource> Harness<S> {
 
     async fn step(&mut self) -> Step {
         let input = self
-            .driver
+            .screen
             .next_input(&mut self.events, &mut self.stops)
             .await;
         let name = input_name(&input);
-        let flow = self.driver.apply(input).unwrap();
+        let flow = self.screen.apply(input).unwrap();
         Step { input: name, flow }
     }
 
@@ -522,7 +535,7 @@ impl<S: PageSource> Harness<S> {
 
     /// Whether a step is ready now, without letting time pass.
     fn nothing_ready(&mut self) -> bool {
-        self.driver
+        self.screen
             .next_input(&mut self.events, &mut self.stops)
             .now_or_never()
             .is_none()
@@ -559,7 +572,10 @@ impl<S: PageSource> Harness<S> {
     }
 
     fn screen(&self) -> Buffer {
-        render_at(self.app(), self.clock.now())
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
+        let now = self.clock.now();
+        terminal.draw(|frame| self.screen.draw(frame, now)).unwrap();
+        terminal.backend().buffer().clone()
     }
 
     fn status(&self) -> String {
@@ -592,7 +608,7 @@ impl<S: PageSource> Harness<S> {
     /// Every finish has been applied: none is pending and the current
     /// query, if any, has ended. Replaces 012's wait on the log's length.
     fn settled(&self) -> bool {
-        self.driver.finishing() == 0 && !matches!(phase(self), "Running" | "Ending")
+        self.screen.driver().finishing() == 0 && !matches!(phase(self), "Running" | "Ending")
     }
 
     /// Yield until `parked` requests have parked.
@@ -675,7 +691,11 @@ async fn a_refining_key_cancels_the_running_query_and_issues_the_next() {
     h.type_text("00?").await;
     tokio::time::advance(DEBOUNCE).await;
     assert_eq!(h.step().await.input, "deadline");
-    assert_eq!(h.driver.finishing(), 1, "the old handle went to finishing");
+    assert_eq!(
+        h.screen.driver().finishing(),
+        1,
+        "the old handle went to finishing"
+    );
     assert!(h.app().view.rows().is_none(), "{:?}", h.row_keys());
     release.cancel();
     h.run_to_end().await;
@@ -839,7 +859,7 @@ async fn an_edit_that_empties_the_pattern_clears_the_results() {
     p.until_parked(&reached, 1).await;
     p.backspaces(5).await;
     assert_eq!(phase(&p), "Idle");
-    assert_eq!(p.driver.finishing(), 1);
+    assert_eq!(p.screen.driver().finishing(), 1);
     p.step_until(Harness::settled).await;
     assert_eq!(p.history(), [("foo/*", CANCELLED)]);
     assert!(p.app().view.rows().is_none());
@@ -881,11 +901,11 @@ async fn keys_that_leave_the_text_alone_change_no_query() {
 
     for kind in [PhaseKind::Running, PhaseKind::Ending] {
         let (mut p, _release) = in_phase(kind).await;
-        let finishing = p.driver.finishing();
+        let finishing = p.screen.driver().finishing();
         assert_eq!(p.press(KeyCode::Left).await.input, "key");
         assert_eq!(phase(&p), format!("{kind:?}"));
         assert!(!p.app().view.typing(), "{kind:?}");
-        assert_eq!(p.driver.finishing(), finishing, "{kind:?}");
+        assert_eq!(p.screen.driver().finishing(), finishing, "{kind:?}");
     }
 }
 
@@ -913,7 +933,11 @@ async fn a_deadline_on_the_issued_pattern_issues_nothing() {
     tokio::time::advance(DEBOUNCE).await;
     assert_eq!(p.step().await.input, "deadline");
     assert_eq!(phase(&p), "Running");
-    assert_eq!(p.driver.finishing(), 0, "the running query was kept");
+    assert_eq!(
+        p.screen.driver().finishing(),
+        0,
+        "the running query was kept"
+    );
 
     // The deadline comes before the finish in the select, so it is read
     // while the query is still `Ending`.
@@ -952,7 +976,11 @@ async fn enter_issues_at_once_even_for_the_same_pattern() {
     p.press(KeyCode::Enter).await;
     p.until_parked(&reached, 1).await;
     p.press(KeyCode::Enter).await;
-    assert_eq!(p.driver.finishing(), 1, "the old handle went to finishing");
+    assert_eq!(
+        p.screen.driver().finishing(),
+        1,
+        "the old handle went to finishing"
+    );
     release.cancel();
     p.run_to_end().await;
     p.step_until(Harness::settled).await;
@@ -1104,7 +1132,10 @@ async fn a_tick_refreshes_a_stale_cache_size_and_nothing_else() {
     // before it.
     for kind in PHASES {
         let (mut p, _release) = in_phase(kind).await;
-        assert_eq!(p.driver.apply(Input::Tick).unwrap(), Flow::Continue);
+        assert_eq!(
+            p.screen.apply(Input::Driver(driver::Input::Tick)).unwrap(),
+            Flow::Continue
+        );
         assert_eq!(phase(&p), format!("{kind:?}"));
         assert!(!p.app().view.typing(), "{kind:?}");
     }
@@ -1203,8 +1234,8 @@ async fn an_input_error_ends_the_loop_with_it() {
         h.keys
             .unbounded_send(Err(io::Error::other("tty gone")))
             .unwrap();
-        let input = h.driver.next_input(&mut h.events, &mut h.stops).await;
-        let err = h.driver.apply(input).unwrap_err();
+        let input = h.screen.next_input(&mut h.events, &mut h.stops).await;
+        let err = h.screen.apply(input).unwrap_err();
         assert_eq!(err.to_string(), "tty gone", "{kind:?}");
     }
 }
@@ -1224,8 +1255,8 @@ async fn a_stop_ends_the_loop_with_its_reason() {
             let (mut h, _release) = in_phase(kind).await;
             h.key(KeyCode::Char('x'));
             h.stop.unbounded_send(stop).unwrap();
-            let input = h.driver.next_input(&mut h.events, &mut h.stops).await;
-            let err = h.driver.apply(input).unwrap_err();
+            let input = h.screen.next_input(&mut h.events, &mut h.stops).await;
+            let err = h.screen.apply(input).unwrap_err();
             assert_eq!(err.to_string(), says, "{kind:?}");
         }
     }
@@ -1245,7 +1276,9 @@ async fn another_querys_finish_changes_neither_the_phase_nor_the_rows() {
             report: CoverageReport::default(),
         });
         assert_eq!(
-            h.driver.apply(Input::Finished(other)).unwrap(),
+            h.screen
+                .apply(Input::Driver(driver::Input::Finished(other)))
+                .unwrap(),
             Flow::Continue
         );
         assert_eq!(phase(&h), format!("{kind:?}"));
@@ -1584,7 +1617,7 @@ async fn a_resize_keeps_the_selection_in_view() {
     assert_eq!(h.step().await.input, "terminal");
     assert_eq!(h.app().view.results_scroll().offset, 29);
     let mut small = Terminal::new(TestBackend::new(WIDTH, 20)).unwrap();
-    small.draw(|f| draw(f, h.app(), at(0))).unwrap();
+    small.draw(|f| h.screen.draw(f, at(0))).unwrap();
     assert!(row(small.backend().buffer(), 14).contains("k/39"));
     // Growing again leaves the view where it is: the selection is in it.
     h.send(Event::Resize(WIDTH, HEIGHT));
@@ -1678,7 +1711,7 @@ async fn the_history_lists_queries_newest_first_and_enter_recalls_one() {
     h.backspaces(5).await;
     h.list("bar/*").await;
 
-    assert_eq!(h.app().view.history(), h.driver.session_history());
+    assert_eq!(h.app().view.history(), h.screen.driver().session_history());
     let screen = h.screen();
     let lines: Vec<String> = (RESULTS_TOP..RESULTS_TOP + 4)
         .map(|y| history_text(&screen, y))
@@ -1853,12 +1886,12 @@ async fn recall_and_rerun_on_an_empty_history_do_nothing() {
         assert_eq!(phase(&h), format!("{kind:?}"));
         assert!(h.app().view.history().is_empty(), "{kind:?}");
         let pattern = h.app().pattern.value().to_owned();
-        let finishing = h.driver.finishing();
+        let finishing = h.screen.driver().finishing();
 
         for command in ['r', 'd', 'x'] {
             assert_eq!(h.press(KeyCode::Char(command)).await.input, "key");
             assert_eq!(phase(&h), format!("{kind:?}"), "{command} issues nothing");
-            assert_eq!(h.driver.finishing(), finishing, "{kind:?}");
+            assert_eq!(h.screen.driver().finishing(), finishing, "{kind:?}");
             assert_eq!(h.app().focus(), Focus::History);
             assert!(h.app().sheet.is_none(), "{kind:?}");
         }
@@ -2488,8 +2521,10 @@ fn input_cases(input: &Input) -> Vec<Case> {
         Input::Stop(_) => vec![Case::Stop],
         Input::TerminalEnded => vec![Case::TerminalEnded],
         Input::TerminalError(_) => vec![Case::TerminalError],
-        Input::Deadline => vec![Case::DeadlineSamePattern, Case::DeadlineOtherPattern],
-        Input::Query(event) => match event {
+        Input::Driver(driver::Input::Deadline) => {
+            vec![Case::DeadlineSamePattern, Case::DeadlineOtherPattern]
+        }
+        Input::Driver(driver::Input::Query(event)) => match event {
             QueryEvent::Matches(_) => vec![
                 Case::MatchesRowsOwnedByAnother,
                 Case::MatchesRowsOwnedByThis,
@@ -2497,10 +2532,19 @@ fn input_cases(input: &Input) -> Vec<Case> {
             QueryEvent::ListingFailed { message: _ } => vec![Case::ListingFailed],
             QueryEvent::LimitReached(_) => vec![Case::LimitReached],
         },
-        Input::StreamEnded => vec![Case::StreamEnded],
-        Input::Finished(done) => finished_cases(done.status()),
-        Input::Progress => vec![Case::Progress],
-        Input::Tick => vec![Case::Tick],
+        Input::Driver(driver::Input::StreamEnded) => vec![Case::StreamEnded],
+        Input::Driver(driver::Input::Finished(done)) => finished_cases(done.status()),
+        Input::Driver(driver::Input::Progress) => vec![Case::Progress],
+        Input::Driver(driver::Input::Tick) => vec![Case::Tick],
+        // What `Screen` makes of the terminal events above.
+        Input::Driver(driver::Input::Key { .. }) => {
+            key_outcomes().into_iter().flat_map(key_cases).collect()
+        }
+        Input::Driver(
+            driver::Input::Press | driver::Input::Click(_) | driver::Input::Wheel { .. },
+        ) => vec![Case::Mouse],
+        Input::Driver(driver::Input::Viewport(_)) => vec![Case::Resize],
+        Input::Driver(driver::Input::Other) => vec![Case::OtherTerminalEvent],
     }
 }
 
@@ -2523,38 +2567,36 @@ fn sample_inputs() -> Vec<Input> {
         Input::Stop(Stop::InputEnded),
         Input::TerminalEnded,
         Input::TerminalError(io::Error::other("x")),
-        Input::Deadline,
-        Input::Query(QueryEvent::Matches(Vec::new())),
-        Input::Query(QueryEvent::ListingFailed {
+        Input::Driver(driver::Input::Deadline),
+        Input::Driver(driver::Input::Query(QueryEvent::Matches(Vec::new()))),
+        Input::Driver(driver::Input::Query(QueryEvent::ListingFailed {
             message: String::new(),
-        }),
-        Input::Query(QueryEvent::LimitReached(PrefixLimit::at(
-            NonZeroUsize::MIN,
-            "x",
-            2,
+        })),
+        Input::Driver(driver::Input::Query(QueryEvent::LimitReached(
+            PrefixLimit::at(NonZeroUsize::MIN, "x", 2),
         ))),
-        Input::StreamEnded,
-        Input::Finished(Finished::sample(TerminalStatus::Completed {
-            report: report(),
-        })),
-        Input::Finished(Finished::sample(TerminalStatus::Cancelled {
-            report: report(),
-        })),
-        Input::Finished(Finished::sample(TerminalStatus::Failed(
-            Failure::Incomplete {
+        Input::Driver(driver::Input::StreamEnded),
+        Input::Driver(driver::Input::Finished(Finished::sample(
+            TerminalStatus::Completed { report: report() },
+        ))),
+        Input::Driver(driver::Input::Finished(Finished::sample(
+            TerminalStatus::Cancelled { report: report() },
+        ))),
+        Input::Driver(driver::Input::Finished(Finished::sample(
+            TerminalStatus::Failed(Failure::Incomplete {
                 messages: Vec::new(),
                 lost: vec![Lost::Query],
                 limit: None,
                 report: report(),
-            },
+            }),
         ))),
-        Input::Finished(Finished::sample(TerminalStatus::Failed(
-            Failure::InvalidGlob {
+        Input::Driver(driver::Input::Finished(Finished::sample(
+            TerminalStatus::Failed(Failure::InvalidGlob {
                 message: String::new(),
-            },
+            }),
         ))),
-        Input::Progress,
-        Input::Tick,
+        Input::Driver(driver::Input::Progress),
+        Input::Driver(driver::Input::Tick),
     ]
 }
 
@@ -3013,7 +3055,11 @@ async fn tab_in_the_results_runs_the_match_and_drills_down() {
     r.press(KeyCode::Tab).await;
     assert_eq!(r.app().pattern.value(), "p/000");
     assert_eq!(phase(&r), "Running");
-    assert_eq!(r.driver.finishing(), 1, "the old handle went to finishing");
+    assert_eq!(
+        r.screen.driver().finishing(),
+        1,
+        "the old handle went to finishing"
+    );
 
     // Ending: the rows are there and the pick issues.
     let (mut g, _release) = in_phase(PhaseKind::Ending).await;
@@ -3080,7 +3126,11 @@ async fn enter_in_the_results_puts_the_match_in_the_pattern_to_edit() {
     r.press(KeyCode::Down).await;
     r.press(KeyCode::Enter).await;
     assert_eq!((phase(&r), r.app().pattern.value()), ("Running", "p/000"));
-    assert_eq!(r.driver.finishing(), 0, "the running query keeps running");
+    assert_eq!(
+        r.screen.driver().finishing(),
+        0,
+        "the running query keeps running"
+    );
 
     let (mut g, _release) = in_phase(PhaseKind::Ending).await;
     g.press(KeyCode::Down).await;
@@ -3113,13 +3163,13 @@ async fn picking_from_empty_results_does_nothing() {
         assert_eq!(phase(&h), format!("{kind:?}"));
         assert!(h.row_keys().is_empty(), "{kind:?}");
         let pattern = h.app().pattern.value().to_owned();
-        let finishing = h.driver.finishing();
+        let finishing = h.screen.driver().finishing();
         h.press(KeyCode::Down).await;
 
         h.press(KeyCode::Tab).await;
         assert_eq!(h.app().focus(), Focus::Results, "{kind:?}");
         assert_eq!(phase(&h), format!("{kind:?}"), "Tab issues nothing");
-        assert_eq!(h.driver.finishing(), finishing, "{kind:?}");
+        assert_eq!(h.screen.driver().finishing(), finishing, "{kind:?}");
         assert_eq!(h.app().pattern.value(), pattern, "{kind:?}");
 
         h.press(KeyCode::Enter).await;
@@ -3477,7 +3527,9 @@ async fn the_limit_control_fits_80_columns() {
         })
     };
     let matches = QueryEvent::Matches(vec![half("a"), half("b")]);
-    h.driver.apply(Input::Query(matches)).unwrap();
+    h.screen
+        .apply(Input::Driver(driver::Input::Query(matches)))
+        .unwrap();
     h.run_to_end().await;
     assert_eq!(h.step().await.input, "tick");
     h.clock.0.fetch_add(42, Ordering::SeqCst);
@@ -3491,8 +3543,10 @@ async fn the_limit_control_fits_80_columns() {
 
     h.press(KeyCode::Enter).await;
     let hit = PrefixLimit::at(nine, "*/x", nine.get());
-    h.driver
-        .apply(Input::Query(QueryEvent::LimitReached(hit)))
+    h.screen
+        .apply(Input::Driver(driver::Input::Query(
+            QueryEvent::LimitReached(hit),
+        )))
         .unwrap();
     let shown = screen(&h);
     assert_eq!(button(&shown), hidden);
@@ -3555,15 +3609,17 @@ async fn a_long_bucket_name_leaves_the_glob_its_room() {
         let mut h = Harness::in_bucket(&bucket, fake, GLOB, options, ErrorPolicy::KeepGoing);
         if shown {
             let hit = PrefixLimit::at(small(2), "*", 5);
-            h.driver
-                .apply(Input::Query(QueryEvent::LimitReached(hit)))
+            h.screen
+                .apply(Input::Driver(driver::Input::Query(
+                    QueryEvent::LimitReached(hit),
+                )))
                 .unwrap();
         }
         for (key, (text, column)) in [KeyCode::End, KeyCode::Home].into_iter().zip(want) {
             let case = format!("{len} {shown} {key:?}");
             h.press(key).await;
             let mut terminal = Terminal::new(TestBackend::new(80, HEIGHT)).unwrap();
-            terminal.draw(|frame| draw(frame, h.app(), at(0))).unwrap();
+            terminal.draw(|frame| h.screen.draw(frame, at(0))).unwrap();
             let line = row(terminal.backend().buffer(), 1);
             let inside = if shown { 44 } else { 66 };
             let boxed: String = line.chars().take(inside + 2).collect();

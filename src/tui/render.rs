@@ -1,4 +1,4 @@
-//! Draws [`App`]. Reads state only; the words come from `status`.
+//! Draws [`App`] and the text selected in it. Reads state only; the words come from `status`.
 //!
 //! ```text
 //! ┏ Pattern ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌──────────┐
@@ -91,8 +91,8 @@ impl Areas {
     }
 }
 
-/// The screen's geometry: the one decider, for drawing, and for the
-/// driver's pane heights and the mouse.
+/// The screen's geometry: the one decider, for drawing, and for the pane
+/// heights the driver is told and the mouse.
 pub(crate) fn layout(area: Rect, limit: LimitShown) -> Areas {
     let [top, middle, status] = Layout::vertical([
         Constraint::Length(PATTERN_HEIGHT),
@@ -248,10 +248,10 @@ fn item_line(
 }
 
 /// The highlighted characters of each of the pane's lines. A frame of a size
-/// the driver hasn't been told of has none: other lines may be in it.
-fn highlights(view: &QueryView, pane: Pane, screen: Rect) -> Vec<(usize, usize, usize)> {
-    view.selection()
-        .filter(|selection| selection.pane() == pane && view.size() == Size::from(screen))
+/// the TUI hasn't been told of has none: other lines may be in it.
+fn highlights(text: TextSelection, pane: Pane, screen: Rect) -> Vec<(usize, usize, usize)> {
+    text.selection
+        .filter(|selection| selection.pane() == pane && text.size == Size::from(screen))
         .map(Selection::highlight)
         .unwrap_or_default()
 }
@@ -262,7 +262,15 @@ fn highlight_of(highlights: &[(usize, usize, usize)], line: usize) -> Option<(us
         .find_map(|&(at, from, to)| (at == line).then_some((from, to)))
 }
 
-pub(crate) fn draw(frame: &mut Frame, app: &App, now: ListedAt) {
+/// The text selected with the mouse, and the size of the screen whose lines it
+/// is over.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TextSelection<'a> {
+    pub(crate) size: Size,
+    pub(crate) selection: Option<&'a Selection>,
+}
+
+pub(crate) fn draw(frame: &mut Frame, app: &App, text: TextSelection, now: ListedAt) {
     let limit_box = app.limit_box();
     let Areas {
         pattern,
@@ -280,10 +288,10 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, now: ListedAt) {
     draw_download(frame, app, download);
     match &app.sheet {
         Some(sheet) => draw_sheet(frame, app, sheet, results),
-        None => draw_results(frame, app, results),
+        None => draw_results(frame, app, text, results),
     }
-    draw_history(frame, app, now, history);
-    draw_status(frame, app, now, bottom);
+    draw_history(frame, app, text, now, history);
+    draw_status(frame, app, text, now, bottom);
 }
 
 /// Whether `control` is drawn as having focus. While the sheet is open its
@@ -305,7 +313,7 @@ fn results_block(app: &App, focused: bool) -> Block<'static> {
 /// The rows, as `ls` shows them, after their marks; dim while they are an
 /// earlier query's. The window comes from their scroll; the rows below it
 /// are counted on the last line.
-fn draw_results(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_results(frame: &mut Frame, app: &App, text: TextSelection, area: Rect) {
     let (title, dim) = status::results_title(app);
     let focused = has_focus(app, Focus::Results);
     let block = results_block(app, focused).title(title);
@@ -325,7 +333,7 @@ fn draw_results(frame: &mut Frame, app: &App, area: Rect) {
     let scroll = app.view.results_scroll();
     let height = pane_height(Pane::Results, area);
     let Window { offset, more, .. } = scroll.window(app.view.results_len(), height);
-    let highlights = highlights(&app.view, Pane::Results, frame.area());
+    let highlights = highlights(text, Pane::Results, frame.area());
     let width = inside(area).width;
     let mut lines: Vec<Line> = shown(&app.view, Pane::Results, height)
         .iter()
@@ -347,7 +355,7 @@ fn draw_results(frame: &mut Frame, app: &App, area: Rect) {
 
 /// The marked files' entry, then the session's history, newest first, two
 /// lines an entry; the entries below the window are counted on the last line.
-fn draw_history(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
+fn draw_history(frame: &mut Frame, app: &App, text: TextSelection, now: ListedAt, area: Rect) {
     let focused = has_focus(app, Focus::History);
     let block = control_block(focused).title(" History ");
     if app.view.history_len() == 0 {
@@ -361,7 +369,7 @@ fn draw_history(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
     let height = pane_height(Pane::History, area);
     let window = scroll.window(app.view.history_len(), height);
     let Window { offset, more, .. } = window;
-    let highlights = highlights(&app.view, Pane::History, frame.area());
+    let highlights = highlights(text, Pane::History, frame.area());
     let width = inside(area).width;
     let items = shown(&app.view, Pane::History, height);
     let mut lines: Vec<Line> = Vec::with_capacity(2 * items.len() + 1);
@@ -637,7 +645,7 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn draw_status(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
+fn draw_status(frame: &mut Frame, app: &App, text: TextSelection, now: ListedAt, area: Rect) {
     let block = Block::bordered().title(format!(" s3://{} ", app.bucket));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -651,7 +659,7 @@ fn draw_status(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
     .areas(status);
     frame.render_widget(Paragraph::new(left), left_area);
     frame.render_widget(Paragraph::new(right).right_aligned(), right_area);
-    if let Some(notice) = app.view.selection().and_then(Selection::notice) {
+    if let Some(notice) = text.selection.and_then(Selection::notice) {
         frame.render_widget(Paragraph::new(status::copy_words(notice)), hints);
         return;
     }

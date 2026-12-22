@@ -1,0 +1,344 @@
+//! The terminal's side of the TUI: the driver, and what only a screen of
+//! cells has, its size and the text selected with the mouse (ARCHITECTURE.md
+//! § TUI § The mouse).
+//!
+//! [`Screen::next_input`] waits for the terminal, a stop or the driver, and
+//! [`Screen::apply`] turns a terminal event into the driver's inputs: which
+//! key it is, and which control or row a cell belongs to. What those do is
+//! `Driver::apply`'s.
+
+use std::io;
+use std::sync::Arc;
+
+use futures_util::stream::{Stream, StreamExt as _};
+use ratatui::Frame;
+use ratatui::crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect, Size};
+use tui_panel_select::ClipboardMode;
+
+use super::clipboard;
+use super::driver::{self, Config, Driver, Selected, Target, Viewport};
+use super::input::Pane;
+use super::keys;
+use super::render::{self, Shown, TextSelection};
+use super::scroll::Wheel;
+use super::select::{Act, Button, PaneText, Selection};
+use super::state::{App, Focus, LimitShown};
+use super::stop::Stop;
+use crate::cache::Cache;
+use crate::listing::PageSource;
+use crate::session::ListedAt;
+
+/// How far one turn of the wheel scrolls a pane, in screen rows.
+const WHEEL_ROWS: u16 = 3;
+
+/// One thing the loop woke for.
+pub(crate) enum Input {
+    /// The TUI must end, whatever it is doing.
+    Stop(Stop),
+    Terminal(Event),
+    /// The terminal's event stream ended.
+    TerminalEnded,
+    TerminalError(io::Error),
+    /// The driver's own.
+    Driver(driver::Input),
+}
+
+/// What the loop does after an input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Flow {
+    Continue,
+    /// Send this to the clipboard, then go on.
+    Copy {
+        text: String,
+        mode: ClipboardMode,
+    },
+    Quit,
+}
+
+pub(crate) struct Screen<S: PageSource> {
+    driver: Driver<S>,
+    /// The terminal's. `render::layout` of it says where the panes are and
+    /// how many items they hold.
+    size: Size,
+    /// The text selected with the mouse, checked after every input.
+    selection: Option<Selection>,
+    /// What decides how a copy reaches the clipboard.
+    clipboard: clipboard::Env,
+}
+
+impl<S: PageSource> Screen<S> {
+    /// Must be called inside a tokio runtime. `size` is the terminal's.
+    pub(crate) fn new(
+        cache: Arc<Cache<S>>,
+        config: Config,
+        clipboard: clipboard::Env,
+        size: Size,
+    ) -> Self {
+        Screen {
+            driver: Driver::new(cache, config, viewport(size)),
+            size,
+            selection: None,
+            clipboard,
+        }
+    }
+
+    pub(crate) fn app(&self) -> &App {
+        self.driver.app()
+    }
+
+    pub(crate) fn draw(&self, frame: &mut Frame, now: ListedAt) {
+        let text = TextSelection {
+            size: self.size,
+            selection: self.selection.as_ref(),
+        };
+        render::draw(frame, self.app(), text, now);
+    }
+
+    /// As [`Driver::stop_downloads`].
+    pub(crate) async fn stop_downloads(&mut self) {
+        self.driver.stop_downloads().await;
+    }
+
+    /// Wait for the next input. A stop comes first: it must not wait behind
+    /// a stream of keys, and `stops` must see that the input has ended
+    /// before `events` reads it. The terminal comes next, so typing stays
+    /// responsive under a stream of matches. Every arm is cancel-safe.
+    pub(crate) async fn next_input<E, T>(&mut self, events: &mut E, stops: &mut T) -> Input
+    where
+        E: Stream<Item = io::Result<Event>> + Unpin,
+        T: Stream<Item = Stop> + Unpin,
+    {
+        tokio::select! {
+            biased;
+            Some(stop) = stops.next() => Input::Stop(stop),
+            event = events.next() => match event {
+                Some(Ok(event)) => Input::Terminal(event),
+                Some(Err(e)) => Input::TerminalError(e),
+                None => Input::TerminalEnded,
+            },
+            input = self.driver.next_input() => Input::Driver(input),
+        }
+    }
+
+    /// Apply `input`, then check the text selection against the lines as
+    /// they are now.
+    pub(crate) fn apply(&mut self, input: Input) -> io::Result<Flow> {
+        let flow = match input {
+            Input::Stop(stop) => return Err(io::Error::other(stop)),
+            Input::TerminalEnded => return Ok(Flow::Quit),
+            Input::TerminalError(e) => return Err(e),
+            Input::Terminal(event) => self.on_event(event),
+            Input::Driver(input) => self.send(input),
+        };
+        self.check_selection();
+        Ok(flow)
+    }
+
+    fn send(&mut self, input: driver::Input) -> Flow {
+        match self.driver.apply(input) {
+            driver::Flow::Continue => Flow::Continue,
+            driver::Flow::Quit => Flow::Quit,
+        }
+    }
+
+    fn on_event(&mut self, event: Event) -> Flow {
+        match event {
+            Event::Key(event) => {
+                let Some(key) = keys::key(&event) else {
+                    return self.send(driver::Input::Other);
+                };
+                let selected = self.selected();
+                self.selection = None;
+                self.send(driver::Input::Key { key, selected })
+            }
+            Event::Resize(width, height) => {
+                let size = Size { width, height };
+                // A new width moves the `…` of a cut line, so a selection
+                // could come to end inside what it hides.
+                if size != self.size {
+                    self.selection = None;
+                }
+                self.size = size;
+                self.send(driver::Input::Viewport(viewport(size)))
+            }
+            Event::Mouse(event) => self.on_mouse(event),
+            Event::FocusGained | Event::FocusLost | Event::Paste(_) => {
+                self.send(driver::Input::Other)
+            }
+        }
+    }
+
+    /// Whether the mouse has hold of a pane's text.
+    fn selected(&self) -> Selected {
+        match self.selection {
+            Some(_) => Selected::InPane,
+            None => Selected::Nothing,
+        }
+    }
+
+    /// Apply a mouse event (ARCHITECTURE.md § TUI § The mouse has the table).
+    fn on_mouse(&mut self, event: MouseEvent) -> Flow {
+        if !self.app().takes_mouse() {
+            return self.send(driver::Input::Other);
+        }
+        let MouseEvent {
+            kind,
+            column,
+            row,
+            // A terminal that keeps Shift for itself sends no event.
+            modifiers: _,
+        } = event;
+        let at = Position::new(column, row);
+        let limit = LimitShown::of(self.app().limit_box());
+        // A control that takes no drag acts on the press.
+        let (pane, control) = match areas(self.size, limit).control_at(at) {
+            Some(Focus::Results) => (Some(Pane::Results), None),
+            Some(Focus::History) => (Some(Pane::History), None),
+            Some(Focus::Pattern) => (None, Some(Target::Pattern)),
+            Some(Focus::Limit) => (None, Some(Target::Limit)),
+            Some(Focus::Download) => (None, Some(Target::Download)),
+            None => (None, None),
+        };
+        match kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let flow = self.on_button(Button::Press(pane), at);
+                match control {
+                    Some(control) => self.send(driver::Input::Click(control)),
+                    None => flow,
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => self.on_button(Button::Drag, at),
+            MouseEventKind::Up(MouseButton::Left) => self.on_button(Button::Release, at),
+            MouseEventKind::ScrollUp => self.on_wheel(pane, Wheel::Up),
+            MouseEventKind::ScrollDown => self.on_wheel(pane, Wheel::Down),
+            MouseEventKind::Down(MouseButton::Right | MouseButton::Middle)
+            | MouseEventKind::Drag(MouseButton::Right | MouseButton::Middle)
+            | MouseEventKind::Up(MouseButton::Right | MouseButton::Middle)
+            | MouseEventKind::Moved
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => self.send(driver::Input::Other),
+        }
+    }
+
+    /// Apply an event of the left button to the text selection, and tell the
+    /// driver of it.
+    fn on_button(&mut self, button: Button, at: Position) -> Flow {
+        // The lines are read before the driver has the event, since any
+        // input refreshes the history, which can move its rows.
+        let held = self.selection.take();
+        let text = |pane| self.pane_text(pane);
+        let (selection, act) = Selection::on_mouse(held, button, at, text, &self.clipboard);
+        self.selection = selection;
+        let input = match (&act, button) {
+            (Act::Click(pane, line), _) => self
+                .target(*pane, *line, at)
+                .map_or(driver::Input::Other, driver::Input::Click),
+            (Act::Nothing | Act::Copy { .. }, Button::Press(_)) => driver::Input::Press,
+            (Act::Nothing | Act::Copy { .. }, Button::Drag | Button::Release) => {
+                driver::Input::Other
+            }
+        };
+        let flow = self.send(input);
+        match act {
+            Act::Copy { text, mode } => Flow::Copy { text, mode },
+            Act::Nothing | Act::Click(_, _) => flow,
+        }
+    }
+
+    /// What a click at `at`, on this line of the pane's window, is on.
+    fn target(&self, pane: Pane, line: usize, at: Position) -> Option<Target> {
+        let view = &self.app().view;
+        let row = view.row_ref(pane, view.scroll(pane).offset + line)?;
+        Some(
+            if render::in_mark_column(pane, pane_area(self.size, pane), at) {
+                Target::Mark(row)
+            } else {
+                Target::Row(row)
+            },
+        )
+    }
+
+    fn on_wheel(&mut self, pane: Option<Pane>, wheel: impl Fn(usize) -> Wheel) -> Flow {
+        self.send(match pane {
+            Some(pane) => driver::Input::Wheel {
+                pane,
+                wheel: wheel(usize::from(WHEEL_ROWS / render::rows_each(pane))),
+            },
+            None => driver::Input::Other,
+        })
+    }
+
+    fn shown(&self, pane: Pane) -> Vec<Shown> {
+        render::shown(&self.app().view, pane, pane_height(self.size, pane))
+    }
+
+    /// The lines of a pane that can be selected, and where they are.
+    fn pane_text(&self, pane: Pane) -> PaneText {
+        PaneText {
+            inner: render::inside(pane_area(self.size, pane)),
+            rows_each: render::rows_each(pane),
+            lines: self.shown(pane),
+        }
+    }
+
+    /// Drop a text selection whose lines are no longer as they were.
+    fn check_selection(&mut self) {
+        if let Some(selection) = self.selection.take() {
+            let lines = self.shown(selection.pane());
+            self.selection = selection.check(&lines);
+        }
+    }
+}
+
+#[cfg(test)]
+impl<S: PageSource> Screen<S> {
+    pub(crate) fn driver(&self) -> &Driver<S> {
+        &self.driver
+    }
+
+    pub(crate) fn driver_mut(&mut self) -> &mut Driver<S> {
+        &mut self.driver
+    }
+
+    pub(crate) fn size(&self) -> Size {
+        self.size
+    }
+
+    /// The text selected with the mouse.
+    pub(crate) fn selection(&self) -> Option<&Selection> {
+        self.selection.as_ref()
+    }
+
+    /// What Esc in the results does now.
+    pub(crate) fn esc_does(&self) -> driver::EscDoes {
+        self.app().view.esc_does(self.selected())
+    }
+
+    pub(crate) fn set_clipboard(&mut self, env: clipboard::Env) {
+        self.clipboard = env;
+    }
+}
+
+/// Where the controls are.
+fn areas(size: Size, limit: LimitShown) -> render::Areas {
+    render::layout(Rect::from((Position::ORIGIN, size)), limit)
+}
+
+/// Where a pane is. The limit control takes its room from the pattern box
+/// alone, so the panes are the same with it and without.
+fn pane_area(size: Size, pane: Pane) -> Rect {
+    areas(size, LimitShown::No).pane(pane)
+}
+
+/// A pane's capacity in items.
+fn pane_height(size: Size, pane: Pane) -> usize {
+    render::pane_height(pane, pane_area(size, pane))
+}
+
+fn viewport(size: Size) -> Viewport {
+    Viewport {
+        results: pane_height(size, Pane::Results),
+        history: pane_height(size, Pane::History),
+    }
+}

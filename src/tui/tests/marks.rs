@@ -70,7 +70,9 @@ impl<S: PageSource> Harness<S> {
     async fn search_finds(&mut self, glob: &str, rows: Vec<PrefixResult>) {
         self.issue(glob).await;
         let found = QueryEvent::Matches(rows);
-        self.driver.apply(Input::Query(found)).unwrap();
+        self.screen
+            .apply(Input::Driver(driver::Input::Query(found)))
+            .unwrap();
         self.run_to_end().await;
     }
 
@@ -358,10 +360,10 @@ async fn esc_table_is_exhaustive() {
                     }
                     There::Nothing => {}
                 }
-                assert_eq!(h.app().view.esc_does(), want, "{case}");
+                assert_eq!(h.screen.esc_does(), want, "{case}");
                 h.press(KeyCode::Esc).await;
                 let view = &h.app().view;
-                assert!(view.selection().is_none() && view.mark_refused().is_none());
+                assert!(h.screen.selection().is_none() && view.mark_refused().is_none());
                 let asked = (want == EscDoes::Ask).then_some(Question::ClearMarks);
                 assert_eq!(view.asked(), asked, "{case}");
                 let shows = if want == EscDoes::LeaveList {
@@ -469,8 +471,10 @@ async fn the_sheet_offers_what_the_person_is_working_on() {
         h.press(KeyCode::Enter).await;
         if way == "limit" {
             let hit = PrefixLimit::at(small(2), "*", 5);
-            h.driver
-                .apply(Input::Query(QueryEvent::LimitReached(hit)))
+            h.screen
+                .apply(Input::Driver(driver::Input::Query(
+                    QueryEvent::LimitReached(hit),
+                )))
                 .unwrap();
         }
         h.run_to_end().await;
@@ -803,8 +807,10 @@ async fn a_mark_outlives_its_search() {
         h.type_text("foo/*").await;
         h.press(KeyCode::Enter).await;
         let hit = PrefixLimit::at(small(2), "*", 5);
-        h.driver
-            .apply(Input::Query(QueryEvent::LimitReached(hit)))
+        h.screen
+            .apply(Input::Driver(driver::Input::Query(
+                QueryEvent::LimitReached(hit),
+            )))
             .unwrap();
         h.run_to_end().await;
         h.mark("foo/b").await;
@@ -1438,8 +1444,8 @@ async fn the_marks_cost_a_draw_a_lookup_a_row() {
         h.press(KeyCode::Esc).await;
         h.issue("z/?").await;
         looked(&h);
-        let found = Input::Query(QueryEvent::Matches(rows()));
-        h.driver.apply(found).unwrap();
+        let found = Input::Driver(driver::Input::Query(QueryEvent::Matches(rows())));
+        h.screen.apply(found).unwrap();
         assert_eq!(looked(&h), 0, "{marks}");
         costs.push(sheet);
     }

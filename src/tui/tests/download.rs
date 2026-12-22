@@ -34,7 +34,9 @@ use crate::tui::status::{self, Age, QueryState, StatusLine};
 impl<S: PageSource> Harness<S> {
     /// List `glob`, with the next sheet's To naming `dir`.
     pub(super) async fn listed(&mut self, glob: &str, dir: &Path) {
-        self.driver.set_destination(dir.to_str().unwrap());
+        self.screen
+            .driver_mut()
+            .set_destination(dir.to_str().unwrap());
         self.focus_on(Focus::Pattern).await;
         self.clear_line().await;
         self.type_text(glob).await;
@@ -209,7 +211,7 @@ pub(super) async fn five_of_ten(
     let fake = FakeKeyspace::new(keys, 1);
     let (parked, _reached, release) = Parked::new(&fake, park_late_p);
     let mut h = Harness::over(parked, glob_options(10_000), policy);
-    h.driver.set_destination(dir.to_str().unwrap());
+    h.screen.driver_mut().set_destination(dir.to_str().unwrap());
     h.type_text("p/**").await;
     h.press(KeyCode::Enter).await;
     h.step_until(|h| h.row_keys().len() == PARK_AT).await;
@@ -336,7 +338,9 @@ async fn refused(refusal: &StartRefusal, dir: &TempDir) -> Harness<Parked> {
         _ => Parked::new(&fake, park_late_p),
     };
     let mut h = Harness::over(parked, glob_options(10_000), ErrorPolicy::KeepGoing);
-    h.driver.set_destination(dir.path().to_str().unwrap());
+    h.screen
+        .driver_mut()
+        .set_destination(dir.path().to_str().unwrap());
     let glob = match refusal {
         StartRefusal::NoMatchesYet | StartRefusal::ShortestNeedsAll => "p/**",
         StartRefusal::NoMatches => "zz/*",
@@ -428,7 +432,9 @@ async fn the_sheet_says_why_it_cannot_start() {
     // A sheet opened before the first match becomes startable by itself.
     let dir = TempDir::new().unwrap();
     let (mut h, _fake) = Harness::fake(&["d/whole"], 100);
-    h.driver.set_destination(dir.path().to_str().unwrap());
+    h.screen
+        .driver_mut()
+        .set_destination(dir.path().to_str().unwrap());
     h.type_text("d/*").await;
     h.press(KeyCode::Tab).await;
     h.press(KeyCode::Enter).await;
@@ -515,7 +521,9 @@ async fn x_cancels_the_download_keeps_whole_files_and_leaves_no_partial_one() {
     let mut h = held(&dir).await;
     // A second download of the entry, and one of another entry.
     let again = TempDir::new().unwrap();
-    h.driver.set_destination(again.path().to_str().unwrap());
+    h.screen
+        .driver_mut()
+        .set_destination(again.path().to_str().unwrap());
     h.press(KeyCode::Char('d')).await;
     h.start().await;
     h.until_received(18).await;
@@ -741,7 +749,7 @@ async fn run_from<S: PageSource>(
     };
     let copy = |_: &str, _| {};
     let ended = crate::tui::run_on(
-        terminal, restore, h.driver, h.events, h.stops, &*h.clock, copy,
+        terminal, restore, h.screen, h.events, h.stops, &*h.clock, copy,
     )
     .await;
     assert_eq!(on_disk_at_restore, on_disk, "restored first");
@@ -795,7 +803,7 @@ async fn a_disk_that_hangs_blocks_neither_the_timers_nor_the_stop() {
     h.list("d/a/*").await;
     assert_eq!(h.row_keys(), ["d/a/whole"]);
 
-    h.driver.stop_downloads().await;
+    h.screen.stop_downloads().await;
     faults[3].reached().await;
     assert!(held(&faults), "the stop waited past its bound");
 
@@ -839,7 +847,7 @@ async fn a_stop_that_cannot_drain_returns_after_the_bound() {
     h.start().await;
     let stuck = [0, 1].map(|i| h.download(i).live_run().unwrap().hold_task());
     let start = Instant::now();
-    h.driver.stop_downloads().await;
+    h.screen.stop_downloads().await;
     assert_eq!(start.elapsed(), STOP_WAIT);
     drop(stuck);
 }
@@ -928,7 +936,9 @@ async fn an_incomplete_listing_never_reports_all() {
                     (h, "*{/,}*")
                 }
             };
-            h.driver.set_destination(dir.path().to_str().unwrap());
+            h.screen
+                .driver_mut()
+                .set_destination(dir.path().to_str().unwrap());
             h.type_text(glob).await;
             h.press(KeyCode::Enter).await;
             if later {
@@ -1014,8 +1024,10 @@ async fn a_new_glob_ends_the_later_matches_and_the_result_says_so() {
             }
             By::RaisedLimit => {
                 let hit = PrefixLimit::at(small(2), "*", 5);
-                h.driver
-                    .apply(Input::Query(QueryEvent::LimitReached(hit)))
+                h.screen
+                    .apply(Input::Driver(driver::Input::Query(
+                        QueryEvent::LimitReached(hit),
+                    )))
                     .unwrap();
                 h.focus_on(Focus::Limit).await;
                 h.press(KeyCode::Enter).await;
@@ -1234,7 +1246,9 @@ async fn a_listing_that_ends_under_the_sheet_keeps_the_choice() {
 async fn the_sheet_and_the_result_fit_80_columns() {
     let drawn = |app: &App| {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        terminal.draw(|frame| draw(frame, app, at(1000))).unwrap();
+        terminal
+            .draw(|frame| draw(frame, app, TextSelection::default(), at(1000)))
+            .unwrap();
         terminal.backend().buffer().clone()
     };
     for refusal in refusals() {
@@ -2029,13 +2043,17 @@ async fn only_the_listed_strings_start_a_download() {
                 h.list("foo/m*").await;
                 h.clear_line().await;
             }
-            h.driver.set_destination(dir.path().to_str().unwrap());
+            h.screen
+                .driver_mut()
+                .set_destination(dir.path().to_str().unwrap());
             h.type_text("foo/*").await;
             h.press(KeyCode::Enter).await;
             if from == Focus::Limit {
                 let hit = PrefixLimit::at(small(2), "*", 5);
-                h.driver
-                    .apply(Input::Query(QueryEvent::LimitReached(hit)))
+                h.screen
+                    .apply(Input::Driver(driver::Input::Query(
+                        QueryEvent::LimitReached(hit),
+                    )))
                     .unwrap();
             }
             h.run_to_end().await;

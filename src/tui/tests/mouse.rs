@@ -10,6 +10,7 @@ use tui_panel_select::ClipboardMode;
 
 use super::*;
 use crate::tui::render;
+use crate::tui::scroll::Wheel;
 use crate::tui::select::{Notice, Run, Selection, runs};
 
 pub(super) const LEFT_DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
@@ -52,16 +53,15 @@ impl<S: PageSource> Harness<S> {
 
     /// The app drawn on a terminal of the size the driver was told.
     pub(super) fn drawn(&self) -> Buffer {
-        let size = self.app().view.size();
+        let size = self.screen.size();
         let mut terminal = Terminal::new(TestBackend::new(size.width, size.height)).unwrap();
         let now = self.clock.now();
-        terminal.draw(|frame| draw(frame, self.app(), now)).unwrap();
+        terminal.draw(|frame| self.screen.draw(frame, now)).unwrap();
         terminal.backend().buffer().clone()
     }
 
     pub(super) fn held(&self) -> &'static str {
-        self.app()
-            .view
+        self.screen
             .selection()
             .map_or("None", Selection::state_name)
     }
@@ -104,7 +104,7 @@ impl<S: PageSource> Harness<S> {
     /// What is highlighted is the selection's text: a `…` for the rest of
     /// the line it ends.
     fn assert_highlight_is_the_text(&self, case: &str) {
-        let selection = self.app().view.selection();
+        let selection = self.screen.selection();
         let drawn: Vec<(u16, String)> = [Pane::Results, Pane::History]
             .into_iter()
             .flat_map(|pane| self.highlighted(pane))
@@ -210,8 +210,10 @@ async fn everything() -> (Harness<FakeKeyspace>, FakeKeyspace) {
     h.type_text("k/??").await;
     h.press(KeyCode::Enter).await;
     let hit = PrefixLimit::at(small(2), "*", 5);
-    h.driver
-        .apply(Input::Query(QueryEvent::LimitReached(hit)))
+    h.screen
+        .apply(Input::Driver(driver::Input::Query(
+            QueryEvent::LimitReached(hit),
+        )))
         .unwrap();
     h.run_to_end().await;
     h.step_until(Harness::settled).await;
@@ -359,6 +361,87 @@ async fn a_click_is_lost_when_its_row_moves() {
     let end = h.scrolls().0.unwrap();
     assert_eq!((end.offset, end.selected), (13, 18));
     assert_eq!(h.app().focus(), Focus::Results);
+}
+
+/// A `RowRef` names one row, whatever has taken its place since, and the open
+/// sheet takes no click or wheel from any app.
+#[tokio::test(start_paused = true)]
+async fn a_click_on_a_row_that_is_gone_does_nothing() {
+    use driver::{Input as I, Target, Viewport};
+    let mut h = listing(&KEYS, "foo/?").await;
+    let row = |h: &Harness<_>, pane, index| h.app().view.row_ref(pane, index).unwrap();
+    let does_nothing = |h: &mut Harness<FakeKeyspace>, input, case: &str| {
+        let seen = |h: &Harness<FakeKeyspace>| {
+            let view = &h.app().view;
+            let marks: Vec<String> = h.marked().into_iter().map(str::to_owned).collect();
+            (h.scrolls(), h.app().focus(), marks, view.asked())
+        };
+        let before = seen(h);
+        h.screen.driver_mut().apply(input);
+        assert_eq!(seen(h), before, "{case}");
+    };
+
+    // One that is there, and its mark.
+    let old = row(&h, Pane::Results, 1);
+    h.screen.driver_mut().apply(I::Click(Target::Mark(old)));
+    assert_eq!(h.app().focus(), Focus::Results);
+    assert_eq!(h.marked(), ["foo/b"]);
+    let listed = row(&h, Pane::History, 1);
+    let marked_entry = row(&h, Pane::History, 0);
+
+    // The same keys are there, in another query's rows, then a list of marks.
+    h.search("foo/*").await;
+    assert_eq!(h.row_keys()[1], "foo/b");
+    does_nothing(&mut h, I::Click(Target::Mark(old)), "another query");
+    let now = row(&h, Pane::Results, 0);
+    h.show_marked().await;
+    does_nothing(&mut h, I::Click(Target::Mark(now)), "the marked list");
+    let first_showing = row(&h, Pane::Results, 0);
+    h.press(KeyCode::Esc).await;
+    does_nothing(
+        &mut h,
+        I::Click(Target::Row(first_showing)),
+        "the list is left",
+    );
+    h.show_marked().await;
+    does_nothing(
+        &mut h,
+        I::Click(Target::Mark(first_showing)),
+        "another showing",
+    );
+    h.press(KeyCode::Esc).await;
+
+    // An entry keeps its name where it moves to.
+    h.screen.driver_mut().apply(I::Click(Target::Row(listed)));
+    assert_eq!(h.app().focus(), Focus::History);
+    assert_eq!(h.app().view.selected_entry().unwrap().glob(), "foo/?");
+
+    // An entry has no mark: a click there is one on the entry.
+    let newest = row(&h, Pane::History, 1);
+    h.screen.driver_mut().apply(I::Click(Target::Pattern));
+    h.screen.driver_mut().apply(I::Click(Target::Mark(newest)));
+    assert_eq!(h.app().focus(), Focus::History);
+    assert_eq!(h.app().view.selected_entry().unwrap().glob(), "foo/*");
+    assert_eq!(h.marked(), ["foo/b"]);
+    let now = row(&h, Pane::Results, 1);
+    h.screen.driver_mut().apply(I::Click(Target::Mark(now)));
+    assert!(h.marked().is_empty());
+    does_nothing(&mut h, I::Click(Target::Row(marked_entry)), "no marks");
+
+    // Panes with rows left to scroll to.
+    h.screen.driver_mut().apply(I::Viewport(Viewport {
+        results: 1,
+        history: 1,
+    }));
+    h.press(KeyCode::Char('d')).await;
+    assert!(!h.app().takes_mouse());
+    let wheel = I::Wheel {
+        pane: Pane::Results,
+        wheel: Wheel::Down(1),
+    };
+    for input in [I::Click(Target::Row(now)), I::Click(Target::Pattern), wheel] {
+        does_nothing(&mut h, input, "the sheet is open");
+    }
 }
 
 /// M3 and M4.
@@ -641,7 +724,7 @@ async fn a_selection_lasts_while_its_lines_stay_put() {
                 h.mouse(LEFT_UP, to).await;
             }
             h.resize(width, height).await;
-            assert_eq!(h.app().view.selection().is_some(), stays, "{held:?}");
+            assert_eq!(h.screen.selection().is_some(), stays, "{held:?}");
             h.assert_highlight_is_the_text("a resize");
         }
     }
@@ -903,7 +986,7 @@ async fn the_copy_notice_fits_80_columns_and_goes_with_the_selection() {
     let fake = FakeKeyspace::new(KEYS.iter().map(|k| (*k).to_owned()), 10);
     let options = glob_options(10_000);
     let mut h = Harness::starting_with(fake, "foo/*", options, ErrorPolicy::KeepGoing);
-    h.driver.set_clipboard(clipboard::Env::choosing("none"));
+    h.screen.set_clipboard(clipboard::Env::choosing("none"));
     h.run_to_end().await;
     h.resize(80, HEIGHT).await;
     h.mouse(LEFT_DOWN, from).await;

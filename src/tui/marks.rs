@@ -178,17 +178,23 @@ impl Marks {
     }
 }
 
+/// One showing of the marked files, numbered by the view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ListId(pub(super) u64);
+
 /// The marked files as they were when the list was shown. One unmarked in it
 /// keeps its row, so it can be marked again, until the list is left.
 #[derive(Debug)]
 pub(crate) struct MarkedList {
+    pub(super) id: ListId,
     files: Vec<Mark>,
     pub(super) scroll: Scroll,
 }
 
 impl MarkedList {
-    pub(super) fn of(marks: &Marks) -> Self {
+    pub(super) fn of(id: ListId, marks: &Marks) -> Self {
         MarkedList {
+            id,
             files: marks.marks().cloned().collect(),
             scroll: Scroll::TOP,
         }
@@ -308,7 +314,7 @@ mod tests {
                         plain.retain(|(marked, ..)| *marked != FOUND[key].0);
                     }
                     Step::Slip(key) => {
-                        let list = MarkedList::of(&marks);
+                        let list = MarkedList::of(ListId(0), &marks);
                         marks.remove(FOUND[key].0);
                         for Mark { object, source } in list.files() {
                             marks.add(object, source);

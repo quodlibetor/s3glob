@@ -8,7 +8,7 @@ direction: right
 terminal: "terminal\n(raw mode, alternate screen)" {shape: rectangle}
 
 loop: "tui::run\nthe event loop on main's block_on thread;\nTerminalGuard; panic hook (TUI thread only)" {
-  select: "Driver::next_input\none biased select!" {
+  select: "Screen::next_input, then\nDriver::next_input\nbiased select!s" {
     i1: "1. Stops: a stop signal, or the\nterminal's input ended"
     i2: "2. EventStream (keys, mouse, resize)"
     i3: "3. debounce deadline"
@@ -17,13 +17,16 @@ loop: "tui::run\nthe event loop on main's block_on thread;\nTerminalGuard; panic
     i6: "6. current query's next()"
     i7: "7. one-second tick"
   }
+  screen: "Screen::apply\nevents to the driver's inputs;\nthe terminal's size, the text selection"
   apply: "Driver::apply\nthe one decider for the query state"
-  select -> apply: "Input"
+  select -> screen: "Input"
+  screen -> apply: "Key, Press, Click(Target), Wheel,\nViewport; its own inputs"
 }
 
 input: "tui::input\nhandle_key, handle_sheet_key,\nhandle_click: KeyOutcome;\nthe only writers of focus"
-state: "tui::state::App\nfocus, pattern, cache size, open sheet;\nQueryView (fields private to tui::driver):\nPhase (holds the limit control's box),\nRows + scroll, history snapshot + scroll,\nmarks + marked list, the question asked,\ntext selection, downloads, terminal size, deadline"
+state: "tui::state::App\nfocus, pattern, cache size, open sheet;\nQueryView (fields private to tui::driver):\nPhase (holds the limit control's box),\nRows + scroll, history snapshot + scroll,\nmarks + marked list, the question asked,\ndownloads, pane heights, deadline"
 status: "tui::status\nline + words, results_title,\nhistory_state, limit_words, age"
+keys: "tui::keys::key\nwhich event is which Key"
 limit: "tui::limit\nLimitBox: which text is a limit,\nand the one offered"
 sheet: "tui::sheet\nfields and keys; plan: what a\ndownload would take, or why not"
 download: "download (dl's downloader)\nbegin, drain, local_path, Tally;\na RunControl per download"
@@ -53,7 +56,8 @@ render -> state: "reads"
 render -> status: "words"
 render -> scroll: "window"
 loop.apply -> scroll: "moved, show, select, scrolled, follow"
-loop.apply -> select: "button events;\ncheck after every input"
+loop.screen -> select: "button events;\ncheck after every input"
+loop.screen -> keys: "key events"
 loop.apply -> marks: "mark, unmark, clear"
 sheet -> marks: "total, lead, common"
 loop -> clipboard: "Flow::Copy"

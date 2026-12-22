@@ -172,16 +172,14 @@ impl Scroll {
         Scroll { selected, ..self }.show(len, height)
     }
 
-    /// Select the item at `index`, which must be in the window, so the
-    /// offset stays.
+    /// Select the item at `index` and show it: in the window, the offset
+    /// stays; outside it, the window moves as little as shows the item.
     pub(crate) fn select(self, index: usize, len: usize, height: usize) -> Scroll {
-        let next = Scroll {
+        Scroll {
             selected: index,
             ..self
         }
-        .show(len, height);
-        debug_assert_eq!(next.offset, self.offset, "{index} is out of view");
-        next
+        .show(len, height)
     }
 
     /// Move the window by the wheel, as far as the first item or the last
@@ -371,14 +369,18 @@ mod tests {
                         prop_assert_eq!(scroll.selected, previous.selected);
                     }
                     Step::Click(index) => {
-                        let w = previous.window(len, height);
-                        if w.shown == 0 {
+                        // Any item: an app may name one it no longer shows.
+                        if len == 0 || height == 0 {
                             continue;
                         }
-                        let clicked = w.offset + index.index(w.shown);
+                        let clicked = index.index(len);
                         scroll = previous.select(clicked, len, height);
                         prop_assert_eq!(scroll.selected, clicked);
-                        prop_assert_eq!(scroll.offset, previous.offset);
+                        let offset = oracle_offset(len, height, previous.offset, clicked);
+                        prop_assert_eq!(scroll.offset, offset);
+                        if shows(len, height, previous.offset, clicked) {
+                            prop_assert_eq!(scroll.offset, previous.offset);
+                        }
                     }
                     Step::Show => {
                         scroll = previous.show(len, height);

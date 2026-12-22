@@ -118,6 +118,13 @@ impl App {
         self.focus.get(LimitShown::of(self.limit_box()))
     }
 
+    /// Whether a press, a click or the wheel does anything. The open sheet
+    /// covers the rows, and a click elsewhere would move the focus from under
+    /// it.
+    pub(crate) fn takes_mouse(&self) -> bool {
+        self.sheet.is_none()
+    }
+
     /// The limit control, while it is shown.
     pub(crate) fn limit_box(&self) -> Option<&LimitBox> {
         self.view.limit_box(self.pattern.value())

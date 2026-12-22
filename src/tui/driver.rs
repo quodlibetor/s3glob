@@ -1,39 +1,32 @@
 //! The query state machine (ARCHITECTURE.md § TUI § Queries).
 //!
-//! [`Driver::next_input`] waits for the next input, and [`Driver::apply`]
-//! is the one decider for what it does to the phase, the rows and their
-//! scroll, the history snapshot and its selection, the marks, the text
-//! selected with the mouse, the debounce deadline and the downloads. Those
-//! live in [`QueryView`], whose fields are private to this module, so nothing
-//! else writes them. [`QueryView::mark`] is the one decider for what marking
-//! does, and [`QueryView::esc_does`] for what Esc does in the results.
+//! [`Driver::next_input`] waits for the next input of the driver's own, and
+//! [`Driver::apply`] is the one decider for what any input does to the phase,
+//! the rows and their scroll, the history snapshot and its selection, the
+//! marks, the debounce deadline and the downloads. Those live in
+//! [`QueryView`], whose fields are private to this module, so nothing else
+//! writes them. [`QueryView::mark`] is the one decider for what marking does,
+//! and [`QueryView::esc_does`] for what Esc does in the results. All of it
+//! counts in items: which item a cell is on is `Screen`'s to know.
 
-use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use futures_util::stream::{FuturesUnordered, Stream, StreamExt as _};
-use ratatui::crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::{Position, Rect, Size};
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
-use tui_panel_select::ClipboardMode;
 
-use super::clipboard;
 use super::downloads::{self, Download, DownloadOf, EntryDownload, SetOf};
 use super::input::{
     Click, HistoryAt, KeyOutcome, Pane, Panes, Quit, ResultsAt, ResultsShow, Then, handle_click,
     handle_key, handle_sheet_key,
 };
-use super::keys;
+use super::key::Key;
 use super::limit::LimitBox;
-use super::marks::{Mark, MarkRefusal, MarkedList, Marking, Marks, Source, can_mark};
-use super::render;
+use super::marks::{ListId, Mark, MarkRefusal, MarkedList, Marking, Marks, Source, can_mark};
 use super::scroll::{Move, Scroll, Wheel};
-use super::select::{Act, Button, PaneText, Selection};
 use super::sheet::{self, About, BoxHolds, Opener, Sheet, SheetSettings, StartRequest};
-use super::state::{App, Focus, LimitShown};
-use super::stop::Stop;
+use super::state::App;
 use crate::bucket::Bucket;
 use crate::cache::Cache;
 use crate::download::CommonDir;
@@ -64,9 +57,6 @@ pub(crate) const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 /// How long the TUI's end waits for the downloads it stopped to remove
 /// their temporary files. It takes a disk that doesn't answer to need more.
 pub(crate) const STOP_WAIT: Duration = Duration::from_secs(2);
-
-/// How far one turn of the wheel scrolls a pane, in screen rows.
-const WHEEL_ROWS: u16 = 3;
 
 /// One issued query, numbered by the driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -422,6 +412,48 @@ impl<'a> ResultsRow<'a> {
     }
 }
 
+/// How many whole items each pane has room for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Viewport {
+    pub(crate) results: usize,
+    pub(crate) history: usize,
+}
+
+/// Whether the app holds text that is selected on the screen. The app drops
+/// it at a key press, whatever the key does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Selected {
+    Nothing,
+    /// In a pane, or a press or a drag there still goes on.
+    InPane,
+}
+
+/// A row of a pane, from [`QueryView::row_ref`]. It goes on naming that row,
+/// or nothing once the row is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RowRef(RowAt);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowAt {
+    /// By its place: a query's rows only append.
+    Match(QueryId, usize),
+    /// By its place: one showing's files are fixed.
+    Marked(ListId, usize),
+    Entry(EntryId),
+    MarkedEntry,
+}
+
+/// What a click is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Target {
+    Pattern,
+    Limit,
+    Download,
+    Row(RowRef),
+    /// The mark of a row of the results.
+    Mark(RowRef),
+}
+
 /// The queries' and the downloads' state as shown. Only `Driver::apply` writes it.
 pub(crate) struct QueryView {
     phase: Phase,
@@ -437,17 +469,15 @@ pub(crate) struct QueryView {
     marks: Marks,
     /// The marked files, while the results show them in place of the rows.
     marked_list: Option<MarkedList>,
+    /// The next showing's.
+    next_list: ListId,
     /// Why the last key or click marked nothing, until the next press.
     mark_refused: Option<MarkRefusal>,
     /// The debounce deadline: the last edit plus [`DEBOUNCE`], while set.
     deadline: Option<Instant>,
     /// A query finished since the cache size was read.
     size_stale: bool,
-    /// The terminal's. `render::layout` of it says where the panes are and
-    /// how many items they hold.
-    size: Size,
-    /// The text selected with the mouse, checked after every input.
-    selection: Option<Selection>,
+    viewport: Viewport,
     /// Every download, in start order. An ended one stays, to be shown on
     /// its entry.
     downloads: Vec<Download>,
@@ -464,11 +494,11 @@ impl Default for QueryView {
             history_selected: HistorySelected::Newest,
             marks: Marks::default(),
             marked_list: None,
+            next_list: ListId(0),
             mark_refused: None,
             deadline: None,
             size_stale: false,
-            size: Size::ZERO,
-            selection: None,
+            viewport: Viewport::default(),
             downloads: Vec::new(),
             asked: None,
         }
@@ -581,15 +611,6 @@ impl QueryView {
         }
     }
 
-    pub(crate) fn size(&self) -> Size {
-        self.size
-    }
-
-    /// The text selected with the mouse.
-    pub(crate) fn selection(&self) -> Option<&Selection> {
-        self.selection.as_ref()
-    }
-
     pub(crate) fn downloads(&self) -> &[Download] {
         &self.downloads
     }
@@ -658,39 +679,18 @@ impl QueryView {
         }
     }
 
-    /// Where the controls are.
-    fn areas(&self, limit: LimitShown) -> render::Areas {
-        render::layout(Rect::from((Position::ORIGIN, self.size)), limit)
-    }
-
-    /// Where a pane is. The limit control takes its room from the pattern
-    /// box alone, so the panes are the same with it and without.
-    fn pane_area(&self, pane: Pane) -> Rect {
-        self.areas(LimitShown::No).pane(pane)
-    }
-
     /// A pane's capacity in items.
     fn height(&self, pane: Pane) -> usize {
-        render::pane_height(pane, self.pane_area(pane))
-    }
-
-    /// The lines of a pane that can be selected, and where they are.
-    fn pane_text(&self, pane: Pane) -> PaneText {
-        PaneText {
-            inner: render::inside(self.pane_area(pane)),
-            rows_each: render::rows_each(pane),
-            lines: render::shown(self, pane, self.height(pane)),
+        let Viewport { results, history } = self.viewport;
+        match pane {
+            Pane::Results => results,
+            Pane::History => history,
         }
     }
 
-    /// Record the terminal's size, and re-follow the selections with its
-    /// pane heights. A new width moves the `…` of a cut line, so a text
-    /// selection could come to end inside what it hides: it goes.
-    fn set_size(&mut self, size: Size) {
-        if size != self.size {
-            self.selection = None;
-        }
-        self.size = size;
+    /// Record the panes' heights, and re-follow the selections with them.
+    fn set_viewport(&mut self, viewport: Viewport) {
+        self.viewport = viewport;
         let height = self.height(Pane::Results);
         if let Some(rows) = &mut self.rows {
             rows.scroll = rows.scroll.follow(rows.items.len(), height);
@@ -701,12 +701,42 @@ impl QueryView {
         self.follow_history();
     }
 
-    /// Drop a text selection whose lines are no longer as they were.
-    fn check_selection(&mut self) {
-        if let Some(selection) = self.selection.take() {
-            let pane = selection.pane();
-            let lines = render::shown(self, pane, self.height(pane));
-            self.selection = selection.check(&lines);
+    pub(crate) fn scroll(&self, pane: Pane) -> Scroll {
+        match pane {
+            Pane::Results => self.results_scroll(),
+            Pane::History => self.history_scroll(),
+        }
+    }
+
+    /// A name for the item at `index` of a pane, if it has one there.
+    pub(crate) fn row_ref(&self, pane: Pane, index: usize) -> Option<RowRef> {
+        let at = match pane {
+            Pane::Results => {
+                self.results_row(index)?;
+                match (&self.marked_list, &self.rows) {
+                    (Some(list), _) => RowAt::Marked(list.id, index),
+                    (None, Some(rows)) => RowAt::Match(rows.owner, index),
+                    (None, None) => return None,
+                }
+            }
+            Pane::History => match self.history_item(index)? {
+                HistoryItem::Marked => RowAt::MarkedEntry,
+                HistoryItem::Query(entry) => RowAt::Entry(entry.id()),
+            },
+        };
+        Some(RowRef(at))
+    }
+
+    /// Where the row is that `row` names, if it is still there.
+    fn find(&self, RowRef(at): RowRef) -> Option<(Pane, usize)> {
+        match at {
+            RowAt::Match(_, index) | RowAt::Marked(_, index) => {
+                (self.row_ref(Pane::Results, index) == Some(RowRef(at)))
+                    .then_some((Pane::Results, index))
+            }
+            RowAt::Entry(_) | RowAt::MarkedEntry => (0..self.history_len())
+                .find(|&index| self.row_ref(Pane::History, index) == Some(RowRef(at)))
+                .map(|index| (Pane::History, index)),
         }
     }
 
@@ -767,14 +797,17 @@ impl QueryView {
         }
     }
 
-    /// Select the item on `line` of a pane's window.
-    fn select_line(&mut self, pane: Pane, line: usize) {
+    /// Select the row that `row` names, if it is still there, and say which
+    /// pane it is in.
+    fn select_row(&mut self, row: RowRef) -> Option<Pane> {
+        let (pane, index) = self.find(row)?;
         self.scroll_pane(pane, |scroll, len, height| {
-            scroll.select(scroll.offset + line, len, height)
+            scroll.select(index, len, height)
         });
         if pane == Pane::History {
             self.store_selected_entry();
         }
+        Some(pane)
     }
 
     /// Bring a pane's selected row into its window.
@@ -866,11 +899,13 @@ impl QueryView {
 
     /// What Esc in the results does now: E1 to E5 of ARCHITECTURE.md § TUI §
     /// Marking files § Keys and clicks.
-    pub(crate) fn esc_does(&self) -> EscDoes {
+    pub(crate) fn esc_does(&self, selected: Selected) -> EscDoes {
         match self.asked {
             Some(Question::ClearMarks) => EscDoes::Clear,
             Some(Question::Quit) => EscDoes::TakeAway,
-            None if self.selection.is_some() || self.mark_refused.is_some() => EscDoes::TakeAway,
+            None if selected == Selected::InPane || self.mark_refused.is_some() => {
+                EscDoes::TakeAway
+            }
             None if self.marked_list.is_some() => EscDoes::LeaveList,
             None if !self.marks.is_empty() => EscDoes::Ask,
             None => EscDoes::Nothing,
@@ -879,7 +914,9 @@ impl QueryView {
 
     /// Show the marks as they are now in the results, from the top.
     fn show_marked(&mut self) {
-        self.marked_list = Some(MarkedList::of(&self.marks));
+        let id = self.next_list;
+        self.next_list = ListId(id.0 + 1);
+        self.marked_list = Some(MarkedList::of(id, &self.marks));
     }
 
     /// Select the current query's entry by id, and return its glob, to go in
@@ -905,8 +942,6 @@ pub(crate) struct Config {
     pub(crate) glob: String,
     pub(crate) glob_options: GlobOptions,
     pub(crate) error_policy: ErrorPolicy,
-    /// What decides how a copy reaches the clipboard.
-    pub(crate) clipboard: clipboard::Env,
 }
 
 /// A query's finish, resolved.
@@ -934,14 +969,26 @@ impl Finished {
     }
 }
 
-/// One thing the loop woke for.
+/// What the app did, or the driver waited for.
 pub(crate) enum Input {
-    /// The TUI must end, whatever it is doing.
-    Stop(Stop),
-    Terminal(Event),
-    /// The terminal's event stream ended.
-    TerminalEnded,
-    TerminalError(io::Error),
+    Key {
+        key: Key,
+        selected: Selected,
+    },
+    /// The left button went down, anywhere. It withdraws a question and a
+    /// refused mark's words, so an app sends it before the press's `Click`.
+    Press,
+    /// The press was on `Target`. `Press` comes before it.
+    Click(Target),
+    /// The wheel turned over a pane.
+    Wheel {
+        pane: Pane,
+        wheel: Wheel,
+    },
+    /// The panes' heights changed.
+    Viewport(Viewport),
+    /// An event of the app's that means nothing here.
+    Other,
     /// The debounce deadline passed.
     Deadline,
     /// An event of the current query.
@@ -954,15 +1001,10 @@ pub(crate) enum Input {
     Tick,
 }
 
-/// What the loop does after an input.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the app does after an input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Flow {
     Continue,
-    /// Send this to the clipboard, then go on.
-    Copy {
-        text: String,
-        mode: ClipboardMode,
-    },
     Quit,
 }
 
@@ -974,7 +1016,6 @@ pub(crate) struct Driver<S: PageSource> {
     /// What every query is issued with. Only a raise (row 33a) changes it,
     /// and only its prefix limit, upwards.
     glob_options: GlobOptions,
-    clipboard: clipboard::Env,
     error_policy: ErrorPolicy,
     objects: Bucket,
     max_parallelism: usize,
@@ -989,8 +1030,8 @@ pub(crate) struct Driver<S: PageSource> {
 }
 
 impl<S: PageSource> Driver<S> {
-    /// Must be called inside a tokio runtime. `size` is the terminal's.
-    pub(crate) fn new(cache: Arc<Cache<S>>, config: Config, size: Size) -> Self {
+    /// Must be called inside a tokio runtime.
+    pub(crate) fn new(cache: Arc<Cache<S>>, config: Config, viewport: Viewport) -> Self {
         let Config {
             bucket,
             objects,
@@ -998,7 +1039,6 @@ impl<S: PageSource> Driver<S> {
             glob,
             glob_options,
             error_policy,
-            clipboard,
         } = config;
         let session = Session::new(
             Arc::clone(&cache),
@@ -1009,7 +1049,7 @@ impl<S: PageSource> Driver<S> {
         );
         let mut app = App::new(bucket);
         app.cache_bytes = cache.stats().stored_bytes;
-        app.view.set_size(size);
+        app.view.set_viewport(viewport);
         let every = |period| {
             let mut interval = tokio::time::interval_at(Instant::now() + period, period);
             interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -1020,7 +1060,6 @@ impl<S: PageSource> Driver<S> {
             session,
             cache,
             glob_options,
-            clipboard,
             error_policy,
             objects,
             max_parallelism,
@@ -1061,29 +1100,16 @@ impl<S: PageSource> Driver<S> {
         self.sheet_settings.set_to(to);
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_clipboard(&mut self, env: clipboard::Env) {
-        self.clipboard = env;
-    }
-
-    /// Wait for the next input. A stop comes first: it must not wait behind
-    /// a stream of keys, and `stops` must see that the input has ended
-    /// before `events` reads it. The terminal comes next, so typing stays
-    /// responsive under a stream of matches; the deadline comes before
+    /// Wait for the next input of the driver's own. The deadline comes before
     /// query events, so a long stream can't delay a refinement, and so do
     /// the downloads, whose clock can't starve what is below it. Every arm
     /// is cancel-safe.
-    pub(crate) async fn next_input<E, T>(&mut self, events: &mut E, stops: &mut T) -> Input
-    where
-        E: Stream<Item = io::Result<Event>> + Unpin,
-        T: Stream<Item = Stop> + Unpin,
-    {
+    pub(crate) async fn next_input(&mut self) -> Input {
         let Driver {
             app,
             session: _,
             cache: _,
             glob_options: _,
-            clipboard: _,
             error_policy: _,
             objects: _,
             max_parallelism: _,
@@ -1102,12 +1128,6 @@ impl<S: PageSource> Driver<S> {
         let reading = running.is_some();
         tokio::select! {
             biased;
-            Some(stop) = stops.next() => Input::Stop(stop),
-            event = events.next() => match event {
-                Some(Ok(event)) => Input::Terminal(event),
-                Some(Err(e)) => Input::TerminalError(e),
-                None => Input::TerminalEnded,
-            },
             // The expression is built even when disabled, so it needs some
             // instant; it is never polled then.
             () = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)),
@@ -1124,27 +1144,21 @@ impl<S: PageSource> Driver<S> {
 
     /// Apply `input`: the one decider for the query state machine. After
     /// every input, whatever it was, the history snapshot is refreshed
-    /// from the session, and then the text selection is checked against the
-    /// lines as they are now.
-    pub(crate) fn apply(&mut self, input: Input) -> io::Result<Flow> {
+    /// from the session.
+    pub(crate) fn apply(&mut self, input: Input) -> Flow {
         let flow = self.apply_input(input);
         let history = self.session.history();
         self.app.view.refresh_history(history);
-        self.app.view.check_selection();
         flow
     }
 
-    fn apply_input(&mut self, input: Input) -> io::Result<Flow> {
+    fn apply_input(&mut self, input: Input) -> Flow {
         match input {
-            Input::Terminal(Event::Key(event)) => {
-                let Some(key) = keys::key(&event) else {
-                    return Ok(Flow::Continue);
-                };
+            Input::Key { key, selected } => {
                 let before = Before {
                     asked: self.app.view.asked,
-                    esc: self.app.view.esc_does(),
+                    esc: self.app.view.esc_does(selected),
                 };
-                self.app.view.selection = None;
                 self.app.view.asked = None;
                 self.app.view.mark_refused = None;
                 let App {
@@ -1164,16 +1178,22 @@ impl<S: PageSource> Driver<S> {
                     let limit = view.limit_box_mut(pattern.value());
                     handle_key(focus, pattern, limit, panes, key)
                 };
-                return Ok(self.apply_outcome(outcome, before));
+                return self.apply_outcome(outcome, before);
             }
-            Input::Terminal(Event::Resize(width, height)) => {
-                self.app.view.set_size(Size { width, height });
+            Input::Press => {
+                if self.app.takes_mouse() {
+                    self.app.view.asked = None;
+                    self.app.view.mark_refused = None;
+                }
             }
-            Input::Terminal(Event::Mouse(event)) => return Ok(self.on_mouse(event)),
-            Input::Terminal(Event::FocusGained | Event::FocusLost | Event::Paste(_)) => {}
-            Input::Stop(stop) => return Err(io::Error::other(stop)),
-            Input::TerminalEnded => return Ok(Flow::Quit),
-            Input::TerminalError(e) => return Err(e),
+            Input::Click(target) => return self.on_click(target),
+            Input::Wheel { pane, wheel } => {
+                if self.app.takes_mouse() {
+                    self.app.view.wheel(pane, wheel);
+                }
+            }
+            Input::Viewport(viewport) => self.app.view.set_viewport(viewport),
+            Input::Other => {}
             Input::Deadline => {
                 self.app.view.deadline = None;
                 let pattern = self.app.pattern.value();
@@ -1203,7 +1223,7 @@ impl<S: PageSource> Driver<S> {
                 }
             }
         }
-        Ok(Flow::Continue)
+        Flow::Continue
     }
 
     /// Act on what a key, or a click on a control, asks for.
@@ -1359,21 +1379,12 @@ impl<S: PageSource> Driver<S> {
         let _ = tokio::time::timeout(STOP_WAIT, drained).await;
     }
 
-    /// Apply a mouse event (ARCHITECTURE.md § TUI § The mouse has the table).
-    fn on_mouse(&mut self, event: MouseEvent) -> Flow {
-        // The sheet covers the rows, and a click elsewhere would move the
-        // focus from under it.
-        if self.app.sheet.is_some() {
+    /// Apply a click: M8, M16, M18 and M20 of the table in ARCHITECTURE.md §
+    /// TUI § The mouse. One on a control or a row that is gone does nothing.
+    fn on_click(&mut self, target: Target) -> Flow {
+        if !self.app.takes_mouse() {
             return Flow::Continue;
         }
-        let MouseEvent {
-            kind,
-            column,
-            row,
-            // A terminal that keeps Shift for itself sends no event.
-            modifiers: _,
-        } = event;
-        let at = Position::new(column, row);
         let App {
             bucket: _,
             focus,
@@ -1382,80 +1393,31 @@ impl<S: PageSource> Driver<S> {
             sheet: _,
             view,
         } = &mut self.app;
-        if kind == MouseEventKind::Down(MouseButton::Left) {
-            view.asked = None;
-            view.mark_refused = None;
-        }
+        let click = match target {
+            Target::Pattern => Click::Pattern,
+            Target::Limit => match view.limit_box(pattern.value()) {
+                Some(limit) => Click::Limit(limit),
+                None => return Flow::Continue,
+            },
+            Target::Download => Click::Download(pattern),
+            Target::Row(row) => match view.select_row(row) {
+                Some(pane) => Click::Row(pane),
+                None => return Flow::Continue,
+            },
+            Target::Mark(row) => match view.select_row(row) {
+                Some(Pane::Results) => Click::Mark,
+                // It has no marks.
+                Some(Pane::History) => Click::Row(Pane::History),
+                None => return Flow::Continue,
+            },
+        };
+        let outcome = handle_click(focus, click);
         // No click asks a question or answers one.
         let before = Before {
             asked: None,
             esc: EscDoes::Nothing,
         };
-        let limit = view.limit_box(pattern.value());
-        let control = view.areas(LimitShown::of(limit)).control_at(at);
-        let pane = match control {
-            Some(Focus::Results) => Some(Pane::Results),
-            Some(Focus::History) => Some(Pane::History),
-            Some(Focus::Pattern | Focus::Download | Focus::Limit) | None => None,
-        };
-        let button = match kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                // A control that takes no drag acts on the press.
-                let click = match (control, limit) {
-                    (Some(Focus::Pattern), _) => Some(Click::Pattern),
-                    (Some(Focus::Limit), Some(limit)) => Some(Click::Limit(limit)),
-                    (Some(Focus::Download), _) => Some(Click::Download(pattern)),
-                    (Some(Focus::Limit), None)
-                    | (Some(Focus::Results | Focus::History) | None, _) => None,
-                };
-                if let Some(click) = click {
-                    let outcome = handle_click(focus, click);
-                    view.selection = None;
-                    return self.apply_outcome(outcome, before);
-                }
-                Button::Press(pane)
-            }
-            MouseEventKind::Drag(MouseButton::Left) => Button::Drag,
-            MouseEventKind::Up(MouseButton::Left) => Button::Release,
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                if let Some(pane) = pane {
-                    let items = usize::from(WHEEL_ROWS / render::rows_each(pane));
-                    view.wheel(
-                        pane,
-                        if kind == MouseEventKind::ScrollUp {
-                            Wheel::Up(items)
-                        } else {
-                            Wheel::Down(items)
-                        },
-                    );
-                }
-                return Flow::Continue;
-            }
-            MouseEventKind::Down(MouseButton::Right | MouseButton::Middle)
-            | MouseEventKind::Drag(MouseButton::Right | MouseButton::Middle)
-            | MouseEventKind::Up(MouseButton::Right | MouseButton::Middle)
-            | MouseEventKind::Moved
-            | MouseEventKind::ScrollLeft
-            | MouseEventKind::ScrollRight => return Flow::Continue,
-        };
-        let held = view.selection.take();
-        let text = |pane| view.pane_text(pane);
-        let (selection, act) = Selection::on_mouse(held, button, at, text, &self.clipboard);
-        view.selection = selection;
-        match act {
-            Act::Nothing => Flow::Continue,
-            Act::Copy { text, mode } => Flow::Copy { text, mode },
-            Act::Click(pane, line) => {
-                view.select_line(pane, line);
-                let click = if render::in_mark_column(pane, view.pane_area(pane), at) {
-                    Click::Mark
-                } else {
-                    Click::Row(pane)
-                };
-                let outcome = handle_click(focus, click);
-                self.apply_outcome(outcome, before)
-            }
-        }
+        self.apply_outcome(outcome, before)
     }
 
     /// Start the pattern as the current query. The session cancels the one
@@ -1522,11 +1484,11 @@ impl<S: PageSource> Driver<S> {
             history_selected: _,
             marks: _,
             marked_list: _,
+            next_list: _,
             mark_refused: _,
             deadline: _,
             size_stale: _,
-            size: _,
-            selection: _,
+            viewport: _,
             downloads,
             asked: _,
         } = &mut self.app.view;
