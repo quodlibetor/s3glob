@@ -665,7 +665,7 @@ async fn a_key_press_drops_the_selection() {
     let mut h = listing(&KEYS, "foo/*").await;
     for held in [Held::Pressed, Held::Dragging, Held::Copied] {
         h.hold(held).await;
-        h.send(Event::Key(KeyClass::Release.example()));
+        h.send(released(KeyCode::Char('x')));
         h.step().await;
         assert_eq!(h.held(), held.name());
         h.press(KeyCode::F(5)).await;

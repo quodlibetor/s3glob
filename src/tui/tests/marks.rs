@@ -34,7 +34,7 @@ impl<S: PageSource> Harness<S> {
     }
 
     pub(super) async fn class(&mut self, class: KeyClass) {
-        self.send(Event::Key(class.example()));
+        self.send(Event::Key(event_of(class.example())));
         self.step().await;
     }
 
@@ -716,7 +716,8 @@ async fn a_prefix_cannot_be_marked_and_says_so() {
     h.press(SPACE).await;
     assert_eq!((h.hint_line().as_str(), h.selected_file()), (WORDS, 0));
     // A release is no press.
-    h.class(KeyClass::Release).await;
+    h.send(released(KeyCode::Char('x')));
+    h.step().await;
     assert_eq!(h.hint_line(), WORDS);
     h.press(KeyCode::F(5)).await;
     assert_eq!(h.hint_line(), hints);

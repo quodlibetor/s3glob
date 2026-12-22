@@ -10,12 +10,12 @@
 
 use std::path::{Path, PathBuf};
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tui_input::InputRequest;
 
 use super::downloads::{DownloadOf, SetOf};
 use super::driver::{Matched, Outcome, PhaseView, QueryView, Rows, RowsState};
 use super::input::{Hint, KeyClass, ResultsShow};
+use super::key::{Key, KeyCode};
 use super::line_edit::{LineBox, request};
 use super::marks::Marks;
 use crate::download::{CommonDir, KeyRefusal, local_path, prefix_to_strip};
@@ -293,7 +293,7 @@ impl Sheet {
 
     /// Apply `key` to To as a line edit. The text the box opened with goes
     /// at the first character typed; any other edit keeps it.
-    fn edit_to(&mut self, key: &KeyEvent) {
+    fn edit_to(&mut self, key: &Key) {
         let Some(edit) = request(key) else {
             return;
         };
@@ -704,12 +704,9 @@ pub(crate) fn handle_key(
     sheet: &mut Sheet,
     choices: &[What],
     plan: Result<Plan, StartRefusal>,
-    key: KeyEvent,
+    key: Key,
 ) -> SheetOutcome {
-    if key.kind != KeyEventKind::Press {
-        return SheetOutcome::Stay;
-    }
-    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+    if key.is_ctrl_c() {
         return SheetOutcome::Quit;
     }
     match (sheet.field, key.code) {
@@ -725,7 +722,7 @@ pub(crate) fn handle_key(
         (Field::To, _) => sheet.edit_to(&key),
         (_, KeyCode::Left) => sheet.change(Step::Previous, choices),
         (_, KeyCode::Right) => sheet.change(Step::Next, choices),
-        (_, KeyCode::Char(c)) if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
+        (_, KeyCode::Char(c)) if key.modifiers.at_most_shift() => {
             return if c == 'q' {
                 SheetOutcome::Close
             } else {

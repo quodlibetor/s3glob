@@ -14,6 +14,8 @@ mod clipboard;
 mod downloads;
 mod driver;
 mod input;
+mod key;
+mod keys;
 mod limit;
 mod line_edit;
 mod line_view;

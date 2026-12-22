@@ -76,7 +76,8 @@ tokio.workspace = true
 tracing.workspace = true
 tokio-util.workspace = true
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
-tui-input = "0.15.6"
+# Without its default features, which are its terminal backend.
+tui-input = { version = "0.15.6", default-features = false }
 # Exact: the crate is young, and an upgrade should be read before it is
 # taken. No default features: its `TerminalGuard` installs a panic hook of
 # its own.

@@ -5,9 +5,8 @@
 
 use std::num::NonZeroUsize;
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-
 use super::downloads::EntryDownload;
+use super::key::{Key, KeyCode, Modifiers};
 use super::limit::LimitBox;
 use super::line_edit::{Applied, LineBox};
 use super::marks::Marking;
@@ -244,7 +243,7 @@ pub(crate) fn handle_key(
     pattern: &mut LineBox,
     limit: Option<&mut LimitBox>,
     panes: Panes,
-    key: KeyEvent,
+    key: Key,
 ) -> KeyOutcome {
     let at = focus.get(LimitShown::of(limit.as_deref()));
     let outcome = key_outcome(focus, pattern, limit, panes, key);
@@ -264,13 +263,9 @@ fn key_outcome(
     pattern: &mut LineBox,
     limit: Option<&mut LimitBox>,
     panes: Panes,
-    key: KeyEvent,
+    key: Key,
 ) -> KeyOutcome {
-    // Some terminals (Windows) also report releases; a key acts once.
-    if key.kind != KeyEventKind::Press {
-        return KeyOutcome::Nothing;
-    }
-    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+    if key.is_ctrl_c() {
         return KeyOutcome::Quit(Quit::Now);
     }
     let Panes {
@@ -327,14 +322,14 @@ fn key_outcome(
                 _ => limit.apply(&key),
             }
         }
-        (Focus::Results, KeyCode::Char(' ')) if unmodified(key) => {
+        (Focus::Results, KeyCode::Char(' ')) if key.modifiers.at_most_shift() => {
             return KeyOutcome::Mark(Marking::ToggleAndDown);
         }
         // Before the plain arrows, so that Shift+Up on the first row stays.
-        (Focus::Results, KeyCode::Down) if key.modifiers == KeyModifiers::SHIFT => {
+        (Focus::Results, KeyCode::Down) if key.modifiers == Modifiers::SHIFT => {
             return KeyOutcome::Mark(Marking::RunDown);
         }
-        (Focus::Results, KeyCode::Up) if key.modifiers == KeyModifiers::SHIFT => {
+        (Focus::Results, KeyCode::Up) if key.modifiers == Modifiers::SHIFT => {
             return KeyOutcome::Mark(Marking::RunUp);
         }
         (Focus::Results, KeyCode::Esc) => return KeyOutcome::Back,
@@ -355,7 +350,7 @@ fn key_outcome(
                     focus.set(Focus::Pattern);
                     return KeyOutcome::Pick(Then::Edit);
                 }
-                KeyCode::Char('d') if key.modifiers.is_empty() => match results {
+                KeyCode::Char('d') if key.modifiers == Modifiers::NONE => match results {
                     ResultsShow::MarkedList => return KeyOutcome::OpenMarkedSheet,
                     ResultsShow::Search if pattern.value().is_empty() => {
                         focus.set(Focus::Pattern);
@@ -387,13 +382,13 @@ fn key_outcome(
                     HistoryAt::Marked => {}
                     HistoryAt::Query | HistoryAt::OffScreen => return KeyOutcome::Rerun,
                 },
-                KeyCode::Char('d') if key.modifiers.is_empty() => {
+                KeyCode::Char('d') if key.modifiers == Modifiers::NONE => {
                     return match history {
                         HistoryAt::Marked => KeyOutcome::OpenMarkedSheet,
                         HistoryAt::Query | HistoryAt::OffScreen => KeyOutcome::OpenSheetForEntry,
                     };
                 }
-                KeyCode::Char('x') if key.modifiers.is_empty() => {
+                KeyCode::Char('x') if key.modifiers == Modifiers::NONE => {
                     return KeyOutcome::CancelDownloads;
                 }
                 _ => return type_into_pattern(focus, pattern, key),
@@ -411,7 +406,7 @@ pub(crate) fn handle_sheet_key(
     open: &mut Option<Sheet>,
     choices: &[What],
     plan: Result<Plan, StartRefusal>,
-    key: KeyEvent,
+    key: Key,
 ) -> KeyOutcome {
     let Some(sheet) = open else {
         return KeyOutcome::Nothing;
@@ -444,17 +439,11 @@ fn selection_move(code: KeyCode) -> Option<Move> {
     }
 }
 
-/// Whether `key` comes with no modifier but Shift, which a character can
-/// need.
-fn unmodified(key: KeyEvent) -> bool {
-    (key.modifiers - KeyModifiers::SHIFT).is_empty()
-}
-
 /// A printable character with no command where it lands moves focus to the
 /// pattern box and is typed there, so typing starts a new ls. Any other
 /// key does nothing.
-fn type_into_pattern(focus: &mut StoredFocus, pattern: &mut LineBox, key: KeyEvent) -> KeyOutcome {
-    if !matches!(key.code, KeyCode::Char(_)) || !unmodified(key) {
+fn type_into_pattern(focus: &mut StoredFocus, pattern: &mut LineBox, key: Key) -> KeyOutcome {
+    if !matches!(key.code, KeyCode::Char(_)) || !key.modifiers.at_most_shift() {
         return KeyOutcome::Nothing;
     }
     focus.set(Focus::Pattern);
@@ -463,7 +452,7 @@ fn type_into_pattern(focus: &mut StoredFocus, pattern: &mut LineBox, key: KeyEve
     edit(pattern, key)
 }
 
-fn edit(pattern: &mut LineBox, key: KeyEvent) -> KeyOutcome {
+fn edit(pattern: &mut LineBox, key: Key) -> KeyOutcome {
     match pattern.apply(&key) {
         Applied::Changed => KeyOutcome::Edited,
         Applied::Unchanged | Applied::Unbound => KeyOutcome::Nothing,
@@ -496,7 +485,6 @@ macro_rules! key_classes {
 }
 
 key_classes!(
-    Release,
     CtrlC,
     Tab,
     BackTab,
@@ -539,25 +527,18 @@ key_classes!(
 #[cfg(test)]
 impl KeyClass {
     /// A representative key of the class.
-    pub(crate) fn example(self) -> KeyEvent {
-        use ratatui::crossterm::event::KeyEventState;
-        let plain = |code| KeyEvent::new(code, KeyModifiers::NONE);
-        let ctrl = |code| KeyEvent::new(code, KeyModifiers::CONTROL);
+    pub(crate) fn example(self) -> Key {
+        let plain = |code| Key::new(code, Modifiers::NONE);
+        let ctrl = |code| Key::new(code, Modifiers::CTRL);
         match self {
-            KeyClass::Release => KeyEvent {
-                code: KeyCode::Char('x'),
-                modifiers: KeyModifiers::NONE,
-                kind: KeyEventKind::Release,
-                state: KeyEventState::NONE,
-            },
             KeyClass::CtrlC => ctrl(KeyCode::Char('c')),
-            KeyClass::ShiftChar => KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT),
+            KeyClass::ShiftChar => Key::new(KeyCode::Char('X'), Modifiers::SHIFT),
             KeyClass::CtrlChar => ctrl(KeyCode::Char('x')),
-            KeyClass::AltChar => KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+            KeyClass::AltChar => Key::new(KeyCode::Char('x'), Modifiers::ALT),
             KeyClass::CtrlRight => ctrl(KeyCode::Right),
             KeyClass::CtrlDown => ctrl(KeyCode::Down),
-            KeyClass::ShiftUp => KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT),
-            KeyClass::ShiftDown => KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT),
+            KeyClass::ShiftUp => Key::new(KeyCode::Up, Modifiers::SHIFT),
+            KeyClass::ShiftDown => Key::new(KeyCode::Down, Modifiers::SHIFT),
             KeyClass::Tab => plain(KeyCode::Tab),
             KeyClass::BackTab => plain(KeyCode::BackTab),
             KeyClass::Right | KeyClass::RightNotAtEnd => plain(KeyCode::Right),
@@ -581,7 +562,7 @@ impl KeyClass {
             KeyClass::Char => plain(KeyCode::Char('a')),
             KeyClass::Digit => plain(KeyCode::Char('7')),
             KeyClass::Backspace => plain(KeyCode::Backspace),
-            KeyClass::Unused => plain(KeyCode::F(5)),
+            KeyClass::Unused => plain(KeyCode::Other),
         }
     }
 }

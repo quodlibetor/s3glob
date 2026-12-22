@@ -3,9 +3,9 @@
 
 use std::num::{IntErrorKind, NonZeroUsize};
 
-use ratatui::crossterm::event::KeyEvent;
 use tui_input::InputRequest;
 
+use super::key::Key;
 use super::line_edit::{LineBox, request};
 use crate::glob_matcher::PrefixLimit;
 
@@ -60,7 +60,7 @@ impl LimitBox {
 
     /// Apply `key` as a line edit; a character other than a digit is
     /// ignored.
-    pub(crate) fn apply(&mut self, key: &KeyEvent) {
+    pub(crate) fn apply(&mut self, key: &Key) {
         if let Some(InputRequest::InsertChar(c)) = request(key)
             && !c.is_ascii_digit()
         {

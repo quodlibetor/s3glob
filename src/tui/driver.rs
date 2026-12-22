@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, Stream, StreamExt as _};
-use ratatui::crossterm::event::{Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect, Size};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tui_panel_select::ClipboardMode;
@@ -25,6 +25,7 @@ use super::input::{
     Click, HistoryAt, KeyOutcome, Pane, Panes, Quit, ResultsAt, ResultsShow, Then, handle_click,
     handle_key, handle_sheet_key,
 };
+use super::keys;
 use super::limit::LimitBox;
 use super::marks::{Mark, MarkRefusal, MarkedList, Marking, Marks, Source, can_mark};
 use super::render;
@@ -1135,16 +1136,17 @@ impl<S: PageSource> Driver<S> {
 
     fn apply_input(&mut self, input: Input) -> io::Result<Flow> {
         match input {
-            Input::Terminal(Event::Key(key)) => {
+            Input::Terminal(Event::Key(event)) => {
+                let Some(key) = keys::key(&event) else {
+                    return Ok(Flow::Continue);
+                };
                 let before = Before {
                     asked: self.app.view.asked,
                     esc: self.app.view.esc_does(),
                 };
-                if key.kind == KeyEventKind::Press {
-                    self.app.view.selection = None;
-                    self.app.view.asked = None;
-                    self.app.view.mark_refused = None;
-                }
+                self.app.view.selection = None;
+                self.app.view.asked = None;
+                self.app.view.mark_refused = None;
                 let App {
                     bucket: _,
                     focus,

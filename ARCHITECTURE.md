@@ -3795,10 +3795,10 @@ editing*). `line_edit` shows the rest of the core and the apps only `LineBox`
 and `Applied`. `InputRequest` stays inside `app`, and the apps don't depend on
 `tui-input`, so they can't name its types.
 
-The library's key map takes crossterm events, so it goes with the backend.
-`line_edit::request` becomes one table from `Key` to `InputRequest`: `ADDED`
-and the library's rows. `line_editing_keys_do_what_they_say` already pins every
-binding over its product of keys and modifiers, and shows that none changed.
+`line_edit::request` is one table from `Key` to `InputRequest`, and
+`tui-input` is built without its terminal backend, whose key map takes
+crossterm events. `line_editing_keys_do_what_they_say` pins every binding over
+its product of keys and modifiers.
 
 The driver has one path from there: only `Applied::Changed` in the pattern arms
 the debounce, a whole new text goes through `replace`, and an emptied pattern
@@ -4269,7 +4269,6 @@ control*).
 
 | Key | Focus | Focus becomes | `KeyOutcome` |
 | --- | --- | --- | --- |
-| any key whose kind is not `Press` | any | unchanged | `Nothing` (some terminals also report releases; a key acts once) |
 | Ctrl-C | any | unchanged | `Quit(Now)` |
 | a key that acts on the selected row (below), that row off screen | `Results`, `History` | unchanged | `Show(pane)`, and nothing else: the rows below don't apply |
 | Tab | `Results` | unchanged | `Pick(Then::Run)` |
@@ -4395,7 +4394,7 @@ data: `input::hints(Focus, LimitShown) -> &'static [Hint]`, joined with
 &'static str, to: Option<Focus> }`: the key classes it names, its words
 and, when the words name a control as where the key goes, that control.
 `KeyClass` is in `tui::input`, declared with its list by one macro, with
-`KeyClass::example(self) -> KeyEvent`, a representative key. So a hint
+`KeyClass::example(self) -> Key`, a representative key. So a hint
 names keys, and `key_table_is_exhaustive` checks every hint through
 `handle_key`, under both `LimitShown` values and every value of `Panes`:
 
@@ -4539,11 +4538,13 @@ engine over a fake keyspace holding `a*b.txt` beside `aXb.txt`.
 
 #### Line editing
 
-**Every text box edits through `tui-input`, with one small table of
-additions.** The library is chosen, not written: `tui-input` owns the
-buffer, the cursor, the edit operations, the kill buffer and its default
-key map; the TUI adds only the keys that map misses, through the
-library's own extension point, `Input::handle(InputRequest)`.
+**Every text box edits through `tui-input`, with one key table of the
+app's own.** The library is chosen, not written: `tui-input` owns the
+buffer, the cursor, the edit operations and the kill buffer. Which key
+asks for which edit is the app's table, over its own `Key`, and it reaches
+the library through `Input::handle(InputRequest)`. So the library is
+built without its default features, which are a terminal backend and a
+key map over that backend's events.
 
 **Why `tui-input`.** The candidates, compared on the 028 bindings
 (emacs keys, Home/End, Ctrl/Alt word moves and deletes, Cmd as `SUPER`),
@@ -4551,27 +4552,26 @@ on fit for a one-line box, on ratatui 0.30, on licence (all are
 permissive) and on what the TUI would still add. Each was checked at the
 version the table names, the latest on crates.io when it was compared.
 
-| Crate | Fit | What its default map already does | What we would add |
+| Crate | Fit | What its default map does | What that map lacks |
 | --- | --- | --- | --- |
 | `tui-input` 0.15.6 (MIT; already a dependency) | one-line input by design; `Input` holds no widget, so the pattern box keeps its own render (*The pattern box*) | characters (none, Shift, Ctrl+Alt for AltGr), Backspace, `C-h`, Delete, Left/`C-b`, Right/`C-f`, Ctrl-Left/Right, Home/`C-a`, End/`C-e`, `C-w`, Alt-Backspace, Ctrl-Delete, `C-k`, `C-y` (`backend::crossterm::to_input_request`) | `C-d`; `M-b`/`M-f`/`M-d` as crossterm reports them; Alt-Left/Right; Ctrl-Backspace; Alt-Delete; Super-Left/Right/Backspace; `C-u` to the start |
 | `ratatui-textarea` 0.9.5 (MIT; the ratatui org's fork of `tui-textarea`, on `ratatui-core` 0.1) | a multi-line editor: Enter inserts a newline, Up/Down/`C-n`/`C-p`/PgUp/PgDn/`M-<`/`M->` move between lines, Tab inserts a tab, and its widget does the rendering | the emacs set including `M-b`/`M-f`/`M-d` on Alt, `C-d`, Home/End, Ctrl-Left/Right, Alt-Backspace and Alt-Delete, plus undo/redo and Shift selection | Super keys are impossible through its map, since its `Input` keeps only ctrl, alt and shift; Alt-Left/Right; Ctrl-Backspace; Ctrl-Delete; `C-u`, which it binds to undo; blocking every multi-line key above; a new pattern-box render |
 | `rat-text` 4.0.1 (MIT/Apache-2.0; part of the rat-salsa framework) | a one-line `TextInput`, but inside rat-salsa's focus and event model, with `ropey` and several `rat-*` crates | CUA keys: `C-a` selects all, `C-c`/`C-x`/`C-v` copy, cut and paste, `C-z` undoes; Home/End, Ctrl-Left/Right, Alt-Left/Right, Ctrl/Alt-Backspace, Ctrl-Delete | the whole emacs set, overriding its CUA meanings of `C-a`, `C-d` and others |
 | `edtui` 0.11 (MIT) | a vim-modal editor | vim modes | out: the boxes are not modal |
 
-`tui-input` needs the fewest additions, every one of them a single
-`InputRequest` the library already implements, and it costs no new
-dependency and no render change. `ratatui-textarea` covers more emacs
+Every binding is a single `InputRequest` that `tui-input` already
+implements, and it costs no new dependency and no render change. `ratatui-textarea` covers more emacs
 keys but would need as many overrides, plus suppressing a multi-line
 editor's keys, and still could not see Cmd.
 
 **The map and the box.** `tui::line_edit` holds both:
 
 ```text
-line_edit::ADDED: &[(KeyCode, KeyModifiers, InputRequest)]    the additions, consulted first
-line_edit::request(&KeyEvent) -> Option<InputRequest>         ADDED, else tui-input's to_input_request
+line_edit::EDITS: &[(KeyCode, Modifiers, InputRequest)]       every key that edits, but those that type
+line_edit::request(&Key) -> Option<InputRequest>              EDITS, else the character the key types
 
 LineBox                                                       a text box's text; owns a tui_input::Input, private
-  LineBox::apply(&mut self, &KeyEvent) -> Applied             Changed | Unchanged | Unbound
+  LineBox::apply(&mut self, &Key) -> Applied                  Changed | Unchanged | Unbound
   LineBox::replace(&mut self, text: String)                   the whole text; cursor at the end; kill buffer kept
   LineBox::go_to_end(&mut self)                               cursor to the end; text unchanged
   LineBox::value(&self) -> &str, cursor(&self) -> usize
@@ -4586,8 +4586,8 @@ new text through `replace`, and `go_to_end`.
 - `apply` runs `request(key)` with `Input::handle`, and decides
   `Applied`: `Changed` when the text differs after the edit, `Unchanged`
   when the key is bound but the text is the same (a cursor move, or a
-  delete with nothing to delete), and `Unbound` when neither source maps
-  the key. It compares the text before and after rather than trust
+  delete with nothing to delete), and `Unbound` when the key is no line
+  edit. It compares the text before and after rather than trust
   `StateChanged::value`, which `DeleteTillEnd` reports as true with the
   cursor already at the end (`tui-input` 0.15's `Input::handle`).
   `handle_key` turns `Changed` into `Edited` and the other two into
@@ -4607,15 +4607,12 @@ new text through `replace`, and `go_to_end`.
   the results or the history extends the glob.
 
 `request` is the one decider for which key is which edit: a key in
-`ADDED` (modifiers matched exactly) takes that row's request; any other
-key goes to `tui_input::backend::crossterm::to_input_request`, the
-library's own map.
+`EDITS` takes that row's request, and any other character with no
+modifier, with Shift, or with Ctrl+Alt (how Windows reports AltGr) is
+inserted.
 
 **The mechanical check.** clippy's `disallowed-methods` lists every way
-to feed keys to `tui-input` or change an `Input` directly:
-`tui_input::backend::crossterm::EventHandler::handle_event`,
-`tui_input::backend::crossterm::to_input_request`,
-`tui_input::Input::handle`, `Input::new`, `Input::with_value`,
+to change an `Input` directly: `tui_input::Input::handle`, `Input::new`, `Input::with_value`,
 `Input::with_cursor`, `Input::reset` and `Input::value_and_reset`. Each
 use inside `line_edit` carries an `#[expect(clippy::disallowed_methods,
 reason = ...)]`, and there are no others: a box that matched keys
@@ -4624,25 +4621,26 @@ itself and called `Input::handle`, or rebuilt its `Input` to set a text
 build a box through a `#[cfg(test)] LineBox::with_cursor(text, cursor)`
 inside `line_edit`, for the same reason.
 
-**`ADDED`.** Each row is a gap in, or one override of, the library's
-map:
+**`EDITS`.** Emacs's keys, readline's, and each platform's own:
 
-| Key | `InputRequest` | Why the library's map is not enough |
+| Key | `InputRequest` | Note |
 | --- | --- | --- |
-| `C-d` | `DeleteNextChar` | unbound |
-| `M-b` (`ALT`) | `GoToPrevWord` | bound only on `META`, but crossterm reports an Esc-prefixed key as `ALT` (`crossterm` 0.29 `event/sys/unix/parse.rs`, whose `ESC` arm adds `KeyModifiers::ALT`) and reports `META` only under the kitty protocol, for a terminal with a real Meta key |
-| `M-f` (`ALT`) | `GoToNextWord` | as `M-b` |
-| `M-d` (`ALT` or `META`) | `DeleteNextWord` | unbound on `ALT`; on `META` the library deletes the previous word, the opposite of emacs |
-| Alt-Left, Alt-Right | `GoToPrevWord`, `GoToNextWord` | unbound; macOS Option-arrows arrive so from terminals that send xterm modifiers (`CSI 1;3D`) |
-| Ctrl-Backspace | `DeletePrevWord` | unbound; Windows and Linux's word delete |
-| Alt-Delete | `DeleteNextWord` | unbound |
-| Super-Left, Super-Right | `GoToStart`, `GoToEnd` | unbound; Cmd-arrows under the kitty protocol |
-| Super-Backspace | `DeleteFromStart` | unbound; Cmd-Backspace under the kitty protocol |
-| `C-u` | `DeleteFromStart` | an override: the library deletes the whole line, where readline and macOS (Cmd-Backspace arrives as `C-u` from terminals that translate it) delete to the start |
+| Left, `C-b`; Right, `C-f` | `GoToPrevChar`; `GoToNextChar` | |
+| Backspace, `C-h`; Delete, `C-d` | `DeletePrevChar`; `DeleteNextChar` | |
+| Ctrl-Left, Alt-Left, `M-b`; Ctrl-Right, Alt-Right, `M-f` | `GoToPrevWord`; `GoToNextWord` | macOS Option-arrows arrive as Alt-arrows from terminals that send xterm modifiers (`CSI 1;3D`) |
+| `C-w`, Alt-, Meta- and Ctrl-Backspace | `DeletePrevWord` | Ctrl-Backspace is Windows and Linux's word delete |
+| `M-d`, Ctrl-Delete, Alt-Delete | `DeleteNextWord` | |
+| Home, `C-a`, Super-Left; End, `C-e`, Super-Right | `GoToStart`; `GoToEnd` | Cmd-arrows under the kitty protocol |
+| `C-u`, Super-Backspace | `DeleteFromStart` | as in readline and on macOS (Cmd-Backspace arrives as `C-u` from terminals that translate it), and not the whole line |
+| `C-k`; `C-y` | `DeleteTillEnd`; `Yank` | |
 
-Everything else is the library's. Modifiers match exactly, in `ADDED` as
-in the library, so Shift with an arrow or Home does nothing (there is no
-selection). In the pattern box `handle_key`'s own rows come first: Tab,
+`M-` is both `ALT` and `META`: crossterm reports an Esc-prefixed key as
+`ALT` (`crossterm` 0.29 `event/sys/unix/parse.rs`, whose `ESC` arm adds
+`KeyModifiers::ALT`), and reports `META` only under the kitty protocol, for
+a terminal with a real Meta key.
+
+Modifiers match exactly, so Shift with an arrow or Home does nothing (there
+is no selection). In the pattern box `handle_key`'s own rows come first: Tab,
 Shift-Tab, Enter, Down, Ctrl-C, and Right at the end of the text keep
 their table meaning, and `C-f` at the end of the text does nothing (only
 the arrow crosses to the button). `C-d` deletes, as in readline
@@ -4918,7 +4916,7 @@ whole raise is Tab, Tab, Enter.
 LimitBox { hit: PrefixLimit, text: LineBox }      fields private
   LimitBox::new(hit) -> LimitBox                  text = suggested(&hit), cursor at the end
   LimitBox::raised(&self) -> Result<NonZeroUsize, NotALimit>
-  LimitBox::apply(&mut self, &KeyEvent)           a line edit; a character other than a digit is ignored
+  LimitBox::apply(&mut self, &Key)                a line edit; a character other than a digit is ignored
 NotALimit = Empty | TooLarge | NotAbove(NonZeroUsize)
 ```
 
@@ -6127,7 +6125,7 @@ complete: the words may claim too little, never too much.
 
 #### Keys in the sheet
 
-`sheet::handle_key(&mut Sheet, &[What], Result<Plan, StartRefusal>, KeyEvent) ->
+`sheet::handle_key(&mut Sheet, &[What], Result<Plan, StartRefusal>, Key) ->
 SheetOutcome` is the decider. `input::handle_sheet_key` calls it, applies
 the focus change, and returns a `KeyOutcome`, so `tui::input` stays the
 only writer of focus. What's choices, `Sheet::choices(&QueryView)`, are apart
@@ -6136,7 +6134,6 @@ the objects, so `KeyOutcome` can't be `Copy`.
 
 | Key | Field | Does | `KeyOutcome` |
 | --- | --- | --- | --- |
-| not a `Press` | any | nothing | `Nothing` |
 | Ctrl-C | any | | `Quit(Now)` |
 | Esc | any | closes the sheet; focus is the control it was opened from, which is the button after a click on it | `Nothing` |
 | Enter, the plan is `Ok` | any | closes the sheet; focus becomes `History` | `StartDownload(plan.take())` |
@@ -6877,8 +6874,8 @@ drops the selection** itself (query row 25), whatever it shows.
 | the terminal changes size | dropped |
 | the download sheet opens | dropped: it opens by a key press or a press on the button (M18) |
 
-A **key press** also drops it (`apply`, before `handle_key`, for a key of
-kind `Press`), whatever the key does, so the notice below goes and the key
+A **key press** also drops it (`apply`, before `handle_key`; a release is no
+`Key` and drops nothing), whatever the key does, so the notice below goes and the key
 hints are back. Ctrl-C quits as ever: the text was copied at the release.
 `a_key_press_drops_the_selection` pins it.
 
@@ -7281,7 +7278,7 @@ process-global; its tests rely on nextest's one process per test.
 | `EntryId`s are never reused, and an entry's id is stable across its runs | the history's counter, taken under its lock; H2 keeps the id. `the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top` |
 | Shift-Tab visits every control, and `prev` undoes `next`; Tab follows `next` everywhere but the results, where it picks | exhaustive `match`es in `next` and `prev`; `focus_cycle_visits_every_control_and_shift_tab_reverses_it` over `Focus::ALL`, whose completeness its own exhaustive `match` checks; `key_table_is_exhaustive` pins Tab's row per focus |
 | A picked match's pattern matches exactly that key (a key ending in the delimiter: exactly its children one level down) | `glob_matcher::pattern_for_match` is the only producer of picked text, and `escape_literal` escapes every member of `GLOB_CHARS`; `pattern_for_match_matches_exactly_its_key` over generated keys that each hold a glob character, against near keys, for both `cross_delim` values and for delimiters that are glob characters; `tab_in_the_results_runs_the_match_and_drills_down` through the real engine |
-| Every text box is a `LineBox`: keys change it only through `LineBox::apply`, so every box has the same keys, and a whole new text only through `LineBox::replace`, which keeps the kill buffer | `LineBox`'s `Input` is private to `line_edit`; clippy `disallowed-methods` on `tui-input`'s `EventHandler::handle_event`, `to_input_request`, `Input::handle`, `Input::new`, `Input::with_value`, `Input::with_cursor`, `Input::reset` and `Input::value_and_reset`, with `expect`s only inside `line_edit`; `line_editing_keys_do_what_they_say` |
+| Every text box is a `LineBox`: keys change it only through `LineBox::apply`, so every box has the same keys, and a whole new text only through `LineBox::replace`, which keeps the kill buffer | `LineBox`'s `Input` is private to `line_edit`; clippy `disallowed-methods` on `tui-input`'s `Input::handle`, `Input::new`, `Input::with_value`, `Input::with_cursor`, `Input::reset` and `Input::value_and_reset`, with `expect`s only inside `line_edit`; `line_editing_keys_do_what_they_say` |
 | A line-editing key changes the pattern's text only if `apply` says `Changed`, and only `Changed` arms the debounce; Tab and Enter in the results and Enter and `r` in the history change it through `replace` (rows 31, 33, 35, 36), as `d` in the history does (row 41) | `LineBox::apply` compares the text before and after; `the_kill_buffer_is_the_librarys_and_replace_keeps_it` includes `C-k` at the end of the text, which `tui-input` reports as a change |
 | The keyboard protocol the TUI pushes is popped on every way out | `TerminalGuard` records the push and `restore_once` pops it, on return, on drop and in the panic hook; the protocol's per-screen stack drops it with the alternate screen anyway. `a_signal_ends_the_tui_and_restores_the_terminal` |
 | Once the TUI holds the terminal, the first stop signal, and the end of the terminal's input, end it as an error does, unless its thread is blocked: the terminal restored, the downloads stopped, exit 1 | `Stops`, first in `next_input`'s select, and row 29a; the tests in `tests/tui_pty.rs`, `a_stop_during_a_download_leaves_no_partial_file` |
@@ -7317,7 +7314,7 @@ process-global; its tests rely on nextest's one process per test.
 | The sheet's count and preview are of what it would download: the current query's, or the marks | keys go to the sheet and the deadline is clear while it is open, so nothing issues; `sheet::plan` reads the rows only when the current query owns them; `opening_the_sheet_issues_the_pattern_in_the_box` |
 | While the sheet is open no text is selected and no mouse event does anything | each way to open it is a key press or a press on the button, and both drop the selection; `Driver::on_mouse` returns before `Selection::on_mouse` while `App::sheet` is `Some`. `the_open_sheet_ignores_the_mouse` |
 | Text from a key, in the sheet or a download's words, shows every character | the sheet's boxes, keys and paths go through `LineView`, the words through `line_view::graphemes`; `keys_in_the_sheet_and_the_words_are_marked` |
-| A key acts once | the `Press` filter in `handle_key`; `keys_that_leave_the_text_alone_change_no_query` sends a release |
+| A key acts once | `keys::key` makes no `Key` of a release or a repeat; `a_press_is_its_key_and_a_release_or_a_repeat_is_none`; `keys_that_leave_the_text_alone_change_no_query` sends a release |
 | Mouse capture is undone on every way out | `TerminalGuard` records it before it asks, and `restore_once` undoes it, first; `the_terminal_is_restored_in_order_and_once`, `a_signal_ends_the_tui_and_restores_the_terminal` |
 | A selection's highlight is over the text it copies | `Selection::check` after every input drops one whose lines changed, and a new terminal size drops any; drawing and copying read the same `render::shown`; `a_selection_lasts_while_its_lines_stay_put` compares, after each step, the highlighted cells of the buffer with the panel's text |
 | Every copied grapheme is drawn, in at least one column | `render::shown` replaces the ones that would not be; `runs_cover_the_text_and_fit_the_width` |
@@ -7331,7 +7328,8 @@ process-global; its tests rely on nextest's one process per test.
 | Rule | Decider | Consumers |
 | --- | --- | --- |
 | What a key does, and where focus goes | `input::handle_key`, returning `KeyOutcome`; `Focus::next` and `Focus::prev` for the order | `Driver::apply` |
-| Which key is which line edit, and whether it changed the text | `line_edit::request` (`ADDED`, then `tui-input`'s map), run by `LineBox::apply` | `handle_key` for the pattern box; `LimitBox::apply`; `sheet::handle_key` for To |
+| Which terminal event is which key, and that a release or a repeat is none | `keys::key` | `Driver::apply` |
+| Which key is which line edit, and whether it changed the text | `line_edit::request` (`EDITS`, then the character the key types), run by `LineBox::apply` | `handle_key` for the pattern box; `LimitBox::apply`; `sheet::handle_key` for To |
 | What a text box shows: prefix, markers, text and cursor column | `LineView::new` | `render`, for the pattern box, the limit control and To |
 | A text box's whole new text | `LineBox::replace` | `Driver::apply` (rows 31, 33, 35, 36, 41); `LimitBox::new`; `sheet::handle_key`, for the text To opened with |
 | Whether the limit control is shown | `QueryView::issued_is` with the phase's box, asked through `limit_box` and `limit_box_mut` | `render` and its `layout` (through `App::limit_box`), `handle_key` |
@@ -7493,18 +7491,15 @@ test `Clock` shared by the cache and the driver.
   insert rows) and what it does: each sends its keys through
   `LineBox::apply` to a box holding `logs/2026-*/a.gz` with the cursor
   inside a word, and asserts the text, the cursor and the `Applied`
-  after it. **The guard is a product, so it covers the library's half as
-  well as `ADDED`.** Over a finite key set (every letter `a`–`z`, the
+  after it. **The guard is a product.** Over a finite key set (every letter `a`–`z`, the
   digit `1` and the punctuation `/` and `*`; Backspace, Delete, Enter,
-  Tab, Esc, Home, End, PgUp, PgDn, Insert and F1; the four arrows) ×
-  every modifier set the bindings use or a terminal sends alone (none,
-  Ctrl, Alt, Meta, Super, Shift, and Ctrl+Alt, which `tui-input` inserts
-  as AltGr), it calls `line_edit::request` on each combination and
-  asserts that every combination where it returns `Some` is covered by
-  exactly one row, and that every row's keys all return `Some`. So a
-  library upgrade that adds, drops or moves a binding fails until a row
-  says what it does, an `ADDED` entry without a row fails, and a row for
-  a key no source binds fails.
+  Tab, Esc, Home, End, PgUp, PgDn and a key with no name here; the four
+  arrows) × every modifier set the bindings use or a terminal sends alone
+  (none, Ctrl, Alt, Meta, Super, Shift, and Ctrl+Alt, which is AltGr), it
+  calls `line_edit::request` on each combination and asserts that every
+  combination where it returns `Some` is covered by exactly one row, and
+  that every row's keys all return `Some`. So a binding added to `EDITS`
+  without a row fails, as does one moved or dropped.
 - `the_kill_buffer_is_the_librarys_and_replace_keeps_it`, beside it: `C-k`
   with the cursor at the end of the text, which the library reports as a
   change and `apply` must not (`Unchanged`), the library's kill-buffer
@@ -7733,7 +7728,10 @@ test `Clock` shared by the cache and the driver.
   `StartRequest`, `refusal_words`, `destination` and `hints`.
 - `tui::downloads`: `Download`, `Feed`, `SetOf`, `DownloadOutcome` and
   `of_entry`.
-- `tui::line_edit`: `ADDED`, `request` and `LineBox` (`apply`, `replace`,
+- `tui::key`: `Key`, `KeyCode` and `Modifiers`, a key press in the app's own
+  type, which every rule about keys is over.
+- `tui::keys`: `key`, crossterm's key events to `Key`s.
+- `tui::line_edit`: `EDITS`, `request` and `LineBox` (`apply`, `replace`,
   `go_to_end` and read accessors), the line-editing keymap and the text
   box every box is, over a private `tui-input` `Input`.
 - `tui::line_view`: `LineView`, what a text box shows of its line, and

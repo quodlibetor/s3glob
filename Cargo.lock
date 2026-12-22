@@ -4525,7 +4525,6 @@ version = "0.15.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da8d027d629991c80c0bd619f8456b973e343cc9fe0c0c775670dca8be89c6fa"
 dependencies = [
- "ratatui",
  "unicode-segmentation",
  "unicode-width",
 ]

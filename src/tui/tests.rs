@@ -36,6 +36,9 @@ use super::input::{
     HasMarks, Hint, HistoryAt, KEY_CLASSES, KeyClass, KeyOutcome, LiveDownload, Pane, Panes, Quit,
     ResultsAt, ResultsShow, StoredFocus, Then, handle_key, hints,
 };
+use super::key::Key;
+use super::keys;
+use super::keys::tests::event_of;
 use super::limit::LimitBox;
 use super::line_edit::LineBox;
 use super::marks::Marking;
@@ -109,13 +112,34 @@ fn press_key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
 
+/// The key that `event`, a press, is.
+fn pressed(event: KeyEvent) -> Key {
+    keys::key(&event).unwrap()
+}
+
+/// The release of `code`, which some terminals report.
+fn released(code: KeyCode) -> Event {
+    Event::Key(KeyEvent {
+        code,
+        modifiers: KeyModifiers::NONE,
+        kind: KeyEventKind::Release,
+        state: KeyEventState::NONE,
+    })
+}
+
 fn press(app: &mut App, code: KeyCode) -> KeyOutcome {
     press_event(app, press_key(code))
 }
 
 /// A key in an app with no query, so with no limit control.
 fn press_event(app: &mut App, key: KeyEvent) -> KeyOutcome {
-    handle_key(&mut app.focus, &mut app.pattern, None, NO_ROWS, key)
+    handle_key(
+        &mut app.focus,
+        &mut app.pattern,
+        None,
+        NO_ROWS,
+        pressed(key),
+    )
 }
 
 // ---------------------------------------------------------------------
@@ -838,12 +862,7 @@ async fn an_edit_that_empties_the_pattern_clears_the_results() {
 async fn keys_that_leave_the_text_alone_change_no_query() {
     let (mut h, _fake) = Harness::fake(&KEYS, 10);
     for code in [KeyCode::Char('a'), KeyCode::Tab] {
-        h.send(Event::Key(KeyEvent {
-            code,
-            modifiers: KeyModifiers::NONE,
-            kind: KeyEventKind::Release,
-            state: KeyEventState::NONE,
-        }));
+        h.send(released(code));
         h.step().await;
     }
     assert_eq!(h.app().pattern.value(), "");
@@ -1260,12 +1279,15 @@ fn small(n: usize) -> NonZeroUsize {
 /// `text` with the cursor moved left from the end `left` times.
 fn limit_box(text: &str, left: usize) -> LimitBox {
     let mut limit = LimitBox::new(PrefixLimit::at(small(5), "*", 6));
-    limit.apply(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    limit.apply(&pressed(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
     for c in text.chars() {
-        limit.apply(&press_key(KeyCode::Char(c)));
+        limit.apply(&pressed(press_key(KeyCode::Char(c))));
     }
     for _ in 0..left {
-        limit.apply(&press_key(KeyCode::Left));
+        limit.apply(&pressed(press_key(KeyCode::Left)));
     }
     assert_eq!(limit.text().value(), text);
     limit
@@ -1307,7 +1329,7 @@ fn focus_cycle_visits_every_control_and_shift_tab_reverses_it() {
         let mut pattern = LineBox::default();
         let mut press = |focus: &mut StoredFocus, code| {
             let key = press_key(code);
-            let outcome = handle_key(focus, &mut pattern, limit.as_mut(), NO_ROWS, key);
+            let outcome = handle_key(focus, &mut pattern, limit.as_mut(), NO_ROWS, pressed(key));
             (focus.get(shown), outcome)
         };
         let mut tab = Vec::new();
@@ -1905,7 +1927,6 @@ fn key_row(
     }
     let off = "returned above";
     match (focus, class) {
-        (_, K::Release) => (focus, O::Nothing),
         (_, K::CtrlC) => (focus, O::Quit(Quit::Now)),
         (F::Results, K::Tab) => (F::Results, O::Pick(Then::Run)),
         (F::Pattern, K::Tab) => (F::Download, O::Nothing),
@@ -2124,8 +2145,7 @@ fn did(focus: Focus, class: KeyClass, panes: Panes, shown: LimitShown, limit_tex
     let left = match class {
         KeyClass::Right | KeyClass::CtrlRight => 0,
         KeyClass::Left | KeyClass::CtrlLeft => limit_text.len(),
-        KeyClass::Release
-        | KeyClass::CtrlC
+        KeyClass::CtrlC
         | KeyClass::Tab
         | KeyClass::BackTab
         | KeyClass::RightNotAtEnd
@@ -2166,7 +2186,7 @@ fn did(focus: Focus, class: KeyClass, panes: Panes, shown: LimitShown, limit_tex
         &mut pattern,
         limit.as_mut(),
         panes,
-        class.example(),
+        pressed(event_of(class.example())),
     );
     Did {
         focus: stored.get(shown),
@@ -2270,7 +2290,7 @@ fn an_empty_pattern_downloads_nothing() {
         let mut stored = StoredFocus::new(focus);
         let mut pattern = LineBox::default();
         let key = press_key(code);
-        let outcome = handle_key(&mut stored, &mut pattern, None, NO_ROWS, key);
+        let outcome = handle_key(&mut stored, &mut pattern, None, NO_ROWS, pressed(key));
         assert_eq!(outcome, KeyOutcome::Nothing, "{focus:?}");
         assert_eq!(stored.get(LimitShown::No), Focus::Pattern, "{focus:?}");
         assert_eq!(pattern.value(), "");
@@ -2291,7 +2311,7 @@ fn a_stored_limit_focus_without_its_box_is_the_pattern_box() {
         let mut focus = StoredFocus::new(Focus::Limit);
         let mut pattern = LineBox::with_cursor("ab", 2);
         let key = press_key(code);
-        let outcome = handle_key(&mut focus, &mut pattern, None, NO_ROWS, key);
+        let outcome = handle_key(&mut focus, &mut pattern, None, NO_ROWS, pressed(key));
         assert_eq!((outcome, pattern.value()), (want, text));
         assert_eq!(
             focus.get(LimitShown::Yes),

@@ -1,101 +1,83 @@
-//! The text box every TUI text box is, and its line-editing keymap:
-//! `tui-input`'s own key map plus `ADDED`, a small table of the keys it
-//! misses. ARCHITECTURE.md § TUI § Line editing.
+//! The text box every TUI text box is, over `tui-input`, and its line-editing
+//! keymap, `EDITS`. ARCHITECTURE.md § TUI § Line editing.
 //!
 //! `LineBox`'s `Input` is private here, and clippy's `disallowed-methods`
-//! bans the `tui-input` calls that change an `Input` or map a key, so a
-//! box's text changes only through `LineBox::apply` (a key),
-//! `LineBox::replace` (a whole new text) and `LineBox::go_to_end`.
+//! bans the `tui-input` calls that change an `Input`, so a box's text changes
+//! only through `LineBox::apply` (a key), `LineBox::replace` (a whole new
+//! text) and `LineBox::go_to_end`.
 
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tui_input::{Input, InputRequest};
 
-/// The keys `tui-input`'s map misses, and two it gets wrong for a shell
-/// user (`C-u`, Meta-`d`). Consulted before the library's map, with the
-/// modifiers matched exactly.
-pub(crate) const ADDED: &[(KeyCode, KeyModifiers, InputRequest)] = &[
-    (
-        KeyCode::Char('d'),
-        KeyModifiers::CONTROL,
-        InputRequest::DeleteNextChar,
-    ),
-    // crossterm reports an Esc-prefixed key as ALT; the library binds
-    // these on META only, which crossterm reports only under the kitty
-    // protocol.
-    (
-        KeyCode::Char('b'),
-        KeyModifiers::ALT,
-        InputRequest::GoToPrevWord,
-    ),
-    (
-        KeyCode::Char('f'),
-        KeyModifiers::ALT,
-        InputRequest::GoToNextWord,
-    ),
-    (
-        KeyCode::Char('d'),
-        KeyModifiers::ALT,
-        InputRequest::DeleteNextWord,
-    ),
-    // The library deletes the previous word here, the opposite of emacs.
-    (
-        KeyCode::Char('d'),
-        KeyModifiers::META,
-        InputRequest::DeleteNextWord,
-    ),
-    // macOS Option-arrows from terminals that send xterm modifiers.
-    (KeyCode::Left, KeyModifiers::ALT, InputRequest::GoToPrevWord),
-    (
-        KeyCode::Right,
-        KeyModifiers::ALT,
-        InputRequest::GoToNextWord,
-    ),
-    (
-        KeyCode::Backspace,
-        KeyModifiers::CONTROL,
-        InputRequest::DeletePrevWord,
-    ),
-    (
-        KeyCode::Delete,
-        KeyModifiers::ALT,
-        InputRequest::DeleteNextWord,
-    ),
-    // Cmd under the kitty protocol.
-    (KeyCode::Left, KeyModifiers::SUPER, InputRequest::GoToStart),
-    (KeyCode::Right, KeyModifiers::SUPER, InputRequest::GoToEnd),
-    (
-        KeyCode::Backspace,
-        KeyModifiers::SUPER,
-        InputRequest::DeleteFromStart,
-    ),
-    // The library deletes the whole line; readline, and macOS's
-    // Cmd-Backspace (which terminals that translate it send as `C-u`),
-    // delete to the start.
-    (
-        KeyCode::Char('u'),
-        KeyModifiers::CONTROL,
-        InputRequest::DeleteFromStart,
-    ),
+use super::key::{Key, KeyCode, Modifiers};
+
+/// Every key that is a line edit but the ones that type their character, with
+/// the modifiers matched exactly. Emacs's keys, a shell's and each platform's
+/// own, in every form a common terminal sends them.
+pub(crate) const EDITS: &[(KeyCode, Modifiers, InputRequest)] = &[
+    // Characters.
+    (KeyCode::Left, NONE, InputRequest::GoToPrevChar),
+    (KeyCode::Char('b'), CTRL, InputRequest::GoToPrevChar),
+    (KeyCode::Right, NONE, InputRequest::GoToNextChar),
+    (KeyCode::Char('f'), CTRL, InputRequest::GoToNextChar),
+    (KeyCode::Backspace, NONE, InputRequest::DeletePrevChar),
+    (KeyCode::Char('h'), CTRL, InputRequest::DeletePrevChar),
+    (KeyCode::Delete, NONE, InputRequest::DeleteNextChar),
+    (KeyCode::Char('d'), CTRL, InputRequest::DeleteNextChar),
+    // Words. crossterm reports an Esc-prefixed key as Alt, and Meta only
+    // under the kitty protocol.
+    (KeyCode::Left, CTRL, InputRequest::GoToPrevWord),
+    (KeyCode::Left, ALT, InputRequest::GoToPrevWord),
+    (KeyCode::Char('b'), ALT, InputRequest::GoToPrevWord),
+    (KeyCode::Char('b'), META, InputRequest::GoToPrevWord),
+    (KeyCode::Right, CTRL, InputRequest::GoToNextWord),
+    (KeyCode::Right, ALT, InputRequest::GoToNextWord),
+    (KeyCode::Char('f'), ALT, InputRequest::GoToNextWord),
+    (KeyCode::Char('f'), META, InputRequest::GoToNextWord),
+    (KeyCode::Char('w'), CTRL, InputRequest::DeletePrevWord),
+    (KeyCode::Backspace, ALT, InputRequest::DeletePrevWord),
+    (KeyCode::Backspace, META, InputRequest::DeletePrevWord),
+    (KeyCode::Backspace, CTRL, InputRequest::DeletePrevWord),
+    (KeyCode::Delete, CTRL, InputRequest::DeleteNextWord),
+    (KeyCode::Delete, ALT, InputRequest::DeleteNextWord),
+    (KeyCode::Char('d'), ALT, InputRequest::DeleteNextWord),
+    (KeyCode::Char('d'), META, InputRequest::DeleteNextWord),
+    // The line. Super is Cmd, under the kitty protocol. `C-u` deletes to the
+    // start, as in readline: terminals that translate Cmd-Backspace send it.
+    (KeyCode::Home, NONE, InputRequest::GoToStart),
+    (KeyCode::Char('a'), CTRL, InputRequest::GoToStart),
+    (KeyCode::Left, SUPER, InputRequest::GoToStart),
+    (KeyCode::End, NONE, InputRequest::GoToEnd),
+    (KeyCode::Char('e'), CTRL, InputRequest::GoToEnd),
+    (KeyCode::Right, SUPER, InputRequest::GoToEnd),
+    (KeyCode::Char('u'), CTRL, InputRequest::DeleteFromStart),
+    (KeyCode::Backspace, SUPER, InputRequest::DeleteFromStart),
+    (KeyCode::Char('k'), CTRL, InputRequest::DeleteTillEnd),
+    (KeyCode::Char('y'), CTRL, InputRequest::Yank),
 ];
 
-/// The edit a key asks for: a key in `ADDED`, else `tui-input`'s own map.
+/// The modifiers a character is typed with. `CTRL_ALT` is AltGr.
+const TYPES: &[Modifiers] = &[NONE, SHIFT, Modifiers::CTRL_ALT];
+
+const NONE: Modifiers = Modifiers::NONE;
+const SHIFT: Modifiers = Modifiers::SHIFT;
+const CTRL: Modifiers = Modifiers::CTRL;
+const ALT: Modifiers = Modifiers::ALT;
+const META: Modifiers = Modifiers::META;
+const SUPER: Modifiers = Modifiers::SUPER;
+
+/// The edit a key asks for: its row in [`EDITS`], or the character it types.
 /// The one decider for which key is which line edit.
-pub(crate) fn request(key: &KeyEvent) -> Option<InputRequest> {
-    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-        return None;
-    }
-    let added = ADDED
+pub(crate) fn request(key: &Key) -> Option<InputRequest> {
+    let row = EDITS
         .iter()
         .find(|(code, modifiers, _)| *code == key.code && *modifiers == key.modifiers);
-    if let Some(&(_, _, request)) = added {
-        return Some(request);
+    match (row, key.code) {
+        (Some(&(_, _, request)), _) => Some(request),
+        (None, KeyCode::Char(c)) if TYPES.contains(&key.modifiers) => {
+            Some(InputRequest::InsertChar(c))
+        }
+        (None, _) => None,
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the one use of the library's key map, after ADDED"
-    )]
-    let library = tui_input::backend::crossterm::to_input_request(&Event::Key(*key));
-    library
 }
 
 /// What a key did to a box.
@@ -106,7 +88,7 @@ pub(crate) enum Applied {
     /// The key is bound, and the text is the same: a cursor move, or a
     /// delete with nothing to delete.
     Unchanged,
-    /// Neither `ADDED` nor the library maps the key.
+    /// The key is no line edit.
     Unbound,
 }
 
@@ -131,7 +113,7 @@ impl LineBox {
     /// Apply `key` as a line edit. `Changed` is decided by comparing the
     /// text, not by `StateChanged::value`, which `DeleteTillEnd` reports as
     /// true with the cursor already at the end.
-    pub(crate) fn apply(&mut self, key: &KeyEvent) -> Applied {
+    pub(crate) fn apply(&mut self, key: &Key) -> Applied {
         let Some(request) = request(key) else {
             return Applied::Unbound;
         };

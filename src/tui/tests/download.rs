@@ -752,7 +752,7 @@ async fn run_from<S: PageSource>(
 /// D11.
 #[tokio::test(start_paused = true)]
 async fn quitting_stops_downloads_and_leaves_no_partial_file() {
-    let ctrl_c = || Ok(Event::Key(KeyClass::CtrlC.example()));
+    let ctrl_c = || Ok(Event::Key(event_of(KeyClass::CtrlC.example())));
     run_until_end(vec![ctrl_c()], false).await.unwrap();
     let q = || Ok(Event::Key(press_key(KeyCode::Char('q'))));
     run_until_end(vec![q(), q()], false).await.unwrap();
@@ -1430,7 +1430,7 @@ async fn q_asks_before_stopping_a_download_and_ctrl_c_does_not() {
         h.press(KeyCode::Down).await;
         assert_ne!(h.says(), ASKED);
         assert_eq!(h.press(q).await.flow, Flow::Continue, "asked anew");
-        h.send(Event::Key(KeyClass::Release.example()));
+        h.send(released(KeyCode::Char('x')));
         h.step().await;
         h.mouse(MouseEventKind::ScrollDown, (5, 1)).await;
         assert_eq!(h.says(), ASKED);
@@ -1452,7 +1452,7 @@ async fn q_asks_before_stopping_a_download_and_ctrl_c_does_not() {
 
     let dir = TempDir::new().unwrap();
     let mut h = held(&dir).await;
-    h.send(Event::Key(KeyClass::CtrlC.example()));
+    h.send(Event::Key(event_of(KeyClass::CtrlC.example())));
     assert_eq!(h.step().await.flow, Flow::Quit);
 }
 
@@ -1799,7 +1799,6 @@ fn sheet_row(field: Field, class: KeyClass, startable: bool, choices: &[What]) -
     use KeyClass as K;
     use SheetDid as D;
     match (field, class) {
-        (_, K::Release) => D::Nothing,
         (_, K::CtrlC) => D::Quits,
         (_, K::Esc) => D::Closes,
         (_, K::Enter) if startable => D::Starts,
@@ -1874,7 +1873,7 @@ async fn sheet_key_table_is_exhaustive() {
         let mut sheet = Sheet::open(&settings, offer);
         while sheet.field() != field {
             let refused = Err(StartRefusal::NoMatches);
-            let key = press_key(KeyCode::Down);
+            let key = pressed(press_key(KeyCode::Down));
             let _ = sheet::handle_key(&mut sheet, choices, refused, key);
         }
         sheet
@@ -1888,7 +1887,12 @@ async fn sheet_key_table_is_exhaustive() {
         } else {
             Err(StartRefusal::NoMatches)
         };
-        match sheet::handle_key(&mut sheet, choices, plan, class.example()) {
+        match sheet::handle_key(
+            &mut sheet,
+            choices,
+            plan,
+            pressed(event_of(class.example())),
+        ) {
             SheetOutcome::Quit => SheetDid::Quits,
             SheetOutcome::Close => SheetDid::Closes,
             SheetOutcome::Start(_) => SheetDid::Starts,
@@ -1927,7 +1931,7 @@ async fn sheet_key_table_is_exhaustive() {
         let after: Vec<What> = (0..choices.len())
             .map(|_| {
                 let refused = Err(StartRefusal::NoMatches);
-                let key = press_key(KeyCode::Right);
+                let key = pressed(press_key(KeyCode::Right));
                 let _ = sheet::handle_key(&mut sheet, choices, refused, key);
                 sheet.what(choices)
             })

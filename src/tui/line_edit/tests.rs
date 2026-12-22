@@ -1,8 +1,6 @@
 //! The line-editing keymap's table test, and its product guard.
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-use super::{ADDED, Applied, LineBox, request};
+use super::{Applied, EDITS, Key, KeyCode, LineBox, Modifiers, TYPES, request};
 
 /// The box every row starts from: the cursor sits inside `2026`, between
 /// `20` and `26`, so every motion and delete has something to act on.
@@ -26,25 +24,24 @@ const SPECIAL: &[KeyCode] = &[
     KeyCode::End,
     KeyCode::PageUp,
     KeyCode::PageDown,
-    KeyCode::Insert,
-    KeyCode::F(1),
+    KeyCode::Other,
     KeyCode::Left,
     KeyCode::Right,
     KeyCode::Up,
     KeyCode::Down,
 ];
 
-const NONE: KeyModifiers = KeyModifiers::NONE;
-const CTRL: KeyModifiers = KeyModifiers::CONTROL;
-const ALT: KeyModifiers = KeyModifiers::ALT;
-const META: KeyModifiers = KeyModifiers::META;
-const SUPER: KeyModifiers = KeyModifiers::SUPER;
-const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
-const CTRL_ALT: KeyModifiers = KeyModifiers::CONTROL.union(KeyModifiers::ALT);
+const NONE: Modifiers = Modifiers::NONE;
+const CTRL: Modifiers = Modifiers::CTRL;
+const ALT: Modifiers = Modifiers::ALT;
+const META: Modifiers = Modifiers::META;
+const SUPER: Modifiers = Modifiers::SUPER;
+const SHIFT: Modifiers = Modifiers::SHIFT;
+const CTRL_ALT: Modifiers = Modifiers::CTRL_ALT;
 
 /// Every modifier set a binding uses or a terminal sends alone; Ctrl+Alt
-/// is how Windows reports AltGr, which the library inserts.
-const MODIFIERS: &[KeyModifiers] = &[NONE, CTRL, ALT, META, SUPER, SHIFT, CTRL_ALT];
+/// is how Windows reports AltGr, which types a character.
+const MODIFIERS: &[Modifiers] = &[NONE, CTRL, ALT, META, SUPER, SHIFT, CTRL_ALT];
 
 /// What a row's keys do to `TEXT` with the cursor at `CURSOR`.
 #[derive(Debug, Clone, Copy)]
@@ -61,19 +58,19 @@ enum Effect {
 #[derive(Debug, Clone, Copy)]
 enum Keys {
     /// Every character of `CHARS`, with one modifier set.
-    AnyChar(KeyModifiers),
-    One(KeyCode, KeyModifiers),
+    AnyChar(Modifiers),
+    One(KeyCode, Modifiers),
 }
 
 impl Keys {
-    fn covers(self, code: KeyCode, modifiers: KeyModifiers) -> bool {
+    fn covers(self, code: KeyCode, modifiers: Modifiers) -> bool {
         match self {
             Keys::AnyChar(m) => matches!(code, KeyCode::Char(_)) && m == modifiers,
             Keys::One(c, m) => c == code && m == modifiers,
         }
     }
 
-    fn keys(self) -> Vec<(KeyCode, KeyModifiers)> {
+    fn keys(self) -> Vec<(KeyCode, Modifiers)> {
         match self {
             Keys::AnyChar(m) => CHARS.iter().map(|&c| (KeyCode::Char(c), m)).collect(),
             Keys::One(c, m) => vec![(c, m)],
@@ -85,8 +82,7 @@ fn c(ch: char) -> KeyCode {
     KeyCode::Char(ch)
 }
 
-/// One row per binding the TUI relies on, from `ADDED` and from the
-/// library's own map.
+/// One row per binding: what `EDITS` and `TYPES` should do.
 fn rows() -> Vec<(Keys, Effect)> {
     use Effect::{Edit, Insert, Move};
     use Keys::{AnyChar, One};
@@ -142,12 +138,12 @@ fn rows() -> Vec<(Keys, Effect)> {
     ]
 }
 
-fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
-    KeyEvent::new(code, modifiers)
+fn key(code: KeyCode, modifiers: Modifiers) -> Key {
+    Key::new(code, modifiers)
 }
 
 /// The whole guard's product: `CHARS` and `SPECIAL` × `MODIFIERS`.
-fn product() -> Vec<(KeyCode, KeyModifiers)> {
+fn product() -> Vec<(KeyCode, Modifiers)> {
     let codes = CHARS.iter().map(|&ch| c(ch)).chain(SPECIAL.iter().copied());
     codes
         .flat_map(|code| MODIFIERS.iter().map(move |&m| (code, m)))
@@ -160,8 +156,8 @@ fn line_editing_keys_do_what_they_say() {
     let product = product();
 
     // The guard: a combination the keymap binds is covered by exactly one
-    // row, and one it leaves unbound by none. So a library upgrade that
-    // adds, drops or moves a binding fails until a row says what it does.
+    // row, and one it leaves unbound by none. So a binding added, dropped or
+    // moved fails until a row says what it does.
     let mut bound = 0;
     for &(code, modifiers) in &product {
         let covering = rows
@@ -183,12 +179,15 @@ fn line_editing_keys_do_what_they_say() {
         }
     }
     assert!(bound > 0, "the product holds bound keys");
-    // Every addition is in the product, so the loop above checked its row.
-    for &(code, modifiers, _) in ADDED {
+    // Every binding is in the product, so the loop above checked its row.
+    for &(code, modifiers, _) in EDITS {
         assert!(
             product.contains(&(code, modifiers)),
-            "ADDED's {modifiers:?} {code:?} is outside the guard's key set"
+            "{modifiers:?} {code:?} of EDITS is outside the guard's key set"
         );
+    }
+    for modifiers in TYPES {
+        assert!(MODIFIERS.contains(modifiers), "{modifiers:?} of TYPES");
     }
 
     // The rows: each key does what its row says.
