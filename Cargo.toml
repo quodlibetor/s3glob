@@ -1,7 +1,7 @@
 [workspace]
-members = ["crates/s3glob-core"]
-# What a command given no package covers: every package but a future GUI,
-# whose toolkit a build of the command line must not need.
+members = ["crates/s3glob-core", "crates/s3glob-gui"]
+# What a command given no package covers: every package but the GUI, whose
+# toolkit a build of the command line must not need.
 default-members = [".", "crates/s3glob-core"]
 
 [workspace.package]

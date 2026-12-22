@@ -5,7 +5,7 @@ use std::num::{NonZeroU16, NonZeroUsize};
 
 use anyhow::{Result, bail};
 use clap::builder::BoolishValueParser;
-use clap::{ArgAction, Args};
+use clap::{ArgAction, Args, Parser};
 
 use crate::bucket;
 use crate::glob_matcher::GlobOptions;
@@ -356,6 +356,39 @@ impl GlobalOpts {
             _ => MessageLevel::VeryQuiet,
         }
     }
+}
+
+/// The command line of `s3glob-gui`. It is here so that `s3glob gui`, which
+/// hands its own arguments to that program, can test that they are accepted.
+///
+/// An option given twice is no error, the last one counts: `s3glob` takes a
+/// global option both before `gui` and after it.
+#[derive(Debug, Parser)]
+#[command(
+    name = "s3glob-gui",
+    version,
+    author,
+    about = "Explore a bucket in a window: type a glob, see what matches, download it",
+    long_about = "Explore a bucket in a window: type a glob, see what matches, download it\n\n\
+                  `s3glob gui` starts this program, with the same arguments.",
+    max_term_width = 80,
+    args_override_self = true
+)]
+pub struct GuiOpts {
+    /// Bucket, or bucket and glob, to start from
+    ///
+    /// A glob is put in the pattern box and runs at once; a bare bucket opens
+    /// with an empty box.
+    ///
+    /// Example:
+    ///     s3://my-bucket/my_prefix/2024-12-*/
+    ///     my-bucket/my_prefix/2024-12-*/
+    ///     my-bucket
+    #[clap(verbatim_doc_comment)]
+    pub pattern: Option<String>,
+
+    #[clap(flatten)]
+    pub global: GlobalOpts,
 }
 
 /// Why an argument is no bucket and glob.

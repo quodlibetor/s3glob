@@ -37,7 +37,7 @@ them to `ls` or `dl`.
   connection. See *Daemon*.
 - The TUI (`src/tui.rs`): an interactive terminal app for one bucket.
   See *TUI*.
-- The shared app core: what the TUI and the coming GUI both run on, and the
+- The shared app core: what the TUI and the GUI both run on, and the
   crates that keep it free of terminal types. See *The shared app core*.
 
 ## Glob semantics
@@ -3647,8 +3647,8 @@ would bring ratatui under the core without touching the core's `Cargo.toml`.
 features. `Cargo.lock` does: it lists a dependency's optional crates once any
 member turns them on. So a test in the core, `no_terminal_crate_is_under_the_core`,
 walks `Cargo.lock` from `s3glob-core` and fails on ratatui, crossterm,
-tui-panel-select or gpui, and, once the GUI is a member, from `s3glob` and
-fails on gpui.
+tui-panel-select or gpui, from `s3glob` and fails on gpui, and from
+`s3glob-gui` and fails on ratatui.
 
 **Why not one library with features.** Cargo compiles a crate once with
 the union of its features. A core and a TUI in one crate can both name
@@ -3660,13 +3660,13 @@ the least that gives a compiler-checked core and a GUI program of its own.
 
 **A build of the command line never builds gpui.** The workspace's
 `default-members` are the root and `s3glob-core`, so plain `cargo build`,
-`clippy` and `nextest` leave the GUI out; it gets its own CI job and mise
-task. `cargo llvm-cov` runs the core's tests too, but silently reports only
+`clippy` and `nextest` leave the GUI out; it has a CI job of its own, `gui`, on
+Linux, macOS and Windows, and a mise task, `mise run gui`. `cargo llvm-cov` runs the core's tests too, but silently reports only
 the packages it is given, so every coverage command names both.
 
 - `dist` builds `--workspace` by default, gpui and the musl target
-  included. `dist-workspace.toml` therefore sets `precise-builds = true` when
-  the GUI joins, which builds `--package=s3glob`.
+  included. `dist-workspace.toml` therefore sets `precise-builds = true`,
+  which builds `--package=s3glob`.
 - The core and the GUI have `publish = false` and no `dist = true`. Without
   `publish = false`, `dist` announces `s3glob-gui` with an installer of its own,
   whatever `precise-builds` says.
@@ -3683,15 +3683,25 @@ the packages it is given, so every coverage command names both.
 package's own `[lints]` reaches no other. `clippy.toml` is found from a member's
 directory upwards, so the one file serves all.
 
+**X11 is a feature of the GUI's, off by default.** `s3glob-gui` is built for
+Wayland alone unless it is given `--features x11`, which links
+`libxkbcommon-x11`, whose development files a desktop often lacks. CI builds
+with it. A build without it says so where there is only an X11 display.
+
 **`s3glob gui [bucket[/glob]] [global flags]`** looks for `s3glob-gui`
-beside its own executable, then on `PATH`, and runs it with the same
-arguments. On Unix it becomes that program; on Windows it waits, and exits
-with its status. When there is none it prints this and exits 1:
+beside its own executable, then on `PATH`, where a relative entry is passed
+over, and runs it with the same arguments. An argument that is no option can be
+`gui` too, so `gui::arguments` finds the subcommand by parsing. That program's
+command line is `options::GuiOpts`, in the core, so that the test of `arguments`
+parses its result with it. It takes an option given twice, since `s3glob` takes
+one before `gui` and again after it; the last one counts. On Unix `s3glob`
+becomes that program; on Windows it waits, and exits with its status. When there
+is none it prints this and exits 1:
 
 ```text
 s3glob gui needs the program s3glob-gui, which is not installed.
 Install it beside s3glob, or on your PATH:
-  cargo install --git https://github.com/quodlibetor/s3glob s3glob-gui
+  cargo install --git https://github.com/quodlibetor/s3glob s3glob-gui --locked
 ```
 
 A package that holds both programs side by side makes `s3glob gui` work

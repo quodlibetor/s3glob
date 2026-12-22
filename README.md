@@ -121,6 +121,23 @@ powershell -ExecutionPolicy ByPass -c "irm https://github.com/quodlibetor/s3glob
 brew install quodlibetor/tap/s3glob
 ```
 
+#### The desktop app
+
+`s3glob gui my-bucket` shows what `s3glob tui` shows, in a window, and takes
+the same keys. It can't do everything yet: the mouse does nothing in it, and
+there is no copying or pasting. It runs a second program, `s3glob-gui`, that no
+package holds yet, so build it yourself and put it beside `s3glob` or on your
+PATH:
+
+```console
+cargo install --git https://github.com/quodlibetor/s3glob s3glob-gui --locked
+```
+
+On Linux the build needs the development files of wayland, xkbcommon and
+fontconfig (`libwayland-dev libxkbcommon-dev libfontconfig-dev` on Debian and
+Ubuntu). It opens windows under Wayland; add `--features x11`, and
+`libxkbcommon-x11-dev`, for X11 too.
+
 ### Syntax
 
 Glob syntax supported:

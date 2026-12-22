@@ -32,6 +32,7 @@ use s3glob::{glob_matcher, run_control};
 
 #[cfg(unix)]
 mod daemon;
+mod gui;
 mod tui;
 
 #[derive(Debug, Subcommand)]
@@ -222,6 +223,17 @@ enum Command {
         ///     my-bucket
         #[clap(verbatim_doc_comment)]
         pattern: String,
+    },
+
+    /// Explore a bucket in a window: `tui`, as a desktop app
+    ///
+    /// It starts the program s3glob-gui, from beside s3glob or from your
+    /// PATH, with the same arguments.
+    Gui {
+        /// Bucket, or bucket and glob, to start from
+        ///
+        /// Takes the forms that `tui` takes.
+        pattern: Option<String>,
     },
 }
 
@@ -507,6 +519,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
             return run_daemon(&opts, socket, bucket, retrier).await;
         }
         Command::Tui { pattern } => return run_tui(&opts, pattern, retrier).await,
+        Command::Gui { pattern: _ } => return gui::run(),
     };
     let (bucket, raw_pattern) = split_for_listing(pat)?;
 
@@ -894,6 +907,9 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
         Command::Tui { .. } => {
             // `run` returned from its first match: the TUI takes no pattern.
         }
+        Command::Gui { .. } => {
+            // `run` returned from its first match: another program ran.
+        }
     }
 
     Ok(())
@@ -1258,13 +1274,15 @@ mod tests {
     #[case(&["dl", "s3://b/*", "."])]
     #[case(&["parallelism"])]
     #[case(&["tui", "b"])]
+    #[case(&["gui", "b"])]
+    #[case(&["gui"])]
     #[cfg_attr(unix, case(&["daemon", "--socket", "s", "--bucket", "b"]))]
     fn every_subcommand_parses(#[case] args: &[&str]) {
         let all: Vec<String> = Opts::command()
             .get_subcommands()
             .map(|c| c.get_name().to_owned())
             .collect();
-        let tested = ["ls", "dl", "parallelism", "tui", "daemon"];
+        let tested = ["ls", "dl", "parallelism", "tui", "gui", "daemon"];
         assert!(all.iter().all(|c| tested.contains(&c.as_str())), "{all:?}");
         let opts = Opts::try_parse_from(["s3glob"].iter().chain(args));
         assert!(opts.is_ok(), "{:?}", opts.err());

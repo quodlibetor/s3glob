@@ -66,22 +66,33 @@ mod tests {
     #[test]
     fn no_terminal_crate_is_under_the_core() {
         let all = dependencies(include_str!("../../../Cargo.lock"));
+        let core = under(&all, "s3glob-core");
+        // Under it only through another package, so the walk goes on past
+        // the core's own list.
+        check!(core.contains("mio"));
+        // Each is in the file, or the checks below would hold for a
+        // misspelt name.
+        for toolkit in ["ratatui", "crossterm", "tui-panel-select", "gpui"] {
+            check!(all.contains_key(toolkit));
+            check!(!core.contains(toolkit));
+        }
+        // The command line's own packages: a build of them needs no GUI
+        // toolkit, and the two apps don't share one.
+        check!(under(&all, "s3glob").contains("ratatui"));
+        check!(!under(&all, "s3glob").contains("gpui"));
+        check!(under(&all, "s3glob-gui").contains("gpui"));
+        check!(!under(&all, "s3glob-gui").contains("ratatui"));
+    }
+
+    /// `package` and all that it depends on.
+    fn under<'a>(all: &BTreeMap<&'a str, Vec<&'a str>>, package: &'a str) -> BTreeSet<&'a str> {
         let mut under = BTreeSet::new();
-        let mut unread = vec!["s3glob-core"];
+        let mut unread = vec![package];
         while let Some(name) = unread.pop() {
             if under.insert(name) {
                 unread.extend(&all[name]);
             }
         }
-        // Under it only through another package, so the walk goes on past
-        // the core's own list.
-        check!(under.contains("mio"));
-        // Each is in the file, or the check below would hold for a
-        // misspelt name.
-        for terminal in ["ratatui", "crossterm", "tui-panel-select"] {
-            check!(all.contains_key(terminal));
-            check!(!under.contains(terminal));
-        }
-        check!(!under.contains("gpui"));
+        under
     }
 }

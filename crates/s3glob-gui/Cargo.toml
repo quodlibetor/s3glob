@@ -1,0 +1,48 @@
+[package]
+name = "s3glob-gui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "s3glob gui: explore a bucket in a window"
+publish = false
+
+# The root package's release tags it, with one changelog; this package still
+# gets the new version.
+[package.metadata.release]
+release = false
+
+[features]
+# Windows under X11 too, not under Wayland alone. Off by default: it needs
+# libxkbcommon-x11's development files to build.
+x11 = ["gpui_platform/x11"]
+
+[dependencies]
+s3glob-core = { path = "../s3glob-core" }
+anyhow.workspace = true
+clap.workspace = true
+# Exact, all three: the toolkit is young, and an upgrade should be read before
+# it is taken. They are released together.
+gpui = { version = "=0.3.0", default-features = false, features = [
+  "font-kit",
+  "wayland",
+  "windows-manifest",
+] }
+# `runtime_shaders` builds on a Mac that has no Xcode.
+gpui_platform = { version = "=0.3.0", default-features = false, features = [
+  "font-kit",
+  "runtime_shaders",
+  "wayland",
+] }
+gpui-component = "=1.1.0"
+tokio.workspace = true
+
+[dev-dependencies]
+s3glob-core = { path = "../s3glob-core", features = ["test-support"] }
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+assert_fs.workspace = true
+serde_json = "1.0"
+
+[lints]
+workspace = true

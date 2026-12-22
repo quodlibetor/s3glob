@@ -7,6 +7,9 @@ members = ["cargo:."]
 cargo-dist-version = "0.34.0"
 # CI backends to support
 ci = "github"
+# Build only the packages that are released: dist builds the whole workspace
+# otherwise, the GUI and its toolkit included.
+precise-builds = true
 # The installers to generate for each app
 installers = ["shell", "powershell", "homebrew", "msi"]
 # A GitHub repo to push Homebrew formulas to

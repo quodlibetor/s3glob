@@ -63,6 +63,50 @@ jobs:
       - name: Test the query log's files
         run: cargo nextest run -p s3glob-core -E 'test(query_log)'
 
+  # The GUI is outside the workspace's default members, so no other job builds
+  # it or its toolkit. Its tests need no display.
+  gui:
+    name: GUI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            features: --features x11
+          - os: macos-latest
+          - os: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install what the toolkit links to
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libfontconfig-dev libfreetype-dev libwayland-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Clippy
+        run: cargo clippy -p s3glob-gui --all-targets ${{ matrix.features }} -- -D warnings
+
+      # As for the command line: without the tests' features.
+      - name: Clippy (without the tests' features)
+        run: cargo clippy -p s3glob-gui ${{ matrix.features }} -- -D warnings
+
+      - name: Test
+        run: cargo nextest run -p s3glob-gui --no-fail-fast ${{ matrix.features }}
+
+      - name: Build
+        run: cargo build -p s3glob-gui ${{ matrix.features }}
+
   # Compile the instrumented tests once. The archive holds every binary that
   # running the tests and reporting their coverage need, so no job has to know
   # where cargo puts them.

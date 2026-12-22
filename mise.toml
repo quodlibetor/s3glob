@@ -69,6 +69,22 @@ fi
 cargo nextest run $profile --no-fail-fast -E 'binary(integration)'
 '''
 
+[tasks.gui]
+description = """
+Lint, test and build the GUI, which the other tasks leave out
+
+Its toolkit takes minutes to build the first time. On Linux it needs the
+development files of wayland, xkbcommon and fontconfig.
+"""
+env = { CLICOLOR = "1" }
+run = """
+set -eu
+cargo clippy -p s3glob-gui --all-targets -- -D warnings
+cargo clippy -p s3glob-gui -- -D warnings
+cargo nextest run -p s3glob-gui --no-fail-fast
+cargo build -p s3glob-gui
+"""
+
 [tasks.proptest-deep]
 description = """
 Run every proptest (the prop_* and proptests tests) with 5000 cases each
