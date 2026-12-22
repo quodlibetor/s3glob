@@ -36,22 +36,163 @@ them to `ls` or `dl`.
 ## Glob semantics
 
 README.md § *Syntax* is the user's description of the glob language.
-This section covers what decides a match, and the one rule that a
-per-part regex cannot express by itself.
+This section covers what decides a match, what the delimiter may be, and
+the rules about empty names that a per-part regex cannot express by
+itself.
 
-### The full regex decides every match
+### One matcher decides every match
 
 `S3GlobMatcher::parse` compiles the parts into one regex,
-`build_full_regex`: each part's regex in order, then `delimiter?$`,
-so a pattern that names `x` also accepts the common prefix `x/`. That
-regex is the only judge of what matches. Discovery may hold looser
-candidates while it walks the parts, but every entity the matcher emits
-has passed `self.regex` first, whichever path emits it. `S3GlobMatcher::matches_key` exposes the
-same regex to the tests. The oracle of `full_pipeline_equals_oracle`
-is `logical_universe(keys)` (every key and every delimiter-ending proper
-prefix of one) filtered by `matches_key`. So any rule written into the
-regex reaches the pipeline and the oracle together, and needs no special
-case in either.
+`^(?:` + each part's regex in order + `)$`, and wraps it with the
+delimiter in an `EntityMatcher`. **`EntityMatcher::is_match` is the only
+judge of what matches.** An entity `e` (a key or a common prefix)
+matches when either holds:
+
+1. the regex matches `e`;
+2. `e` is a name `x` followed by one delimiter, `x` does not itself end
+   in the delimiter, and the regex matches `x`.
+
+The second arm is what lets a pattern that names `x` also accept the
+folder `x/`. The regex crate has no look-behind to ask what `x` ends in,
+so the arm is code around the regex (`strip_suffix`, `ends_with`), not
+text in it. `EntityMatcher` lives in a leaf module of its own,
+`src/glob_matcher/entity.rs`, with private fields, one constructor
+(`EntityMatcher::new(part_res, delimiter)`), `is_match` and the text for a
+debug line. So asking the regex alone doesn't compile anywhere else,
+`glob_matcher.rs` and `engine.rs` included.
+
+Discovery may hold looser candidates while it walks the parts, but every
+entity the matcher emits has passed `is_match` first, whichever path
+emits it: `find_prefixes`, `held_output`, `scanned_dir_matches`,
+`match_obj`, and the engine's `get_exact` and `get_all_children`, which
+take the `EntityMatcher`. `S3GlobMatcher::matches_key` exposes it to the
+tests. The oracle of `full_pipeline_equals_oracle` is
+`logical_universe(keys)` (every key and every delimiter-ending proper
+prefix of one) filtered by `matches_key`. So any rule written into
+`EntityMatcher` reaches the pipeline and the oracle together, and needs
+no special case in either.
+
+### A match may be a folder, once
+
+**The optional trailing delimiter means "the match may be a folder". It
+is not added to a match that already ends in the delimiter.** That is
+arm 2's condition on `x`. A part that matches the delimiter itself, or
+nothing after one, already names the folder, and `p//` is another
+folder: the one with an empty name inside `p/`. A pattern reaches it
+only when its own parts match both delimiters.
+
+| Pattern | Over | Matches |
+| --- | --- | --- |
+| `a` | `a`, `a/`, `a//` | `a`, `a/` |
+| `[!x]`, `cross_delim` on | `//` | `/` |
+| `*/?`, `cross_delim` on | `a///` | `a//` |
+| `a?`, `cross_delim` on | `a//` | `a/` |
+| `a??`, `cross_delim` on | `a//` | `a//`: each `?` takes a delimiter |
+| `a?*`, `cross_delim` on | `a//x` | `a/` |
+| `a{/,}*`, `a/{x,}` | `a//x` | `a/` |
+| `a/`, `a/*` | `a/`, `a//`, `a/b/`, `a/b//` | `a/b/` |
+| `a/**`, `a/**/` | `a/`, `a//`, `a/b//` | all three: `**` takes delimiters |
+| `**/*` | `a/`, `a//` | `a/` |
+| `**b?`, `cross_delim` on | `b/`, `b//` | `b/` |
+
+- **A pattern that ends in the delimiter** has a `SyntheticAny` after it.
+  When that is a whole component, its match never ends in the delimiter,
+  so arm 2 applies and the condition changes nothing. When a brace
+  alternative keeps it from being whole, it may match nothing, the match
+  is then the folder itself, and nothing more is added.
+- **`**`** takes any number of delimiters, so a pattern ending in it
+  matches such keys through arm 1. Only parts after a `**` can meet the
+  condition, as in the last row. A recursive pattern outputs keys only,
+  so there it decides whether a folder-marker key is a match.
+- **With `cross_delim` off** a `?` or `[!x]` never matches the
+  delimiter, so besides `**` only an alternative ending in the delimiter, or a `*`
+  matching nothing after one, can end a match in it.
+
+The condition costs no requests, since it only filters what listings
+returned.
+
+**Accepted cost.** Some patterns could name `p//` through the optional
+delimiter alone, and don't: `a?*`, `a{/,}*`, `a/{x,}` and `{a/,b}*` over
+`a//x` don't report the folder `a//`, `{a/,b}` doesn't report it either,
+and `**b?` over `b//` doesn't report that key. The folder an empty name
+makes inside `a/` is asked for by a pattern that writes both delimiters.
+
+### An empty alternative matches an empty name
+
+**A complete pattern (one with no `**`) that matches the empty string
+matches the folder `/`, the one whose name is empty.** It follows from arm
+2 with an empty `x`: `{bac,}` over `/b` gives `PRE /`, and so do `{}` and
+the empty pattern. In a complete pattern that isn't empty, only an
+alternative can do this. A `*` that is a whole component never matches an
+empty one (below), so `*` over `/b` still gives nothing. A recursive
+pattern outputs keys only, so `**` alone matches the empty string and
+reports no `PRE /`.
+
+An empty string is not a key, so `get_exact` never sends a HeadObject for
+the candidate `""`. It makes the directory check alone, one page with
+`max_keys = 1` under the delimiter, and sends the folder when that finds a
+key. The check runs in a spawned task under a permit, as every other
+candidate's does, and its error goes through `MatchSender::send_error`, so
+a keep-going run goes on past it. Such a candidate reaches it only from a pattern that is one `Choice`
+with an empty alternative, or from the empty pattern: after any `*`, `?`
+or `[!x]` the common prefix comes from a scan, and `{a,}*` gets its
+`PRE /` that way. So the cost is one request a run, and only for those
+patterns.
+
+### The delimiter is any one character
+
+**`--delimiter` refuses no character, and a character's meaning in a
+pattern never depends on which one is the delimiter.** `*`, `?`, `[` and
+`{` (`GLOB_CHARS`) are always glob syntax outside brackets and braces. A
+delimiter that is one of them is written as a one-character class, as any literal
+use of them is. With `--delimiter '*'`:
+
+| Pattern | Means |
+| --- | --- |
+| `foo[*]*` | `foo`, the delimiter, then a whole-component `*` |
+| `foo[*]` | the same: a pattern ending in the delimiter gets a `SyntheticAny` |
+| `foo*` | `foo`, then any characters that are not the delimiter |
+| `**[*]*` | what `**/*` means when the delimiter is `/` |
+
+**A bracketed delimiter is the delimiter.** The parser turns `[*]` into
+the same one-text `Choice` a plain character gives, and merges it with
+its neighbours before anything asks about the delimiter. Every rule reads
+the parsed parts and never the pattern's text: component boundaries,
+`SyntheticAny`, the optional delimiter after `**`, `step_cost`,
+`continues_past_a_delimiter`, and the literal lead (*Downloads*). The
+same holds for `[/]` and `/`.
+
+**What needs brackets, and what can be in them.** Outside a brace or a
+class, every character but `GLOB_CHARS` is literal, so any other
+delimiter is written as it is.
+
+| Character | In a one-character class |
+| --- | --- |
+| `*` `?` `[` `{` | `[*]` `[?]` `[[]` `[{]` |
+| `]` | `[]]`: a `]` in first place is a member |
+| `^` `-` `\` `}` `,` | `[^]` and so on: `^` never negates, and `-` in first place is a member |
+| `!` | none: `[!]` starts a negated class and is an error, "no closing bracket" |
+
+`!` needs no class, since it is syntax only straight after a `[`: with
+`--delimiter '!'`, `foo!*` is the pattern. `[a!]` holds it as a member
+too. Reading `[!]` as a literal would make `[!]a]` ("neither `]` nor
+`a`") ambiguous, so the parser has no rule for it.
+
+Inside a brace, glob characters are plain text and a class is not read:
+`{a*b,c}` has the alternative `a*b`, and `{[*],b}` the alternative `[*]`.
+So a delimiter from `GLOB_CHARS` is written bare in an alternative.
+An alternative can hold neither `,` nor `}`, which end it, so with one of
+those as the delimiter it holds no delimiter.
+
+**One exception: the newline** (task 045). `**`, and `?` with
+`cross_delim` on, render as `.`, which matches any character but a
+newline. So neither matches a newline in a key, and with a newline as the
+delimiter neither crosses it. Every other rule holds for that delimiter
+too.
+
+**There is no other escape.** A backslash is an ordinary character:
+`\*` is a backslash and then a `*`, and `\[a\]` is a backslash and then
+one of `a` or `\`. The text `[a]` is written `[[]a]`.
 
 ### A `*` that is a whole component never matches an empty component
 
@@ -61,10 +202,10 @@ a shell. It does not match `foo/` itself: not the common prefix `foo/`
 of `foo/a`, and not a folder-marker key `foo/`. `a/*/b` does not match
 `a//b`.
 
-A `*` is a whole component when the pattern text on each side of it is a
+A `*` is a whole component when the parsed part on each side of it is a
 boundary. On the left, a boundary is the start of the pattern or a
 literal delimiter. On the right, it is the end of the pattern or a
-literal delimiter. Whether a `*` is whole is fixed by the pattern text,
+literal delimiter. Whether a `*` is whole is fixed by the parsed parts,
 at parse time, and does not depend on the key. Which parts are literal
 is the parser's: a character class `[...]` parses to a `Choice`, and
 adjacent `Choice`s merge into one, so `foo[/]*` is `foo/*` and its `*` is
@@ -106,11 +247,11 @@ whole. `?` and `[!x]` parse to `Any` parts, which are never boundaries.
   outputs keys only, so `foo/**` never sends a `PRE foo/`. A `*` after
   `**/` is whole (its left neighbour is the literal delimiter), and
   because the delimiter right after `**` is optional, `**/*` still
-  matches a folder-marker key `a/`: the `*` takes `a`, and the trailing
-  `delimiter?` takes the `/`.
+  matches a folder-marker key `a/`: the `*` takes `a`, and the match may be
+  a folder.
 - **`cross_delim` changes nothing here.** `*` compiles to "any
   non-delimiter characters" in both modes, and whole-ness is read from
-  the pattern text. A `?` or `[!x]` that matches a delimiter with
+  the parsed parts. A `?` or `[!x]` that matches a delimiter with
   `cross_delim` on is not a literal delimiter. So with `cross_delim` on,
   `a?*` still matches `a/` (the `?` takes `/`, the `*` takes nothing).
 - **The empty prefix.** `*` alone over `[root.txt, dir/x]` gives
@@ -125,10 +266,20 @@ it.** It runs in `S3GlobMatcher::parse` over the full parts, never a
 truncated slice, because a `*`'s whole-ness depends on the part after
 it. The result is stored on the matcher as `part_res`. In it, a whole
 `*` (decided by `is_whole_component(parts, i, delimiter)`, written or
-synthetic) is `[^d]+`, the delimiter right after `**` is `d?`, and
+synthetic) is one or more of `not_in_regex` of the delimiter, the
+delimiter right after `**` is an optional `literal_regex`, and
 every other part is `Glob::re_string`.
 
-- `build_full_regex` is `^` + `part_res` joined + `d?$`.
+- **Two functions put pattern text into a regex**, both in
+  `glob_matcher::glob`, and nothing else does: `literal_regex(text)`, a
+  text to match as it is, and `not_in_regex(chars)`, one character not in
+  the set, `[^...]`. Each escapes every character (`regex::escape`, whose
+  escapes also hold inside a class: `]`, `^`, `-`, `\`, `[`, and the
+  `&&`, `--` and `~~` set operators). `re_string` and `part_regexes`
+  build the alternatives, the delimiter, `[^d]` and the members of a
+  `[!...]` from them, so `[!\]`, `[![]` and `[!&&]` mean what they say.
+- The full regex is `^(?:` + `part_res` joined + `)$`, in the
+  `EntityMatcher`.
 - `find_prefixes` reads `part_res[i]` wherever it needs part `i`'s
   regex: the viability DFA of `split_reached`, the negated-class filter,
   `ChoiceStep` (which decides what a `Choice` keeps and continues), and
@@ -242,18 +393,39 @@ classification is in both the pipeline and the oracle.
   one. `generators_produce_folder_markers_and_delimiter_alternatives`
   counts such keys and fails if there are none, so the oracle properties
   always see empty components.
-- Two older losses on empty *edge* components are parked in the
-  oracle properties by an untriaged allowlist,
-  `proptests::untriaged_loss(entity, delimiter, cross_delim) ->
-  Option<&'static str>`, which names the owning task. Each property
-  skips only a missing entity that this function excuses. With
-  `cross_delim` on, an entity ending in two delimiters (`[!a]` over
-  `::`) is task 034. An entity starting with the delimiter, reached
-  through an empty candidate that `get_exact` skips (`{bac,}` over `/b`),
-  is task 035. Each property asserts that no entity with an empty
-  *middle* component is excused, and that the cases needing an excuse
-  stay a small share. `untriaged_losses_stay_parked` fails once either
-  task fixes its loss, so the allowlist only shrinks.
+- `a_match_may_be_a_folder_once`: the table of *A match may be a folder,
+  once*, in the modes it names, through the real `S3Engine`, comparing the
+  sorted `(kind, key)` list. The oracle can't check this rule, since it
+  reads the same `EntityMatcher`.
+- `an_empty_alternative_matches_the_folder_with_an_empty_name`: `{bac,}`
+  over `/b`, `/` and `//b` gives `PRE /`, over `b` gives nothing, and `*`
+  over `/b` gives nothing. Both engines' `get_exact` are run.
+- `the_empty_candidate_is_checked_like_the_others`: the fake's request log
+  holds one listing under `/` with `max_keys = 1` and no HeadObject of
+  `""`, and when that listing fails the run goes on with one error.
+- `prop_renaming_the_delimiter_changes_nothing` is the check of the
+  delimiter that doesn't read the regex on both sides. It generates a
+  token pattern and keys with `/`, writes both again with another
+  delimiter, sometimes in brackets, and requires the same output with the
+  delimiter renamed, for both `cross_delim` modes. The delimiter is drawn
+  from the characters special to the glob parser or to the regex crate:
+  `* ? [ {`, `] } , ! -`, and `. | ^ \ $ ( + & ~ #`. It skips an
+  alternative that would hold a `,` or `}` delimiter. It fails unless a
+  minimum share of its cases has output, so it can't pass on listings that
+  are empty on both sides.
+- `prop_a_negated_class_matches_what_it_does_not_hold`: over sets of those
+  same characters, `not_in_regex(set)` matches `c` exactly when `set`
+  doesn't hold it.
+- `a_bracketed_delimiter_is_the_delimiter`: `foo[*]*` and `foo[*]` with
+  `*`, `foo[[]*` with `[`, and, with `.` and `|`, a pattern ending in `*`
+  and one with a `*` component, in both modes. `[!]` is refused.
+- The same property checks each case against the oracle, so the oracle
+  runs over those delimiters too. `case_strategy` keeps its two delimiters, because the
+  committed seeds replay that exact strategy. No property excuses a
+  disagreement: the seeds for `[!a]` over `::` and `*:?` over `a:::`
+  replay against plain equality. The oracle properties also check that
+  every reported entry starts with the pattern's literal lead
+  (*Downloads*).
 
 ## Session cache
 
@@ -1226,7 +1398,7 @@ step can't disagree:
 | Appends (`Choice` after part 0 that builds candidates; see *What a `Choice` makes of a prefix*) | the same as a simple append: local construction, one check per candidate |
 | A filter-only `Choice` (one that builds none) | none: a regex filter |
 | `**` | requests: each prefix is probed or scanned while expanding, and each resulting root is listed in full |
-| `get_exact` at the end (complete patterns) | none for a candidate ending in the delimiter, which it sends as a directory; a head and an existence check for any other candidate |
+| `get_exact` at the end (complete patterns) | none for a candidate ending in the delimiter, which it sends as a directory; one existence check for the empty candidate; a head and an existence check for any other candidate |
 
 **When a set is checked.** A set must be a checked `Frontier` before a
 request-spending consumer takes it. Three kinds of set exist:
@@ -1235,8 +1407,9 @@ request-spending consumer takes it. Three kinds of set exist:
   they are built, before any check request. Every check that finds one
   of them comes from that checked set. Candidates are the only sets that
   can hold prefixes not ending in the delimiter, apart from the root
-  `""`, which `get_exact` skips. So `get_exact` heads only prefixes that
-  came through a checked set.
+  `""` of an empty pattern, for which `get_exact` makes one existence
+  check. So `get_exact` heads only prefixes that came through a checked
+  set.
 - **The common prefixes an `Any` scan finds** all end in the delimiter,
   and filters keep the strings as they are. `get_exact` spends nothing
   on them. The `Any` checks them as they arrive (its unread scans are
@@ -1373,10 +1546,10 @@ Examples:
 Why dropping loses nothing.
 
 **Keys.** A covered key `L` + `x` is in `L`'s level, so `L`'s listing
-returned it. That listing filtered it with the full regex
-(`match_obj`, `self.regex`). The later path filters with the same
-regex: `match_obj` on a scan and on the `**` expansion, and the
-`get_all_children` matcher, which is `self.regex`. So the later path
+returned it. That listing filtered it with the matcher
+(`match_obj`, the `EntityMatcher`). The later path filters with the same
+one: `match_obj` on a scan and on the `**` expansion, and the
+`get_all_children` matcher, which is that `EntityMatcher`. So the later path
 would send the key exactly when the listing already did. `L` is in
 `ListedLevels` only if its scan returned `Ok`, so its objects are in
 `objects`, sent at the end or by `stop_discovery`.
@@ -1617,10 +1790,10 @@ held_output(objects, flushed, dir_matches, stopped_scan_prefixes) -> HeldOutput 
 
 - `objects` holds only the held objects not yet sent, `objects[flushed..]`.
   `send_discovery_error` has already sent the earlier ones. Each one
-  already matched the full regex.
+  already passed `EntityMatcher::is_match`.
 - `directories` is a set. When the pattern is complete (`is_complete`,
   no `**`), it holds the `dir_matches`, plus each of
-  `stopped_scan_prefixes` that matches the full regex. That check is a
+  `stopped_scan_prefixes` that passes `EntityMatcher::is_match`. That check is a
   local regex match, with no request. When the pattern is recursive, the
   set is empty: a recursive pattern never outputs a directory, at a stop
   or at the end, just as a full run doesn't.
@@ -2296,6 +2469,9 @@ review:
 | The `**` expansion cap loses nothing | `full_pipeline_equals_oracle` with `min_prefixes` above an injected limit: the cap sends no error, so the output must equal the oracle. `prefix_limit_populations` guards that cases reach the cap, and replacing the cap's frontier retention with `frontier.clear()` turns the oracle red |
 | A limit error is never worded as a failed request | type: `ListingError` is a closed enum, and `Failures::finish` words the summary from one exhaustive `match` |
 | A stopped run reports no missing prefixes | `missing_prefixes_message_only_while_running`: a cancelled check finds nothing, which says nothing about the bucket |
+| Pattern text and the delimiter reach a regex only escaped, so any delimiter works, except that `**` and a crossing `?` don't match a newline (*Glob semantics*; task 045) | `literal_regex` and `not_in_regex` are the only functions that render them; `prop_renaming_the_delimiter_changes_nothing`, `prop_a_negated_class_matches_what_it_does_not_hold` |
+| The pipeline reports what `EntityMatcher` accepts, with no excused case | `full_pipeline_equals_oracle`, `full_pipeline_equals_oracle_on_overlaps` and `find_prefixes_returns_every_oracle_match`; the rule itself is pinned by `a_match_may_be_a_folder_once` and `an_empty_alternative_matches_the_folder_with_an_empty_name` |
+| `from-first-glob` strips only text every match starts with, and never reads the pattern's text (*Downloads*) | type: `prefix_to_strip` takes a `LiteralLead`, which only the parser's parts build; the oracle properties check that every reported entry starts with it |
 | No key is written outside the destination directory (*Downloads*) | `download::local_path` decides from the path's components, before the request and before any directory is created; checked by `local_path_stays_inside_the_destination` over the path forms, path modes and `--flatten`, and by `test_dl_refuses_keys_outside_the_destination` through the CLI |
 | Once the root has fired, the download pools refuse work instead of panicking | `DownloadQueue::push` returns `Queued::RunStopped`; checked by `stopped_pools_refuse_work` |
 | A download that ends early, by an error, a panic or a stop, leaves no temporary file, and no two downloads share one (*Downloads*) | type: `temporary_file` is the one place a download creates a file, and returns it in a guard that removes it on drop, on the blocking pool. `fail_fast_leaves_no_temporary_file`, `a_panicked_download_leaves_no_temporary_file` and `two_runs_into_one_directory_use_their_own_temporary_files`, each with a body held after its first chunk; `a_cancel_while_the_temporary_file_is_created_leaves_none` |
@@ -2355,7 +2531,9 @@ review:
 | What held state becomes output (unsent objects, directory matches, a stopped step's matching common prefixes, no directories for a recursive pattern) | `held_output`, which returns `HeldOutput` and sends nothing | two ways out: the normal end of `find_prefixes` (objects into `PrefixSearchResult::objects`, directories unioned into the candidate set, both sent by the engine) and `stop_discovery` (sent through `MatchSender`) |
 | How an incomplete run is worded (failed requests, limit hit, fail-fast, reader gone, losses), and how a limit error is printed | `Failures::finish` and `Failures::record`, each one exhaustive `match`; `PrefixLimit`'s `Display` names no flag | `ls` and `dl` in `main` |
 | Where a key is downloaded to, or why it is refused | `download::local_path`; wording is `KeyRefusal`'s `Display` | `Downloader::try_download_object`; the download sheet's preview |
-| What a path mode strips from the keys | `download::prefix_to_strip`, from the pattern and the `CommonDir` of the keys | `dl` in `main`; `sheet::plan` |
+| Whether a key or a common prefix matches the pattern, its optional trailing delimiter included | `EntityMatcher::is_match` | `find_prefixes`, `held_output`, `scanned_dir_matches`, `match_obj`; the engine's `get_exact` and `get_all_children`; the tests' oracle through `matches_key` |
+| Where the literal lead of a pattern ends | `LiteralLead::of`, over the parts `S3GlobMatcher::parse` read, exposed as `S3GlobMatcher::literal_lead` and `QueryHandle::literal_lead` | `download::prefix_to_strip`, for `dl` and the download sheet |
+| What a path mode strips from the keys | `download::prefix_to_strip`, from the pattern's literal lead and the `CommonDir` of the keys | `dl` in `main`; `sheet::plan` |
 | Which pool downloads an object | `DownloadQueue::push`, from the object's size | `dl` in `main` |
 | Why a run stopped (`StopCause`) | `RunControl` (first stop wins), through `report` and `cancel` | `session::terminal_status` and `Failures::finish`, through `RunControl::end()` |
 | What a run lost to panics (`Lost`) | the spawn helper, the only catch, through `RunToken::record_panic` into `RunControl`'s `panicked` cells; wording is `Lost`'s `Display` | `session::terminal_status` and `Failures::finish`, through `RunControl::end()` |
@@ -2563,7 +2741,7 @@ Render it with `d2 docs/diagrams/session-lifecycle.d2 docs/diagrams/session-life
 | Function | Does |
 | --- | --- |
 | `CommonDir::add(&mut self, key)` | keeps the longest common directory of the keys added so far, at one comparison a key |
-| `prefix_to_strip(pattern, PathMode, &CommonDir) -> String` | what the path mode strips from each key |
+| `prefix_to_strip(&LiteralLead, PathMode, &CommonDir) -> String` | what the path mode strips from each key |
 | `begin(Bucket, &RunControl, Settings) -> (DownloadQueue, Downloads)` | starts the pools on the run's root token and seals the run |
 | `DownloadQueue::push(object) -> Queued` | queues one object on the pool its size selects |
 | `Downloads::recv() -> Option<Notification>` | the next file finished, chunk written or failure |
@@ -2586,6 +2764,51 @@ Render it with `d2 docs/diagrams/session-lifecycle.d2 docs/diagrams/session-life
   the listed size of the completed files. `received` also counts the bytes
   of files in flight and of files that then failed. `dl` prints failures
   as they come and reads only `files` and `received`.
+
+**`from-first-glob` strips the directories of the pattern's literal
+lead.** The lead is the text before the first part that could match more
+than one text. `S3GlobMatcher::parse` decides it once, from the parsed
+parts before it merges them, and `S3GlobMatcher::literal_lead` returns it.
+It is a `LiteralLead`, a newtype with a private field in a leaf module of
+its own (`src/glob_matcher/lead.rs`), whose one constructor takes the
+parsed parts. `prefix_to_strip` takes a `&LiteralLead`, so passing it a
+raw pattern doesn't compile.
+A part belongs to the lead when it can only be one text: plain text, or a
+class or brace whose alternatives are all the same (`[*]`, `[a]`, `{a}`).
+`[a]` is a way to write `a`, as `[*]` is for `*`. The parts are read
+before the merge because `x/{a/b,a/c}` merges into two texts that share
+`x/a/`, while the first glob is the brace.
+
+`prefix_to_strip` cuts the lead after its last `/`, whatever the
+delimiter, since local paths are made of `/`. A lead with no `/` strips
+nothing: the mode keeps the path from the first part that holds a glob,
+and that part is then the first one. So `foo*` saves `foobar` under its
+full name.
+
+| Pattern | Key | Strips | Saved as |
+| --- | --- | --- | --- |
+| `logs/weird/*` | `logs/weird/x` | `logs/weird/` | `x` |
+| `logs/we[*]rd/*` | `logs/we*rd/x` | `logs/we*rd/` | `x` |
+| `logs/[2]024/*` | `logs/2024/x` | `logs/2024/` | `x` |
+| `logs/{a}/x*` | `logs/a/xy` | `logs/a/` | `xy` |
+| `logs/{a,b}/x*` | `logs/a/xy` | `logs/` | `a/xy` |
+| `foo*` | `foobar` | nothing | `foobar` |
+| `a.txt` | `a.txt` | nothing | `a.txt` |
+| `a[*]b.txt` | `a*b.txt` | nothing | `a*b.txt` |
+
+`dl` asks its matcher. The sheet has no matcher, so the `QueryHandle` of a
+query that parsed carries the lead, and the driver keeps it with the
+query's pattern and gives it to its `Rows` (*TUI § Phases*). Nothing
+outside the parser looks for a glob character in a pattern.
+
+Tests: `test_prefix_to_strip` is the table, through
+`GlobOptions::matcher`; `test_download_prefix_from_first_glob` runs
+`logs/we[*]rd/*` and others through the CLI, and asserts the exact set of
+files under the destination, by their stripped paths;
+`what_starts_is_what_the_sheet_showed` has a picked pattern holding a
+`[*]`. The oracle properties check that every reported entry starts with
+the literal lead, so the lead is never longer than what the matcher
+accepts.
 
 **A partial file never has the final name, and is removed.** Each object
 is written to a temporary file in its final directory, made with
@@ -3669,8 +3892,8 @@ lives with the glob parser, since what it writes is glob syntax:
    folder asks for.
 3. Any other key goes in as is, escaped. Its pattern matches that key,
    and, by the matcher's own rule that a literal pattern also accepts the
-   key plus a trailing delimiter (`S3GlobMatcher::build_full_regex`
-   appends `delimiter?$`), the common prefix of the same name, which an
+   key plus a trailing delimiter (*Glob semantics § A match may be a
+   folder, once*), the common prefix of the same name, which an
    `ls` of that key shows today too.
 
 **The escape.** The parser has no escape character: it splits a pattern
@@ -3685,20 +3908,26 @@ ordinary member, and the `]` that follows closes it). The parser does
 not change. `escape_literal` iterates `GLOB_CHARS` itself, so a glob
 character added there is escaped too, and the property test below fails
 if `[c]` is not a literal for it (a `!`, `]` or `-` would not be).
-Its contract: the delimiter is not one of `GLOB_CHARS`.
+It asks nothing of the delimiter: with `--delimiter '*'` the picked folder
+`foo*` becomes `foo[*]*`, whose `[*]` is the delimiter (*Glob semantics §
+The delimiter is any one character*) and whose appended `*` is a whole
+component.
 
 `pattern_for_match_matches_exactly_its_key` proves it, beside the
 parser's property tests. Over generated keys drawn from an alphabet of
 letters, the delimiter and every character the parser treats specially
 anywhere (`* ? [ ] { } , ! -`), each key holding at least one of
 `GLOB_CHARS` (the generator inserts one and the test asserts it, so the
-population is never only plain keys), and for both values of
-`cross_delim`, the pattern parses through `GlobOptions::matcher`, and
+population is never only plain keys), for a delimiter drawn from `/`,
+`GLOB_CHARS`, and the other characters special in a class (`]`, `!`, `^`,
+`-`), and for both values of `cross_delim`, the pattern parses
+through `GlobOptions::matcher`, and
 `S3GlobMatcher::matches_key` is checked against a set of near keys: the
 key itself, the key with each glob character replaced by a letter, the
 key one character shorter and one longer, and the key followed by the
 delimiter, the delimiter and a letter, and the delimiter, a letter, the
-delimiter and a letter. For a key not ending in the delimiter, a near
+delimiter and a letter. `near_keys` and `picked_should_match` take the
+delimiter. For a key not ending in the delimiter, a near
 key matches exactly when it is the key or the key plus the delimiter.
 For a key ending in it, a near key matches exactly when it is the key
 followed by one or more non-delimiter characters, then at most one
@@ -3716,12 +3945,6 @@ literal text.
 `matches_key` is the regex oracle that `prop_session_matches_uncached`
 holds the listing engine to, and the TUI test of the pick runs the real
 engine over a fake keyspace holding `a*b.txt` beside `aXb.txt`.
-
-Two consumers of patterns do not yet know the escape, and task 029 owns
-both: `download::prefix_to_strip` treats `[*]` as glob syntax, so
-under `FromFirstGlob` a picked escaped pattern strips a shorter prefix
-than the key's literal one; and `--delimiter` accepts a glob character,
-which breaks `escape_literal`'s contract.
 
 #### Line editing
 
@@ -3941,9 +4164,20 @@ gets a `QueryId` from a counter in `Driver`.
 | Phase | Holds | Meaning |
 | --- | --- | --- |
 | `Idle` | nothing | The pattern is empty, or nothing has been issued. |
-| `Running` | the current query's id, pattern, `QueryHandle` and `Progress`: match count, listing failures and, once it stopped at the limit, the limit control's `LimitBox` | The current query's events are read. |
-| `Ending` | the id, pattern, and the `Progress`, moved from `Running` | The current query's stream has ended; its `finish` is in the finishing set. |
+| `Running` | the current query's id, pattern, literal lead, `QueryHandle` and `Progress`: match count, listing failures and, once it stopped at the limit, the limit control's `LimitBox` | The current query's events are read. |
+| `Ending` | the id, pattern, literal lead, and the `Progress`, moved from `Running` | The current query's stream has ended; its `finish` is in the finishing set. |
 | `Ended` | the id, pattern, counts, its `Outcome`, and the `LimitBox` if it has one, moved from `Ending` | The current query has its terminal status. |
+
+**A rejected query has no literal lead and never builds `Rows`.** The
+lead is `QueryHandle::literal_lead`, an `Option<&LiteralLead>` that is
+`None` exactly for a glob that failed to parse (`RejectedAtStart`).
+`Driver::issue` copies it into `Running`, the stream's end moves it into
+`Ending`, and `Finished` needs none, since the current query's finish finds
+it in `Ending`. `Rows` holds a `LiteralLead`, not an option, so its two
+constructing sites, the first `Matches` (row 12) and a finish with no
+match (rows 17, 18 and 20), each need one. A rejected query sends no
+event, and its finish (row 19) finds no lead, which is what leaves the
+rows alone. `Ended` drops the lead: rows built by then hold their own.
 
 `Outcome` is `Complete`, `Incomplete { messages, lost }`, `Cancelled`,
 or `ParseError { message }`, mapped from `TerminalStatus` field by
@@ -3964,7 +4198,7 @@ status)`; it is *the current one* when `id` is the `Ending` phase's id,
 and *another* otherwise.
 
 **Rows.** The results pane shows `Rows`: the matches of one query, its
-owner, with the owner's pattern, its state (`Live`, `Complete`,
+owner, with the owner's pattern and literal lead, its state (`Live`, `Complete`,
 `Incomplete`, `Cancelled`) and its `listed_at`, which is
 `CoverageReport::oldest_listed_at` of the report in its terminal status.
 The rows change hands when the current query sends its first `Matches`,
@@ -4766,8 +5000,9 @@ objects"), and `ShortestNeedsAll` "shortest is known
 only when the listing ends: wait, or take the matches so far". A sheet
 opened before the first match becomes startable by itself.
 
-`strip` is `download::prefix_to_strip` of the pattern and the objects the
-plan takes, as `dl` strips by the objects it downloads. With `shortest`
+`strip` is `download::prefix_to_strip` of the pattern's literal lead,
+which the rows hold, and the objects the plan takes, as `dl` strips by
+the objects it downloads. With `shortest`
 that is the common directory of **the set**: of all the matched objects,
 from `Rows`' `CommonDir`, or of the one selected row, which then lands
 under its bare file name.
@@ -5914,7 +6149,7 @@ process-global; its tests rely on nextest's one process per test.
 | An invalid glob never reaches the history | type: `RunState::of` takes `RunOutcome`, which has no invalid-glob variant, and a query rejected at the start carries no recorder; `an_invalid_glob_leaves_the_history_alone` |
 | `EntryId`s are never reused, and an entry's id is stable across its runs | the history's counter, taken under its lock; H2 keeps the id. `the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top` |
 | Shift-Tab visits every control, and `prev` undoes `next`; Tab follows `next` everywhere but the results, where it picks | exhaustive `match`es in `next` and `prev`; `focus_cycle_visits_every_control_and_shift_tab_reverses_it` over `Focus::ALL`, whose completeness its own exhaustive `match` checks; `key_table_is_exhaustive` pins Tab's row per focus |
-| A picked match's pattern matches exactly that key (a key ending in the delimiter: exactly its children one level down) | `glob_matcher::pattern_for_match` is the only producer of picked text, and `escape_literal` escapes every member of `GLOB_CHARS`; `pattern_for_match_matches_exactly_its_key` over generated keys that each hold a glob character, against near keys, for both `cross_delim` values; `tab_in_the_results_runs_the_match_and_drills_down` through the real engine |
+| A picked match's pattern matches exactly that key (a key ending in the delimiter: exactly its children one level down) | `glob_matcher::pattern_for_match` is the only producer of picked text, and `escape_literal` escapes every member of `GLOB_CHARS`; `pattern_for_match_matches_exactly_its_key` over generated keys that each hold a glob character, against near keys, for both `cross_delim` values and for delimiters that are glob characters; `tab_in_the_results_runs_the_match_and_drills_down` through the real engine |
 | Every text box is a `LineBox`: keys change it only through `LineBox::apply`, so every box has the same keys, and a whole new text only through `LineBox::replace`, which keeps the kill buffer | `LineBox`'s `Input` is private to `line_edit`; clippy `disallowed-methods` on `tui-input`'s `EventHandler::handle_event`, `to_input_request`, `Input::handle`, `Input::new`, `Input::with_value`, `Input::with_cursor`, `Input::reset` and `Input::value_and_reset`, with `expect`s only inside `line_edit`; `line_editing_keys_do_what_they_say` |
 | A line-editing key changes the pattern's text only if `apply` says `Changed`, and only `Changed` arms the debounce; Tab and Enter in the results and Enter and `r` in the history change it through `replace` (rows 31, 33, 35, 36), as `d` in the history does (row 41) | `LineBox::apply` compares the text before and after; `the_kill_buffer_is_the_librarys_and_replace_keeps_it` includes `C-k` at the end of the text, which `tui-input` reports as a change |
 | The keyboard protocol the TUI pushes is popped on every way out | `TerminalGuard` records the push and `restore_once` pops it, on return, on drop and in the panic hook; the protocol's per-screen stack drops it with the alternate screen anyway. `a_signal_ends_the_tui_and_restores_the_terminal` |
