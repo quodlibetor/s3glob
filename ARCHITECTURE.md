@@ -3724,7 +3724,7 @@ it, since the results come before it in the order and keep Tab; Tab,
 Tab from the pattern box lands in the results (one more Tab while the
 limit control shows), and Right finishes the trip.
 
-**Keys.** `input::handle_key(focus, pattern, limit, results_at, key)` is
+**Keys.** `input::handle_key(focus, pattern, limit, panes, key)` is
 the one decider for what a key does. It moves the focus and returns a
 `KeyOutcome` for what the key asks of the driver. While the download sheet
 is open, every key goes to `input::handle_sheet_key` instead
@@ -3732,15 +3732,15 @@ is open, every key goes to `input::handle_sheet_key` instead
 (*The mouse*) are all that can move the focus. `pattern` is the pattern box's
 `LineBox` (*Line editing*), and
 `limit` the limit control as an `Option<&mut LimitBox>`, `None` while
-hidden. `results_at` is a `ResultsAt`, `FirstRow` or `Below`: `FirstRow`
-when the results' selection is on the first row or there are no rows.
-Two more such enums say what the panes hold: `ResultsShow`, `Search` or
-`MarkedList`, and `HistoryAt`, `Query` or `Marked`, for the selected entry
-(*Marking files § The marked list*).
-The driver computes `results_at` from the scroll of what the results show on
-each call, since Up's row depends on it and `handle_key` holds no query
-state; a two-variant enum rather than a `bool`, so a call site cannot pass
-it the wrong way round unseen. `focus` is the `StoredFocus` (*The limit
+hidden. `panes` is a `Panes { results_at, results, history }`, what the panes
+hold as far as a key's meaning turns on it. `results_at` is a `ResultsAt`,
+`FirstRow` or `Below`: `FirstRow` when the results' selection is on the first
+row or there are no rows. `results` is a `ResultsShow`, `Search` or
+`MarkedList`, and `history` a `HistoryAt`, `Query` or `Marked`, for the
+selected entry (*Marking files § The marked list*). The driver makes it on
+each call (`QueryView::panes`), since `handle_key` holds no query state; its
+fields are two-variant enums rather than `bool`s, so a call site cannot pass
+one the wrong way round unseen. `focus` is the `StoredFocus` (*The limit
 control*).
 
 | Key | Focus | Focus becomes | `KeyOutcome` |
@@ -3828,7 +3828,7 @@ and, when the words name a control as where the key goes, that control.
 `KeyClass` is in `tui::input`, declared with its list by one macro, with
 `KeyClass::example(self) -> KeyEvent`, a representative key. So a hint
 names keys, and `key_table_is_exhaustive` checks every hint through
-`handle_key`, under both `LimitShown` values and both `ResultsAt` values:
+`handle_key`, under both `LimitShown` values and every value of `Panes`:
 
 - with `to: Some(control)`, each example key leaves focus on that
   control;
@@ -4295,10 +4295,10 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 42 | any | `OpenSheetForEntry` | the history is empty | nothing | unchanged | `recall_and_rerun_on_an_empty_history_do_nothing` |
 | 43 | any | `StartDownload`, `CancelDownloads`, progress frame | — | D1, D6 or D8, and D3 to D7 (*Downloading § A download's lifecycle*); no query effect | unchanged | those rows' |
 | 44 | any | `Quit(Ask)` | a download is live and the question is not asked | asks it; the next key press of any other outcome, a press of the left button anywhere, or the last live download ending, withdraws it | unchanged | `q_asks_before_stopping_a_download_and_ctrl_c_does_not` |
-| 45 | any | `Mark(m)` | — | K1 to K4 (*Marking files*); no query effect | unchanged | `mark_table_is_exhaustive` and the tests named there |
-| 46 | any | `ShowMarked` | (the Marked entry is selected) | shows the marked list; no query effect | unchanged | `the_marked_list_shows_unmarked_files_until_it_is_left` |
-| 47 | any | `Back` | — | what `QueryView::esc_does` answered, E1 to E5 (*Marking files*); no query effect | unchanged | `esc_table_is_exhaustive` |
-| 48 | any | `OpenMarkedSheet`, and `OpenSheet` when `sheet::offer` says the sheet is about the marks | — | clears the deadline; opens the sheet on the marks. Issues nothing and leaves the box alone, so a glob typed just before waits there for Enter | unchanged | `the_sheet_offers_what_the_person_is_working_on` |
+| 45 | any | `Mark(m)` | — | K1 to K4 (*Marking files*); no query effect | unchanged | `mark_table_is_exhaustive` and the tests named there; `marks_and_esc_change_no_query` |
+| 46 | any | `ShowMarked` | (the Marked entry is selected) | shows the marked list; no query effect | unchanged | `the_marked_list_shows_unmarked_files_until_it_is_left`; `marks_and_esc_change_no_query` |
+| 47 | any | `Back` | — | what `QueryView::esc_does` answered, E1 to E5 (*Marking files*); no query effect | unchanged | `esc_table_is_exhaustive`; `marks_and_esc_change_no_query` |
+| 48 | any | `OpenMarkedSheet`, and `OpenSheet` when `sheet::offer` says the sheet is about the marks | — | clears the deadline; opens the sheet on the marks. Issues nothing and leaves the box alone, so a glob typed just before waits there for Enter | unchanged | `the_sheet_offers_what_the_person_is_working_on`; `marks_and_esc_change_no_query` |
 
 Every row that issues a query or empties the pattern goes through
 `Driver::retire_current`, which leaves the marked list and keeps the marks.
@@ -5109,8 +5109,9 @@ is plainly working on them.** `sheet::offer(Opener, ResultsShow, in_box: &str,
 BoxHolds, &Marks) -> Offer { about, first }` is the one decider. `Opener` is
 `Box` for the button and for `d` over a search's rows, `Entry` for `d` on a
 query's entry, and `Marks` for `d` in the marked list or on the Marked entry:
-the three outcomes a key or click has for opening it. `in_box` is the box's glob, and `BoxHolds`, `Issued` or `Other`, is
-whether that is the current query's. `QueryView::box_holds` makes it from
+the three outcomes a key or click has for opening it. `in_box` is the box's
+glob, and `BoxHolds`, `Issued` or `Other`, is whether that is the current
+query's. `QueryView::box_holds` makes it from
 `QueryView::issued_is`, which rows 39 and 40 and the deadline ask too, so the
 sheet and the query it issues can't disagree. For `d` on a query's entry, that
 entry's glob is in the box by then. `about` is `Search` or `Marked`:
@@ -5223,11 +5224,12 @@ hand, at most two for a key press, so thousands of them stay in the low
 megabytes and need no limit. All the matches of a search are What's first
 choice, not a mark each.
 
-`marks_match_a_from_scratch_count` holds `Marks` to an oracle: over generated
+`prop_marks_match_a_from_scratch_count` holds `Marks` to an oracle: over generated
 marks and unmarks of a few keys, from rows with different sizes, globs and
 leads and from the list, and clears, after every step `total`, `sources`,
 `lead()` and `common()` equal those counted afresh over a plain list of the
-marks.
+marks. `the_marks_cost_a_draw_a_lookup_a_row` counts what a draw, the sheet
+and an arriving batch look at, with few marks and with many.
 
 #### Tests for marking
 
@@ -5254,7 +5256,7 @@ The rest:
 - `a_prefix_cannot_be_marked_and_says_so`, by Space and by a click; the next
   key brings the hints back. A run over two prefixes moves and says nothing.
 - `a_click_in_the_mark_column_marks_the_row`: both its columns and not the
-  third, from every focus; and a drag from it copies the key alone.
+  third, from every focus but the limit control; and a drag from it copies the key alone.
 - `a_mark_outlives_its_search`: one case for each way of replacing a query, a
   glob that doesn't parse and an emptied pattern included, and one for a
   folded entry. The count stays, and a later search that finds the key draws
@@ -5269,10 +5271,12 @@ The rest:
   in the sheet, then one Esc, only asks.
 - `no_typed_text_clears_the_marks_or_takes_old_ones`: with marks made for
   another glob, the strings of `only_the_listed_strings_start_a_download`
-  from every focus: the marks that no Space unmarked are all there, and
+  from every focus but the limit control: the marks that no Space unmarked are all there, and
   nothing marked is downloaded unless a Space in the string marked a file for
   this glob, or the string began in the marked list, or it began on, or its
   moves reached, the Marked entry.
+- `a_resize_keeps_the_marked_lists_selection_in_view`, and
+  `the_newest_query_is_selected_once_the_marked_entry_is_gone`.
 - `the_marked_list_shows_unmarked_files_until_it_is_left`: unmark, mark
   again with the same lead, and each way of leaving; the search's rows and
   selection are as they were, with matches that arrived meanwhile.
@@ -5282,7 +5286,7 @@ The rest:
   saved by absolute. Mutation: strip each by its own lead.
 - `marks_from_one_search_strip_as_the_search_does`, for each pattern of
   `test_prefix_to_strip`'s table.
-- `shared_with_is_a_lead_of_both`, a property beside `LiteralLead`: it starts
+- `prop_shared_with_is_a_lead_of_both`, a property beside `LiteralLead`: it starts
   both, no longer text does, and the order doesn't matter.
 - `a_marked_download_lives_on_the_marked_entry`: progress, `x`, "saved 3
   marked files", with the searches it came from replaced; the entry stays
@@ -5293,6 +5297,7 @@ The rest:
   columns; and the four looks of a row, from the buffer's symbols and its
   reversed cells.
 - `quitting_with_marks_does_not_ask`.
+- `marks_and_esc_change_no_query`: query rows 45 to 48, in every phase.
 
 ### Downloading
 
@@ -5409,11 +5414,12 @@ Enter turns that same plan into the `KeyOutcome`:
 ```text
 Plan<'a>     = { of: DownloadOf, objects: Objects<'a>, strip, to: PathBuf, flatten,
                  total: Matched, set: PlannedSet,
+                 elsewhere: usize                                marks made for other globs, for the words only
                  settings: SheetSettings }                       what the next sheet opens with
 Objects      = All(&'a [PrefixResult]) | One(&'a S3Object)       borrowed from the rows
              | Marked(&'a Marks)                                 in the order of their keys
 PlannedSet   = Fixed(SetOf) | Growing
-Plan::take(self) -> StartRequest                                 the same fields, objects cloned
+Plan::take(self) -> StartRequest                                 all but `elsewhere`, objects cloned
 KeyOutcome::StartDownload(StartRequest)
 
 SetOf        = Whole            every match of a listing that completed
@@ -5537,13 +5543,12 @@ complete: the words may claim too little, never too much.
 
 #### Keys in the sheet
 
-`sheet::handle_key(&mut Sheet, Listing, Result<Plan, StartRefusal>, KeyEvent) ->
+`sheet::handle_key(&mut Sheet, &[What], Result<Plan, StartRefusal>, KeyEvent) ->
 SheetOutcome` is the decider. `input::handle_sheet_key` calls it, applies
 the focus change, and returns a `KeyOutcome`, so `tui::input` stays the
-only writer of focus. `Listing::of(&QueryView)`, whether the query still
-lists, is apart from the plan because it decides What's values, and a
-refused plan doesn't always tell. `StartRequest` owns the objects, so
-`KeyOutcome` can't be `Copy`.
+only writer of focus. What's choices, `Sheet::choices(&QueryView)`, are apart
+from the plan because a refused plan doesn't tell them. `StartRequest` owns
+the objects, so `KeyOutcome` can't be `Copy`.
 
 | Key | Field | Does | `KeyOutcome` |
 | --- | --- | --- | --- |
@@ -6637,8 +6642,8 @@ process-global; its tests rely on nextest's one process per test.
 | Arriving rows keep the selected row visible, and on its line, except once: when the count line first appears under a view that showed the last row, the window moves down one so the selection stays above it | `Rows::items` is private and only appended to while its owner is unchanged; row 13 follows the scroll after the append and stores it, so a move starts from the drawn window. `arriving_rows_keep_the_selected_row_in_place` checks both: a mid-list selection keeps its line exactly, and the bottom case shifts by exactly one with the selection still visible, then Up moves the highlight one line with the content unchanged |
 | Only Space, a click in the mark column and a confirmed clear remove a mark | `Marks`' fields are private to `tui::marks`, and `QueryView::mark` and E1 are the only callers that remove; `a_mark_outlives_its_search`, `a_marked_download_lives_on_the_marked_entry` |
 | Only an object can be marked | type: `Marks::add` takes the `&S3Object` that `marks::can_mark` returns; `mark_table_is_exhaustive` |
-| The marks' count, size, lead and common directory are those of the marked files | `marks_match_a_from_scratch_count` |
-| All the files of one download lose the same prefix, and each starts with it | `Settings` holds one `strip`; `LiteralLead::shared_with` only shortens; `shared_with_is_a_lead_of_both`, `marked_files_from_two_searches_keep_apart` |
+| The marks' count, size, lead and common directory are those of the marked files | `prop_marks_match_a_from_scratch_count` |
+| All the files of one download lose the same prefix, and each starts with it | `Settings` holds one `strip`; `LiteralLead::shared_with` only shortens; `prop_shared_with_is_a_lead_of_both`, `marked_files_from_two_searches_keep_apart` |
 | Marks are cleared only by Esc twice with nothing between, the first having nothing else to take away | type: `asked` holds one `Question`, taken out by every press; `esc_table_is_exhaustive`, `no_typed_text_clears_the_marks_or_takes_old_ones` |
 | Marks made only for other globs are never what the sheet of a search opens on | `sheet::offer`; `the_sheet_offers_what_the_person_is_working_on` |
 | Copied text never holds the marker or the Marked entry's words | type: they are in `Shown::lead`, and the panel is given `Shown::text`; `a_click_in_the_mark_column_marks_the_row` |
@@ -6782,8 +6787,8 @@ test `Clock` shared by the cache and the driver.
   character, Right before the end of the text, a line-editing key that
   changes the text and one that only moves the cursor, and Up and `k`
   with the results' selection on the first row and below it, so
-  `ResultsAt` is a dimension of the guard, through an exhaustive `match`
-  over it; `LimitShown` is another, and with it shown the box's text is
+  each field of `Panes` is a dimension of the guard, through an exhaustive
+  `match` over it; `LimitShown` is another, and with it shown the box's text is
   accepted or refused, and the cursor at its start, inside it or at its
   end), and asserts the focus each key leaves and the `KeyOutcome` it
   returns, so a new control or key row fails until it is classified. It

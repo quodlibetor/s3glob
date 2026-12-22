@@ -16,8 +16,8 @@ pub(super) const LEFT_DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::L
 pub(super) const LEFT_DRAG: MouseEventKind = MouseEventKind::Drag(MouseButton::Left);
 pub(super) const LEFT_UP: MouseEventKind = MouseEventKind::Up(MouseButton::Left);
 
-/// The first column of a key in the results: after the border, the date and
-/// the size.
+/// The first column of a key in the results: after the border, the mark, the
+/// date and the size.
 const KEY_LEFT: u16 = 32;
 
 impl<S: PageSource> Harness<S> {
@@ -59,7 +59,7 @@ impl<S: PageSource> Harness<S> {
         terminal.backend().buffer().clone()
     }
 
-    fn held(&self) -> &'static str {
+    pub(super) fn held(&self) -> &'static str {
         self.app()
             .view
             .selection()
@@ -73,10 +73,9 @@ impl<S: PageSource> Harness<S> {
         let areas = render::layout(buf.area, LimitShown::No);
         let inner = render::inside(areas.pane(pane));
         let (focus, scroll, lead) = match pane {
-            Pane::Results => (Focus::Results, view.rows().map(|r| r.scroll()), 31),
-            Pane::History => (Focus::History, Some(view.history_scroll()), 0),
+            Pane::Results => (Focus::Results, view.results_scroll(), 31),
+            Pane::History => (Focus::History, view.history_scroll(), 0),
         };
-        let scroll = scroll.unwrap_or(Scroll::TOP);
         let mut lines = Vec::new();
         for line in 0..u16::try_from(render::pane_height(pane, areas.pane(pane))).unwrap() {
             let y = inner.y + line * render::rows_each(pane);
@@ -127,7 +126,10 @@ impl<S: PageSource> Harness<S> {
     /// Both panes' selected items, and where their windows start.
     fn scrolls(&self) -> (Option<Scroll>, Scroll) {
         let view = &self.app().view;
-        (view.rows().map(|rows| rows.scroll()), view.history_scroll())
+        (
+            view.rows().map(|_| view.results_scroll()),
+            view.history_scroll(),
+        )
     }
 
     pub(super) async fn focus_on(&mut self, focus: Focus) {
@@ -821,7 +823,7 @@ async fn a_cut_key_is_copied_to_its_end() {
     ];
     let mut h = listing(&LONG, "logs/2026-01/*").await;
     h.resize(80, HEIGHT).await;
-    assert!(row(&h.drawn(), RESULTS_TOP).contains("  logs/2…│"));
+    assert!(row(&h.drawn(), RESULTS_TOP).contains(" logs/2…│"));
     let at = |x, line| (KEY_LEFT + x, RESULTS_TOP + line);
     for (name, from, to, want) in [
         ("to the …", at(1, 0), at(6, 0), "ogs/2026-01/a.gz"),
@@ -865,7 +867,7 @@ async fn an_undrawn_character_in_a_key_shows_and_copies_as_a_mark() {
         let mut h = listing(&[&key], "a/*").await;
         assert_eq!(h.row_keys(), [key.as_str()]);
         let line = row(&h.drawn(), RESULTS_TOP);
-        assert!(line.contains("  a/rm\u{FFFD}x "), "{hidden:?}: {line}");
+        assert!(line.contains(" a/rm\u{FFFD}x "), "{hidden:?}: {line}");
         let text = h.drag((3, RESULTS_TOP), (WIDTH - 1, RESULTS_TOP)).await;
         assert_eq!(text, "a/rm\u{FFFD}x", "{hidden:?}");
     }
@@ -1024,6 +1026,8 @@ mod properties {
 enum Place {
     /// The pressed cell: the first character of the first row.
     Pressed,
+    /// The first row's mark column, which was pressed.
+    PressedMark,
     /// Another cell of that row.
     OtherCell,
     Elsewhere,
@@ -1049,9 +1053,12 @@ fn places(kind: MouseEventKind) -> &'static [Place] {
             Place::DownloadButton,
             Place::UnderSheet,
         ],
-        K::Drag(MouseButton::Left) | K::Up(MouseButton::Left) => {
-            &[Place::Pressed, Place::OtherCell, Place::UnderSheet]
-        }
+        K::Drag(MouseButton::Left) | K::Up(MouseButton::Left) => &[
+            Place::Pressed,
+            Place::PressedMark,
+            Place::OtherCell,
+            Place::UnderSheet,
+        ],
         K::ScrollUp | K::ScrollDown => &[
             Place::PaneMoves,
             Place::PaneAtEnd,
@@ -1077,7 +1084,10 @@ fn mouse_row(kind: MouseEventKind, place: Place, held: Held) -> (Held, &'static 
         (K::Down(MouseButton::Left), P::DownloadButton, _) => {
             (H::Nothing, "a_click_on_the_button_opens_the_sheet")
         }
-        (K::Down(MouseButton::Left), P::Pressed | P::OtherCell, _) => {
+        (K::Up(MouseButton::Left), P::PressedMark, H::Pressed) => {
+            (H::Nothing, "a_click_in_the_mark_column_marks_the_row")
+        }
+        (K::Down(MouseButton::Left), P::Pressed | P::PressedMark | P::OtherCell, _) => {
             (H::Pressed, "a_click_selects_the_row_and_focuses_its_pane")
         }
         (K::Down(MouseButton::Left), P::TextBox, _) => {
@@ -1087,7 +1097,7 @@ fn mouse_row(kind: MouseEventKind, place: Place, held: Held) -> (Held, &'static 
             (H::Nothing, "a_press_elsewhere_drops_the_text_selection")
         }
         (K::Drag(MouseButton::Left) | K::Up(MouseButton::Left), _, H::Nothing | H::Copied)
-        | (K::Drag(MouseButton::Left), P::Pressed, H::Pressed) => {
+        | (K::Drag(MouseButton::Left), P::Pressed | P::PressedMark, H::Pressed) => {
             (held, "a_drag_or_release_without_a_press_does_nothing")
         }
         (K::Up(MouseButton::Left), P::Pressed, H::Pressed) => {
@@ -1156,13 +1166,19 @@ async fn mouse_table_is_exhaustive() {
                     _ => KeyCode::Home,
                 };
                 h.press(end).await;
-                h.hold(held).await;
+                let mark = (1, RESULTS_TOP);
+                if place == Place::PressedMark && held == Held::Pressed {
+                    h.mouse(LEFT_DOWN, mark).await;
+                } else {
+                    h.hold(held).await;
+                }
                 if place == Place::UnderSheet {
                     h.press(KeyCode::Char('d')).await;
                     assert!(h.app().sheet.is_some());
                 }
                 let at = match place {
                     Place::Pressed | Place::UnderSheet => (KEY_LEFT, RESULTS_TOP),
+                    Place::PressedMark => mark,
                     Place::OtherCell | Place::PaneMoves | Place::PaneAtEnd => {
                         (KEY_LEFT + 2, RESULTS_TOP)
                     }
@@ -1175,8 +1191,11 @@ async fn mouse_table_is_exhaustive() {
                 assert_eq!(h.held(), want.name(), "{case}");
                 let copies = want == Held::Copied && held != Held::Copied;
                 assert_eq!(flow != Flow::Continue, copies, "{case}");
+                let tests = [include_str!("mouse.rs"), include_str!("marks.rs")];
                 assert!(
-                    include_str!("mouse.rs").contains(&format!("async fn {test}()")),
+                    tests
+                        .iter()
+                        .any(|file| file.contains(&format!("async fn {test}()"))),
                     "{case}: no test {test}"
                 );
                 let opens = matches!(place, Place::DownloadButton | Place::UnderSheet);

@@ -2,10 +2,11 @@
 //!
 //! [`Driver::next_input`] waits for the next input, and [`Driver::apply`]
 //! is the one decider for what it does to the phase, the rows and their
-//! scroll, the history snapshot and its selection, the text selected with
-//! the mouse, the debounce deadline and the downloads. Those live in
-//! [`QueryView`], whose fields are private to this module, so nothing else
-//! writes them.
+//! scroll, the history snapshot and its selection, the marks, the text
+//! selected with the mouse, the debounce deadline and the downloads. Those
+//! live in [`QueryView`], whose fields are private to this module, so nothing
+//! else writes them. [`QueryView::mark`] is the one decider for what marking
+//! does, and [`QueryView::esc_does`] for what Esc does in the results.
 
 use std::io;
 use std::sync::Arc;
@@ -19,17 +20,20 @@ use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tui_panel_select::ClipboardMode;
 
 use super::clipboard;
-use super::downloads::{self, Download, EntryDownload, SetOf};
+use super::downloads::{self, Download, DownloadOf, EntryDownload, SetOf};
 use super::input::{
-    Click, KeyOutcome, Pane, Quit, ResultsAt, Then, handle_click, handle_key, handle_sheet_key,
+    Click, HistoryAt, KeyOutcome, Pane, Panes, Quit, ResultsAt, ResultsShow, Then, handle_click,
+    handle_key, handle_sheet_key,
 };
 use super::limit::LimitBox;
+use super::marks::{Mark, MarkRefusal, MarkedList, Marking, Marks, Source, can_mark};
 use super::render;
 use super::scroll::{Move, Scroll, Wheel};
 use super::select::{Act, Button, PaneText, Selection};
-use super::sheet::{self, Listing, Sheet, SheetSettings, StartRequest};
+use super::sheet::{self, About, BoxHolds, Opener, Sheet, SheetSettings, StartRequest};
 use super::state::{App, Focus, LimitShown};
 use super::stop::Stop;
+use crate::S3Object;
 use crate::bucket::Bucket;
 use crate::cache::Cache;
 use crate::download::CommonDir;
@@ -93,15 +97,26 @@ impl Matched {
     pub(super) fn add(&mut self, batch: &[PrefixResult]) {
         for item in batch {
             match item {
-                PrefixResult::Object(object) => {
-                    self.objects += 1;
-                    let size = u64::try_from(object.size).unwrap_or(0);
-                    self.bytes = self.bytes.saturating_add(size);
-                }
+                PrefixResult::Object(object) => self.add_object(object),
                 PrefixResult::Prefix(_) => self.prefixes += 1,
             }
         }
     }
+
+    pub(super) fn add_object(&mut self, object: &S3Object) {
+        self.objects += 1;
+        self.bytes = self.bytes.saturating_add(size_of(object));
+    }
+
+    /// Undo [`Self::add_object`] of an object that was added.
+    pub(super) fn remove_object(&mut self, object: &S3Object) {
+        self.objects -= 1;
+        self.bytes = self.bytes.saturating_sub(size_of(object));
+    }
+}
+
+fn size_of(object: &S3Object) -> u64 {
+    u64::try_from(object.size).unwrap_or(0)
 }
 
 /// What a query has sent so far.
@@ -241,9 +256,9 @@ pub(crate) enum RowsState {
 /// The matches of one query, its owner.
 pub(crate) struct Rows {
     owner: QueryId,
-    pattern: String,
-    /// The pattern's. A rejected glob has none, so it never builds rows.
-    lead: LiteralLead,
+    /// The owner's glob and its lead. A rejected glob has no lead, so it
+    /// never builds rows.
+    source: Arc<Source>,
     items: Vec<PrefixResult>,
     /// The common directory of the objects among `items`.
     common: CommonDir,
@@ -260,8 +275,10 @@ impl Rows {
     fn new(owner: QueryId, pattern: String, lead: LiteralLead, batch: Vec<PrefixResult>) -> Self {
         let mut rows = Rows {
             owner,
-            pattern,
-            lead,
+            source: Arc::new(Source {
+                glob: pattern,
+                lead,
+            }),
             items: Vec::new(),
             common: CommonDir::default(),
             state: RowsState::Live,
@@ -298,11 +315,11 @@ impl Rows {
     }
 
     pub(crate) fn pattern(&self) -> &str {
-        &self.pattern
+        &self.source.glob
     }
 
     pub(crate) fn literal_lead(&self) -> &LiteralLead {
-        &self.lead
+        &self.source.lead
     }
 
     pub(crate) fn items(&self) -> &[PrefixResult] {
@@ -316,9 +333,91 @@ impl Rows {
     pub(crate) fn listed_at(&self) -> Option<ListedAt> {
         self.listed_at
     }
+}
 
-    pub(crate) fn scroll(&self) -> Scroll {
-        self.scroll
+/// What the person was asked. The next press of a key or of the left button
+/// withdraws it; the same key again answers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Question {
+    /// By `q`, while a download runs: stop it and quit?
+    Quit,
+    /// By Esc in the results: clear all the marks?
+    ClearMarks,
+}
+
+/// What Esc in the results takes away, the first of these that there is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EscDoes {
+    /// It answers [`Question::ClearMarks`].
+    Clear,
+    /// `q`'s question, the selected text and a mark's refusal, which every
+    /// key press drops: those that there are.
+    TakeAway,
+    /// Back from the marked list to the search's rows.
+    LeaveList,
+    /// It asks [`Question::ClearMarks`].
+    Ask,
+    Nothing,
+}
+
+/// What marking does with a row that is marked already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IfMarked {
+    Unmark,
+    Keep,
+}
+
+/// What was there before a key press dropped it, for the keys that act on
+/// it.
+#[derive(Debug, Clone, Copy)]
+struct Before {
+    asked: Option<Question>,
+    esc: EscDoes,
+}
+
+/// Which item the history's selection is on. An entry that is no longer
+/// listed, and the marked one once it has gone, select the newest query's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistorySelected {
+    /// The newest query's entry, worked out again at each refresh.
+    Newest,
+    Entry(EntryId),
+    Marked,
+}
+
+/// An item of the history pane.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum HistoryItem<'a> {
+    /// The marked files, above the newest query.
+    Marked,
+    Query(&'a HistoryEntry),
+}
+
+impl HistoryItem<'_> {
+    /// The downloads that are shown on it.
+    pub(crate) fn download_of(self) -> DownloadOf {
+        match self {
+            HistoryItem::Marked => DownloadOf::Marked,
+            HistoryItem::Query(entry) => DownloadOf::Glob(entry.glob().to_owned()),
+        }
+    }
+}
+
+/// A row of what the results show.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ResultsRow<'a> {
+    Match(&'a PrefixResult),
+    /// A file of the marked list.
+    Marked(&'a Mark),
+}
+
+impl<'a> ResultsRow<'a> {
+    pub(crate) fn key(self) -> &'a str {
+        match self {
+            ResultsRow::Match(PrefixResult::Object(object)) => &object.key,
+            ResultsRow::Match(PrefixResult::Prefix(prefix)) => prefix,
+            ResultsRow::Marked(mark) => &mark.object.key,
+        }
     }
 }
 
@@ -331,10 +430,14 @@ pub(crate) struct QueryView {
     history: Vec<HistoryEntry>,
     /// The history's window; its `selected` is `history_selected`'s index.
     history_scroll: Scroll,
-    /// The selected entry, written only by a move, a recall, a re-run, a
+    /// The selected item, written only by a move, a recall, a re-run, a
     /// download, a click, or a wheel that moves it.
-    /// `None` selects the newest entry, worked out again at each refresh.
-    history_selected: Option<EntryId>,
+    history_selected: HistorySelected,
+    marks: Marks,
+    /// The marked files, while the results show them in place of the rows.
+    marked_list: Option<MarkedList>,
+    /// Why the last key or click marked nothing, until the next press.
+    mark_refused: Option<MarkRefusal>,
     /// The debounce deadline: the last edit plus [`DEBOUNCE`], while set.
     deadline: Option<Instant>,
     /// A query finished since the cache size was read.
@@ -347,8 +450,7 @@ pub(crate) struct QueryView {
     /// Every download, in start order. An ended one stays, to be shown on
     /// its entry.
     downloads: Vec<Download>,
-    /// `q` was pressed while a download runs: another quits.
-    quit_asked: bool,
+    asked: Option<Question>,
 }
 
 impl Default for QueryView {
@@ -358,13 +460,16 @@ impl Default for QueryView {
             rows: None,
             history: Vec::new(),
             history_scroll: Scroll::TOP,
-            history_selected: None,
+            history_selected: HistorySelected::Newest,
+            marks: Marks::default(),
+            marked_list: None,
+            mark_refused: None,
             deadline: None,
             size_stale: false,
             size: Size::ZERO,
             selection: None,
             downloads: Vec::new(),
-            quit_asked: false,
+            asked: None,
         }
     }
 }
@@ -374,22 +479,102 @@ impl QueryView {
         &self.phase
     }
 
+    /// The search's rows, which the marked list can be in place of.
     pub(crate) fn rows(&self) -> Option<&Rows> {
         self.rows.as_ref()
     }
 
-    /// The history, newest first, as the session last reported it.
+    pub(crate) fn marks(&self) -> &Marks {
+        &self.marks
+    }
+
+    pub(crate) fn mark_refused(&self) -> Option<MarkRefusal> {
+        self.mark_refused
+    }
+
+    pub(crate) fn results_show(&self) -> ResultsShow {
+        match &self.marked_list {
+            Some(_) => ResultsShow::MarkedList,
+            None => ResultsShow::Search,
+        }
+    }
+
+    /// How many rows the results have, on screen or not.
+    pub(crate) fn results_len(&self) -> usize {
+        match (&self.marked_list, &self.rows) {
+            (Some(list), _) => list.files().len(),
+            (None, Some(rows)) => rows.items.len(),
+            (None, None) => 0,
+        }
+    }
+
+    pub(crate) fn results_scroll(&self) -> Scroll {
+        match (&self.marked_list, &self.rows) {
+            (Some(list), _) => list.scroll,
+            (None, Some(rows)) => rows.scroll,
+            (None, None) => Scroll::TOP,
+        }
+    }
+
+    pub(crate) fn results_row(&self, index: usize) -> Option<ResultsRow<'_>> {
+        match (&self.marked_list, &self.rows) {
+            (Some(list), _) => list.files().get(index).map(ResultsRow::Marked),
+            (None, Some(rows)) => rows.items.get(index).map(ResultsRow::Match),
+            (None, None) => None,
+        }
+    }
+
+    /// The queries of the history, newest first, as the session last
+    /// reported them.
+    #[cfg(test)]
     pub(crate) fn history(&self) -> &[HistoryEntry] {
         &self.history
+    }
+
+    /// Whether the history has the marked files' entry: while there are
+    /// marks, or something of theirs is followed there.
+    fn marked_entry(&self) -> bool {
+        !self.marks.is_empty()
+            || self.marked_list.is_some()
+            || self.downloads.iter().any(|d| *d.of() == DownloadOf::Marked)
+    }
+
+    /// How many items the history pane has.
+    pub(crate) fn history_len(&self) -> usize {
+        usize::from(self.marked_entry()) + self.history.len()
+    }
+
+    pub(crate) fn history_item(&self, index: usize) -> Option<HistoryItem<'_>> {
+        let query = match (self.marked_entry(), index) {
+            (true, 0) => return Some(HistoryItem::Marked),
+            (true, _) => index - 1,
+            (false, _) => index,
+        };
+        self.history.get(query).map(HistoryItem::Query)
     }
 
     pub(crate) fn history_scroll(&self) -> Scroll {
         self.history_scroll
     }
 
-    /// The selected history entry, if there is any entry.
+    /// The selected item of the history, if it has any.
+    pub(crate) fn selected_item(&self) -> Option<HistoryItem<'_>> {
+        self.history_item(self.history_scroll.selected)
+    }
+
+    pub(crate) fn history_at(&self) -> HistoryAt {
+        match self.selected_item() {
+            Some(HistoryItem::Marked) => HistoryAt::Marked,
+            Some(HistoryItem::Query(_)) | None => HistoryAt::Query,
+        }
+    }
+
+    /// The selected query's entry.
     pub(crate) fn selected_entry(&self) -> Option<&HistoryEntry> {
-        self.history.get(self.history_scroll.selected)
+        match self.selected_item()? {
+            HistoryItem::Marked => None,
+            HistoryItem::Query(entry) => Some(entry),
+        }
     }
 
     pub(crate) fn size(&self) -> Size {
@@ -405,19 +590,18 @@ impl QueryView {
         &self.downloads
     }
 
-    /// What the selected history entry shows of its downloads.
+    /// What the history's selected item shows of its downloads.
     pub(crate) fn selected_download(&self) -> Option<EntryDownload> {
-        downloads::of_entry(&self.downloads, self.selected_entry()?.glob())
+        downloads::of_entry(&self.downloads, &self.selected_item()?.download_of())
     }
 
-    fn live_downloads(&self) -> usize {
+    pub(crate) fn live_downloads(&self) -> usize {
         self.downloads.iter().filter(|d| d.is_live()).count()
     }
 
-    /// How many downloads run, while the person is asked whether to stop
-    /// them and quit.
-    pub(crate) fn quit_asked(&self) -> Option<usize> {
-        self.quit_asked.then(|| self.live_downloads())
+    /// The question on the screen.
+    pub(crate) fn asked(&self) -> Option<Question> {
+        self.asked
     }
 
     /// End the later matches of every download that still takes them.
@@ -460,6 +644,16 @@ impl QueryView {
         self.phase.pattern() == Some(pattern)
     }
 
+    /// Whether the pattern box, holding `pattern`, has the current query's
+    /// glob.
+    fn box_holds(&self, pattern: &str) -> BoxHolds {
+        if self.issued_is(pattern) {
+            BoxHolds::Issued
+        } else {
+            BoxHolds::Other
+        }
+    }
+
     /// Where the controls are.
     fn areas(&self, limit: LimitShown) -> render::Areas {
         render::layout(Rect::from((Position::ORIGIN, self.size)), limit)
@@ -497,6 +691,9 @@ impl QueryView {
         if let Some(rows) = &mut self.rows {
             rows.scroll = rows.scroll.follow(rows.items.len(), height);
         }
+        if let Some(list) = &mut self.marked_list {
+            list.scroll = list.scroll.follow(list.files().len(), height);
+        }
         self.follow_history();
     }
 
@@ -515,18 +712,23 @@ impl QueryView {
         self.follow_history();
     }
 
-    /// Point the history's scroll at the selected id (the newest entry when
-    /// there is none, or it is not listed) and follow it.
+    /// Point the history's scroll at the selected item and follow it.
     fn follow_history(&mut self) {
-        let selected = self
-            .history_selected
-            .and_then(|id| self.history.iter().position(|e| e.id() == id))
-            .unwrap_or(0);
+        let newest = usize::from(self.marked_entry());
+        let selected = match self.history_selected {
+            HistorySelected::Newest => newest,
+            HistorySelected::Entry(id) => {
+                let listed = self.history.iter().position(|e| e.id() == id);
+                newest + listed.unwrap_or(0)
+            }
+            // It is first while it is there, and else the newest query is.
+            HistorySelected::Marked => 0,
+        };
         self.history_scroll = Scroll {
             selected,
             offset: self.history_scroll.offset,
         }
-        .follow(self.history.len(), self.height(Pane::History));
+        .follow(self.history_len(), self.height(Pane::History));
     }
 
     /// Change a pane's scroll by `change`, given its scroll, its length and
@@ -534,20 +736,26 @@ impl QueryView {
     fn scroll_pane(&mut self, pane: Pane, change: impl Fn(Scroll, usize, usize) -> Scroll) {
         let height = self.height(pane);
         match pane {
-            Pane::Results => {
-                if let Some(rows) = &mut self.rows {
+            Pane::Results => match (&mut self.marked_list, &mut self.rows) {
+                (Some(list), _) => list.scroll = change(list.scroll, list.files().len(), height),
+                (None, Some(rows)) => {
                     rows.scroll = change(rows.scroll, rows.items.len(), height);
                 }
-            }
+                (None, None) => {}
+            },
             Pane::History => {
-                self.history_scroll = change(self.history_scroll, self.history.len(), height);
+                self.history_scroll = change(self.history_scroll, self.history_len(), height);
             }
         }
     }
 
-    /// Keep the entry the history's selection is on.
+    /// Keep the item the history's selection is on.
     fn store_selected_entry(&mut self) {
-        self.history_selected = self.selected_entry().map(HistoryEntry::id);
+        self.history_selected = match self.selected_item() {
+            Some(HistoryItem::Marked) => HistorySelected::Marked,
+            Some(HistoryItem::Query(entry)) => HistorySelected::Entry(entry.id()),
+            None => HistorySelected::Newest,
+        };
     }
 
     /// Apply a move key to a pane's selection.
@@ -581,24 +789,99 @@ impl QueryView {
         }
     }
 
-    /// Where the results' selection is: Up's row in `handle_key`.
-    fn results_at(&self) -> ResultsAt {
-        match &self.rows {
-            Some(rows) if rows.scroll.selected > 0 && !rows.items.is_empty() => ResultsAt::Below,
-            _ => ResultsAt::FirstRow,
+    /// What the panes hold, as far as the keys' meaning turns on it.
+    fn panes(&self) -> Panes {
+        Panes {
+            results_at: if self.results_scroll().selected > 0 && self.results_len() > 0 {
+                ResultsAt::Below
+            } else {
+                ResultsAt::FirstRow
+            },
+            results: self.results_show(),
+            history: self.history_at(),
         }
     }
 
-    /// The selected row of the results, any owner's; `None` with no rows.
-    fn selected_row(&self) -> Option<&PrefixResult> {
-        self.rows.as_ref()?.selected()
+    /// The selected row of the results, any query's; `None` with no rows.
+    fn selected_row(&self) -> Option<ResultsRow<'_>> {
+        let last = self.results_len().checked_sub(1)?;
+        self.results_row(self.results_scroll().selected.min(last))
     }
 
-    /// Select the current entry by id, and return its glob.
+    /// Apply a key or click that marks: K1 to K4 of ARCHITECTURE.md § TUI §
+    /// Marking files § Keys and clicks.
+    fn mark(&mut self, marking: Marking) {
+        match marking {
+            Marking::ToggleAndDown => {
+                self.mark_refused = self.mark_row(IfMarked::Unmark).err();
+                // A refused row stays selected: the words are about it.
+                if self.mark_refused.is_none() {
+                    self.move_in(Pane::Results, Move::Down);
+                }
+            }
+            Marking::Toggle => self.mark_refused = self.mark_row(IfMarked::Unmark).err(),
+            Marking::RunDown => self.mark_run(Move::Down),
+            Marking::RunUp => self.mark_run(Move::Up),
+        }
+    }
+
+    /// Mark the selected row and the one `step` leads to. What can't be
+    /// marked is passed over.
+    fn mark_run(&mut self, step: Move) {
+        let _ = self.mark_row(IfMarked::Keep);
+        self.move_in(Pane::Results, step);
+        let _ = self.mark_row(IfMarked::Keep);
+    }
+
+    /// Mark the selected row, or do what `if_marked` says. Nothing with no
+    /// rows.
+    fn mark_row(&mut self, if_marked: IfMarked) -> Result<(), MarkRefusal> {
+        let index = self.results_scroll().selected;
+        let (object, source) = match (&self.marked_list, &self.rows) {
+            (Some(list), _) => match list.files().get(index) {
+                Some(Mark { object, source }) => (object, source),
+                None => return Ok(()),
+            },
+            (None, Some(rows)) => match rows.items.get(index) {
+                Some(row) => (can_mark(row)?, &rows.source),
+                None => return Ok(()),
+            },
+            (None, None) => return Ok(()),
+        };
+        if if_marked == IfMarked::Unmark && self.marks.contains(&object.key) {
+            self.marks.remove(&object.key);
+        } else {
+            self.marks.add(object, source);
+        }
+        Ok(())
+    }
+
+    /// What Esc in the results does now: E1 to E5 of ARCHITECTURE.md § TUI §
+    /// Marking files § Keys and clicks.
+    pub(crate) fn esc_does(&self) -> EscDoes {
+        match self.asked {
+            Some(Question::ClearMarks) => EscDoes::Clear,
+            Some(Question::Quit) => EscDoes::TakeAway,
+            None if self.selection.is_some() || self.mark_refused.is_some() => EscDoes::TakeAway,
+            None if self.marked_list.is_some() => EscDoes::LeaveList,
+            None if !self.marks.is_empty() => EscDoes::Ask,
+            None => EscDoes::Nothing,
+        }
+    }
+
+    /// Show the marks as they are now in the results, from the top.
+    fn show_marked(&mut self) {
+        self.marked_list = Some(MarkedList::of(&self.marks));
+    }
+
+    /// Select the current query's entry by id, and return its glob, to go in
+    /// the pattern box: the person is back to searches, so the marked list
+    /// is left.
     fn take_selected_glob(&mut self) -> Option<String> {
         let entry = self.selected_entry()?;
         let glob = entry.glob().to_owned();
-        self.history_selected = Some(entry.id());
+        self.history_selected = HistorySelected::Entry(entry.id());
+        self.marked_list = None;
         Some(glob)
     }
 }
@@ -846,10 +1129,14 @@ impl<S: PageSource> Driver<S> {
     fn apply_input(&mut self, input: Input) -> io::Result<Flow> {
         match input {
             Input::Terminal(Event::Key(key)) => {
-                let asked = self.app.view.quit_asked;
+                let before = Before {
+                    asked: self.app.view.asked,
+                    esc: self.app.view.esc_does(),
+                };
                 if key.kind == KeyEventKind::Press {
                     self.app.view.selection = None;
-                    self.app.view.quit_asked = false;
+                    self.app.view.asked = None;
+                    self.app.view.mark_refused = None;
                 }
                 let App {
                     bucket: _,
@@ -861,13 +1148,14 @@ impl<S: PageSource> Driver<S> {
                 } = &mut self.app;
                 let outcome = if let Some(open) = sheet {
                     let plan = sheet::plan(open, view);
-                    handle_sheet_key(focus, pattern, sheet, Listing::of(view), plan, key)
+                    let choices = open.choices(view);
+                    handle_sheet_key(focus, pattern, sheet, choices, plan, key)
                 } else {
-                    let results_at = view.results_at();
+                    let panes = view.panes();
                     let limit = view.limit_box_mut(pattern.value());
-                    handle_key(focus, pattern, limit, results_at, key)
+                    handle_key(focus, pattern, limit, panes, key)
                 };
-                return Ok(self.apply_outcome(outcome, asked));
+                return Ok(self.apply_outcome(outcome, before));
             }
             Input::Terminal(Event::Resize(width, height)) => {
                 self.app.view.set_size(Size { width, height });
@@ -895,8 +1183,8 @@ impl<S: PageSource> Driver<S> {
                 for download in &mut view.downloads {
                     download.drain();
                 }
-                if view.live_downloads() == 0 {
-                    view.quit_asked = false;
+                if view.live_downloads() == 0 && view.asked == Some(Question::Quit) {
+                    view.asked = None;
                 }
             }
             Input::Tick => {
@@ -909,17 +1197,25 @@ impl<S: PageSource> Driver<S> {
         Ok(Flow::Continue)
     }
 
-    /// Act on what a key, or a click on a control, asks for. `quit_asked` is
-    /// whether the question of `q` was on the screen.
-    fn apply_outcome(&mut self, outcome: KeyOutcome, quit_asked: bool) -> Flow {
+    /// Act on what a key, or a click on a control, asks for.
+    fn apply_outcome(&mut self, outcome: KeyOutcome, before: Before) -> Flow {
         match outcome {
             KeyOutcome::Quit(Quit::Now) => return Flow::Quit,
             KeyOutcome::Quit(Quit::Ask) => {
-                if quit_asked || self.app.view.live_downloads() == 0 {
+                if before.asked == Some(Question::Quit) || self.app.view.live_downloads() == 0 {
                     return Flow::Quit;
                 }
-                self.app.view.quit_asked = true;
+                self.app.view.asked = Some(Question::Quit);
             }
+            KeyOutcome::Mark(marking) => self.app.view.mark(marking),
+            KeyOutcome::ShowMarked => self.app.view.show_marked(),
+            KeyOutcome::Back => match before.esc {
+                EscDoes::Clear => self.app.view.marks.clear(),
+                EscDoes::LeaveList => self.app.view.marked_list = None,
+                EscDoes::Ask => self.app.view.asked = Some(Question::ClearMarks),
+                // The press has taken it away already.
+                EscDoes::TakeAway | EscDoes::Nothing => {}
+            },
             KeyOutcome::Nothing => {}
             KeyOutcome::Move(pane, step) => self.app.view.move_in(pane, step),
             // Recall acts as an edit: the debounce issues it unless it is
@@ -940,11 +1236,7 @@ impl<S: PageSource> Driver<S> {
             // match; Tab runs it, Enter leaves it to edit.
             KeyOutcome::Pick(then) => {
                 if let Some(row) = self.app.view.selected_row() {
-                    let key = match row {
-                        PrefixResult::Object(object) => &object.key,
-                        PrefixResult::Prefix(prefix) => prefix,
-                    };
-                    let text = pattern_for_match(key, self.glob_options.delimiter);
+                    let text = pattern_for_match(row.key(), self.glob_options.delimiter);
                     self.app.pattern.replace(text);
                     match then {
                         Then::Run => self.issue(),
@@ -969,22 +1261,22 @@ impl<S: PageSource> Driver<S> {
                     self.app.view.deadline = Some(Instant::now() + DEBOUNCE);
                 }
             }
-            KeyOutcome::OpenSheet => self.open_sheet(),
+            KeyOutcome::OpenSheet => self.open_sheet(Opener::Box),
+            KeyOutcome::OpenMarkedSheet => self.open_sheet(Opener::Marks),
             // Rows 41 and 42.
             KeyOutcome::OpenSheetForEntry => {
                 if let Some(glob) = self.app.view.take_selected_glob() {
                     self.app.pattern.replace(glob);
-                    self.open_sheet();
+                    self.open_sheet(Opener::Entry);
                 }
             }
             KeyOutcome::StartDownload(request) => self.start_download(request),
             // Rows D6 and D8.
             KeyOutcome::CancelDownloads => {
                 let view = &mut self.app.view;
-                let entry = view.history.get(view.history_scroll.selected);
-                if let Some(entry) = entry {
+                if let Some(of) = view.selected_item().map(HistoryItem::download_of) {
                     for download in &mut view.downloads {
-                        if download.glob() == entry.glob() {
+                        if *download.of() == of {
                             download.cancel();
                         }
                     }
@@ -994,25 +1286,34 @@ impl<S: PageSource> Driver<S> {
         Flow::Continue
     }
 
-    /// Rows 39 and 40: the sheet is about the pattern box's glob, so that is
-    /// made the current query first. Nothing can issue another while the
-    /// sheet is open.
-    fn open_sheet(&mut self) {
-        if self.app.view.issued_is(self.app.pattern.value()) {
-            self.app.view.deadline = None;
-        } else {
-            self.issue();
+    /// Rows 39, 40 and 48. A sheet about a search is about the pattern box's
+    /// glob, so that is made the current query first. Nothing can issue
+    /// another while the sheet is open.
+    fn open_sheet(&mut self, opener: Opener) {
+        let view = &self.app.view;
+        let in_box = self.app.pattern.value();
+        let holds = view.box_holds(in_box);
+        let offer = sheet::offer(opener, view.results_show(), in_box, holds, view.marks());
+        match (offer.about, holds) {
+            (About::Search, BoxHolds::Other) => self.issue(),
+            (About::Search, BoxHolds::Issued) | (About::Marked, _) => {
+                self.app.view.deadline = None;
+            }
         }
-        self.app.sheet = Some(Sheet::open(&self.sheet_settings));
+        self.app.sheet = Some(Sheet::open(&self.sheet_settings, offer));
     }
 
     /// Row D1.
     fn start_download(&mut self, request: StartRequest) {
         let request = request.into_parts();
-        // `None` would leave the selection where it is; an entry whose query
-        // has matches is never gone.
-        if let Some(id) = self.session.keep_entry(&request.glob) {
-            self.app.view.history_selected = Some(id);
+        let selected = match &request.of {
+            // `None` would leave the selection where it is; an entry whose
+            // query has matches is never gone.
+            DownloadOf::Glob(glob) => self.session.keep_entry(glob).map(HistorySelected::Entry),
+            DownloadOf::Marked => Some(HistorySelected::Marked),
+        };
+        if let Some(selected) = selected {
+            self.app.view.history_selected = selected;
         }
         self.sheet_settings = request.settings.clone();
         self.app.view.downloads.push(Download::start(
@@ -1068,8 +1369,14 @@ impl<S: PageSource> Driver<S> {
             view,
         } = &mut self.app;
         if kind == MouseEventKind::Down(MouseButton::Left) {
-            view.quit_asked = false;
+            view.asked = None;
+            view.mark_refused = None;
         }
+        // No click asks a question or answers one.
+        let before = Before {
+            asked: None,
+            esc: EscDoes::Nothing,
+        };
         let limit = view.limit_box(pattern.value());
         let control = view.areas(LimitShown::of(limit)).control_at(at);
         let pane = match control {
@@ -1090,7 +1397,7 @@ impl<S: PageSource> Driver<S> {
                 if let Some(click) = click {
                     let outcome = handle_click(focus, click);
                     view.selection = None;
-                    return self.apply_outcome(outcome, false);
+                    return self.apply_outcome(outcome, before);
                 }
                 Button::Press(pane)
             }
@@ -1126,8 +1433,13 @@ impl<S: PageSource> Driver<S> {
             Act::Copy { text, mode } => Flow::Copy { text, mode },
             Act::Click(pane, line) => {
                 view.select_line(pane, line);
-                let outcome = handle_click(focus, Click::Row(pane));
-                self.apply_outcome(outcome, false)
+                let click = if render::in_mark_column(pane, view.pane_area(pane), at) {
+                    Click::Mark
+                } else {
+                    Click::Row(pane)
+                };
+                let outcome = handle_click(focus, click);
+                self.apply_outcome(outcome, before)
             }
         }
     }
@@ -1158,9 +1470,11 @@ impl<S: PageSource> Driver<S> {
 
     /// Put `next` in place of the current query: the one way it stops being
     /// current. Its later matches no longer join a download (row D15), and
-    /// it is cancelled if it still runs. A query whose stream or finish ends
-    /// stays current: its phase changes without this.
+    /// it is cancelled if it still runs. The marked list is left, and the
+    /// marks stay. A query whose stream or finish ends stays current: its
+    /// phase changes without this.
     fn retire_current(&mut self, next: Phase) {
+        self.app.view.marked_list = None;
         self.app.view.fix_downloads(SetOf::ListingStopped);
         match std::mem::replace(&mut self.app.view.phase, next) {
             Phase::Running(old) => {
@@ -1192,12 +1506,15 @@ impl<S: PageSource> Driver<S> {
             history: _,
             history_scroll: _,
             history_selected: _,
+            marks: _,
+            marked_list: _,
+            mark_refused: _,
             deadline: _,
             size_stale: _,
             size: _,
             selection: _,
             downloads,
-            quit_asked: _,
+            asked: _,
         } = &mut self.app.view;
         // Events come only from the handle inside `Running`.
         let Phase::Running(running) = phase else {

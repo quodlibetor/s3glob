@@ -24,14 +24,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 
 use super::downloads;
-use super::driver::QueryView;
-use super::input::{self, LiveDownload, Pane};
+use super::driver::{HistoryItem, QueryView, ResultsRow};
+use super::input::{self, HasMarks, LiveDownload, Pane, ResultsShow};
 use super::limit::LimitBox;
 use super::line_edit::LineBox;
 use super::line_view::{LineView, columns, graphemes};
 use super::scroll::Window;
 use super::select::{Selection, runs};
-use super::sheet::{self, Field, Listing, PlannedSet, Sheet, What};
+use super::sheet::{self, Field, PlannedSet, Sheet, What};
 use super::state::{App, Focus, LimitShown};
 use super::status;
 use crate::session::ListedAt;
@@ -43,6 +43,8 @@ const DOWNLOAD_WIDTH: u16 = 12;
 /// Fits both borders' words for a limit of nine digits.
 const LIMIT_WIDTH: u16 = 22;
 const HISTORY_WIDTH: u16 = 40;
+/// The results' mark column: `*` on a marked row, and a space.
+const MARK_WIDTH: u16 = 2;
 /// The status block: a border, the status line, the key hints, a border.
 const STATUS_HEIGHT: u16 = 4;
 
@@ -124,6 +126,19 @@ pub(crate) fn inside(pane: Rect) -> Rect {
     Block::bordered().inner(pane)
 }
 
+/// Whether `at` is in the mark column of `pane` drawn in `area`. Only the
+/// results have one.
+pub(crate) fn in_mark_column(pane: Pane, area: Rect, at: Position) -> bool {
+    let column = Rect {
+        width: MARK_WIDTH,
+        ..inside(area)
+    };
+    match pane {
+        Pane::Results => column.intersection(inside(area)).contains(at),
+        Pane::History => false,
+    }
+}
+
 /// The rows one item of `pane` takes: a match one, an entry its glob and
 /// its state.
 pub(crate) fn rows_each(pane: Pane) -> u16 {
@@ -142,9 +157,10 @@ pub(crate) fn pane_height(pane: Pane, area: Rect) -> usize {
 /// the text, which can.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Shown {
-    /// A match's date and size columns; empty for an entry.
+    /// A match's mark, date and size columns; empty for a query's entry,
+    /// and all of the marked files' one.
     pub(crate) lead: String,
-    /// A match's key or an entry's glob, whole. A character that would not
+    /// A match's key or a query's glob, whole. A character that would not
     /// be drawn is a mark in it, so all of it can be seen; a line break is
     /// one of those.
     pub(crate) text: String,
@@ -153,32 +169,48 @@ pub(crate) struct Shown {
 /// The items in `pane`'s window, `height` items high: the one source of
 /// their text, for drawing and for selecting.
 pub(crate) fn shown(view: &QueryView, pane: Pane, height: usize) -> Vec<Shown> {
-    let marked = |text: &str| graphemes(text).into_iter().map(|g| g.symbol).collect();
+    let drawn = |text: &str| graphemes(text).into_iter().map(|g| g.symbol).collect();
     match pane {
         Pane::Results => {
-            let Some(rows) = view.rows() else {
-                return Vec::new();
-            };
-            let window = rows.scroll().window(rows.items().len(), height);
+            let window = view.results_scroll().window(view.results_len(), height);
             let sizes = crate::decimal_format();
-            rows.items()[window.items()]
-                .iter()
-                .map(|item| {
-                    let crate::MatchColumns { date, size, key } = crate::match_columns(item, sizes);
+            window
+                .items()
+                .filter_map(|i| view.results_row(i))
+                .map(|row| {
+                    let crate::MatchColumns { date, size, key } = match row {
+                        ResultsRow::Match(item) => crate::match_columns(item, sizes),
+                        ResultsRow::Marked(mark) => crate::object_columns(&mark.object, sizes),
+                    };
+                    // `MARK_WIDTH` columns, then the rest.
+                    let mark = if view.marks().contains(key) {
+                        "* "
+                    } else {
+                        "  "
+                    };
                     Shown {
-                        lead: format!("{:>20}  {size:>7}  ", date.unwrap_or_default()),
-                        text: marked(key),
+                        lead: format!("{mark}{:>20} {size:>7} ", date.unwrap_or_default()),
+                        text: drawn(key),
                     }
                 })
                 .collect()
         }
         Pane::History => {
-            let window = view.history_scroll().window(view.history().len(), height);
-            view.history()[window.items()]
-                .iter()
-                .map(|entry| Shown {
-                    lead: String::new(),
-                    text: marked(entry.glob()),
+            let window = view.history_scroll().window(view.history_len(), height);
+            window
+                .items()
+                .filter_map(|i| view.history_item(i))
+                .map(|item| match item {
+                    // Not text that can be selected, or it could be taken
+                    // for a glob.
+                    HistoryItem::Marked => Shown {
+                        lead: status::marked_words(view.marks().total()),
+                        text: String::new(),
+                    },
+                    HistoryItem::Query(entry) => Shown {
+                        lead: String::new(),
+                        text: drawn(entry.glob()),
+                    },
                 })
                 .collect()
         }
@@ -259,24 +291,39 @@ fn has_focus(app: &App, control: Focus) -> bool {
     app.sheet.is_none() && app.focus() == control
 }
 
-/// The rows, as `ls` shows them; dim while they are an earlier query's.
-/// The window comes from the rows' scroll; the rows below it are counted
-/// on the last line.
+/// A control's frame in the results' place, with the marks counted on its
+/// bottom border.
+fn results_block(app: &App, focused: bool) -> Block<'static> {
+    let block = control_block(focused);
+    match status::marks_words(app.view.marks().total()) {
+        Some(words) => block.title_bottom(format!(" {words} ")),
+        None => block,
+    }
+}
+
+/// The rows, as `ls` shows them, after their marks; dim while they are an
+/// earlier query's. The window comes from their scroll; the rows below it
+/// are counted on the last line.
 fn draw_results(frame: &mut Frame, app: &App, area: Rect) {
     let (title, dim) = status::results_title(app);
     let focused = has_focus(app, Focus::Results);
-    let block = control_block(focused).title(title);
-    let Some(rows) = app.view.rows() else {
-        frame.render_widget(
-            Paragraph::new(format!("Type a glob to list s3://{}/", app.bucket).dark_gray())
-                .block(block),
-            area,
-        );
-        return;
+    let block = results_block(app, focused).title(title);
+    let instead = match app.view.results_show() {
+        ResultsShow::MarkedList if app.view.results_len() == 0 => {
+            Some("no marked files".to_owned())
+        }
+        ResultsShow::Search if app.view.rows().is_none() => {
+            Some(format!("Type a glob to list s3://{}/", app.bucket))
+        }
+        ResultsShow::MarkedList | ResultsShow::Search => None,
     };
-    let scroll = rows.scroll();
+    if let Some(words) = instead {
+        frame.render_widget(Paragraph::new(words.dark_gray()).block(block), area);
+        return;
+    }
+    let scroll = app.view.results_scroll();
     let height = pane_height(Pane::Results, area);
-    let Window { offset, more, .. } = scroll.window(rows.items().len(), height);
+    let Window { offset, more, .. } = scroll.window(app.view.results_len(), height);
     let highlights = highlights(&app.view, Pane::Results, frame.area());
     let width = inside(area).width;
     let mut lines: Vec<Line> = shown(&app.view, Pane::Results, height)
@@ -297,13 +344,12 @@ fn draw_results(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(paragraph, area);
 }
 
-/// The session's history, newest first, two lines an entry; the entries
-/// below the window are counted on the last line.
+/// The marked files' entry, then the session's history, newest first, two
+/// lines an entry; the entries below the window are counted on the last line.
 fn draw_history(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
     let focused = has_focus(app, Focus::History);
     let block = control_block(focused).title(" History ");
-    let entries = app.view.history();
-    if entries.is_empty() {
+    if app.view.history_len() == 0 {
         frame.render_widget(
             Paragraph::new("No queries yet".dark_gray()).block(block),
             area,
@@ -312,16 +358,24 @@ fn draw_history(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
     }
     let scroll = app.view.history_scroll();
     let height = pane_height(Pane::History, area);
-    let window = scroll.window(entries.len(), height);
+    let window = scroll.window(app.view.history_len(), height);
     let Window { offset, more, .. } = window;
     let highlights = highlights(&app.view, Pane::History, frame.area());
     let width = inside(area).width;
     let items = shown(&app.view, Pane::History, height);
     let mut lines: Vec<Line> = Vec::with_capacity(2 * items.len() + 1);
-    for (i, (item, entry)) in items.iter().zip(&entries[window.items()]).enumerate() {
+    let entries = window.items().filter_map(|i| app.view.history_item(i));
+    for (i, (item, entry)) in items.iter().zip(entries).enumerate() {
         let selected = focused && offset + i == scroll.selected;
-        let download = downloads::of_entry(app.view.downloads(), entry.glob());
-        let words = status::history_state(entry, download.as_ref(), now, usize::from(width));
+        let download = downloads::of_entry(app.view.downloads(), &entry.download_of());
+        let download = download.as_ref();
+        let width_of_words = usize::from(width);
+        let words = match entry {
+            HistoryItem::Marked => status::marked_state(download, width_of_words),
+            HistoryItem::Query(entry) => {
+                status::history_state(entry, download, now, width_of_words)
+            }
+        };
         let state = Line::from(words).dark_gray();
         lines.push(item_line(
             item,
@@ -409,7 +463,7 @@ const LABEL_WIDTH: usize = 8;
 /// count of those not shown, then the blank line, then the line about
 /// overwriting.
 fn draw_sheet(frame: &mut Frame, app: &App, sheet: &Sheet, area: Rect) {
-    let block = control_block(true).title(" Download ");
+    let block = results_block(app, true).title(" Download ");
     let inner = block.inner(area);
     let width = usize::from(inner.width);
     let plan = sheet::plan(sheet, &app.view);
@@ -420,7 +474,7 @@ fn draw_sheet(frame: &mut Frame, app: &App, sheet: &Sheet, area: Rect) {
         .collect();
     let said = wrapped(
         &match &plan {
-            Ok(plan) => status::plan_words(plan.total(), plan.set()),
+            Ok(plan) => status::plan_words(plan.total(), plan.set(), plan.elsewhere()),
             Err(refusal) => sheet::refusal_words(refusal),
         },
         width,
@@ -507,7 +561,9 @@ fn field_line(app: &App, sheet: &Sheet, field: Field, width: usize) -> Line<'sta
     let focused = sheet.field() == field;
     let label = Span::from(format!("{:<LABEL_WIDTH$}", field.label()));
     let mut spans = vec![if focused { label.bold() } else { label }];
-    let room = width.saturating_sub(LABEL_WIDTH + if focused { 4 } else { 0 });
+    let choices = sheet.choices(&app.view);
+    let changes = focused && (field != Field::What || choices.len() > 1);
+    let room = width.saturating_sub(LABEL_WIDTH + if changes { 4 } else { 0 });
     let value = match field {
         Field::To => {
             let view = to_view(sheet, width);
@@ -524,21 +580,22 @@ fn field_line(app: &App, sheet: &Sheet, field: Field, width: usize) -> Line<'sta
         Field::What => {
             let set = PlannedSet::of(sheet, &app.view);
             let (_, name) = sheet::set_words(set);
-            let key = match sheet.what(Listing::of(&app.view)) {
-                What::Row => sheet::row_key(&app.view),
-                What::Matched | What::WithLater => None,
+            let name = match sheet.what(choices) {
+                What::Row => sheet::row_key(&app.view).map(str::to_owned),
+                What::Marked => Some(format!("{} marked", app.view.marks().total().objects)),
+                What::Matched | What::WithLater => name.map(str::to_owned),
             };
-            let name = name.or(key).unwrap_or("the selected row");
-            cut(name, name.chars().count(), room)
+            let name = name.unwrap_or_else(|| "the selected row".to_owned());
+            cut(&name, name.chars().count(), room)
         }
         Field::Paths => Line::from(sheet.paths_words()),
         Field::Flatten => Line::from(sheet.flatten_words()),
     };
-    if focused {
+    if changes {
         spans.push(Span::from("‹ "));
     }
     spans.extend(value.spans);
-    if focused {
+    if changes {
         spans.push(Span::from(" ›"));
     }
     Line::from(spans)
@@ -597,6 +654,10 @@ fn draw_status(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
         frame.render_widget(Paragraph::new(status::copy_words(notice)), hints);
         return;
     }
+    if let Some(refusal) = app.view.mark_refused() {
+        frame.render_widget(Paragraph::new(status::mark_refusal_words(refusal)), hints);
+        return;
+    }
     let hint = current_hints(app)
         .iter()
         .map(|hint| hint.words)
@@ -608,11 +669,22 @@ fn draw_status(frame: &mut Frame, app: &App, now: ListedAt, area: Rect) {
 /// The hints for where the keys go.
 pub(crate) fn current_hints(app: &App) -> &'static [input::Hint] {
     match &app.sheet {
-        Some(sheet) => sheet::hints(sheet.field(), sheet::plan(sheet, &app.view).is_ok()),
+        Some(sheet) => sheet::hints(
+            sheet.field(),
+            sheet::plan(sheet, &app.view).is_ok(),
+            sheet.choices(&app.view),
+        ),
         None => input::hints(
             app.focus(),
             LimitShown::of(app.limit_box()),
+            app.view.history_at(),
             LiveDownload::of(app.view.selected_download().as_ref()),
+            app.view.results_show(),
+            if app.view.marks().is_empty() {
+                HasMarks::No
+            } else {
+                HasMarks::Yes
+            },
         ),
     }
 }

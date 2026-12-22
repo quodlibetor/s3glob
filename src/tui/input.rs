@@ -10,8 +10,9 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use super::downloads::EntryDownload;
 use super::limit::LimitBox;
 use super::line_edit::{Applied, LineBox};
+use super::marks::Marking;
 use super::scroll::Move;
-use super::sheet::{self, Listing, Plan, Sheet, SheetOutcome, StartRefusal, StartRequest};
+use super::sheet::{self, Plan, Sheet, SheetOutcome, StartRefusal, StartRequest, What};
 use super::state::{Focus, LimitShown};
 
 /// The focus as last set. The limit control can go while it has focus, so
@@ -50,6 +51,8 @@ pub(crate) enum Click<'a> {
     Download(&'a LineBox),
     /// On an item of a pane.
     Row(Pane),
+    /// In the mark column, on a row of the results.
+    Mark,
 }
 
 /// Move the focus to the control that was clicked. Its text, cursor and
@@ -66,6 +69,7 @@ pub(crate) fn handle_click(focus: &mut StoredFocus, click: Click) -> KeyOutcome 
         Click::Download(_) => (Focus::Download, KeyOutcome::OpenSheet),
         Click::Row(Pane::Results) => (Focus::Results, KeyOutcome::Nothing),
         Click::Row(Pane::History) => (Focus::History, KeyOutcome::Nothing),
+        Click::Mark => (Focus::Results, KeyOutcome::Mark(Marking::Toggle)),
     };
     focus.set(to);
     outcome
@@ -117,9 +121,19 @@ pub(crate) enum KeyOutcome {
     /// Enter in the limit control: raise the prefix limit to this and issue
     /// the pattern now. The number is always `LimitBox::raised`'s.
     Raise(NonZeroUsize),
-    /// Open the download sheet on the pattern box's glob, which is not
-    /// empty.
+    /// Mark or unmark rows of the results.
+    Mark(Marking),
+    /// Esc in the results: `QueryView::esc_does` says what it takes away.
+    Back,
+    /// Enter on the history's Marked entry: show the marked files in the
+    /// results.
+    ShowMarked,
+    /// Open the download sheet with a glob in the pattern box, which it is
+    /// about unless the marked files are shown.
     OpenSheet,
+    /// `d` in the marked list or on the Marked entry: open it on the marked
+    /// files.
+    OpenMarkedSheet,
     /// `d` in the history: open it on the selected entry's glob.
     OpenSheetForEntry,
     /// Enter in the sheet.
@@ -137,6 +151,30 @@ pub(crate) enum ResultsAt {
     Below,
 }
 
+/// What the results pane shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResultsShow {
+    /// The rows of a search, if there are any.
+    Search,
+    MarkedList,
+}
+
+/// Which kind of entry the history's selection is on; `Query` with none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryAt {
+    Query,
+    /// The marked files' entry.
+    Marked,
+}
+
+/// What the panes hold, as far as a key's meaning turns on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Panes {
+    pub(crate) results_at: ResultsAt,
+    pub(crate) results: ResultsShow,
+    pub(crate) history: HistoryAt,
+}
+
 /// Apply `key` to the focus and the pattern (ARCHITECTURE.md § TUI § Focus
 /// and keys has the table).
 ///
@@ -152,7 +190,7 @@ pub(crate) fn handle_key(
     focus: &mut StoredFocus,
     pattern: &mut LineBox,
     limit: Option<&mut LimitBox>,
-    results_at: ResultsAt,
+    panes: Panes,
     key: KeyEvent,
 ) -> KeyOutcome {
     // Some terminals (Windows) also report releases; a key acts once.
@@ -162,6 +200,11 @@ pub(crate) fn handle_key(
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         return KeyOutcome::Quit(Quit::Now);
     }
+    let Panes {
+        results_at,
+        results,
+        history,
+    } = panes;
     let shown = LimitShown::of(limit.as_deref());
     let at = focus.get(shown);
     // A control that went while it had focus doesn't get it back when it
@@ -211,6 +254,17 @@ pub(crate) fn handle_key(
                 _ => limit.apply(&key),
             }
         }
+        (Focus::Results, KeyCode::Char(' ')) if unmodified(key) => {
+            return KeyOutcome::Mark(Marking::ToggleAndDown);
+        }
+        // Before the plain arrows, so that Shift+Up on the first row stays.
+        (Focus::Results, KeyCode::Down) if key.modifiers == KeyModifiers::SHIFT => {
+            return KeyOutcome::Mark(Marking::RunDown);
+        }
+        (Focus::Results, KeyCode::Up) if key.modifiers == KeyModifiers::SHIFT => {
+            return KeyOutcome::Mark(Marking::RunUp);
+        }
+        (Focus::Results, KeyCode::Esc) => return KeyOutcome::Back,
         (Focus::Results, code) => {
             let up = matches!(code, KeyCode::Up | KeyCode::Char('k'));
             if up && results_at == ResultsAt::FirstRow {
@@ -228,13 +282,13 @@ pub(crate) fn handle_key(
                     focus.set(Focus::Pattern);
                     return KeyOutcome::Pick(Then::Edit);
                 }
-                KeyCode::Char('d') if key.modifiers.is_empty() => {
-                    if pattern.value().is_empty() {
+                KeyCode::Char('d') if key.modifiers.is_empty() => match results {
+                    ResultsShow::MarkedList => return KeyOutcome::OpenMarkedSheet,
+                    ResultsShow::Search if pattern.value().is_empty() => {
                         focus.set(Focus::Pattern);
-                    } else {
-                        return KeyOutcome::OpenSheet;
                     }
-                }
+                    ResultsShow::Search => return KeyOutcome::OpenSheet,
+                },
                 _ => return type_into_pattern(focus, pattern, key),
             }
         }
@@ -244,14 +298,27 @@ pub(crate) fn handle_key(
             }
             match code {
                 KeyCode::Left => focus.set(Focus::Results),
-                // Focus moves even with no entry to recall.
-                KeyCode::Enter => {
-                    focus.set(Focus::Pattern);
-                    return KeyOutcome::Recall;
-                }
-                KeyCode::Char('r') => return KeyOutcome::Rerun,
+                KeyCode::Enter => match history {
+                    HistoryAt::Marked => {
+                        focus.set(Focus::Results);
+                        return KeyOutcome::ShowMarked;
+                    }
+                    // Focus moves even with no entry to recall.
+                    HistoryAt::Query => {
+                        focus.set(Focus::Pattern);
+                        return KeyOutcome::Recall;
+                    }
+                },
+                KeyCode::Char('r') => match history {
+                    // It is no query, and `r` is a command all the same.
+                    HistoryAt::Marked => {}
+                    HistoryAt::Query => return KeyOutcome::Rerun,
+                },
                 KeyCode::Char('d') if key.modifiers.is_empty() => {
-                    return KeyOutcome::OpenSheetForEntry;
+                    return match history {
+                        HistoryAt::Marked => KeyOutcome::OpenMarkedSheet,
+                        HistoryAt::Query => KeyOutcome::OpenSheetForEntry,
+                    };
                 }
                 KeyCode::Char('x') if key.modifiers.is_empty() => {
                     return KeyOutcome::CancelDownloads;
@@ -269,14 +336,14 @@ pub(crate) fn handle_sheet_key(
     focus: &mut StoredFocus,
     pattern: &mut LineBox,
     open: &mut Option<Sheet>,
-    listing: Listing,
+    choices: &[What],
     plan: Result<Plan, StartRefusal>,
     key: KeyEvent,
 ) -> KeyOutcome {
     let Some(sheet) = open else {
         return KeyOutcome::Nothing;
     };
-    let outcome = match sheet::handle_key(sheet, listing, plan, key) {
+    let outcome = match sheet::handle_key(sheet, choices, plan, key) {
         SheetOutcome::Stay => return KeyOutcome::Nothing,
         SheetOutcome::Quit => return KeyOutcome::Quit(Quit::Now),
         SheetOutcome::Close => KeyOutcome::Nothing,
@@ -304,13 +371,17 @@ fn selection_move(code: KeyCode) -> Option<Move> {
     }
 }
 
+/// Whether `key` comes with no modifier but Shift, which a character can
+/// need.
+fn unmodified(key: KeyEvent) -> bool {
+    (key.modifiers - KeyModifiers::SHIFT).is_empty()
+}
+
 /// A printable character with no command where it lands moves focus to the
 /// pattern box and is typed there, so typing starts a new ls. Any other
 /// key does nothing.
 fn type_into_pattern(focus: &mut StoredFocus, pattern: &mut LineBox, key: KeyEvent) -> KeyOutcome {
-    let printable =
-        matches!(key.code, KeyCode::Char(_)) && (key.modifiers - KeyModifiers::SHIFT).is_empty();
-    if !printable {
+    if !matches!(key.code, KeyCode::Char(_)) || !unmodified(key) {
         return KeyOutcome::Nothing;
     }
     focus.set(Focus::Pattern);
@@ -374,6 +445,8 @@ key_classes!(
     Up,
     Down,
     CtrlDown,
+    ShiftUp,
+    ShiftDown,
     PageUp,
     PageDown,
     Home,
@@ -410,6 +483,8 @@ impl KeyClass {
             KeyClass::AltChar => KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
             KeyClass::CtrlRight => ctrl(KeyCode::Right),
             KeyClass::CtrlDown => ctrl(KeyCode::Down),
+            KeyClass::ShiftUp => KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT),
+            KeyClass::ShiftDown => KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT),
             KeyClass::Tab => plain(KeyCode::Tab),
             KeyClass::BackTab => plain(KeyCode::BackTab),
             KeyClass::Right | KeyClass::RightNotAtEnd => plain(KeyCode::Right),
@@ -492,9 +567,23 @@ impl LiveDownload {
     }
 }
 
+/// Whether any file is marked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HasMarks {
+    Yes,
+    No,
+}
+
 /// The key hints for a focus. `key_table_is_exhaustive` checks that every
 /// named key does something in that focus, and goes where its words say.
-pub(crate) fn hints(focus: Focus, limit: LimitShown, live: LiveDownload) -> &'static [Hint] {
+pub(crate) fn hints(
+    focus: Focus,
+    limit: LimitShown,
+    history: HistoryAt,
+    live: LiveDownload,
+    results: ResultsShow,
+    marks: HasMarks,
+) -> &'static [Hint] {
     use KeyClass as K;
     // The paging keys move too; naming them would cut the line at 80
     // columns.
@@ -505,6 +594,11 @@ pub(crate) fn hints(focus: Focus, limit: LimitShown, live: LiveDownload) -> &'st
     const NEW_GLOB: Hint = Hint::acts(&[K::Char], "type: new glob");
     const RECALL: Hint = Hint::acts(&[K::Enter], "Enter: recall");
     const RERUN: Hint = Hint::acts(&[K::R], "r: rerun");
+    const CANCEL: Hint = Hint::acts(&[K::X], "x: cancel download");
+    const RUN: Hint = Hint::acts(&[K::Tab], "Tab: run");
+    const EDIT: Hint = Hint::acts(&[K::Enter], "Enter: edit");
+    const MARK: Hint = Hint::acts(&[K::Space], "Space: mark");
+    const SHOW: Hint = Hint::goes(&[K::Enter], "Enter: show marked", Focus::Results);
     const TO_PATTERN: Hint = Hint::goes(&[K::Left], "←: pattern", Focus::Pattern);
     const TAB_TO_RESULTS: Hint = Hint::goes(&[K::Tab], "Tab: results", Focus::Results);
     match focus {
@@ -546,20 +640,38 @@ pub(crate) fn hints(focus: Focus, limit: LimitShown, live: LiveDownload) -> &'st
                 }
             }
         },
-        Focus::Results => {
-            const {
-                &[
-                    MOVES,
-                    Hint::acts(&[K::Tab], "Tab: run"),
-                    Hint::acts(&[K::Enter], "Enter: edit"),
-                    DOWNLOAD,
-                    NEW_GLOB,
-                    Q_QUITS,
-                ]
+        Focus::Results => match (results, marks) {
+            (ResultsShow::Search, HasMarks::No) => {
+                const { &[MOVES, MARK, RUN, EDIT, DOWNLOAD, Q_QUITS] }
             }
-        }
-        Focus::History => match live {
-            LiveDownload::No => {
+            (ResultsShow::Search, HasMarks::Yes) => {
+                const {
+                    &[
+                        MARK,
+                        Hint::acts(&[K::ShiftUp, K::ShiftDown], "Shift+↑↓: mark run"),
+                        Hint::acts(&[K::Esc], "Esc: clear marks"),
+                        DOWNLOAD,
+                        Q_QUITS,
+                    ]
+                }
+            }
+            (ResultsShow::MarkedList, HasMarks::Yes | HasMarks::No) => {
+                const {
+                    &[
+                        Hint::acts(&[K::Space], "Space: unmark"),
+                        RUN,
+                        EDIT,
+                        DOWNLOAD,
+                        Hint::acts(&[K::Esc], "Esc: back"),
+                        Q_QUITS,
+                    ]
+                }
+            }
+        },
+        Focus::History => match (history, live) {
+            (HistoryAt::Marked, LiveDownload::No) => const { &[MOVES, SHOW, DOWNLOAD, Q_QUITS] },
+            (HistoryAt::Marked, LiveDownload::Yes) => const { &[MOVES, SHOW, CANCEL, Q_QUITS] },
+            (HistoryAt::Query, LiveDownload::No) => {
                 const {
                     &[
                         MOVES,
@@ -571,16 +683,8 @@ pub(crate) fn hints(focus: Focus, limit: LimitShown, live: LiveDownload) -> &'st
                     ]
                 }
             }
-            LiveDownload::Yes => {
-                const {
-                    &[
-                        MOVES,
-                        RECALL,
-                        RERUN,
-                        Hint::acts(&[K::X], "x: cancel download"),
-                        Q_QUITS,
-                    ]
-                }
+            (HistoryAt::Query, LiveDownload::Yes) => {
+                const { &[MOVES, RECALL, RERUN, CANCEL, Q_QUITS] }
             }
         },
     }

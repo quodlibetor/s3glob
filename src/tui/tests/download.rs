@@ -18,19 +18,22 @@ use super::*;
 use crate::cache::Break;
 use crate::download::fake::{Disk, DiskFault, names};
 use crate::glob_matcher::pattern_for_match;
-use crate::tui::downloads::{Download, DownloadEnd, DownloadOutcome, EntryDownload, SetOf};
+use crate::session::HistoryEntry;
+use crate::tui::downloads::{
+    Download, DownloadEnd, DownloadOf, DownloadOutcome, EntryDownload, SetOf,
+};
 use crate::tui::driver::STOP_WAIT;
 use crate::tui::line_view::columns;
 use crate::tui::render;
 use crate::tui::sheet::{
-    self, Field, Listing, PlannedSet, Sheet, SheetOutcome, SheetSettings, StartRefusal, What,
+    self, About, Field, Offer, PlannedSet, Sheet, SheetOutcome, SheetSettings, StartRefusal, What,
     refusal_words, set_words,
 };
 use crate::tui::status::{self, Age, QueryState, StatusLine};
 
 impl<S: PageSource> Harness<S> {
     /// List `glob`, with the next sheet's To naming `dir`.
-    async fn listed(&mut self, glob: &str, dir: &Path) {
+    pub(super) async fn listed(&mut self, glob: &str, dir: &Path) {
         self.driver.set_destination(dir.to_str().unwrap());
         self.focus_on(Focus::Pattern).await;
         self.clear_line().await;
@@ -40,7 +43,7 @@ impl<S: PageSource> Harness<S> {
     }
 
     /// Tab, Enter from the pattern box.
-    async fn open_sheet(&mut self) {
+    pub(super) async fn open_sheet(&mut self) {
         self.focus_on(Focus::Pattern).await;
         self.press(KeyCode::Tab).await;
         self.press(KeyCode::Enter).await;
@@ -48,17 +51,21 @@ impl<S: PageSource> Harness<S> {
     }
 
     /// Enter in the sheet starts a download, and leaves its entry selected.
-    async fn start(&mut self) {
+    pub(super) async fn start(&mut self) {
         let before = self.app().view.downloads().len();
         self.press(KeyCode::Enter).await;
         assert!(self.app().sheet.is_none(), "{:?}", self.sheet_lines(WIDTH));
         assert_eq!(self.app().view.downloads().len(), before + 1);
         assert_eq!(self.app().focus(), Focus::History);
-        let started = self.download(before).glob();
-        assert_eq!(self.selected_glob().as_deref(), Some(started));
+        match self.download(before).of() {
+            DownloadOf::Glob(started) => {
+                assert_eq!(self.selected_glob().as_ref(), Some(started));
+            }
+            DownloadOf::Marked => assert_eq!(self.app().view.history_at(), HistoryAt::Marked),
+        }
     }
 
-    fn download(&self, i: usize) -> &Download {
+    pub(super) fn download(&self, i: usize) -> &Download {
         &self.app().view.downloads()[i]
     }
 
@@ -68,12 +75,12 @@ impl<S: PageSource> Harness<S> {
     }
 
     /// Until no query and no debounce is under way.
-    async fn until_quiet(&mut self) {
+    pub(super) async fn until_quiet(&mut self) {
         self.step_until(|h| h.settled() && !h.app().view.typing())
             .await;
     }
 
-    async fn until_ended(&mut self) {
+    pub(super) async fn until_ended(&mut self) {
         self.step_until(|h| h.live() == 0).await;
     }
 
@@ -86,7 +93,7 @@ impl<S: PageSource> Harness<S> {
     }
 
     /// Until the selected entry's downloads have received `bytes`.
-    async fn until_received(&mut self, bytes: u64) {
+    pub(super) async fn until_received(&mut self, bytes: u64) {
         self.step_until(|h| {
             matches!(
                 h.app().view.selected_download(),
@@ -97,29 +104,29 @@ impl<S: PageSource> Harness<S> {
     }
 
     /// The status line without its frame.
-    fn says(&self) -> String {
+    pub(super) fn says(&self) -> String {
         let line = self.status();
         line.trim_matches('│').trim_end().to_owned()
     }
 
     /// The hints' line without its frame.
-    fn hint_line(&self) -> String {
+    pub(super) fn hint_line(&self) -> String {
         let line = row(&self.screen(), HEIGHT - 2);
         line.trim_matches('│').trim_end().to_owned()
     }
 
     /// The first entry's second line in the history.
-    fn entry_line(&self) -> String {
+    pub(super) fn entry_line(&self) -> String {
         history_text(&self.screen(), RESULTS_TOP + 1)
     }
 
     /// The lines inside the open sheet on a terminal `width` wide.
-    fn sheet_lines(&self, width: u16) -> Vec<String> {
+    pub(super) fn sheet_lines(&self, width: u16) -> Vec<String> {
         inside_sheet(&render_wide(self.app(), self.clock.now(), width))
     }
 
     /// The value drawn for `field`, without the arrows.
-    fn sheet_value(&self, field: Field) -> String {
+    pub(super) fn sheet_value(&self, field: Field) -> String {
         let row = Field::ALL.iter().position(|f| *f == field).unwrap();
         let line = &self.sheet_lines(300)[row];
         let value = line.strip_prefix(field.label()).unwrap().trim();
@@ -128,13 +135,13 @@ impl<S: PageSource> Harness<S> {
     }
 
     /// What is drawn under the fields, its lines joined.
-    fn sheet_says(&self, width: u16) -> String {
+    pub(super) fn sheet_says(&self, width: u16) -> String {
         let lines = self.sheet_lines(width);
         lines[Field::ALL.len()..].join(" ").trim().to_owned()
     }
 
     /// The preview's paths, on a terminal wide enough for them.
-    fn preview(&self) -> Vec<String> {
+    pub(super) fn preview(&self) -> Vec<String> {
         self.sheet_lines(300)
             .iter()
             .filter_map(|line| line.strip_prefix("→ "))
@@ -143,7 +150,7 @@ impl<S: PageSource> Harness<S> {
     }
 
     /// Move to `field` from the first one and press Right `n` times.
-    async fn choose(&mut self, field: Field, n: usize) {
+    pub(super) async fn choose(&mut self, field: Field, n: usize) {
         while self.app().sheet.as_ref().unwrap().field() != field {
             self.press(KeyCode::Down).await;
         }
@@ -165,7 +172,7 @@ fn inside_sheet(buf: &Buffer) -> Vec<String> {
 }
 
 /// Every file under `dir`, relative to it, sorted.
-fn files(dir: &Path) -> Vec<String> {
+pub(super) fn files(dir: &Path) -> Vec<String> {
     let mut found = Vec::new();
     let mut dirs = vec![dir.to_owned()];
     while let Some(next) = dirs.pop() {
@@ -184,7 +191,7 @@ fn files(dir: &Path) -> Vec<String> {
 }
 
 /// `keys` listed by `glob`, with the sheet open.
-async fn sheet_on(keys: &[&str], glob: &str, dir: &TempDir) -> Harness<FakeKeyspace> {
+pub(super) async fn sheet_on(keys: &[&str], glob: &str, dir: &TempDir) -> Harness<FakeKeyspace> {
     let (mut h, _fake) = Harness::fake(keys, 100);
     h.listed(glob, dir.path()).await;
     h.open_sheet().await;
@@ -193,7 +200,7 @@ async fn sheet_on(keys: &[&str], glob: &str, dir: &TempDir) -> Harness<FakeKeysp
 
 /// Ten objects `p/<name>-0` and on, one a page, whose recursive listing has
 /// sent the first five and is parked.
-async fn five_of_ten(
+pub(super) async fn five_of_ten(
     name: &str,
     dir: &Path,
     policy: ErrorPolicy,
@@ -334,7 +341,7 @@ async fn refused(refusal: &StartRefusal, dir: &TempDir) -> Harness<Parked> {
         StartRefusal::NoMatchesYet | StartRefusal::ShortestNeedsAll => "p/**",
         StartRefusal::NoMatches => "zz/*",
         StartRefusal::OnlyPrefixes { prefixes: _ } => "d/?",
-        StartRefusal::RowIsPrefix | StartRefusal::NoDestination => "d/*",
+        StartRefusal::RowIsPrefix | StartRefusal::NoMarks | StartRefusal::NoDestination => "d/*",
         StartRefusal::BadGlob { message: _ } => "{",
     };
     h.type_text(glob).await;
@@ -350,6 +357,13 @@ async fn refused(refusal: &StartRefusal, dir: &TempDir) -> Harness<Parked> {
         h.focus_on(Focus::Results).await;
         h.select_row("d/a/").await;
     }
+    if *refusal == StartRefusal::NoMarks {
+        h.focus_on(Focus::Results).await;
+        h.select_row("d/whole").await;
+        h.press(KeyCode::Char(' ')).await;
+        h.show_marked().await;
+        h.press(KeyCode::Char(' ')).await;
+    }
     h.open_sheet().await;
     match refusal {
         StartRefusal::ShortestNeedsAll => {
@@ -363,6 +377,7 @@ async fn refused(refusal: &StartRefusal, dir: &TempDir) -> Harness<Parked> {
         }
         StartRefusal::NoMatchesYet
         | StartRefusal::NoMatches
+        | StartRefusal::NoMarks
         | StartRefusal::OnlyPrefixes { prefixes: _ }
         | StartRefusal::BadGlob { message: _ } => {}
     }
@@ -370,12 +385,13 @@ async fn refused(refusal: &StartRefusal, dir: &TempDir) -> Harness<Parked> {
 }
 
 /// Every refusal. A new one fails to compile in `refused`; add it here too.
-fn refusals() -> [StartRefusal; 7] {
+fn refusals() -> [StartRefusal; 8] {
     [
         StartRefusal::NoMatchesYet,
         StartRefusal::NoMatches,
         StartRefusal::OnlyPrefixes { prefixes: 1 },
         StartRefusal::RowIsPrefix,
+        StartRefusal::NoMarks,
         StartRefusal::ShortestNeedsAll,
         StartRefusal::BadGlob {
             message: "first line\nsecond".to_owned(),
@@ -384,7 +400,7 @@ fn refusals() -> [StartRefusal; 7] {
     ]
 }
 
-fn plan_refusal<S: PageSource>(h: &Harness<S>) -> Option<StartRefusal> {
+pub(super) fn plan_refusal<S: PageSource>(h: &Harness<S>) -> Option<StartRefusal> {
     sheet::plan(h.app().sheet.as_ref().unwrap(), &h.app().view).err()
 }
 
@@ -1469,12 +1485,13 @@ const OUTCOMES: [DownloadOutcome; 4] = [
     DownloadOutcome::Cancelled,
 ];
 
-const SETS: [SetOf; 5] = [
+const SETS: [SetOf; 6] = [
     SetOf::Whole,
     SetOf::SoFar,
     SetOf::Incomplete,
     SetOf::ListingStopped,
     SetOf::Row,
+    SetOf::Marked,
 ];
 
 fn said(download: &EntryDownload, width: usize) -> String {
@@ -1492,6 +1509,8 @@ fn said(download: &EntryDownload, width: usize) -> String {
 fn must_say(outcome: DownloadOutcome, set: SetOf, lost: bool) -> Vec<&'static str> {
     let mut must = vec![match (outcome, set) {
         (DownloadOutcome::Saved, SetOf::Whole) => "saved all 42 files",
+        (DownloadOutcome::Saved, SetOf::Marked) => "saved 42 marked files",
+        (_, SetOf::Marked) => "saved 40 of 42 marked files",
         (DownloadOutcome::Saved, _) => "saved 42 files",
         (DownloadOutcome::SomeFailed, _) => "saved 40 of 42 files",
         (DownloadOutcome::StoppedAtFailure | DownloadOutcome::Cancelled, _) => {
@@ -1499,7 +1518,7 @@ fn must_say(outcome: DownloadOutcome, set: SetOf, lost: bool) -> Vec<&'static st
         }
     }];
     must.extend(match set {
-        SetOf::Whole | SetOf::Row => None,
+        SetOf::Whole | SetOf::Row | SetOf::Marked => None,
         SetOf::SoFar => Some("matches so far"),
         SetOf::Incomplete => Some("listing incomplete"),
         SetOf::ListingStopped => Some("listing stopped early"),
@@ -1564,6 +1583,25 @@ fn every_download_has_words() {
                     assert!(wide.ends_with(" · to out"), "{case}: {wide}");
                     let all = outcome == DownloadOutcome::Saved && set == SetOf::Whole;
                     assert_eq!(wide.contains("all"), all, "{case}: {wide}");
+                    // The entry says at a glance whether all that was asked
+                    // for is there.
+                    let sign = match (outcome, set, lost) {
+                        (DownloadOutcome::Saved, SetOf::Whole | SetOf::Row | SetOf::Marked, _) => {
+                            "✓ "
+                        }
+                        (DownloadOutcome::Cancelled, _, false) => "✗ ",
+                        _ => "! ",
+                    };
+                    let query = HistoryEntry::for_test("d/*", RunState::Complete, 42, None);
+                    let line = status::history_state(&query, Some(&entry), at(0), 38);
+                    assert_eq!(line, format!("{sign}42 matches · not listed yet"), "{case}");
+                    let saved = if outcome == DownloadOutcome::Saved {
+                        "saved 42 files"
+                    } else {
+                        "saved 40 of 42 files"
+                    };
+                    let line = status::marked_state(Some(&entry), 38);
+                    assert_eq!(line, format!("{sign}{saved}"), "{case}");
                     if lost {
                         let words = Lost::Download("d/x".to_owned()).to_string();
                         assert!(wide.contains(&format!("1 lost: {words}")), "{wide}");
@@ -1756,7 +1794,7 @@ enum SheetDid {
 
 /// The table of ARCHITECTURE.md § TUI § Downloading § Keys in the sheet,
 /// written out.
-fn sheet_row(field: Field, class: KeyClass, startable: bool) -> SheetDid {
+fn sheet_row(field: Field, class: KeyClass, startable: bool, choices: &[What]) -> SheetDid {
     use Field as F;
     use KeyClass as K;
     use SheetDid as D;
@@ -1766,14 +1804,14 @@ fn sheet_row(field: Field, class: KeyClass, startable: bool) -> SheetDid {
         (_, K::Esc) => D::Closes,
         (_, K::Enter) if startable => D::Starts,
         (_, K::Enter) => D::Nothing,
-        (F::What, K::Tab | K::Down | K::CtrlDown) => D::Field(F::To),
-        (F::To, K::Tab | K::Down | K::CtrlDown) => D::Field(F::Paths),
-        (F::Paths, K::Tab | K::Down | K::CtrlDown) => D::Field(F::Flatten),
-        (F::Flatten, K::Tab | K::Down | K::CtrlDown) => D::Field(F::What),
-        (F::What, K::BackTab | K::Up) => D::Field(F::Flatten),
-        (F::To, K::BackTab | K::Up) => D::Field(F::What),
-        (F::Paths, K::BackTab | K::Up) => D::Field(F::To),
-        (F::Flatten, K::BackTab | K::Up) => D::Field(F::Paths),
+        (F::What, K::Tab | K::Down | K::CtrlDown | K::ShiftDown) => D::Field(F::To),
+        (F::To, K::Tab | K::Down | K::CtrlDown | K::ShiftDown) => D::Field(F::Paths),
+        (F::Paths, K::Tab | K::Down | K::CtrlDown | K::ShiftDown) => D::Field(F::Flatten),
+        (F::Flatten, K::Tab | K::Down | K::CtrlDown | K::ShiftDown) => D::Field(F::What),
+        (F::What, K::BackTab | K::Up | K::ShiftUp) => D::Field(F::Flatten),
+        (F::To, K::BackTab | K::Up | K::ShiftUp) => D::Field(F::What),
+        (F::Paths, K::BackTab | K::Up | K::ShiftUp) => D::Field(F::To),
+        (F::Flatten, K::BackTab | K::Up | K::ShiftUp) => D::Field(F::Paths),
         (
             F::To,
             K::Q
@@ -1797,6 +1835,10 @@ fn sheet_row(field: Field, class: KeyClass, startable: bool) -> SheetDid {
             | K::End,
         ) => D::Changes,
         (
+            F::What,
+            K::Left | K::LeftNotAtStart | K::CtrlLeft | K::Right | K::RightNotAtEnd | K::CtrlRight,
+        ) if choices.len() == 1 => D::Nothing,
+        (
             F::What | F::Paths | F::Flatten,
             K::Left | K::LeftNotAtStart | K::CtrlLeft | K::Right | K::RightNotAtEnd | K::CtrlRight,
         ) => D::Changes,
@@ -1810,23 +1852,35 @@ fn sheet_row(field: Field, class: KeyClass, startable: bool) -> SheetDid {
     }
 }
 
+/// Some lists What can have; `the_sheet_offers_what_the_person_is_working_on`
+/// says when it has which.
+const CHOICES: [&[What]; 3] = [
+    &[What::Matched, What::WithLater, What::Row, What::Marked],
+    &[What::Matched, What::Row],
+    &[What::Marked],
+];
+
 #[tokio::test(start_paused = true)]
 async fn sheet_key_table_is_exhaustive() {
     let dir = TempDir::new().unwrap();
     let h = sheet_on(&["d/whole"], "d/*", &dir).await;
     let mut settings = SheetSettings::default();
     settings.set_to("out");
-    let at = |field| {
-        let mut sheet = Sheet::open(&settings);
+    let at = |field, choices: &[What]| {
+        let offer = Offer {
+            about: About::Search,
+            first: choices[0],
+        };
+        let mut sheet = Sheet::open(&settings, offer);
         while sheet.field() != field {
             let refused = Err(StartRefusal::NoMatches);
             let key = press_key(KeyCode::Down);
-            let _ = sheet::handle_key(&mut sheet, Listing::No, refused, key);
+            let _ = sheet::handle_key(&mut sheet, choices, refused, key);
         }
         sheet
     };
-    let did = |field, class: KeyClass, listing, startable| {
-        let mut sheet = at(field);
+    let did = |field, class: KeyClass, choices, startable| {
+        let mut sheet = at(field, choices);
         let before = format!("{sheet:?}");
         let plan = if startable {
             let open = h.app().sheet.as_ref().unwrap();
@@ -1834,7 +1888,7 @@ async fn sheet_key_table_is_exhaustive() {
         } else {
             Err(StartRefusal::NoMatches)
         };
-        match sheet::handle_key(&mut sheet, listing, plan, class.example()) {
+        match sheet::handle_key(&mut sheet, choices, plan, class.example()) {
             SheetOutcome::Quit => SheetDid::Quits,
             SheetOutcome::Close => SheetDid::Closes,
             SheetOutcome::Start(_) => SheetDid::Starts,
@@ -1846,20 +1900,20 @@ async fn sheet_key_table_is_exhaustive() {
     };
     for field in Field::ALL {
         for startable in [false, true] {
-            for listing in [Listing::Yes, Listing::No] {
+            for choices in CHOICES {
                 for &class in KEY_CLASSES {
-                    let case = format!("{field:?} {class:?} {startable} {listing:?}");
-                    let want = sheet_row(field, class, startable);
-                    assert_eq!(did(field, class, listing, startable), want, "{case}");
+                    let case = format!("{field:?} {class:?} {startable} {choices:?}");
+                    let want = sheet_row(field, class, startable, choices);
+                    assert_eq!(did(field, class, choices, startable), want, "{case}");
                 }
-                let hints = sheet::hints(field, startable);
+                let hints = sheet::hints(field, startable, choices);
                 let words: Vec<&str> = hints.iter().map(|h| h.words).collect();
                 assert!(columns(&words.join(" · ")) <= 78, "{words:?}");
                 assert!(!hints.is_empty());
                 for Hint { keys, words, to } in hints {
                     assert!(to.is_none(), "{words}");
                     for class in *keys {
-                        let did = did(field, *class, listing, startable);
+                        let did = did(field, *class, choices, startable);
                         assert_ne!(did, SheetDid::Nothing, "{field:?} {words}");
                     }
                 }
@@ -1868,20 +1922,19 @@ async fn sheet_key_table_is_exhaustive() {
     }
 
     // The choices of What, and Paths, wrap.
-    let what_after = |listing, presses| {
-        let mut sheet = at(Field::What);
-        (0..presses)
+    for choices in CHOICES {
+        let mut sheet = at(Field::What, choices);
+        let after: Vec<What> = (0..choices.len())
             .map(|_| {
                 let refused = Err(StartRefusal::NoMatches);
                 let key = press_key(KeyCode::Right);
-                let _ = sheet::handle_key(&mut sheet, listing, refused, key);
-                sheet.what(listing)
+                let _ = sheet::handle_key(&mut sheet, choices, refused, key);
+                sheet.what(choices)
             })
-            .collect::<Vec<_>>()
-    };
-    let (matched, later, one) = (What::Matched, What::WithLater, What::Row);
-    assert_eq!(what_after(Listing::Yes, 3), [later, one, matched]);
-    assert_eq!(what_after(Listing::No, 2), [one, matched]);
+            .collect();
+        let (first, rest) = choices.split_first().unwrap();
+        assert_eq!(after, [rest, &[*first]].concat());
+    }
 
     // Typed text goes to the end of the pattern, and `q` alone closes.
     for (code, pattern, focus) in [
@@ -1900,11 +1953,11 @@ async fn sheet_key_table_is_exhaustive() {
 
 /// Whether the design lists `text` as typed text that a following Enter
 /// turns into a download, from `focus` with the first of `rows` selected:
-/// `([jk]|dq)*d` from the results, less those whose `k` is on the first
+/// `([jk ]|dq)*d` from the results, less those whose `k` is on the first
 /// row, and `([jkrx]|dq)*d` from the history.
 fn listed_start(focus: Focus, text: &str, rows: usize) -> bool {
     let moves = match focus {
-        Focus::Results => "jk",
+        Focus::Results => "jk ",
         Focus::History => "jkrx",
         Focus::Pattern | Focus::Limit | Focus::Download => return false,
     };

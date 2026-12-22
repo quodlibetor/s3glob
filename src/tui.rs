@@ -17,6 +17,7 @@ mod input;
 mod limit;
 mod line_edit;
 mod line_view;
+mod marks;
 mod render;
 mod scroll;
 mod select;

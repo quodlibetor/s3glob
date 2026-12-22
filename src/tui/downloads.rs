@@ -15,7 +15,8 @@ use crate::download::{self, DownloadQueue, Downloads, Tally};
 use crate::glob_matcher::PrefixResult;
 use crate::run_control::{ErrorPolicy, Lost, RunControl, RunEnd, StopCause};
 
-/// Which part of its query's matches a download covers.
+/// What a download covers: which part of its query's matches, or the
+/// marked files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SetOf {
     /// Every match of a listing that completed.
@@ -29,6 +30,17 @@ pub(crate) enum SetOf {
     ListingStopped,
     /// The one selected row.
     Row,
+    /// The marked files, whatever searches they are from.
+    Marked,
+}
+
+/// What a download is of, and so the history entry that shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DownloadOf {
+    /// The matches of a glob.
+    Glob(String),
+    /// The marked files.
+    Marked,
 }
 
 impl SetOf {
@@ -105,9 +117,9 @@ enum State {
     Ended(DownloadEnd),
 }
 
-/// One download, of the matches of `glob`.
+/// One download.
 pub(crate) struct Download {
-    glob: String,
+    of: DownloadOf,
     to: PathBuf,
     /// What it takes, the prefixes it leaves out included.
     total: Matched,
@@ -124,7 +136,7 @@ impl Download {
         request: Request,
     ) -> Self {
         let Request {
-            glob,
+            of,
             objects,
             strip,
             to,
@@ -153,7 +165,7 @@ impl Download {
             PlannedSet::Fixed(set) => Feed::Fixed(set),
         };
         Download {
-            glob,
+            of,
             to,
             total,
             tally: Tally::default(),
@@ -165,8 +177,8 @@ impl Download {
         }
     }
 
-    pub(crate) fn glob(&self) -> &str {
-        &self.glob
+    pub(crate) fn of(&self) -> &DownloadOf {
+        &self.of
     }
 
     pub(crate) fn is_live(&self) -> bool {
@@ -307,14 +319,14 @@ pub(crate) enum EntryDownload {
     },
 }
 
-/// The one summary of the downloads of `glob`'s entry: those of `downloads`,
-/// in start order, that took its matches.
-pub(crate) fn of_entry(downloads: &[Download], glob: &str) -> Option<EntryDownload> {
+/// The one summary of the downloads on an entry: those of `downloads`, in
+/// start order, that are `of` what it stands for.
+pub(crate) fn of_entry(downloads: &[Download], of: &DownloadOf) -> Option<EntryDownload> {
     let mut live: Option<EntryDownload> = None;
     let mut ended = None;
-    for download in downloads.iter().filter(|d| d.glob == glob) {
+    for download in downloads.iter().filter(|d| d.of == *of) {
         let Download {
-            glob: _,
+            of: _,
             to,
             total,
             tally,

@@ -3,9 +3,11 @@
 //! exhaustiveness guard over (phase, input, guard case). Each drives a
 //! `Driver` through its real `next_input` and `apply` over a `Session` on a
 //! `Cache` over the fake keyspace, on a paused tokio clock. The mouse's
-//! are in [`mouse`], and the downloads' in [`download`].
+//! are in [`mouse`], the downloads' in [`download`] and the marked files' in
+//! [`marks`].
 
 mod download;
+mod marks;
 mod mouse;
 
 use std::collections::BTreeSet;
@@ -30,11 +32,12 @@ use tokio_util::sync::CancellationToken;
 use super::clipboard;
 use super::driver::{Config, DEBOUNCE, Driver, Finished, Flow, Input, Matched, Phase, PhaseView};
 use super::input::{
-    Hint, KEY_CLASSES, KeyClass, KeyOutcome, LiveDownload, Pane, Quit, ResultsAt, StoredFocus,
-    Then, handle_key, hints,
+    HasMarks, Hint, HistoryAt, KEY_CLASSES, KeyClass, KeyOutcome, LiveDownload, Pane, Panes, Quit,
+    ResultsAt, ResultsShow, StoredFocus, Then, handle_key, hints,
 };
 use super::limit::LimitBox;
 use super::line_edit::LineBox;
+use super::marks::Marking;
 use super::render::draw;
 use super::scroll::{Move, Scroll};
 use super::sheet::StartRequest;
@@ -94,6 +97,13 @@ fn at(secs: u64) -> ListedAt {
     ListedAt::from_clock(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
 }
 
+/// A search's results on their first row, or with none.
+const NO_ROWS: Panes = Panes {
+    results_at: ResultsAt::FirstRow,
+    results: ResultsShow::Search,
+    history: HistoryAt::Query,
+};
+
 fn press_key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
@@ -104,13 +114,7 @@ fn press(app: &mut App, code: KeyCode) -> KeyOutcome {
 
 /// A key in an app with no query, so with no limit control.
 fn press_event(app: &mut App, key: KeyEvent) -> KeyOutcome {
-    handle_key(
-        &mut app.focus,
-        &mut app.pattern,
-        None,
-        ResultsAt::FirstRow,
-        key,
-    )
+    handle_key(&mut app.focus, &mut app.pattern, None, NO_ROWS, key)
 }
 
 // ---------------------------------------------------------------------
@@ -626,7 +630,7 @@ async fn typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys() 
         "{}",
         row(&screen, 3)
     );
-    assert!(row(&screen, 4).contains("0B  foo/a"), "{}", row(&screen, 4));
+    assert!(row(&screen, 4).contains("0B foo/a"), "{}", row(&screen, 4));
     assert!(h.status().starts_with("│3 matches · 0 B"), "{}", h.status());
     assert!(h.status().contains("listed just now"), "{}", h.status());
     assert_eq!(h.history(), [("foo/*", RunState::Complete)]);
@@ -1302,13 +1306,7 @@ fn focus_cycle_visits_every_control_and_shift_tab_reverses_it() {
         let mut pattern = LineBox::default();
         let mut press = |focus: &mut StoredFocus, code| {
             let key = press_key(code);
-            let outcome = handle_key(
-                focus,
-                &mut pattern,
-                limit.as_mut(),
-                ResultsAt::FirstRow,
-                key,
-            );
+            let outcome = handle_key(focus, &mut pattern, limit.as_mut(), NO_ROWS, key);
             (focus.get(shown), outcome)
         };
         let mut tab = Vec::new();
@@ -1415,7 +1413,7 @@ async fn the_results_scroll_and_the_more_line_counts_only_rows_below() {
         (KeyCode::PageUp, 0, "k/00", Some("14")),
     ] {
         assert_eq!(h.press(code).await.input, "key");
-        let scroll = h.app().view.rows().unwrap().scroll();
+        let scroll = h.app().view.results_scroll();
         moves.push((code, scroll.selected, first_shown(&h), more(&h)));
         let at = selected_row(&h.screen()).unwrap();
         assert_eq!(
@@ -1475,7 +1473,7 @@ async fn arriving_rows_keep_the_selected_row_in_place() {
     // Mid-list: the count line is already there.
     let (mut h, release) = forty_arrived_then_paged(1).await;
     let (line, key) = selected_line_and_key(&h.screen());
-    let scroll = h.app().view.rows().unwrap().scroll();
+    let scroll = h.app().view.results_scroll();
     assert!(scroll.offset > 0, "scrolled: {scroll:?}");
     assert!(row(&h.screen(), RESULTS_TOP + RESULTS_ROWS - 1).contains("… and "));
     assert_eq!(key, format!("p/{:03}", scroll.selected));
@@ -1484,7 +1482,7 @@ async fn arriving_rows_keep_the_selected_row_in_place() {
     assert_eq!(h.row_keys().len(), 100);
     let after = h.screen();
     assert_eq!(selected_line_and_key(&after), (line, key));
-    assert_eq!(h.app().view.rows().unwrap().scroll(), scroll);
+    assert_eq!(h.app().view.results_scroll(), scroll);
     let below = 100 - scroll.offset - usize::from(RESULTS_ROWS - 1);
     let count = row(&after, RESULTS_TOP + RESULTS_ROWS - 1);
     assert!(count.contains(&format!("… and {below} more")), "{count}");
@@ -1526,7 +1524,7 @@ async fn a_new_query_resets_the_selection_to_the_top() {
     h.press(KeyCode::Tab).await;
     h.press(KeyCode::Tab).await;
     h.press(KeyCode::End).await;
-    let scrolled = h.app().view.rows().unwrap().scroll();
+    let scrolled = h.app().view.results_scroll();
     assert_eq!(scrolled.selected, 39);
     h.press(KeyCode::BackTab).await;
     h.press(KeyCode::BackTab).await;
@@ -1536,13 +1534,13 @@ async fn a_new_query_resets_the_selection_to_the_top() {
     assert_eq!(h.step().await.input, "deadline");
     assert_eq!(phase(&h), "Running");
     assert_eq!(
-        h.app().view.rows().unwrap().scroll(),
+        h.app().view.results_scroll(),
         scrolled,
         "the previous rows keep their place until new rows replace them"
     );
     h.run_to_end().await;
     assert_eq!(h.row_keys().len(), 10);
-    assert_eq!(h.app().view.rows().unwrap().scroll(), Scroll::TOP);
+    assert_eq!(h.app().view.results_scroll(), Scroll::TOP);
 }
 
 /// Row 25, in every phase: a resize re-follows the selection with the new
@@ -1556,19 +1554,19 @@ async fn a_resize_keeps_the_selection_in_view() {
     h.press(KeyCode::Tab).await;
     h.press(KeyCode::Tab).await;
     h.press(KeyCode::End).await;
-    assert_eq!(h.app().view.rows().unwrap().scroll().offset, 13);
+    assert_eq!(h.app().view.results_scroll().offset, 13);
     // 20 rows: 11 inside the results pane; the last row selected shows
     // at its bottom.
     h.send(Event::Resize(WIDTH, 20));
     assert_eq!(h.step().await.input, "terminal");
-    assert_eq!(h.app().view.rows().unwrap().scroll().offset, 29);
+    assert_eq!(h.app().view.results_scroll().offset, 29);
     let mut small = Terminal::new(TestBackend::new(WIDTH, 20)).unwrap();
     small.draw(|f| draw(f, h.app(), at(0))).unwrap();
     assert!(row(small.backend().buffer(), 14).contains("k/39"));
     // Growing again leaves the view where it is: the selection is in it.
     h.send(Event::Resize(WIDTH, HEIGHT));
     h.step().await;
-    assert_eq!(h.app().view.rows().unwrap().scroll().offset, 29);
+    assert_eq!(h.app().view.results_scroll().offset, 29);
 
     for kind in PHASES {
         let (mut p, _release) = in_phase(kind).await;
@@ -1861,7 +1859,7 @@ const REFUSED: &str = "03";
 fn key_row(
     focus: Focus,
     class: KeyClass,
-    at: ResultsAt,
+    panes: Panes,
     shown: LimitShown,
     limit_text: &str,
 ) -> (Focus, KeyOutcome) {
@@ -1873,14 +1871,14 @@ fn key_row(
         F::Pattern | F::Download | F::Limit | F::Results => Pane::Results,
     };
     let step = |class| match class {
-        K::Up | K::K => Move::Up,
-        K::Down | K::CtrlDown | K::J => Move::Down,
+        K::Up | K::ShiftUp | K::K => Move::Up,
+        K::Down | K::CtrlDown | K::ShiftDown | K::J => Move::Down,
         K::PageUp => Move::PageUp,
         K::PageDown => Move::PageDown,
         K::Home => Move::Home,
         _ => Move::End,
     };
-    let at_top = match at {
+    let at_top = match panes.results_at {
         ResultsAt::FirstRow => true,
         ResultsAt::Below => false,
     };
@@ -1905,7 +1903,7 @@ fn key_row(
         (F::Limit, K::BackTab) => (F::Download, O::Nothing),
         (F::Results, K::BackTab) => (before_results, O::Nothing),
         (F::History, K::BackTab) => (F::Results, O::Nothing),
-        (F::Pattern | F::Limit, K::Down | K::CtrlDown) => {
+        (F::Pattern | F::Limit, K::Down | K::CtrlDown | K::ShiftDown) => {
             (F::Results, O::Move(Pane::Results, Move::Home))
         }
         (F::Pattern, K::Right | K::CtrlRight) => (F::Download, O::Nothing),
@@ -1931,6 +1929,7 @@ fn key_row(
             | K::LeftNotAtStart
             | K::CtrlLeft
             | K::Up
+            | K::ShiftUp
             | K::PageUp
             | K::PageDown
             | K::Home
@@ -1957,6 +1956,7 @@ fn key_row(
             | K::J
             | K::K
             | K::Up
+            | K::ShiftUp
             | K::PageUp
             | K::PageDown
             | K::Home
@@ -1989,8 +1989,10 @@ fn key_row(
             | K::CtrlChar
             | K::AltChar
             | K::Up
+            | K::ShiftUp
             | K::Down
             | K::CtrlDown
+            | K::ShiftDown
             | K::PageUp
             | K::PageDown
             | K::Home
@@ -2000,6 +2002,11 @@ fn key_row(
             | K::Unused,
         ) => (F::Download, O::Nothing),
         (F::Results, K::Up | K::K) if at_top => (F::Pattern, O::Nothing),
+        (F::Results, K::ShiftUp) => (F::Results, O::Mark(Marking::RunUp)),
+        (F::Results, K::ShiftDown) => (F::Results, O::Mark(Marking::RunDown)),
+        (F::Results, K::Space) => (F::Results, O::Mark(Marking::ToggleAndDown)),
+        (F::Results, K::Esc) => (F::Results, O::Back),
+        (F::History, K::ShiftUp | K::ShiftDown) => (focus, O::Move(Pane::History, step(class))),
         (
             F::Results | F::History,
             K::Up
@@ -2015,18 +2022,30 @@ fn key_row(
         (F::Results, K::Right | K::RightNotAtEnd | K::CtrlRight) => (F::History, O::Nothing),
         (F::Results, K::Enter) => (F::Pattern, O::Pick(Then::Edit)),
         (F::History, K::Left | K::LeftNotAtStart | K::CtrlLeft) => (F::Results, O::Nothing),
-        (F::History, K::Enter) => (F::Pattern, O::Recall),
-        (F::History, K::R) => (F::History, O::Rerun),
-        (F::Results, K::D) => (F::Results, O::OpenSheet),
-        (F::History, K::D) => (F::History, O::OpenSheetForEntry),
+        (F::History, K::Enter) => match panes.history {
+            HistoryAt::Query => (F::Pattern, O::Recall),
+            HistoryAt::Marked => (F::Results, O::ShowMarked),
+        },
+        (F::History, K::R) => match panes.history {
+            HistoryAt::Query => (F::History, O::Rerun),
+            HistoryAt::Marked => (F::History, O::Nothing),
+        },
+        (F::Results, K::D) => match panes.results {
+            ResultsShow::Search => (F::Results, O::OpenSheet),
+            ResultsShow::MarkedList => (F::Results, O::OpenMarkedSheet),
+        },
+        (F::History, K::D) => match panes.history {
+            HistoryAt::Query => (F::History, O::OpenSheetForEntry),
+            HistoryAt::Marked => (F::History, O::OpenMarkedSheet),
+        },
         (F::History, K::X) => (F::History, O::CancelDownloads),
         (F::Results, K::R | K::X)
-        | (F::Results | F::History, K::Char | K::Space | K::Digit | K::ShiftChar) => {
-            (F::Pattern, O::Edited)
-        }
+        | (F::History, K::Space)
+        | (F::Results | F::History, K::Char | K::Digit | K::ShiftChar) => (F::Pattern, O::Edited),
         // The pattern box takes a printable key only with no modifier but
         // Shift.
-        (F::Results | F::History, K::CtrlChar | K::AltChar | K::Esc)
+        (F::Results | F::History, K::CtrlChar | K::AltChar)
+        | (F::History, K::Esc)
         | (F::Results, K::Left | K::LeftNotAtStart | K::CtrlLeft | K::Backspace | K::Unused)
         | (F::History, K::Right | K::RightNotAtEnd | K::CtrlRight | K::Backspace | K::Unused) => {
             (focus, O::Nothing)
@@ -2036,7 +2055,39 @@ fn key_row(
 
 const LIVE_DOWNLOAD: [LiveDownload; 2] = [LiveDownload::No, LiveDownload::Yes];
 
-const RESULTS_AT: [ResultsAt; 2] = [ResultsAt::FirstRow, ResultsAt::Below];
+const RESULTS_SHOW: [ResultsShow; 2] = [ResultsShow::Search, ResultsShow::MarkedList];
+
+const HAS_MARKS: [HasMarks; 2] = [HasMarks::No, HasMarks::Yes];
+
+/// Every value of `Panes`.
+fn all_panes() -> Vec<Panes> {
+    let mut all = Vec::new();
+    for results_at in [ResultsAt::FirstRow, ResultsAt::Below] {
+        for results in RESULTS_SHOW {
+            for history in [HistoryAt::Query, HistoryAt::Marked] {
+                all.push(Panes {
+                    results_at,
+                    results,
+                    history,
+                });
+            }
+        }
+    }
+    all
+}
+
+/// The hints of `focus` with a download running or not, and marks or none.
+fn every_hint(focus: Focus, shown: LimitShown, panes: Panes) -> Vec<&'static [Hint]> {
+    let Panes {
+        results_at: _,
+        results,
+        history,
+    } = panes;
+    LIVE_DOWNLOAD
+        .into_iter()
+        .flat_map(|live| HAS_MARKS.map(|marks| hints(focus, shown, history, live, results, marks)))
+        .collect()
+}
 
 /// What a key did, for the key table.
 struct Did {
@@ -2051,7 +2102,7 @@ struct Did {
 /// says, or else at the end of the pattern and inside the limit; the
 /// pattern's is at the start while focus is elsewhere, so a printable key
 /// that moves there shows it is typed at the end.
-fn did(focus: Focus, class: KeyClass, at: ResultsAt, shown: LimitShown, limit_text: &str) -> Did {
+fn did(focus: Focus, class: KeyClass, panes: Panes, shown: LimitShown, limit_text: &str) -> Did {
     let cursor = if focus == Focus::Pattern && class != KeyClass::RightNotAtEnd {
         2
     } else {
@@ -2079,6 +2130,8 @@ fn did(focus: Focus, class: KeyClass, at: ResultsAt, shown: LimitShown, limit_te
         | KeyClass::Up
         | KeyClass::Down
         | KeyClass::CtrlDown
+        | KeyClass::ShiftUp
+        | KeyClass::ShiftDown
         | KeyClass::PageUp
         | KeyClass::PageDown
         | KeyClass::Home
@@ -2100,7 +2153,7 @@ fn did(focus: Focus, class: KeyClass, at: ResultsAt, shown: LimitShown, limit_te
         &mut stored,
         &mut pattern,
         limit.as_mut(),
-        at,
+        panes,
         class.example(),
     );
     Did {
@@ -2111,7 +2164,7 @@ fn did(focus: Focus, class: KeyClass, at: ResultsAt, shown: LimitShown, limit_te
     }
 }
 
-/// Every focus against every key class, at both `ResultsAt` values, with
+/// Every focus against every key class, over every value of `Panes`, with
 /// the limit control hidden and shown, and its text accepted and refused,
 /// goes through `handle_key` and lands where the key table says. Then every
 /// key a focus's hints name does something there, and lands on the control
@@ -2127,13 +2180,13 @@ fn key_table_is_exhaustive() {
                 continue;
             }
             for &class in KEY_CLASSES {
-                for at in RESULTS_AT {
+                for panes in all_panes() {
                     for text in [RAISES, REFUSED] {
-                        let case = format!("{focus:?} {class:?} {at:?} {shown:?} {text:?}");
-                        let got = did(focus, class, at, shown, text);
+                        let case = format!("{focus:?} {class:?} {panes:?} {shown:?} {text:?}");
+                        let got = did(focus, class, panes, shown, text);
                         assert_eq!(
                             (got.focus, got.outcome.clone()),
-                            key_row(focus, class, at, shown, text),
+                            key_row(focus, class, panes, shown, text),
                             "{case}"
                         );
                         if matches!(got.outcome, KeyOutcome::Raise(_)) {
@@ -2169,15 +2222,13 @@ fn key_table_is_exhaustive() {
             if focus == Focus::Limit && shown == LimitShown::No {
                 continue;
             }
-            let named = LIVE_DOWNLOAD
-                .iter()
-                .flat_map(|live| hints(focus, shown, *live));
-            for Hint { keys, words, to } in named {
-                for &class in *keys {
-                    for at in RESULTS_AT {
+            for panes in all_panes() {
+                let named = every_hint(focus, shown, panes).into_iter().flatten();
+                for Hint { keys, words, to } in named {
+                    for &class in *keys {
                         hinted += 1;
-                        let got = did(focus, class, at, shown, RAISES);
-                        let case = format!("{focus:?} {words:?} {class:?} {at:?} {shown:?}");
+                        let got = did(focus, class, panes, shown, RAISES);
+                        let case = format!("{focus:?} {words:?} {class:?} {panes:?} {shown:?}");
                         match to {
                             Some(to) => assert_eq!(got.focus, *to, "{case}"),
                             None => assert!(
@@ -2207,7 +2258,7 @@ fn an_empty_pattern_downloads_nothing() {
         let mut stored = StoredFocus::new(focus);
         let mut pattern = LineBox::default();
         let key = press_key(code);
-        let outcome = handle_key(&mut stored, &mut pattern, None, ResultsAt::FirstRow, key);
+        let outcome = handle_key(&mut stored, &mut pattern, None, NO_ROWS, key);
         assert_eq!(outcome, KeyOutcome::Nothing, "{focus:?}");
         assert_eq!(stored.get(LimitShown::No), Focus::Pattern, "{focus:?}");
         assert_eq!(pattern.value(), "");
@@ -2228,7 +2279,7 @@ fn a_stored_limit_focus_without_its_box_is_the_pattern_box() {
         let mut focus = StoredFocus::new(Focus::Limit);
         let mut pattern = LineBox::with_cursor("ab", 2);
         let key = press_key(code);
-        let outcome = handle_key(&mut focus, &mut pattern, None, ResultsAt::FirstRow, key);
+        let outcome = handle_key(&mut focus, &mut pattern, None, NO_ROWS, key);
         assert_eq!((outcome, pattern.value()), (want, text));
         assert_eq!(
             focus.get(LimitShown::Yes),
@@ -2289,6 +2340,10 @@ enum Case {
     Raise,
     OpenSheetOtherPattern,
     OpenSheetSamePattern,
+    Mark,
+    ShowMarked,
+    Back,
+    OpenMarkedSheet,
     EntrySheetNonEmpty,
     EntrySheetEmpty,
     StartDownload,
@@ -2317,7 +2372,7 @@ enum Case {
     Tick,
 }
 
-fn key_outcomes() -> [KeyOutcome; 16] {
+fn key_outcomes() -> [KeyOutcome; 20] {
     [
         KeyOutcome::Nothing,
         KeyOutcome::Edited,
@@ -2329,6 +2384,10 @@ fn key_outcomes() -> [KeyOutcome; 16] {
         KeyOutcome::Pick(Then::Run),
         KeyOutcome::Pick(Then::Edit),
         KeyOutcome::Raise(NonZeroUsize::MIN),
+        KeyOutcome::Mark(Marking::Toggle),
+        KeyOutcome::ShowMarked,
+        KeyOutcome::Back,
+        KeyOutcome::OpenMarkedSheet,
         KeyOutcome::OpenSheet,
         KeyOutcome::OpenSheetForEntry,
         KeyOutcome::StartDownload(StartRequest::sample()),
@@ -2350,6 +2409,10 @@ fn key_cases(outcome: KeyOutcome) -> Vec<Case> {
         KeyOutcome::Pick(Then::Run) => vec![Case::PickRunRows, Case::PickRunNoRows],
         KeyOutcome::Pick(Then::Edit) => vec![Case::PickEditRows, Case::PickEditNoRows],
         KeyOutcome::Raise(_) => vec![Case::Raise],
+        KeyOutcome::Mark(_) => vec![Case::Mark],
+        KeyOutcome::ShowMarked => vec![Case::ShowMarked],
+        KeyOutcome::Back => vec![Case::Back],
+        KeyOutcome::OpenMarkedSheet => vec![Case::OpenMarkedSheet],
         KeyOutcome::OpenSheet => vec![Case::OpenSheetOtherPattern, Case::OpenSheetSamePattern],
         KeyOutcome::OpenSheetForEntry => vec![Case::EntrySheetNonEmpty, Case::EntrySheetEmpty],
         KeyOutcome::StartDownload(_) => vec![Case::StartDownload],
@@ -2710,6 +2773,10 @@ fn classified() -> Vec<(PhaseKind, Case, &'static str)> {
         C::EntrySheetEmpty,
         "recall_and_rerun_on_an_empty_history_do_nothing",
     );
+    each(&all, C::Mark, "marks_and_esc_change_no_query");
+    each(&all, C::Back, "marks_and_esc_change_no_query");
+    each(&all, C::ShowMarked, "marks_and_esc_change_no_query");
+    each(&all, C::OpenMarkedSheet, "marks_and_esc_change_no_query");
     for case in [C::StartDownload, C::CancelDownloads, C::Progress] {
         each(&all, case, "download_table_is_exhaustive");
     }
@@ -2770,11 +2837,11 @@ impl<S: PageSource> Harness<S> {
         for _ in 0..index {
             self.press(KeyCode::Down).await;
         }
-        assert_eq!(self.app().view.rows().unwrap().scroll().selected, index);
+        assert_eq!(self.app().view.results_scroll().selected, index);
     }
 
     fn selected(&self) -> usize {
-        self.app().view.rows().map_or(0, |r| r.scroll().selected)
+        self.app().view.results_scroll().selected
     }
 }
 
@@ -3320,15 +3387,20 @@ async fn every_controls_hints_fit_80_columns() {
         loop {
             let focus = h.app().focus();
             // The widest frame leaves 78 columns.
-            for live in LIVE_DOWNLOAD {
-                let words: Vec<&str> = hints(focus, shown, live).iter().map(|h| h.words).collect();
-                let words = words.join(" · ");
+            let words = |hints: &[Hint]| {
+                let words: Vec<&str> = hints.iter().map(|h| h.words).collect();
+                words.join(" · ")
+            };
+            for hints in all_panes()
+                .into_iter()
+                .flat_map(|panes| every_hint(focus, shown, panes))
+            {
+                let words = words(hints);
                 assert!(words.chars().count() <= 78, "{focus:?}: {words}");
-                if live == LiveDownload::No {
-                    let line = row(&render_wide(h.app(), h.clock.now(), 80), HEIGHT - 2);
-                    assert!(line.contains(&words), "{focus:?}: {line}");
-                }
             }
+            let line = row(&render_wide(h.app(), h.clock.now(), 80), HEIGHT - 2);
+            let now = words(every_hint(focus, shown, NO_ROWS)[0]);
+            assert!(line.contains(&now), "{focus:?}: {line}");
             seen.push((shown == LimitShown::Yes, focus));
             h.press(KeyCode::BackTab).await;
             if h.app().focus() == first {

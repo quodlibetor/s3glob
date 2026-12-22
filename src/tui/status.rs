@@ -1,20 +1,23 @@
-//! What the status line says, the results pane's title, and the history's
-//! entries.
+//! What the status line says, the results pane's title and the count of the
+//! marks on its border, and the history's entries.
 //!
 //! [`line`] is the one decider for the status line and [`words`] its one
 //! wording map; [`results_title`] shares the state words. [`history_state`]
-//! words an entry's state, [`limit_words`] the limit control and
-//! [`copy_words`] a copy, and [`age`] is the one rule from a listing's time
-//! to an [`Age`].
+//! words a query's entry and [`marked_state`] the marked files' one,
+//! [`limit_words`] the limit control, [`copy_words`] a copy and
+//! [`mark_refusal_words`] a row that can't be marked, and [`age`] is the one
+//! rule from a listing's time to an [`Age`].
 
 use std::time::Duration;
 
 use humansize::{DECIMAL, FixedAt, SizeFormatter};
 
 use super::downloads::{DownloadEnd, DownloadOutcome, EntryDownload, SetOf};
-use super::driver::{Matched, Outcome, PhaseView, RowsState};
+use super::driver::{Matched, Outcome, PhaseView, Question, RowsState};
+use super::input::ResultsShow;
 use super::limit::{LimitBox, NotALimit};
 use super::line_view::{HIDDEN, columns, graphemes};
+use super::marks::MarkRefusal;
 use super::select::Notice;
 use super::sheet::{PlannedSet, set_words};
 use super::state::{App, Focus};
@@ -34,6 +37,10 @@ pub(crate) enum QueryState {
     /// `q` was pressed while this many downloads run.
     QuitAsked {
         downloads: usize,
+    },
+    /// Esc was pressed in the results with this many files marked.
+    ClearAsked {
+        marks: usize,
     },
     /// The history has focus, on an entry with a download.
     Download(EntryDownload),
@@ -90,8 +97,13 @@ pub(crate) fn line(app: &App, now: ListedAt) -> StatusLine {
     } else {
         None
     };
-    let state = match (view.quit_asked(), download) {
-        (Some(downloads), _) => QueryState::QuitAsked { downloads },
+    let state = match (view.asked(), download) {
+        (Some(Question::Quit), _) => QueryState::QuitAsked {
+            downloads: view.live_downloads(),
+        },
+        (Some(Question::ClearMarks), _) => QueryState::ClearAsked {
+            marks: view.marks().total().objects,
+        },
         (None, Some(download)) => QueryState::Download(download),
         (None, None) => query_state(app),
     };
@@ -182,15 +194,7 @@ pub(crate) fn history_state(
             total,
             growing,
             to: _,
-        }) => {
-            let short = format!("↓ {}", files_of(*files, *total, *growing));
-            let whole = format!("{short} · {}", bytes_of(*received, *total, *growing));
-            return if columns(&whole) <= width {
-                whole
-            } else {
-                short
-            };
-        }
+        }) => return live_words(*files, *received, *total, *growing, width),
         Some(EntryDownload::Ended { end, .. }) => end_mark(end),
     };
     let state = entry.state();
@@ -210,12 +214,81 @@ pub(crate) fn history_state(
     words
 }
 
+/// The second line of the marked files' entry, `width` columns wide: how its
+/// newest download is doing, else what Enter does there.
+pub(crate) fn marked_state(download: Option<&EntryDownload>, width: usize) -> String {
+    match download {
+        None => "  Enter: show them".to_owned(),
+        Some(EntryDownload::Live {
+            files,
+            received,
+            total,
+            growing,
+            to: _,
+        }) => live_words(*files, *received, *total, *growing, width),
+        Some(EntryDownload::Ended {
+            files, total, end, ..
+        }) => {
+            let saved = match end.outcome {
+                DownloadOutcome::Saved => plural(*files, "file"),
+                DownloadOutcome::SomeFailed
+                | DownloadOutcome::StoppedAtFailure
+                | DownloadOutcome::Cancelled => files_of(*files, *total, false, ""),
+            };
+            format!("{}saved {saved}", end_mark(end))
+        }
+    }
+}
+
+/// The first line of the marked files' entry.
+pub(crate) fn marked_words(total: Matched) -> String {
+    match total.objects {
+        0 => "Marked: no files".to_owned(),
+        n => {
+            let size = SizeFormatter::new(total.bytes, DECIMAL);
+            format!("Marked: {} · {size}", plural(n, "file"))
+        }
+    }
+}
+
+/// The count and size of the marked files, for the border of the results'
+/// place; `None` with none.
+pub(crate) fn marks_words(total: Matched) -> Option<String> {
+    let size = SizeFormatter::new(total.bytes, DECIMAL);
+    (total.objects > 0).then(|| format!("{} marked · {size}", total.objects))
+}
+
+/// Why a row wasn't marked, and what to do about it, in place of the key
+/// hints.
+pub(crate) fn mark_refusal_words(refusal: MarkRefusal) -> &'static str {
+    match refusal {
+        MarkRefusal::Prefix => "only files can be marked · Tab: list what is under this prefix",
+    }
+}
+
+fn plural(count: usize, noun: &str) -> String {
+    let s = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{s}")
+}
+
+/// A live download's progress in an entry's second line. The sizes go when
+/// they don't fit.
+fn live_words(files: usize, received: u64, total: Matched, growing: bool, width: usize) -> String {
+    let short = format!("↓ {}", files_of(files, total, growing, ""));
+    let whole = format!("{short} · {}", bytes_of(received, total, growing));
+    if columns(&whole) <= width {
+        whole
+    } else {
+        short
+    }
+}
+
 /// The mark of an entry whose newest download ended: whether everything
 /// asked for is there, something isn't, or the person stopped it.
 fn end_mark(end: &DownloadEnd) -> &'static str {
     let DownloadEnd { outcome, set, lost } = end;
     match (outcome, set) {
-        (DownloadOutcome::Saved, SetOf::Whole | SetOf::Row) => "✓ ",
+        (DownloadOutcome::Saved, SetOf::Whole | SetOf::Row | SetOf::Marked) => "✓ ",
         (DownloadOutcome::Cancelled, _) if lost.is_empty() => "✗ ",
         (DownloadOutcome::Saved, SetOf::SoFar | SetOf::Incomplete | SetOf::ListingStopped)
         | (
@@ -227,15 +300,15 @@ fn end_mark(end: &DownloadEnd) -> &'static str {
     }
 }
 
-/// "12 of 42 files", of the objects in `total`.
-fn files_of(files: usize, total: Matched, growing: bool) -> String {
+/// "12 of 42 files", of the objects in `total`; `kind` goes before "files".
+fn files_of(files: usize, total: Matched, growing: bool, kind: &str) -> String {
     let plus = if growing { "+" } else { "" };
     let s = if total.objects == 1 && !growing {
         ""
     } else {
         "s"
     };
-    format!("{files} of {}{plus} file{s}", total.objects)
+    format!("{files} of {}{plus} {kind}file{s}", total.objects)
 }
 
 /// "44.10 of 142.80 MB", both in the unit of the total.
@@ -292,15 +365,21 @@ fn prefixes_left_out(total: Matched) -> Option<String> {
     }
 }
 
-/// What the sheet's plan takes: the count and size, what they cover, and
-/// the prefixes left out.
-pub(crate) fn plan_words(total: Matched, set: PlannedSet) -> String {
+/// What the sheet's plan takes: the count and size, what they cover, how
+/// many were marked `elsewhere` than in the sheet's search, and the prefixes
+/// left out.
+pub(crate) fn plan_words(total: Matched, set: PlannedSet, elsewhere: usize) -> String {
     let s = if total.objects == 1 { "" } else { "s" };
     let size = SizeFormatter::new(total.bytes, DECIMAL);
     let mut words = format!("{} object{s} · {size}", total.objects);
     let (covers, _) = set_words(set);
     let covers = covers.map(str::to_owned);
-    for part in [covers, prefixes_left_out(total)].into_iter().flatten() {
+    let elsewhere =
+        (elsewhere > 0).then(|| format!("{elsewhere} of them marked in other searches"));
+    for part in [covers, elsewhere, prefixes_left_out(total)]
+        .into_iter()
+        .flatten()
+    {
         words.push_str(" · ");
         words.push_str(&part);
     }
@@ -311,7 +390,7 @@ pub(crate) fn plan_words(total: Matched, set: PlannedSet) -> String {
 /// the words before it say.
 fn set_part(set: SetOf) -> Option<&'static str> {
     match set {
-        SetOf::Whole | SetOf::Row => None,
+        SetOf::Whole | SetOf::Row | SetOf::Marked => None,
         SetOf::SoFar => Some("matches so far"),
         SetOf::Incomplete => Some("listing incomplete"),
         SetOf::ListingStopped => Some("listing stopped early"),
@@ -329,7 +408,7 @@ fn download_words(download: &EntryDownload, width: usize) -> String {
             growing,
             to,
         } => {
-            let files = files_of(*files, *total, *growing);
+            let files = files_of(*files, *total, *growing, "");
             parts.push(Part::Fixed(format!("downloading {files}")));
             if *growing {
                 parts.push(Part::Fixed("still listing".to_owned()));
@@ -347,18 +426,27 @@ fn download_words(download: &EntryDownload, width: usize) -> String {
             end: DownloadEnd { outcome, set, lost },
             to,
         } => {
-            let s = if *files == 1 { "" } else { "s" };
+            let kind = match set {
+                SetOf::Marked => "marked ",
+                SetOf::Whole
+                | SetOf::SoFar
+                | SetOf::Incomplete
+                | SetOf::ListingStopped
+                | SetOf::Row => "",
+            };
             let count = match (outcome, set) {
                 (DownloadOutcome::Saved, SetOf::Whole) if *files != 1 => {
                     format!("saved all {files} files")
                 }
-                (DownloadOutcome::Saved, _) => format!("saved {files} file{s}"),
+                (DownloadOutcome::Saved, _) => {
+                    format!("saved {}", plural(*files, &format!("{kind}file")))
+                }
                 (
                     DownloadOutcome::SomeFailed
                     | DownloadOutcome::StoppedAtFailure
                     | DownloadOutcome::Cancelled,
                     _,
-                ) => format!("saved {}", files_of(*files, *total, false)),
+                ) => format!("saved {}", files_of(*files, *total, false, kind)),
             };
             parts.push(Part::Fixed(count));
             parts.extend(set_part(*set).map(|set| Part::Fixed(set.to_owned())));
@@ -435,8 +523,8 @@ fn joined(parts: &[Part], kept: Option<usize>) -> String {
 }
 
 /// The status line's words: (left, right), in a line `width` columns wide.
-/// The one wording map. A download and the question before quitting take the
-/// whole line: the right side describes the rows.
+/// The one wording map. A download and a question take the whole line: the
+/// right side describes the rows.
 pub(crate) fn words(line: &StatusLine, width: usize) -> (String, String) {
     let StatusLine {
         state,
@@ -450,6 +538,10 @@ pub(crate) fn words(line: &StatusLine, width: usize) -> (String, String) {
                 _ => ("s", "them"),
             };
             let words = format!("{downloads} download{s} running · q again: stop {them} and quit");
+            return (words, String::new());
+        }
+        QueryState::ClearAsked { marks } => {
+            let words = format!("clear {}? · Esc again: clear", plural(*marks, "mark"));
             return (words, String::new());
         }
         QueryState::Download(download) => {
@@ -539,6 +631,10 @@ pub(crate) fn copy_words(notice: Notice) -> String {
 /// rows belong to an earlier query than the current one.
 pub(crate) fn results_title(app: &App) -> (String, bool) {
     let view = &app.view;
+    match view.results_show() {
+        ResultsShow::MarkedList => return (" Marked files ".to_owned(), false),
+        ResultsShow::Search => {}
+    }
     match view.rows() {
         None => (" Results ".to_owned(), false),
         Some(rows) if Some(rows.owner()) == view.phase().id() => {

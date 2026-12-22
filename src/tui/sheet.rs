@@ -1,20 +1,23 @@
 //! The download sheet: what a download takes and where it goes
 //! (ARCHITECTURE.md § TUI § Downloading § The sheet).
 //!
-//! [`plan`] is the one decider for what a start would do, or why it can't:
-//! the sheet draws it, and Enter starts it. [`handle_key`] is the one
-//! decider for a key in the sheet. [`refusal_words`] words every refusal,
-//! [`set_words`] what the matches are, and [`destination`] reads the To box.
+//! [`offer`] is the one decider for what a sheet is about and opens on, and
+//! [`choices`] for what it offers. [`plan`] is the one decider for what a
+//! start would do, or why it can't: the sheet draws it, and Enter starts it.
+//! [`handle_key`] is the one decider for a key in the sheet.
+//! [`refusal_words`] words every refusal, [`set_words`] what the matches are,
+//! and [`destination`] reads the To box.
 
 use std::path::{Path, PathBuf};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tui_input::InputRequest;
 
-use super::downloads::SetOf;
+use super::downloads::{DownloadOf, SetOf};
 use super::driver::{Matched, Outcome, PhaseView, QueryView, Rows, RowsState};
-use super::input::{Hint, KeyClass};
+use super::input::{Hint, KeyClass, ResultsShow};
 use super::line_edit::{LineBox, request};
+use super::marks::Marks;
 use crate::download::{CommonDir, KeyRefusal, local_path, prefix_to_strip};
 use crate::glob_matcher::PrefixResult;
 use crate::{PathMode, S3Object};
@@ -84,7 +87,7 @@ impl Field {
     }
 }
 
-/// Which matches to take.
+/// Which files to take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum What {
     /// The matches there are.
@@ -93,6 +96,88 @@ pub(crate) enum What {
     WithLater,
     /// The results' selected row.
     Row,
+    /// The marked files.
+    Marked,
+}
+
+/// What an open sheet is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum About {
+    /// The current query, whose glob is in the pattern box.
+    Search,
+    Marked,
+}
+
+/// How a sheet was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Opener {
+    /// The Download button, or `d` over a search's rows: for the pattern
+    /// box's glob, unless the marked files are shown.
+    Box,
+    /// `d` on a query's entry in the history.
+    Entry,
+    /// `d` in the marked list or on the Marked entry.
+    Marks,
+}
+
+/// Whether the pattern box holds the current query's glob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoxHolds {
+    Issued,
+    Other,
+}
+
+/// What a sheet opens as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Offer {
+    pub(crate) about: About,
+    /// What What opens on.
+    pub(crate) first: What,
+}
+
+/// What a sheet asked for by `opener` is about, and what it opens on
+/// (ARCHITECTURE.md § TUI § Marking files § Downloading marked files has the
+/// table). It opens on the marked files only when the person is working on
+/// them, since Enter then downloads them all.
+pub(crate) fn offer(
+    opener: Opener,
+    show: ResultsShow,
+    in_box: &str,
+    holds: BoxHolds,
+    marks: &Marks,
+) -> Offer {
+    let marked = Offer {
+        about: About::Marked,
+        first: What::Marked,
+    };
+    let search = |first| Offer {
+        about: About::Search,
+        first,
+    };
+    match (opener, show, holds) {
+        (Opener::Marks, _, _) | (Opener::Box, ResultsShow::MarkedList, BoxHolds::Issued) => marked,
+        (Opener::Entry, _, _) => search(What::Matched),
+        (Opener::Box, ResultsShow::Search, _)
+        | (Opener::Box, ResultsShow::MarkedList, BoxHolds::Other) => {
+            search(if marks.made_for(in_box) > 0 {
+                What::Marked
+            } else {
+                What::Matched
+            })
+        }
+    }
+}
+
+/// What What can be, in order.
+pub(crate) fn choices(about: About, listing: Listing, marks: &Marks) -> &'static [What] {
+    use What::{Marked, Matched, Row, WithLater};
+    match (about, listing, marks.is_empty()) {
+        (About::Marked, _, _) => &[Marked],
+        (About::Search, Listing::Yes, false) => &[Matched, WithLater, Row, Marked],
+        (About::Search, Listing::Yes, true) => &[Matched, WithLater, Row],
+        (About::Search, Listing::No, false) => &[Matched, Row, Marked],
+        (About::Search, Listing::No, true) => &[Matched, Row],
+    }
 }
 
 /// Whether the sheet's query is still listing, so that later matches can be
@@ -119,6 +204,7 @@ impl Listing {
 /// The open sheet.
 #[derive(Debug)]
 pub(crate) struct Sheet {
+    about: About,
     field: Field,
     /// Read it through [`Sheet::what`].
     what: What,
@@ -131,13 +217,15 @@ pub(crate) struct Sheet {
 }
 
 impl Sheet {
-    pub(super) fn open(settings: &SheetSettings) -> Self {
+    pub(super) fn open(settings: &SheetSettings, offer: Offer) -> Self {
+        let Offer { about, first } = offer;
         let SheetSettings { to, paths, flatten } = settings;
         let mut text = LineBox::default();
         text.replace(to.clone());
         Sheet {
+            about,
             field: Field::What,
-            what: What::Matched,
+            what: first,
             to: text,
             untouched: true,
             paths: *paths,
@@ -149,12 +237,18 @@ impl Sheet {
         self.field
     }
 
-    /// What is chosen: once the listing has ended, what it found is all
-    /// that later matches could have added.
-    pub(crate) fn what(&self, listing: Listing) -> What {
-        match (self.what, listing) {
-            (What::WithLater, Listing::No) => What::Matched,
-            (what, Listing::Yes | Listing::No) => what,
+    /// What What can be now.
+    pub(crate) fn choices(&self, view: &QueryView) -> &'static [What] {
+        choices(self.about, Listing::of(view), view.marks())
+    }
+
+    /// What is chosen of `choices`. Later matches stop being one when the
+    /// listing ends: what it found is then all they could have added.
+    pub(crate) fn what(&self, choices: &[What]) -> What {
+        if choices.contains(&self.what) {
+            self.what
+        } else {
+            What::Matched
         }
     }
 
@@ -179,15 +273,9 @@ impl Sheet {
     }
 
     /// Change the field's value to the next or the previous.
-    fn change(&mut self, step: Step, listing: Listing) {
+    fn change(&mut self, step: Step, choices: &[What]) {
         match self.field {
-            Field::What => {
-                let offered: &[What] = match listing {
-                    Listing::Yes => &[What::Matched, What::WithLater, What::Row],
-                    Listing::No => &[What::Matched, What::Row],
-                };
-                self.what = step.from(offered, self.what(listing));
-            }
+            Field::What => self.what = step.from(choices, self.what(choices)),
             // Its Left and Right move the cursor.
             Field::To => {}
             Field::Paths => {
@@ -237,7 +325,7 @@ impl Step {
     }
 }
 
-/// What a start would take of the query's matches.
+/// What a start would take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlannedSet {
     Fixed(SetOf),
@@ -246,10 +334,11 @@ pub(crate) enum PlannedSet {
 }
 
 impl PlannedSet {
-    /// What the sheet's choice is of the current query's matches.
+    /// What the sheet's choice takes.
     pub(crate) fn of(sheet: &Sheet, view: &QueryView) -> Self {
         let listing = Listing::of(view);
-        match sheet.what(listing) {
+        match sheet.what(sheet.choices(view)) {
+            What::Marked => PlannedSet::Fixed(SetOf::Marked),
             What::Row => PlannedSet::Fixed(SetOf::Row),
             What::WithLater => PlannedSet::Growing,
             What::Matched => PlannedSet::Fixed(match (current_rows(view), listing) {
@@ -263,7 +352,8 @@ impl PlannedSet {
 }
 
 /// What the matches are: the words the set line adds, and the name that the
-/// choice to take them has. `None` for the row, whose name is its key.
+/// choice to take them has. `None` for the row, whose name is its key, and
+/// for the marked files, whose name counts them.
 pub(crate) fn set_words(set: PlannedSet) -> (Option<&'static str>, Option<&'static str>) {
     match set {
         PlannedSet::Fixed(SetOf::Whole) => (None, Some("all matches")),
@@ -272,7 +362,7 @@ pub(crate) fn set_words(set: PlannedSet) -> (Option<&'static str>, Option<&'stat
         PlannedSet::Fixed(SetOf::ListingStopped) => {
             (Some("listing stopped early"), Some("matches found"))
         }
-        PlannedSet::Fixed(SetOf::Row) => (None, None),
+        PlannedSet::Fixed(SetOf::Row | SetOf::Marked) => (None, None),
         PlannedSet::Growing => (
             Some("later matches join until you run another glob"),
             Some("all, with later matches"),
@@ -286,19 +376,22 @@ enum Objects<'a> {
     /// The objects among these.
     All(&'a [PrefixResult]),
     One(&'a S3Object),
+    /// In the order of their keys.
+    Marked(&'a Marks),
 }
 
 /// What Enter would start. Making one costs the same for any number of
-/// matches.
+/// matches, and of marks.
 #[derive(Debug)]
 pub(crate) struct Plan<'a> {
-    glob: &'a str,
+    of: DownloadOf,
     objects: Objects<'a>,
     strip: String,
     to: PathBuf,
     flatten: bool,
     total: Matched,
     set: PlannedSet,
+    elsewhere: usize,
     settings: SheetSettings,
 }
 
@@ -311,12 +404,19 @@ impl Plan<'_> {
         self.set
     }
 
+    /// How many of the marked files that it takes were marked in searches
+    /// for another glob than the sheet's.
+    pub(crate) fn elsewhere(&self) -> usize {
+        self.elsewhere
+    }
+
     /// Where the first `n` objects go, or why one can't be downloaded.
     pub(crate) fn preview(&self, n: usize) -> Vec<Result<PathBuf, KeyRefusal>> {
         let path = |object: &S3Object| local_path(&self.to, &object.key, &self.strip, self.flatten);
         match self.objects {
             Objects::All(items) => objects(items).take(n).map(path).collect(),
             Objects::One(object) => [object].into_iter().take(n).map(path).collect(),
+            Objects::Marked(marks) => marks.objects().take(n).map(path).collect(),
         }
     }
 
@@ -324,20 +424,22 @@ impl Plan<'_> {
     /// is what the sheet showed.
     pub(super) fn take(self) -> StartRequest {
         let Plan {
-            glob,
+            of,
             objects: from,
             strip,
             to,
             flatten,
             total,
             set,
+            elsewhere: _,
             settings,
         } = self;
         StartRequest(Request {
-            glob: glob.to_owned(),
+            of,
             objects: match from {
                 Objects::All(items) => objects(items).cloned().collect(),
                 Objects::One(object) => vec![object.clone()],
+                Objects::Marked(marks) => marks.objects().cloned().collect(),
             },
             strip,
             to,
@@ -369,7 +471,7 @@ impl StartRequest {
     #[cfg(test)]
     pub(super) fn sample() -> Self {
         StartRequest(Request {
-            glob: String::new(),
+            of: DownloadOf::Marked,
             objects: Vec::new(),
             strip: String::new(),
             to: PathBuf::new(),
@@ -384,7 +486,7 @@ impl StartRequest {
 /// What a [`StartRequest`] says: a [`Plan`] with its objects copied.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Request {
-    pub(super) glob: String,
+    pub(super) of: DownloadOf,
     pub(super) objects: Vec<S3Object>,
     pub(super) strip: String,
     pub(super) to: PathBuf,
@@ -408,6 +510,8 @@ pub(crate) enum StartRefusal {
     },
     /// The selected row is a common prefix.
     RowIsPrefix,
+    /// The marked files are asked for, and there are none.
+    NoMarks,
     /// Later matches are asked for, and what `shortest` strips depends on
     /// them.
     ShortestNeedsAll,
@@ -425,6 +529,47 @@ fn current_rows(view: &QueryView) -> Option<&Rows> {
 
 /// What a start would do, or why it can't: the one decider.
 pub(crate) fn plan<'a>(sheet: &Sheet, view: &'a QueryView) -> Result<Plan<'a>, StartRefusal> {
+    let shortest = matches!(sheet.paths, PathMode::Shortest | PathMode::S);
+    let set = PlannedSet::of(sheet, view);
+    let finish = |of, objects, strip, total, elsewhere| {
+        let to = destination(sheet.to.value()).ok_or(StartRefusal::NoDestination)?;
+        Ok(Plan {
+            of,
+            objects,
+            strip,
+            to,
+            flatten: sheet.flatten,
+            total,
+            set,
+            elsewhere,
+            settings: SheetSettings {
+                to: sheet.to.value().to_owned(),
+                paths: sheet.paths,
+                flatten: sheet.flatten,
+            },
+        })
+    };
+    // The marks need no query, so nothing that is wrong with it matters.
+    if set == PlannedSet::Fixed(SetOf::Marked) {
+        let marks = view.marks();
+        let lead = marks.lead().ok_or(StartRefusal::NoMarks)?;
+        let strip = prefix_to_strip(&lead, sheet.paths, &marks.common());
+        let total = marks.total();
+        let elsewhere = match sheet.about {
+            About::Search => {
+                let glob = view.phase().pattern().unwrap_or_default();
+                total.objects - marks.made_for(glob)
+            }
+            About::Marked => 0,
+        };
+        return finish(
+            DownloadOf::Marked,
+            Objects::Marked(marks),
+            strip,
+            total,
+            elsewhere,
+        );
+    }
     let matched = match view.phase().view() {
         PhaseView::Idle => Matched::default(),
         PhaseView::Listing(progress) => progress.matched,
@@ -448,8 +593,6 @@ pub(crate) fn plan<'a>(sheet: &Sheet, view: &'a QueryView) -> Result<Plan<'a>, S
             Listing::No => StartRefusal::NoMatches,
         });
     };
-    let set = PlannedSet::of(sheet, view);
-    let shortest = matches!(sheet.paths, PathMode::Shortest | PathMode::S);
     if set == PlannedSet::Growing && shortest {
         return Err(StartRefusal::ShortestNeedsAll);
     }
@@ -468,7 +611,12 @@ pub(crate) fn plan<'a>(sheet: &Sheet, view: &'a QueryView) -> Result<Plan<'a>, S
         (
             PlannedSet::Growing
             | PlannedSet::Fixed(
-                SetOf::Whole | SetOf::SoFar | SetOf::Incomplete | SetOf::ListingStopped,
+                SetOf::Whole
+                | SetOf::SoFar
+                | SetOf::Incomplete
+                | SetOf::ListingStopped
+                // Returned above.
+                | SetOf::Marked,
             ),
             _,
         ) => {
@@ -480,21 +628,8 @@ pub(crate) fn plan<'a>(sheet: &Sheet, view: &'a QueryView) -> Result<Plan<'a>, S
             (Objects::All(rows.items()), matched, strip(rows.common()))
         }
     };
-    let to = destination(sheet.to.value()).ok_or(StartRefusal::NoDestination)?;
-    Ok(Plan {
-        glob: rows.pattern(),
-        objects,
-        strip,
-        to,
-        flatten: sheet.flatten,
-        total,
-        set,
-        settings: SheetSettings {
-            to: sheet.to.value().to_owned(),
-            paths: sheet.paths,
-            flatten: sheet.flatten,
-        },
-    })
+    let of = DownloadOf::Glob(rows.pattern().to_owned());
+    finish(of, objects, strip, total, 0)
 }
 
 /// The key of the row that What can select.
@@ -519,6 +654,9 @@ pub(crate) fn refusal_words(refusal: &StartRefusal) -> String {
             format!("{prefixes} prefix{s}, no objects · {PREFIXES}")
         }
         StartRefusal::RowIsPrefix => PREFIXES.to_owned(),
+        StartRefusal::NoMarks => {
+            "no marked files: Esc, then Space marks one in the results".to_owned()
+        }
         StartRefusal::ShortestNeedsAll => {
             "shortest is known only when the listing ends: wait, or take the matches so far"
                 .to_owned()
@@ -558,12 +696,12 @@ pub(crate) enum SheetOutcome {
     Quit,
 }
 
-/// Apply `key` to the sheet, whose query is `listing` or not and whose
+/// Apply `key` to the sheet, whose What can be any of `choices` and whose
 /// `plan` is as drawn (ARCHITECTURE.md § TUI § Downloading § Keys in the
 /// sheet has the table).
 pub(crate) fn handle_key(
     sheet: &mut Sheet,
-    listing: Listing,
+    choices: &[What],
     plan: Result<Plan, StartRefusal>,
     key: KeyEvent,
 ) -> SheetOutcome {
@@ -584,8 +722,8 @@ pub(crate) fn handle_key(
         (_, KeyCode::Tab | KeyCode::Down) => sheet.field = sheet.field.next(),
         (_, KeyCode::BackTab | KeyCode::Up) => sheet.field = sheet.field.prev(),
         (Field::To, _) => sheet.edit_to(&key),
-        (_, KeyCode::Left) => sheet.change(Step::Previous, listing),
-        (_, KeyCode::Right) => sheet.change(Step::Next, listing),
+        (_, KeyCode::Left) => sheet.change(Step::Previous, choices),
+        (_, KeyCode::Right) => sheet.change(Step::Next, choices),
         (_, KeyCode::Char(c)) if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
             return if c == 'q' {
                 SheetOutcome::Close
@@ -599,14 +737,21 @@ pub(crate) fn handle_key(
 }
 
 /// The key hints while the sheet is open. Enter is named only when it would
-/// start a download.
-pub(crate) fn hints(field: Field, startable: bool) -> &'static [Hint] {
+/// start a download, and the arrows only when they would change something.
+pub(crate) fn hints(field: Field, startable: bool, choices: &[What]) -> &'static [Hint] {
     use KeyClass as K;
     const START: Hint = Hint::acts(&[K::Enter], "Enter: download");
     const FIELD: Hint = Hint::acts(&[K::Up, K::Down], "↑↓: field");
     const CHANGE: Hint = Hint::acts(&[K::Left, K::Right], "← →: change");
     const GLOB: Hint = Hint::acts(&[K::Char], "type: new glob");
     const BACK: Hint = Hint::acts(&[K::Esc], "Esc: back");
+    if field == Field::What && choices.len() == 1 {
+        return if startable {
+            const { &[START, FIELD, GLOB, BACK] }
+        } else {
+            const { &[FIELD, GLOB, BACK] }
+        };
+    }
     match (field, startable) {
         (Field::To, true) => const { &[START, FIELD, BACK] },
         (Field::To, false) => const { &[FIELD, BACK] },

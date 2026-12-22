@@ -62,6 +62,14 @@ starts as `.`, and existing files of the same name are overwritten. The query's
 entry in the history shows the progress: `x` there cancels, which keeps the
 files that are complete. `q` asks before it stops a running download.
 
+To pick files one by one, from as many searches as you like, press Space on each
+in the results, or Shift+Up and Shift+Down over a run of them; a click left of
+the date does the same. Marked files show a `*`, stay marked when you search for
+something else, and are counted on the results' bottom border. `d` then offers
+"3 marked". The history's first entry is the marked files: Enter there lists
+them, where Space unmarks one, and `d` downloads them all. Esc, twice, in the
+results clears every mark. Downloading leaves them marked.
+
 In the results and the history, click a row to select it, turn the wheel to
 scroll, and drag to select text, which is copied when you let go. Hold Shift
 (Option in iTerm2) to use the terminal's own mouse instead: Shift+drag selects
