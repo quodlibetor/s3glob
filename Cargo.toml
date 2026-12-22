@@ -70,6 +70,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 bytes = "1"
+libc = "0.2"
 rustix = { version = "1", features = ["event", "fs", "process"] }
 # The version crossterm uses; tokio shares its registry of handlers.
 signal-hook = { version = "0.3", default-features = false }

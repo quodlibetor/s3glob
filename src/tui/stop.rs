@@ -60,7 +60,7 @@ mod sources {
 
     use futures_util::stream::Stream;
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    use signal_hook::flag;
+    use signal_hook::{flag, low_level};
     use tokio::signal::unix::{Signal, SignalKind, signal};
     use tokio::time::{Interval, MissedTickBehavior, interval};
 
@@ -69,6 +69,11 @@ mod sources {
     /// How often the terminal's input is checked when nothing else wakes the
     /// loop.
     const CHECK_EVERY: Duration = Duration::from_secs(1);
+
+    /// How long a clean exit may take after a stop signal, in seconds: the
+    /// downloads' `STOP_WAIT`, and as much again.
+    const END_WITHIN: libc::c_uint = 4;
+    const _: () = assert!(END_WITHIN as u64 >= 2 * crate::tui::driver::STOP_WAIT.as_secs());
 
     /// The process's stop signals and the end of the terminal's input.
     pub(crate) struct Stops {
@@ -87,6 +92,12 @@ mod sources {
         /// does not: when a terminal closes, the shell and the kernel each
         /// send one, and the second would cut the cleanup short.
         ///
+        /// The first one also starts a clock in the signal's handler, and the
+        /// process that is still there after [`END_WITHIN`] is ended by
+        /// SIGALRM. A closed terminal needs it: crossterm can read the ended
+        /// input for ever on the TUI's own thread, where nothing gets to act
+        /// on the signal, and nobody is left to send a second one.
+        ///
         /// Until [`Self::entered`], SIGHUP ends the process at once: when
         /// the terminal closes under crossterm's keyboard query, the query
         /// never returns, so nothing would read the signal here.
@@ -98,7 +109,16 @@ mod sources {
                 // A signal's actions run in the order they were registered:
                 // the other way round, the first would find `asked` set.
                 flag::register_conditional_default(raw, Arc::clone(at_once_if))?;
-                flag::register(raw, Arc::clone(&asked))?;
+                let asked = Arc::clone(&asked);
+                // SAFETY: the action swaps a lock-free atomic and calls
+                // `alarm`, which POSIX lists as safe in a signal handler.
+                unsafe {
+                    low_level::register(raw, move || {
+                        if !asked.swap(true, Ordering::SeqCst) {
+                            libc::alarm(END_WITHIN);
+                        }
+                    })?;
+                }
                 io::Result::Ok((stop, signal(kind)?))
             };
             let signals = [

@@ -297,7 +297,12 @@ fn a_terminal_that_closes_ends_the_tui_without_a_panic() {
     }
     drop(terminal);
     let status = tui.end(None, DEADLINE);
-    assert_eq!(status.code(), Some(1), "{status:?}");
+    // Rarely, the terminal closes between the check for that and
+    // crossterm's read, which then never returns: the clock ends it.
+    assert!(
+        status.code() == Some(1) || status.signal() == Some(Signal::ALARM.as_raw()),
+        "{status:?}"
+    );
 }
 
 /// crossterm reads the ended input for ever there too, on the TUI's own
@@ -310,6 +315,23 @@ fn a_terminal_that_closes_under_the_keyboard_query_ends_the_tui() {
     drop(terminal);
     let status = tui.end(None, DEADLINE);
     assert_eq!(status.signal(), Some(Signal::HUP.as_raw()), "{status:?}");
+}
+
+/// Blocked as below, with nobody to send a second signal: the clock that
+/// the first one started ends it, and a repeat doesn't restart that.
+#[test]
+fn one_signal_ends_a_blocked_tui_in_time() {
+    let mut terminal = Pty::open();
+    let mut tui = Tui::start(&mut terminal, None);
+    tcflow(&terminal.slave, Action::OOff).unwrap();
+    let first = Instant::now();
+    tui.signal(Signal::HUP);
+    thread::sleep(Duration::from_secs(2));
+    tui.signal(Signal::HUP);
+    let status = tui.end(None, DEADLINE);
+    assert_eq!(status.signal(), Some(Signal::ALARM.as_raw()), "{status:?}");
+    // From the second, it would be 6 s.
+    assert!(first.elapsed() < Duration::from_millis(5500));
 }
 
 /// The first signal's restore waits for a terminal that takes no output. A

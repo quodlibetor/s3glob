@@ -5055,8 +5055,9 @@ Complete files stay. `a_stop_that_cannot_drain_returns_after_the_bound`
 holds a tracked task on a paused clock, and
 `a_disk_that_hangs_blocks_neither_the_timers_nor_the_stop` holds real
 filesystem calls on a runtime with one worker. A panic of the TUI's
-thread, SIGKILL, and a second SIGINT or SIGTERM skip the wait and may
-leave temporary files too.
+thread, SIGKILL, a second SIGINT or SIGTERM, and the stop signal's clock
+(*The terminal § Ending without a key*) skip the wait and may leave
+temporary files too.
 
 **Who owns the tasks.** The pools spawn through
 `crate::spawn::spawn_until_cancelled` on the download's own root token,
@@ -5810,14 +5811,23 @@ Windows it never yields.
 | a SIGHUP, after any stop signal | the TUI holds the terminal | nothing more |
 | SIGINT or SIGTERM, the first | `TerminalGuard::enter` runs | kept, and yielded once the loop starts |
 | SIGHUP | `TerminalGuard::enter` runs | the default action |
+| `END_WITHIN` (4 s) after the first stop signal | the process is still there | SIGALRM's default action: the process ends, and nothing more is restored or removed |
 | the terminal's input ended | the loop runs | `Stop::InputEnded`, within a second |
 | the first stop signal | the loop has ended, and `stop_downloads` waits | nothing: the process ends by itself within `STOP_WAIT` |
 
 - **A second signal is for a TUI that is blocked**: on a stopped terminal,
-  or a clipboard program that never reads. Without it, only SIGKILL would
-  end that one. `signal-hook`'s `register_conditional_default` decides it in
+  or a clipboard program that never reads. It ends that one at once, where
+  the first signal's clock takes `END_WITHIN`. `signal-hook`'s `register_conditional_default` decides it in
   the signal handler, so no thread of the TUI has to run. It is registered
   before the flag it reads is, because a signal's actions run in that order.
+- **The first stop signal bounds what follows it.** Its handler calls
+  `alarm(2)`, and a later signal doesn't restart that clock, so
+  a TUI whose thread never gets to act on the signal still ends. A terminal
+  that closes needs this: crossterm can then read the ended input for ever
+  on the TUI's own thread (below), and nobody is left to send a second
+  signal. A clean exit is over in `STOP_WAIT` once the terminal has taken
+  the restore's output. A process started with SIGALRM ignored or blocked
+  has no such clock.
 - **A second SIGHUP doesn't count.** When a terminal closes, the shell and
   the kernel each send one, so counting it would cut short the removal of
   the temporary files each time. A closed terminal blocks no write.
@@ -5835,7 +5845,9 @@ Windows it never yields.
   check before each read of crossterm's stream matters because that stream
   also reads on the TUI's own thread, which would then never return. An
   input that ends between the check and that read, or during `enter`, still
-  gets there; the second signal ends that process.
+  gets there. If the controlling terminal closed, its SIGHUP ends that
+  process, by the clock or, during `enter`, at once; if that terminal lives,
+  the process runs until a signal is sent.
 - **After a terminal closes every write fails**, so `run_on` shows the
   cursor itself and forgets a ratatui `Terminal` that couldn't: its drop
   reports the failure with `eprintln!`, which panics when stderr is that
@@ -5906,8 +5918,8 @@ process-global; its tests rely on nextest's one process per test.
 | Every text box is a `LineBox`: keys change it only through `LineBox::apply`, so every box has the same keys, and a whole new text only through `LineBox::replace`, which keeps the kill buffer | `LineBox`'s `Input` is private to `line_edit`; clippy `disallowed-methods` on `tui-input`'s `EventHandler::handle_event`, `to_input_request`, `Input::handle`, `Input::new`, `Input::with_value`, `Input::with_cursor`, `Input::reset` and `Input::value_and_reset`, with `expect`s only inside `line_edit`; `line_editing_keys_do_what_they_say` |
 | A line-editing key changes the pattern's text only if `apply` says `Changed`, and only `Changed` arms the debounce; Tab and Enter in the results and Enter and `r` in the history change it through `replace` (rows 31, 33, 35, 36), as `d` in the history does (row 41) | `LineBox::apply` compares the text before and after; `the_kill_buffer_is_the_librarys_and_replace_keeps_it` includes `C-k` at the end of the text, which `tui-input` reports as a change |
 | The keyboard protocol the TUI pushes is popped on every way out | `TerminalGuard` records the push and `restore_once` pops it, on return, on drop and in the panic hook; the protocol's per-screen stack drops it with the alternate screen anyway. `a_signal_ends_the_tui_and_restores_the_terminal` |
-| Once the TUI holds the terminal, the first stop signal, and the end of the terminal's input, end it as an error does: the terminal restored, the downloads stopped, exit 1 | `Stops`, first in `next_input`'s select, and row 29a; the tests in `tests/tui_pty.rs`, `a_stop_during_a_download_leaves_no_partial_file` |
-| A TUI whose thread is blocked can be ended without SIGKILL | the default action on a SIGINT or SIGTERM after a stop signal, taken in the signal handler; `a_second_signal_ends_a_tui_that_is_blocked` |
+| Once the TUI holds the terminal, the first stop signal, and the end of the terminal's input, end it as an error does, unless its thread is blocked: the terminal restored, the downloads stopped, exit 1 | `Stops`, first in `next_input`'s select, and row 29a; the tests in `tests/tui_pty.rs`, `a_stop_during_a_download_leaves_no_partial_file` |
+| A TUI whose thread is blocked ends within `END_WITHIN` of the first stop signal, and at once on a second SIGINT or SIGTERM | both are decided in the signal handler; `one_signal_ends_a_blocked_tui_in_time`, `a_second_signal_ends_a_tui_that_is_blocked` |
 | The selection is always inside the window, and "… N more" counts only items below it | `Scroll::follow` and `Scroll::scrolled` are the only writers of an offset (`moved` and `select` go through `follow`), and `follow` leaves what `scrolled` returns alone; `scroll_follow_matches_the_brute_force_window`, a property test of all four against an oracle that tries every offset |
 | Arriving rows keep the selected row visible, and on its line, except once: when the count line first appears under a view that showed the last row, the window moves down one so the selection stays above it | `Rows::items` is private and only appended to while its owner is unchanged; row 13 follows the scroll after the append and stores it, so a move starts from the drawn window. `arriving_rows_keep_the_selected_row_in_place` checks both: a mid-list selection keeps its line exactly, and the bottom case shifts by exactly one with the selection still visible, then Up moves the highlight one line with the content unchanged |
 | A new query's rows start at the top | the results' `Scroll` lives in `Rows`, and new `Rows` start at `Scroll::TOP`; `a_new_query_resets_the_selection_to_the_top` |
@@ -5920,7 +5932,7 @@ process-global; its tests rely on nextest's one process per test.
 | A drag moves neither the focus nor a selected row, and a click lands only on the row that was pressed | only M8 selects a row, from `Pressed`, which `Selection::check` drops when its line changes; `a_drag_selects_and_the_release_copies_it`, `a_click_is_lost_when_its_row_moves` |
 | A text box marks everything it hides, and its cursor is inside it and on its character, unless the box is too narrow for that (*The pattern box*) | `LineView::new` decides both; `prop_a_line_view_marks_what_it_hides_and_holds_the_cursor`, over bucket names, texts, cursors and widths, drawn into a ratatui buffer |
 | No TUI download writes outside its destination | it runs on `dl`'s downloader, whose paths come only from `download::local_path` (*Downloads*) |
-| Ending the TUI removes the temporary files of the downloads it stops, unless their tasks outlast `STOP_WAIT` | dropping a download removes its own (*Downloads*), and `tui::run` waits for the drops on every return, errors and stops included; a second SIGINT or SIGTERM skips the wait. `quitting_stops_downloads_and_leaves_no_partial_file`, `a_stop_during_a_download_leaves_no_partial_file`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file`, `a_disk_that_hangs_blocks_neither_the_timers_nor_the_stop` |
+| Ending the TUI removes the temporary files of the downloads it stops, unless their tasks outlast `STOP_WAIT` | dropping a download removes its own (*Downloads*), and `tui::run` waits for the drops on every return, errors and stops included; a second SIGINT or SIGTERM, or the first stop signal's clock, skips the wait. `quitting_stops_downloads_and_leaves_no_partial_file`, `a_stop_during_a_download_leaves_no_partial_file`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file`, `a_disk_that_hangs_blocks_neither_the_timers_nor_the_stop` |
 | What starts is what the sheet showed | type: `StartRequest` is built only by `Plan::take`, from the one decider the sheet draws; `what_starts_is_what_the_sheet_showed` |
 | "Saved all" is said only when the listing completed and every matched object was queued; the prefixes left out are counted beside it | only `SetOf::Whole` is worded so, and `of_rows` and `of_outcome` give it only for a completed listing; a growing set that stops for another reason gets another `SetOf` (D6, D7, D15). `every_download_has_words`, `an_incomplete_listing_never_reports_all`, `a_new_glob_ends_the_later_matches_and_the_result_says_so` |
 | Only a download asked for with later matches gets any, and only from the query it started on | type: only `Feed::Growing` holds a queue. Convention: `issue` and `clear` replace the phase only through `Driver::retire_current`, which fixes every growing feed; D15's test, with one case per way of replacing the query, catches a way that doesn't. `matches_so_far_are_the_matches_at_enter`, `a_new_glob_ends_the_later_matches_and_the_result_says_so` |
@@ -6010,8 +6022,10 @@ test `Clock` shared by the cache and the driver.
   - `input_that_ends_ends_the_tui_while_its_terminal_lives`: stdin is
     another pseudo-terminal, which closes.
   - `a_terminal_that_closes_ends_the_tui_without_a_panic`, with the cursor
-    hidden, and
+    hidden, by exit 1 or, when crossterm wins the race, the clock; and
     `a_terminal_that_closes_under_the_keyboard_query_ends_the_tui`.
+  - `one_signal_ends_a_blocked_tui_in_time`: two SIGHUPs, 2 s apart, on a
+    stopped terminal, and the clock runs from the first.
   - `a_second_signal_ends_a_tui_that_is_blocked`, on a stopped terminal,
     and a second SIGHUP doesn't.
 - One named test per transition row, as listed in the table; it runs
