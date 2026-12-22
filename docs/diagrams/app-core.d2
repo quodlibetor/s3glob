@@ -1,0 +1,27 @@
+# The shared app core: the crates, and what passes between an app and the
+# core. ARCHITECTURE.md § The shared app core is the design.
+
+vars: {d2-config: {layout-engine: elk}}
+
+direction: down
+
+cli: "s3glob (root package, binary)\nratatui, crossterm, tui-panel-select" {
+  commands: "ls, dl, daemon"
+  gui_cmd: "s3glob gui"
+  tui: "tui\nloop: Stops, terminal, next_input\nkeys: crossterm event to Key\nScreen: size, hit tests, text selection\nrender, LineView, clipboard"
+}
+
+gui: "s3glob-gui (binary)\ngpui, gpui-component" {
+  app: "gpui app\ntask: poll_input, apply, yield\nkeystroke to Key\nlists own pixels, widgets draw texts"
+}
+
+core: "s3glob-core (library, crate name s3glob)\ntui-input without its terminal backend;\nno terminal and no GUI dependency" {
+  app: "app\nDriver::poll_input: deadline, finishing,\nprogress, query, tick\nDriver::apply: every rule\nApp: focus, texts, scrolls in items,\nmarks, sheet, downloads, words"
+  engine: "engine\nsession, cache, matcher, bucket,\ndownload, GlobalOpts, connect"
+  app -> engine: "query_glob, history,\ndownloads"
+}
+
+cli.gui_cmd -> gui: "starts the program\n(no crate edge)" {style.stroke-dash: 4}
+cli.commands -> core.engine
+cli.tui <-> core.app: "in: Key, Press, Click(Target),\nWheel, Viewport, Other\nout: &App, Flow"
+gui.app <-> core.app: "in: Key, Press, Click(Target),\nViewport; with the GUI also\nScrolledTo and Edited\nout: &App, Flow"

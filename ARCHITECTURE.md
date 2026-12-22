@@ -32,6 +32,8 @@ them to `ls` or `dl`.
   connection. See *Daemon*.
 - The TUI (`src/tui.rs`): an interactive terminal app for one bucket.
   See *TUI*.
+- The shared app core: what the TUI and the coming GUI both run on, and the
+  crates that keep it free of terminal types. See *The shared app core*.
 
 ## Glob semantics
 
@@ -3592,6 +3594,517 @@ review:
 
 Source: [`docs/diagrams/daemon.d2`](docs/diagrams/daemon.d2).
 Render it with `d2 docs/diagrams/daemon.d2 docs/diagrams/daemon.svg`.
+
+## The shared app core
+
+The TUI and the GUI (`s3glob gui`, on gpui) are two apps over one core.
+**The core decides what a query, the history, the marks, the download
+sheet, the limit control and the questions `q` and Esc ask do.** An app
+turns its toolkit's events into the core's inputs and draws the core's
+state. The rules themselves are in *TUI*: its tables are the spec for both
+apps, except for the cells, the terminal and the mouse's text selection,
+which are the TUI's alone.
+
+This section is the decided structure. Until *Order of work* is done, the
+code is where *TUI § Modules* says. What only the GUI calls is in *What the GUI
+adds* and comes with the GUI, so the core has no public item without a caller.
+
+### Crates
+
+![The crates, and what passes between an app and the core](docs/diagrams/app-core.svg)
+
+Source: [`docs/diagrams/app-core.d2`](docs/diagrams/app-core.d2).
+
+| Package | Holds | May not name |
+| --- | --- | --- |
+| `s3glob-core`, a library in `crates/s3glob-core` | the engine (matcher, listing, cache, session, bucket, retries, downloads, `stderr_capture`, `progress`), the global options, `connect`, and `app`, the shared app core | ratatui, crossterm, tui-panel-select, gpui: none is in its `Cargo.toml`, so naming one does not compile |
+| `s3glob`, the root package and binary | the command line, `ls`, `dl`, the daemon and the TUI | gpui |
+| `s3glob-gui`, a binary in `crates/s3glob-gui` | the gpui app | ratatui, crossterm, tui-panel-select |
+
+The only edges between them are from each binary to `s3glob-core`. There
+is no edge between the binaries: `s3glob gui` starts the other program.
+
+**The library's crate name is `s3glob`** (`[lib] name = "s3glob"` in the
+package `s3glob-core`), as a package's own library usually shares its binary's
+name. So the engine's modules keep their paths: `S3GLOB_LOG=s3glob::session=debug`,
+the `s3glob::` paths in `clippy.toml` and nextest's `binary(s3glob)` all go on
+matching, with no mapping. The app's modules write no log lines. What does
+change is the source file named in each log line and panic message,
+`crates/s3glob-core/src/session.rs`. The cost is a warning from `cargo doc
+--workspace`, whose two `s3glob` pages share a path.
+
+**`tui-input` is the core's, without its default features.** Those are its
+terminal backend; without them it depends on `unicode-segmentation` and
+`unicode-width` alone, and holds only text, cursor and kill buffer. Cargo
+merges features across a build, so another package that asked for the backend
+would bring ratatui under the core without touching the core's `Cargo.toml`.
+`cargo tree -p s3glob-core` does not show that, since it looks at one package's
+features. `Cargo.lock` does: it lists a dependency's optional crates once any
+member turns them on. So a test in the core, `no_terminal_crate_is_under_the_core`,
+walks `Cargo.lock` from `s3glob-core` and fails on ratatui, crossterm,
+tui-panel-select or gpui, and, once the GUI is a member, from `s3glob` and
+fails on gpui.
+
+**Why not one library with features.** Cargo compiles a crate once with
+the union of its features. A core and a TUI in one crate can both name
+ratatui whenever the TUI is on, so the boundary would hold only in a build
+nobody runs. A core crate beside one binary with an optional `gui` feature
+would hold it, but that binary would link gpui, open a console window on
+Windows, and give the musl build a feature it can't have. Three packages is
+the least that gives a compiler-checked core and a GUI program of its own.
+
+**A build of the command line never builds gpui.** The workspace's
+`default-members` are the root and `s3glob-core`, so plain `cargo build`,
+`clippy`, `nextest` and `llvm-cov` leave the GUI out; it gets its own CI
+job and mise task.
+
+- `dist` builds `--workspace` by default, gpui and the musl target
+  included. `dist-workspace.toml` therefore sets `precise-builds = true` when
+  the GUI joins, which builds `--package=s3glob`.
+- The core and the GUI have `publish = false` and no `dist = true`. Without
+  `publish = false`, `dist` announces `s3glob-gui` with an installer of its own,
+  whatever `precise-builds` says.
+- `cargo install --path .` is unchanged. `cargo install --git <url>` has to
+  name a package once there are two with binaries:
+  `cargo install --git <url> s3glob`, or `… s3glob s3glob-gui` for both.
+- The packages share one version: each says `version.workspace = true`, the root
+  too. The core and the GUI have `[package.metadata.release] release = false`,
+  and still get the new version. `tag = false` is not enough: the changelog hook
+  would run for each of them.
+
+**What holds for the root has to be said for each member.** The lints move to
+`[workspace.lints]`, and every package says `lints.workspace = true`; a
+package's own `[lints]` reaches no other. `clippy.toml` is found from a member's
+directory upwards, so the one file serves all.
+
+**`s3glob gui [bucket[/glob]] [global flags]`** looks for `s3glob-gui`
+beside its own executable, then on `PATH`, and runs it with the same
+arguments. On Unix it becomes that program; on Windows it waits, and exits
+with its status. When there is none it prints this and exits 1:
+
+```text
+s3glob gui needs the program s3glob-gui, which is not installed.
+Install it beside s3glob, or on your PATH:
+  cargo install --git https://github.com/quodlibetor/s3glob s3glob-gui
+```
+
+A package that holds both programs side by side makes `s3glob gui` work
+from one install. A double-clicked app starts `s3glob-gui` directly, which
+on Windows is built for the windows subsystem, so no console opens.
+
+**The global options are one type.** `GlobalOpts`, a clap `Args`, moves to
+the core with `glob_options`, `error_policy` and `connect`. Both programs
+flatten it into their command line. A start screen fills in the same type
+and calls the same `connect`, so an app can connect while it runs, and to
+another bucket: one `Driver` per bucket.
+
+### Inputs and outputs
+
+`app::Driver` keeps its two halves. Something produces an `Input`;
+`Driver::apply` is the one decider for what it does.
+
+```text
+Input = Key { key: Key, selected: Selected }       a key press
+      | Press                                      the left button went down anywhere
+      | Click(Target)                              a control or a row was clicked
+      | Wheel { pane, wheel }                      the window moves by items
+      | Viewport { results, history }              how many rows the panes hold
+      | Other                                      an app event with no meaning here
+      | Deadline | Finished | Progress | Query | StreamEnded | Tick
+Selected = Nothing | InPane
+Target   = Pattern | Limit | Download | Row(RowRef) | Mark(RowRef)
+Flow     = Continue | Quit
+Key      = { code: KeyCode, modifiers: Modifiers }
+```
+
+**The input is a key, not an intent.** What a key means depends on the
+focus, the text's cursor, the rows, the open sheet and the question asked.
+An app that sent intents would have to work that out, which is the copy this
+design is for avoiding. So `handle_key`, `handle_sheet_key`,
+`line_edit::request` and the hints stay in the core, over the core's own
+`Key`. The one thing an app decides is which native event is which `Key`:
+one total function (`tui::keys::key`, and the GUI's), with no focus or state
+among its arguments.
+
+- `KeyCode` has the keys the tables name, `Char(char)`, and `Other` for the
+  rest. `Modifiers` has Shift, Ctrl, Alt, Super, Meta and Hyper, since the
+  line edits match modifiers exactly.
+- A key release or repeat is no `Key`. The TUI's function drops what is not
+  a press, and *A key acts once* is its rule.
+- `Selected::InPane` says that the app holds a selection of a pane's text (in the
+  TUI, a `Selection`), a press or a drag still in progress included, which Esc
+  takes away first (E2). The app owns that selection, and drops it itself.
+- `Press` ends a question and a refused mark, wherever the left button went down
+  (*The mouse*). The other buttons send nothing.
+- `Click`, `Wheel` and `Press` do nothing while the sheet is open.
+  `App::takes_mouse()` is that rule: `apply` asks it, and so does an app before it
+  starts a selection of its own, as the TUI must (M19).
+- **A row is named by a `RowRef`**, which `App` hands out with each row and an
+  app can't make: the query's id and an index, the shown marked list's id and an
+  index, a history entry's id, or the Marked entry. An index alone could mark a
+  file that has taken the row's place. `apply` ignores a `RowRef` that names
+  nothing now. Each showing of the marked list gets a new id, since its files are
+  fixed while it is shown and differ the next time. These ids count from 0 in each
+  `Driver`, so an app that connects to another bucket, and so makes a new `Driver`,
+  needs the driver's own id in the ref too; that comes with the GUI. The TUI
+  turns a line into a `RowRef` when the button is released, after
+  `Selection::check` has dropped a click whose line changed, so M12 stays its own
+  rule.
+- `Scroll::select` follows the clicked row. In the TUI every clicked row is in
+  the window, so nothing moves; the GUI's last row can be shown in part.
+- After every input, `Other` included, `apply` refreshes the history from the
+  session, as today.
+
+**The output is `&App`**, read through accessors, and `Flow`. Copying,
+the clipboard and an app's errors are not outputs: `Stops`, a terminal that
+ended and a failed draw are the TUI's loop's, and so is `Flow::Copy`.
+
+### Geometry
+
+**The core counts in items and never in cells or pixels.** It owns each
+pane's `Scroll`: the selected item and the first one shown.
+
+| What | Owner |
+| --- | --- |
+| How many whole items a pane holds | the app, told to the core as `Viewport` at the start and on each resize |
+| Paging, End, following the selection, arriving rows, what a wheel does to the selection | the core, `Scroll` |
+| Which item or control is under a point, the mark column | the app |
+| Text selected with the mouse, and copying it | the app |
+| Fitting words and keys into a width | the app, through `Fit` (*Words*) |
+
+The TUI keeps `render::layout`, `shown`, `Selection`, `LineView` and the
+clipboard, in `tui::Screen`: the `Driver`, the terminal's size and the
+selection. `Screen` turns a terminal event into inputs, and does around
+`Driver::apply` what `Driver` does today: a press drops the selection, a new
+size drops it, and `Selection::check` runs after every input.
+
+### Text boxes
+
+**The core owns the three texts**, pattern, limit and To: text, cursor and
+kill buffer, each in a `LineBox` over a private `tui_input::Input` (*TUI § Line
+editing*). `line_edit` shows the rest of the core and the apps only `LineBox`
+and `Applied`. `InputRequest` stays inside `app`, and the apps don't depend on
+`tui-input`, so they can't name its types.
+
+The library's key map takes crossterm events, so it goes with the backend.
+`line_edit::request` becomes one table from `Key` to `InputRequest`: `ADDED`
+and the library's rows. `line_editing_keys_do_what_they_say` already pins every
+binding over its product of keys and modifiers, and shows that none changed.
+
+The driver has one path from there: only `Applied::Changed` in the pattern arms
+the debounce, a whole new text goes through `replace`, and an emptied pattern
+clears.
+
+### Words
+
+Which thing is said is the core's, as closed enums: `StatusLine`,
+`QueryState`, `Why`, `Age`, `NotALimit`, `StartRefusal`, `MarkRefusal`,
+`SetOf`, `DownloadOutcome`, `RunState`, `Question`, `Hint` and `MatchColumns`.
+So is its wording, since both apps say the same: the maps from those enums to
+text move to `app::status` and `app::sheet`, with the few phrases that are in
+`render` now ("Type a glob to list …", "No queries yet").
+
+**Fitting stays one rule over the app's measure.** What a line gives up
+first when it is too long (`Part`, `fitted`, `joined`) is a rule, so it is
+the core's. It takes the room and a `Fit`:
+
+```text
+trait Fit { fn width(&self, text: &str) -> usize; fn drawn(&self, text: &str) -> Cow<str>; }
+```
+
+The TUI's `Fit` is `line_view`: columns, and `�` for a character no cell
+would show. `drawn` carries a safety rule, that text from a key shows every
+character, so a `Fit` must show a control and a zero-width character as
+something visible.
+
+`copy_words`, `LineView`, `select::runs` and the "… and N more" line are the
+TUI's.
+
+### The driver's loop
+
+**`Driver::poll_input(&mut self, cx) -> Poll<Input>` is the one place that
+orders the core's own events**: deadline, finishing, progress, query, tick,
+as *The event loop* gives them. `next_input` is `poll_fn` over it.
+
+The TUI's loop is a biased `select!` over `Stops`, the terminal, then
+`next_input`, so the order is today's. gpui can't await `next_input`: its driver
+lives in an `Entity`, which can't stay borrowed across an await, so its loop
+borrows the entity for one poll at a time.
+
+Three things follow from polling and not awaiting:
+
+- **Timers outlive a poll.** `Debounce` owns the deadline's `Sleep` and is the
+  only thing that knows of a deadline: `arm`, `clear`, `typing` (what
+  `QueryView::typing` asks) and `poll`. `sleep_until`, rebuilt each pass, would
+  lose its wake-up when a poll that left it pending returned.
+- **`apply` wakes the waker the last poll left.** A key that arms the
+  deadline or issues a query changes what there is to wait for, and the
+  pending poll was registered on the old one.
+- **tokio is entered, not run on.** `query_glob`, a download's start and a new
+  timer need a runtime entered, so an app that doesn't run on tokio enters its
+  own around every call into the driver, and never holds the guard across an
+  await. The waits themselves work on any executor.
+
+**The `Driver` is `Send` and not `Sync`**, and nothing needs either: the TUI
+runs it under `block_on`, gpui on its main thread. The core has no lock and
+no second thread for app state.
+
+**Ending.** `stop_downloads` cancels the downloads at once and returns a future
+that owns what it waits for, up to `STOP_WAIT`, so it borrows no `Driver`. It has
+a tokio timer in it, so it is polled with a runtime entered. Stop signals, the
+`Stops` stream and restoring the terminal are the TUI's.
+
+### Tests
+
+- **In the core, once**: the tables that need no screen (key, query, mark,
+  Esc, sheet keys, download), `Scroll`'s and `Marks`' properties, line edits
+  and words. They run on a core harness: `Driver` over the fakes, a paused
+  clock and `Input`s in place of terminal events.
+- **In the TUI**: everything that reads a buffer, the mouse and text-selection
+  tables, the clipboard, restoring the terminal and the pty tests.
+- **The core's `test-support` feature** holds what another package's tests need:
+  `FakeKeyspace`, `Parked`, `FakeS3`, `proptest_support` and the `for_test`
+  constructors, each under `cfg(any(test, feature = "test-support"))`. From step 6
+  it also holds the hooks into `app` that the TUI's remaining tests use:
+  `Driver::finishing`, `set_destination`, `Focus::ALL` and `KeyClass::example`.
+  The crates they use (proptest, hyper, http-body-util, futures, bytes) are
+  optional dependencies that it turns on, on every platform: `FakeS3` uses
+  `bytes`, which the daemon needs on Unix only, so a build that got it from there
+  would fail on Windows alone. Only dev-dependencies turn the feature on.
+- **Production code can't lean on it.** `cargo clippy --all-targets` builds the
+  tests too, so the feature is on for everything it checks. The gate and both of
+  CI's lint jobs therefore also run `cargo clippy -- -D warnings`, where it is off.
+
+### Deciders and invariants
+
+*TUI § Deciders* holds, with the functions in `app`. New or changed:
+
+| Rule | Decider |
+| --- | --- |
+| Which native event is which `Key` | `tui::keys::key`; the GUI's one function |
+| Whether the mouse does anything now | `App::takes_mouse` |
+| Which row a click means, and whether it is still there | `App`, which makes each `RowRef` and resolves it |
+| Which core event comes first | `Driver::poll_input` |
+| Whether a text changed | `Applied`, from `LineBox::apply` |
+| Whether a deadline is set, and when it has passed | `Debounce` |
+| What a line gives up to fit | `status::fitted`, over the app's `Fit` |
+
+| Invariant | Enforced by |
+| --- | --- |
+| No app rule names a terminal or a GUI type | the compiler: neither is a dependency of `s3glob-core` |
+| No other package's features bring a terminal crate under the core | `no_terminal_crate_is_under_the_core` |
+| Neither app works out what a key means | type: `Input::Key` is the only way to a table row, and `KeyOutcome` is private to `app` |
+| A click never acts on a row other than the one clicked | type: `Target::Row` and `Mark` hold a `RowRef`, whose fields are private to `app`; a test replaces the query and the marked list between taking one and clicking it |
+| Production code uses no test support | `cargo clippy` without `--all-targets` |
+| A pending `poll_input` wakes for whatever `apply` armed | a test on an executor that is not tokio's, which arms the deadline and issues a query between two polls |
+
+### Order of work
+
+Each step is one commit that passes the whole gate. A move changes only
+paths and visibility.
+
+| Step | Change | What could go wrong |
+| --- | --- | --- |
+| 1 | `S3Object`, `PathMode`, the columns, `GlobalOpts` and `connect` leave `main.rs` for modules | flattened options reorder `--help`: compare its text before and after |
+| 2 | Move the engine to `crates/s3glob-core`, with `test-support`, the workspace's lints, the clippy run without `--all-targets`, the release settings and `no_terminal_crate_is_under_the_core`. The root imports its modules, so `crate::session` still resolves in the daemon and the TUI | checks that go quiet: the lints, each ban in `clippy.toml`, the `cases:` scan of `src`, the `proptest-regressions` paths and the CI artifact. Break each one once, in the core and in the root, and see it fail. `pub` ends dead-code warnings for the engine, and its `expect(dead_code)`s go |
+| 3 | The core's `Key`, in place in `tui`; `tui::keys::key` maps crossterm's; `line_edit::request` is one table, and `tui-input` loses its default features | a modifier, a release or a binding lost: the `KeyClass` tests go through the map, and the line-editing table keeps every row. `KeyClass::Release` goes, since a release is no `Key`; `tui::keys`' tests take over its assertions, that a release does nothing and drops neither a selection nor a question. It is the one exception to moving an assertion only because a type moved |
+| 4 | `Screen` takes size, selection, mouse and clipboard out of `Driver`; `Input` splits, `Viewport`, `Target` and `RowRef` come in | the order around a press: E2, the question, `Selection::check`. `Screen` captures the pressed line before it sends `Press`, since `apply` refreshes the history, which can move the rows. No assertion of the mouse and Esc tables may change |
+| 5 | Words apart from fitting, over `Fit` | a line that fits differently by a column: the word tests assert whole lines |
+| 6 | Move the app's files, `tui-input` and the tests that need no screen to `s3glob-core`'s `app` | anything still naming a terminal type fails to compile, which is the point. A test dropped on the way: compare the list of test names before and after |
+| 7 | `poll_input`, `Debounce`, the waker, and `stop_downloads` returning its future | a missed wake-up, or a busy loop: the test on a plain executor counts its polls |
+
+Each step updates the parts of *TUI* that name what it moved, and the last one
+removes this section.
+
+### What the GUI adds
+
+Task 003 adds this to the core together with its caller, the GUI.
+
+```text
+Input    += ScrolledTo { pane, first }             the window now starts at an item
+          | Edited { text_box, text, cursor }      what a widget made of a text
+Selected += InBox(Range)                           a range of the focused text box
+Viewport += count_line                             whether "… and N more" takes a row
+Flow     += Unused                                 no table row is for the key
+```
+
+`Range` and `cursor` count characters, as `LineBox::cursor` does. gpui counts
+bytes in some calls and UTF-16 in others; the app converts.
+
+#### Which keys are the widget's
+
+gpui-component's `Input` widget draws a text and does what the core has no key
+for: typing, input methods, the clipboard, undo and selecting. **The app asks
+the core which keys those are.** It takes every key first, through gpui's
+keystroke interceptor, since a handler on an element runs after the widget's own
+bindings.
+
+1. While an input method composes in the widget, every key is the widget's.
+2. `App::types_in_widget(&Key)`: a key whose line edit inserts a character, while
+   the pattern or To has the focus, is the widget's. In the limit no key is,
+   since `q` is a command and only digits are text.
+3. Any other key goes to `apply`. `Flow::Unused` gives it to the widget: undo,
+   Shift with an arrow, the clipboard's chords.
+
+The interceptor doesn't tell a held key's repeats from presses. They act as
+presses, as in a terminal that doesn't mark them.
+
+**With text selected in the box**, `Key` carries its range and `LineBox::apply`
+decides: every delete and kill removes just that range and leaves the kill
+buffer, `C-y` replaces it, and Left and Right go to its ends. They cross to
+another control only with nothing selected. `C-c` with a range is `Unused`, so
+the widget copies; `input::copies` is the one rule, for the box and the sheet.
+The range is `Nothing` for the text To opens with, which the app draws selected
+though nobody selected it.
+
+#### Keeping the two texts the same
+
+- **The app tells before it asks.** Before each `Key`, `Press` and `Click` it
+  compares the focused widget's text and cursor with the core's, and sends
+  `Edited` if they differ. A click in the text moves the widget's cursor without
+  a report, and a typed character's report can come after the next key.
+- The widget's change report makes the same comparison, so the app's own writes
+  are not reported back.
+- **After each input the app writes what differs**: only the middle of the text
+  that changed, as typing would, and the cursor by setting an empty selection.
+  So undo keeps its history, the view doesn't jump, and no box takes the focus.
+  Off macOS redo is `C-S-z`, since `C-y` is the core's yank.
+- The app does the paste itself and drops the line ends, which the widget would
+  turn into spaces.
+
+`Edited` goes through `LineBox::set`, which returns `Applied` like `apply`:
+
+| Box | State | `Edited` does |
+| --- | --- | --- |
+| Pattern | no sheet open | takes text and cursor; `Changed` arms the debounce, or clears when the text is empty |
+| Pattern | a sheet open | nothing: the sheet is about the text in the box, and nothing issues under it |
+| Limit | shown | keeps the digits; the cursor is after the digits that were before it. A paste of `1,000` gives `1000`, as in the TUI |
+| Limit | hidden | nothing: there is no box |
+| To | the sheet open, To its field | takes text and cursor; the text is no longer the untouched one |
+| To | the sheet open on another field, or no sheet | nothing |
+| any that takes it | the box is not focused | the same: a report can come after the focus has moved. The focus stays |
+| any that takes it | the text is the same | only the cursor moves (To's text is no longer the untouched one), and a question stays; the key or press that follows ends it |
+| any that takes it | the text changed | a question and a refused mark end, as for a key |
+
+Where the core did not take what the widget holds, the write that follows puts
+the core's text back.
+
+#### Scrolling
+
+**The core still owns the scroll position in items, and the list owns only the
+pixels.** `Viewport` counts whole rows, and `count_line` is false: a scrollbar
+and the title say there is more. So End selects the same row in both apps, and
+PageUp moves by the pane's rows less one.
+
+- **"First" is the first item shown whole**, not the first one visible. In a pane
+  of 10.5 rows over 100 items, End gives the core offset 90; the list then ends
+  half a row into item 89, and 90 is its first whole one. Comparing with 89 would
+  scroll again after every input, and would put the last row out of reach.
+- After a wheel, trackpad or scrollbar move the app sends `ScrolledTo { first }`.
+  `Scroll::scrolled_to` sets the offset and leaves the selection where it is, as
+  a wheel does in the TUI (*The mouse § The wheel*); `scrolled` calls it too.
+- After any other input the app scrolls the list to the core's offset, unless
+  that is its first whole item already or the list is at its end and can't
+  go further, as when the pane grew. Then it scrolls as little as shows the whole
+  selected row. Moves the app makes itself are not reported.
+- `scroll_follow_matches_the_brute_force_window` gains a list in pixels with a
+  pane of any fractional height, which it drives by these rules: a second input
+  moves nothing, and the last row can be reached by scrolling and by End.
+- A pane's elements are keyed by `RowRef`, so a press on one row and a release on
+  the one that took its place is no click (M12).
+
+#### The loop, large results and ending
+
+The loop is a task on gpui's main thread. It polls and applies for at most 4 ms,
+asks for a frame, and yields by waking itself. Keys and clicks call `apply` from
+their handlers, on the same thread, between two polls.
+
+A frame also waits for the longest single piece of work, and discovery can send
+a million matches at once. So:
+
+- `Config` says the most matches one `Query` input holds: 1,000 for the GUI, no
+  limit for the TUI, which draws once per input and would draw a thousand times.
+- A replaced or ended query's `finish()`, which reads and drops all it had
+  queued, runs as a task, and `finishing` holds its handle. The task belongs to a
+  run of the driver's own, cancelled when the driver is dropped. It can't belong
+  to the query's run, since `finish` waits for that run to drain. A task that ends
+  with no status, having panicked, finishes its query as failed, in the history
+  and in the status line alike. One place sets both: a `Recorder` dropped by the
+  panic would otherwise record `Cancelled` while the status line says failed.
+- Replaced rows are dropped by `run_blocking` in a task of that same run.
+
+**Ending.** The close button is refused, the downloads stop, and the app quits
+when `stop_downloads`' future ends. Every other way out (Cmd-Q, the session
+ending) reaches only gpui's quit hook, whose future is cut off after 200 ms. So
+the hook blocks on `stop_downloads` instead. It is instant when nothing runs.
+
+#### What shows that the apps agree
+
+`app::agreement`, in `test-support`, is a list of cases: every focus, `KeyClass`
+and named state, so a new one joins by itself. **What is expected comes from the
+core**, driven with the `Key` directly; the core's own tables say whether that is
+right. Each app runs every case through its **native** key event and reads
+`Facts` back from what it drew: focus, the three texts and cursors, the selected
+row of each pane, the sheet's field, the question asked, the status words. It
+also gives its `Fit` a control and a zero-width character. An app lists the
+classes it can't produce, with a reason; the test fails for one that is neither
+run nor listed.
+
+`KeyClass` gains a class for Super with a letter, since `q`, `r`, `j` and `k` are
+commands with any modifier. A menu's shortcuts, Cmd-Q among them, are taken by
+gpui before the core sees them.
+
+| Rule | Decider |
+| --- | --- |
+| Whether a key is the widget's | `App::types_in_widget`, then `Flow::Unused` |
+| What the platform's copy key copies | `input::copies` |
+| What an edit made in a widget does | `Driver::apply`, by the table above |
+| Where the window goes when something other than a key scrolls it | `Scroll::scrolled_to` |
+| Which program `s3glob gui` runs | `gui::program`, in the root package |
+
+| Invariant | Enforced by |
+| --- | --- |
+| A text in the core and in its widget are the same after each input, but for what an input method is composing | the agreement test's `Facts` read the widget; a test of random keys, edits, clicks and compositions |
+| The command line's packages hold no gpui | `precise-builds`; `no_terminal_crate_is_under_the_core`, from `s3glob` |
+
+#### What differs in the GUI
+
+These can't be the same, or a desktop user would expect otherwise. The wheel
+is no difference: in both it leaves the selection.
+
+| Where | TUI | GUI by default |
+| --- | --- | --- |
+| Ctrl-C | quits at once | the platform's own: it copies on Windows and Linux, as Cmd-C does on macOS, and never quits. It copies the text selected in a text box, or else the selected row's key; with neither it does nothing. Closing the window, or Cmd-Q on macOS, quits as `q` does |
+| Closing the window | no such thing; the terminal's end stops downloads | as `q`: asks when a download is live |
+| Selecting result text with the mouse | drag, copied on release | none at first; the copy key, or a right click's menu, copies the row's key |
+| A click in a text box | focuses it | also puts the cursor there; dragging, double click and undo work |
+| Pasting | arrives as keys, line ends included | goes whole into the focused text box, line ends dropped, and never starts anything |
+| Keys only a terminal has (Meta apart from Alt) | bound | absent |
+| More rows than fit | "… and N more" | a scrollbar |
+| A key too long for its pane | cut at a column with `…` | cut at a pixel with `…` |
+| The mouse under an open sheet | does nothing | the same; clicking the sheet's own fields needs a `Target` for each |
+
+**What later work asks of the core.** A start screen needs `connect` to
+return its errors as values, since a double-clicked app has no stderr, and a
+profile among `GlobalOpts`. `progress`, the message level and
+`stderr_capture` are one per process: the GUI hides progress and sends log
+lines to a file or its own view. Neither changes `app`.
+
+#### Its first commits
+
+Each adds to the core only what it calls. The one that first makes a second
+`Driver` gives each `Driver` an id and puts it in `RowRef`, so a click on a row
+of the last bucket names nothing in the new one.
+
+1. The `s3glob-gui` package and `s3glob gui`: a window, the loop, the results and
+   the native key map; `precise-builds`, the package's `publish` and `release`
+   settings, its CI job, and the gpui half of the `Cargo.lock` test.
+2. The text boxes: `Selected::InBox`, `types_in_widget`, `Flow::Unused`, `copies`,
+   `Edited` and `LineBox::set`.
+3. Scrolling and clicks: `ScrolledTo`, `count_line`, elements keyed by `RowRef`.
+4. Large results and ending: the batch limit, finishing and dropping in tasks,
+   the quit hook.
+5. `app::agreement`, run by both apps, and `KeyClass`'s Super class.
 
 ## TUI
 
