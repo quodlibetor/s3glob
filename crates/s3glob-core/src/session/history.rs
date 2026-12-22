@@ -18,6 +18,8 @@ use std::cmp::Reverse;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use aws_smithy_types::DateTime;
+use aws_smithy_types::date_time::Format;
 use parking_lot::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -91,6 +93,16 @@ impl RanAt {
     /// How long before `now` it was; zero if `now` is earlier.
     pub(crate) fn ago(self, now: ListedAt) -> Duration {
         ListedAt(self.0).age_at(now)
+    }
+
+    /// RFC 3339 in UTC, which [`Self::parse`] reads back.
+    pub(crate) fn rfc3339(self) -> String {
+        ListedAt(self.0).rfc3339()
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let at = DateTime::from_str(text, Format::DateTime).ok()?;
+        SystemTime::try_from(at).ok().map(RanAt)
     }
 }
 

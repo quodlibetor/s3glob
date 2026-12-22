@@ -1,0 +1,431 @@
+//! The query log: the file that the apps append the queries they run to, and
+//! read when they start (ARCHITECTURE.md § TUI § History § *History across
+//! runs*).
+//!
+//! [`LogLine`] is what a line holds, and [`Place`] whose it is. [`newest`] is
+//! the one decider for what the log says. [`Files`] makes every call on the
+//! files, and only the task that [`start`] spawns uses it, on the blocking
+//! pool: a disk that doesn't answer holds up nothing else.
+//!
+//! Several apps share the files. An append takes no lock, and is one write in
+//! append mode, which the system places whole at the end. A lock is only for
+//! the rotation.
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot};
+use tracing::debug;
+use url::Url;
+
+use crate::listing::BucketIdentity;
+use crate::run_control::{ErrorPolicy, Lost, RunControl};
+use crate::session::Clock;
+use crate::session::history::{Ended, Log, Partial, Past, RanAt};
+use crate::spawn::{run_blocking, spawn_until_cancelled};
+
+/// A log larger than this is rotated when an app starts.
+const LOG_LIMIT: u64 = 1 << 20;
+
+/// The most that is read of each file. Only a rotation that keeps failing, or
+/// a file that isn't ours, is larger.
+const READ_LIMIT: u64 = 8 << 20;
+
+/// The most past queries an app shows: it copies its whole history after
+/// every input.
+const PAST_SHOWN: usize = 1000;
+
+/// Whose queries an app shows: the bucket's name, and its endpoint's scheme,
+/// host and port, `None` for AWS's own. An endpoint can hold a password, in
+/// its user information, path or query string, so the only one ever written
+/// comes from [`Place::of`]; one read back is only compared with it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct Place {
+    bucket: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    endpoint: Option<String>,
+}
+
+impl Place {
+    /// `None` when the endpoint names no host.
+    pub(crate) fn of(identity: &BucketIdentity) -> Option<Self> {
+        let BucketIdentity {
+            name,
+            region: _,
+            endpoint,
+        } = identity;
+        let endpoint = match endpoint {
+            None => None,
+            Some(endpoint) => {
+                let origin = Url::parse(endpoint).ok()?.origin();
+                Some(origin.is_tuple().then(|| origin.ascii_serialization())?)
+            }
+        };
+        Some(Place {
+            bucket: name.clone(),
+            endpoint,
+        })
+    }
+}
+
+/// One line. A field's meaning never changes: a new meaning gets a new name.
+#[derive(Serialize, Deserialize)]
+struct LogLine {
+    /// Only for the words' age: which line is newer is its place in the log.
+    #[serde(with = "rfc3339")]
+    at: RanAt,
+    #[serde(flatten)]
+    place: Place,
+    glob: String,
+    matches: usize,
+    end: End,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum End {
+    Complete,
+    Cancelled,
+    Failed,
+}
+
+mod rfc3339 {
+    use serde::{Deserialize as _, Deserializer, Serializer, de};
+
+    use super::RanAt;
+
+    pub(super) fn serialize<S: Serializer>(at: &RanAt, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(&at.rfc3339())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<RanAt, D::Error> {
+        let text = String::deserialize(from)?;
+        RanAt::parse(&text).ok_or_else(|| de::Error::custom("not a time"))
+    }
+}
+
+impl LogLine {
+    fn new(place: &Place, past: Past) -> Self {
+        let Past {
+            glob,
+            matches,
+            ended,
+            ran_at,
+        } = past;
+        LogLine {
+            at: ran_at,
+            place: place.clone(),
+            glob,
+            matches,
+            end: match ended {
+                Ended::Complete => End::Complete,
+                Ended::Incomplete(Partial::Cancelled) => End::Cancelled,
+                Ended::Incomplete(Partial::Failed) => End::Failed,
+            },
+        }
+    }
+
+    /// `None` for a line that is torn, another program's or a later version's.
+    fn read(line: &[u8]) -> Option<Self> {
+        let line: LogLine = serde_json::from_slice(line).ok()?;
+        (!line.glob.is_empty()).then_some(line)
+    }
+
+    fn into_past(self) -> Past {
+        let LogLine {
+            at,
+            place: _,
+            glob,
+            matches,
+            end,
+        } = self;
+        Past {
+            glob,
+            matches,
+            ended: match end {
+                End::Complete => Ended::Complete,
+                End::Cancelled => Ended::Incomplete(Partial::Cancelled),
+                End::Failed => Ended::Incomplete(Partial::Failed),
+            },
+            ran_at: at,
+        }
+    }
+}
+
+/// What the log says of `place`: the last line of each glob, the newest
+/// first, and at most `most` of them. Other places' lines go before anything
+/// is counted, or they would hide this one's or use up `most`.
+fn newest(place: &Place, old: &[u8], current: &[u8], most: usize) -> Vec<Past> {
+    let lines = [old, current]
+        .into_iter()
+        .flat_map(|file| file.split(|&b| b == b'\n'));
+    let mut seen = HashSet::new();
+    lines
+        .rev()
+        .filter_map(LogLine::read)
+        .filter(|line| line.place == *place)
+        .filter(|line| seen.insert(line.glob.clone()))
+        .take(most)
+        .map(LogLine::into_past)
+        .collect()
+}
+
+/// The directory the system keeps an app's state in: the first of these that
+/// is set and absolute. `os` is as [`std::env::consts::OS`] has it.
+///
+/// Not `std::env::home_dir`: it falls back to the password file, so a test
+/// that cleared its environment would find the person's own log.
+fn state_dir(os: &str, env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let absolute = |name| env(name).map(PathBuf::from).filter(|dir| dir.is_absolute());
+    match os {
+        "windows" => absolute("LOCALAPPDATA"),
+        _ => absolute("XDG_STATE_HOME").or_else(|| {
+            let home = absolute("HOME")?;
+            Some(match os {
+                "macos" => home.join("Library/Application Support"),
+                _ => home.join(".local/state"),
+            })
+        }),
+    }
+}
+
+/// The log in the system's directory.
+fn log_in(state: &Path) -> PathBuf {
+    state.join("s3glob").join("queries.jsonl")
+}
+
+/// The log's files, and how much of them there may be.
+#[derive(Clone)]
+struct Files {
+    log: PathBuf,
+    /// What the log was before its last rotation.
+    old: PathBuf,
+    /// Held while the log is rotated.
+    lock: PathBuf,
+    /// [`LOG_LIMIT`], [`READ_LIMIT`] and [`PAST_SHOWN`], but in a test.
+    limit: u64,
+    read_limit: u64,
+    shown: usize,
+}
+
+/// A call on a file that failed.
+struct Failure {
+    file: PathBuf,
+    error: io::Error,
+}
+
+impl Files {
+    fn new(log: PathBuf) -> Self {
+        Files {
+            old: log.with_file_name("queries.old.jsonl"),
+            lock: log.with_file_name("queries.lock"),
+            log,
+            limit: LOG_LIMIT,
+            read_limit: READ_LIMIT,
+            shown: PAST_SHOWN,
+        }
+    }
+
+    /// What the files say of `place`, and each that couldn't be read.
+    fn read(&self, place: &Place) -> (Vec<Past>, Vec<Failure>) {
+        self.read_with(place, || {})
+    }
+
+    /// As [`Self::read`], doing `between` once the first file is read. The
+    /// log comes first: a rotation in between then gives the same lines
+    /// twice, where the other order would miss them all.
+    fn read_with(&self, place: &Place, between: impl FnOnce()) -> (Vec<Past>, Vec<Failure>) {
+        let mut failed = Vec::new();
+        let mut read = |file: &Path| {
+            read_end(file, self.read_limit).unwrap_or_else(|error| {
+                failed.push(Failure {
+                    file: file.to_owned(),
+                    error,
+                });
+                Vec::new()
+            })
+        };
+        let current = read(&self.log);
+        between();
+        let old = read(&self.old);
+        (newest(place, &old, &current, self.shown), failed)
+    }
+
+    /// Put the log in the old file's place, if it is too big. With the lock
+    /// taken it is left for a later start.
+    fn rotate(&self) -> Result<(), Failure> {
+        self.rotate_with(self.is_big(), File::try_lock)
+    }
+
+    /// As [`Self::rotate`], for a log that was found `big`, taking the lock
+    /// with `try_lock`.
+    fn rotate_with(
+        &self,
+        big: bool,
+        try_lock: impl FnOnce(&File) -> Result<(), TryLockError>,
+    ) -> Result<(), Failure> {
+        if !big {
+            return Ok(());
+        }
+        let lock = create(OpenOptions::new().write(true), &self.lock)?;
+        match try_lock(&lock) {
+            Ok(()) => {}
+            // Another app is rotating it.
+            Err(TryLockError::WouldBlock) => return Ok(()),
+            Err(TryLockError::Error(error)) => return Err(failure(&self.lock)(error)),
+        }
+        // Another app may have rotated it since. A second rename would put
+        // the new, small log over the full one.
+        if !self.is_big() {
+            return Ok(());
+        }
+        std::fs::rename(&self.log, &self.old).map_err(failure(&self.log))
+    }
+
+    fn is_big(&self) -> bool {
+        std::fs::metadata(&self.log).is_ok_and(|log| log.is_file() && log.len() > self.limit)
+    }
+
+    /// Add `line` in one write. It starts with a newline, so that a line cut
+    /// short by a full disk spoils only itself.
+    fn append(&self, line: &LogLine) -> Result<(), Failure> {
+        let failed = failure(&self.log);
+        let mut text = vec![b'\n'];
+        if let Err(e) = serde_json::to_writer(&mut text, line) {
+            return Err(failed(e.into()));
+        }
+        let mut log = create(OpenOptions::new().append(true), &self.log)?;
+        // Not `write_all`: the rest, in a second write, could land after
+        // another app's line.
+        match log.write(&text) {
+            Ok(n) if n == text.len() => Ok(()),
+            Ok(_) => Err(failed(io::ErrorKind::WriteZero.into())),
+            Err(e) => Err(failed(e)),
+        }
+    }
+}
+
+fn failure(file: &Path) -> impl Fn(io::Error) -> Failure {
+    let file = file.to_owned();
+    move |error| Failure {
+        file: file.clone(),
+        error,
+    }
+}
+
+/// The last `most` bytes of `file`, from the start of a line. One that isn't
+/// there is empty.
+fn read_end(file: &Path, most: u64) -> io::Result<Vec<u8>> {
+    let mut file = match File::open(file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        file => file?,
+    };
+    let about = file.metadata()?;
+    // Only a regular file has a size, and can be read from the middle.
+    let skipped = if about.is_file() {
+        about.len().saturating_sub(most)
+    } else {
+        0
+    };
+    if skipped > 0 {
+        file.seek(SeekFrom::Start(skipped))?;
+    }
+    let mut text = Vec::new();
+    file.take(most).read_to_end(&mut text)?;
+    if skipped > 0 {
+        let line = text.iter().position(|&b| b == b'\n');
+        text.drain(..line.unwrap_or(text.len()));
+    }
+    Ok(text)
+}
+
+/// Open `file`, making it and its directories if they aren't there, for the
+/// user alone: a glob can hold a key's text.
+fn create(options: &mut OpenOptions, file: &Path) -> Result<File, Failure> {
+    options.create(true);
+    let mut dirs = DirBuilder::new();
+    dirs.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+        options.mode(0o600);
+        dirs.mode(0o700);
+    }
+    match options.open(file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(dir) = file.parent() {
+                dirs.create(dir).map_err(failure(dir))?;
+            }
+            options.open(file)
+        }
+        opened => opened,
+    }
+    .map_err(failure(file))
+}
+
+/// The task that reads the log, then writes to it.
+pub(crate) struct QueryLog {
+    /// What the log held for the app's place. It never comes from a disk that
+    /// doesn't answer.
+    pub(crate) past: oneshot::Receiver<Vec<Past>>,
+    /// Drained once the [`Log`] is gone and all that it was sent is written.
+    pub(crate) run: RunControl,
+}
+
+/// Start the task on the log at `path`, for the queries of `place`. Must be
+/// called inside a tokio runtime.
+pub(crate) fn start(path: PathBuf, place: Place, clock: Arc<dyn Clock>) -> (Log, QueryLog) {
+    let (queue, queued) = mpsc::unbounded_channel();
+    let (read, past) = oneshot::channel();
+    let run = RunControl::new(ErrorPolicy::KeepGoing);
+    let work = keep(Files::new(path), place, run.clone(), read, queued);
+    // Nothing reads this run's losses: the panic itself is reported.
+    let _task = spawn_until_cancelled(run.root_token(), Lost::Query, work);
+    run.seal();
+    (Log { queue, clock }, QueryLog { past, run })
+}
+
+/// Read the log, rotate it, then append what is queued until the queue's
+/// sender is gone, one call at a time.
+async fn keep(
+    files: Files,
+    place: Place,
+    run: RunControl,
+    read: oneshot::Sender<Vec<Past>>,
+    mut queued: mpsc::UnboundedReceiver<Past>,
+) {
+    let mut said = false;
+    // A warning would greet each quit on a home that can't be written to.
+    let mut say = |Failure { file, error }: Failure| {
+        if !said {
+            said = true;
+            debug!("the query log {} can't be used: {error}", file.display());
+        }
+    };
+    let (past, failed) = {
+        let (files, place) = (files.clone(), place.clone());
+        run_blocking(run.root_token(), Lost::Query, move || files.read(&place)).await
+    };
+    failed.into_iter().for_each(&mut say);
+    // The app may have ended.
+    let _ = read.send(past);
+    let rotated = {
+        let files = files.clone();
+        run_blocking(run.root_token(), Lost::Query, move || files.rotate()).await
+    };
+    rotated.unwrap_or_else(&mut say);
+    while let Some(past) = queued.recv().await {
+        let (files, line) = (files.clone(), LogLine::new(&place, past));
+        let added = run_blocking(run.root_token(), Lost::Query, move || files.append(&line)).await;
+        added.unwrap_or_else(&mut say);
+    }
+}
+
+#[cfg(test)]
+mod tests;

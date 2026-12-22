@@ -27,6 +27,11 @@ mod platform_tls;
 pub mod progress;
 #[cfg(any(test, feature = "test-support"))]
 pub mod proptest_support;
+#[expect(
+    dead_code,
+    reason = "the driver starts it once an app can name its log"
+)]
+mod query_log;
 pub mod retry;
 pub mod run_control;
 pub mod session;

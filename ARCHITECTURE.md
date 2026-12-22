@@ -5493,8 +5493,9 @@ With no entries the pane says "No queries yet".
 #### History across runs
 
 The TUI and the GUI append the queries they run to one file, the **query log**,
-and at their start show what earlier runs left there. It holds no key, size or
-listing. `ls`, `dl` and the daemon neither read nor write it.
+and at their start show what earlier runs left there. It holds the globs, and one
+picked from a result is that result's key; no other key, and no size or listing. `ls`,
+`dl` and the daemon neither read nor write it.
 
 ```text
 {"at":"2026-12-22T16:02:12Z","bucket":"logs","endpoint":"http://minio:9000","glob":"2026-*/*.gz","matches":42,"end":"complete"}
@@ -5585,13 +5586,17 @@ exactly the fields above, built field by field. The core gains `serde_json` and
   found it above `LOG_LIMIT`, 1 MiB, takes `queries.lock` with `try_lock`, reads
   the size again, and renames `queries.jsonl` over `queries.old.jsonl`. If the
   lock is taken, the size is now small or anything fails, it leaves the log for a
-  later start. Two apps that start together need both checks: a second rename
+  later start. A lock that is taken is no failure; one that can't be asked for, on a
+  file system without locks, is. Two apps that start together need both checks: a second rename
   would put the new, small log over the full one.
 - **A reader takes no lock.** It reads `queries.jsonl` first and
   `queries.old.jsonl` second. A rename between the two gives it the same file
   twice, which is harmless; the other way round it would miss that file.
-  `query_log::newest` then puts the old file's lines before the current one's and
-  keeps the last line of each glob.
+  `query_log::newest` then puts the old file's lines before the current one's,
+  drops other places' lines, keeps the last line of each glob, and of those the
+  newest `PAST_SHOWN`. In any other order another bucket's lines would hide this
+  one's, or use up the 1,000. If another app also appends between the two reads, a
+  glob can show its previous line until the next start.
 - An append that opened the log just before a rename lands in the old file, and is
   read from there.
 
@@ -5599,16 +5604,17 @@ What another app adds shows at the next start.
 
 **The bound** is the last 1 to 2 MiB of lines, over all buckets: several thousand
 runs. It counts lines, not queries, so a query run once drops out sooner when
-others are run again and again. A read needs no cap on bytes: only what people
-type makes the log grow between two starts, and no key waits for the read. An app
+others are run again and again. A read takes at most the last 8 MiB of each file,
+through `Read::take`, and drops the first line when it starts partway. Only a
+rotation that keeps failing, or a file that isn't ours, is larger. An app
 takes at most the newest `PAST_SHOWN`, 1,000, queries, because `apply` copies the
 whole snapshot after every input.
 
 **Which bucket.** An app shows the lines of its `Place`: the bucket's name, and
 the endpoint's scheme, host and port, absent for AWS's own.
-`Place::of(&BucketIdentity)` is its only constructor, so a user name, a password,
-or a token in the endpoint's path or query string reaches neither the file nor a
-log line. The cost: two stores behind one host that differ only by path share the
+The only one ever written comes from `Place::of(&BucketIdentity)`; one read back
+is only compared with it. So a user name, a password, or a token in the endpoint's
+path or query string reaches neither the file nor a log line. The cost: two stores behind one host that differ only by path share the
 history of a bucket name they both have. With an endpoint that doesn't parse there
 is no history across runs. The region and the credentials are not stored.
 **Nor are the delimiter and `cross_delim`, though they change what a glob
@@ -5666,14 +5672,14 @@ signatures.
   name is an argument.
 - `prop_the_log_is_the_newest_line_of_each_query`: steps of an append, a torn
   tail, an unreadable line, a rotation, and a read with a rotation between its two
-  files, on real files with a small limit, against an oracle that keeps both
-  files' lines in memory. Mutations: an append leaves out the newline; the reader
-  reads the old file first.
+  files, for two `Place`s, on real files with a small limit, against an oracle that
+  keeps both files' lines in memory. Mutations: an append leaves out the newline;
+  the reader reads the old file first; `newest` drops other places' lines last.
 - `appends_and_a_rotation_lose_nothing`: threads append while one rotates.
   Mutation: an append in two write calls.
 - `a_log_is_rotated_once`: two apps find the log too big; one rotates it and
   appends, then the other tries. While the lock is held, a big log stays where it
-  is. Mutations: no second size check, which puts the small log over the full one;
+  is, and so it does when locking fails, which is reported. Mutations: no second size check, which puts the small log over the full one;
   no lock.
 - `prop_a_restart_shows_what_was_logged`, on `History` alone: runs that start,
   match, end and overlap, of one glob too, an `adopt` at any point, a close, then a

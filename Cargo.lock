@@ -3602,6 +3602,7 @@ dependencies = [
  "rustls-platform-verifier",
  "scopeguard",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -3609,6 +3610,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tui-input",
+ "url",
 ]
 
 [[package]]
