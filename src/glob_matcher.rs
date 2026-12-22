@@ -64,16 +64,12 @@ pub(crate) fn escape_literal(text: &str) -> String {
     escaped
 }
 
-/// The pattern a picked match goes into the pattern box as: its key,
+/// The pattern a picked match goes into the pattern box as: its `key`,
 /// escaped, with `*` appended when the key ends with the delimiter, so a
 /// common prefix (or a folder-marker object, which no pattern can match
 /// exactly) lists the level below it. ARCHITECTURE.md § TUI § Picking a
 /// match.
-pub(crate) fn pattern_for_match(result: &PrefixResult, delimiter: char) -> String {
-    let key = match result {
-        PrefixResult::Object(obj) => obj.key.as_str(),
-        PrefixResult::Prefix(prefix) => prefix.as_str(),
-    };
+pub(crate) fn pattern_for_match(key: &str, delimiter: char) -> String {
     let mut pattern = escape_literal(key);
     if key.ends_with(delimiter) {
         pattern.push('*');
@@ -3336,11 +3332,11 @@ mod tests {
 
     #[test]
     fn pattern_for_match_appends_a_star_to_a_prefix_only() {
-        check!(pattern_for_match(&object("logs/a*b.txt"), '/') == "logs/a[*]b.txt");
-        check!(pattern_for_match(&PrefixResult::Prefix("logs/{x}/".into()), '/') == "logs/[{]x}/*");
+        check!(pattern_for_match("logs/a*b.txt", '/') == "logs/a[*]b.txt");
+        check!(pattern_for_match("logs/{x}/", '/') == "logs/[{]x}/*");
         // A folder marker: no pattern matches exactly it, so it is drilled into.
-        check!(pattern_for_match(&object("logs/[old]/"), '/') == "logs/[[]old]/*");
-        check!(pattern_for_match(&object("a?b|c"), '|') == "a[?]b|c");
+        check!(pattern_for_match("logs/[old]/", '/') == "logs/[[]old]/*");
+        check!(pattern_for_match("a?b|c", '|') == "a[?]b|c");
     }
 
     /// Under fail-fast the stopping error is the last item forwarded:

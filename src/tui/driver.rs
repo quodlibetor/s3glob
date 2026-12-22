@@ -940,7 +940,11 @@ impl<S: PageSource> Driver<S> {
             // match; Tab runs it, Enter leaves it to edit.
             KeyOutcome::Pick(then) => {
                 if let Some(row) = self.app.view.selected_row() {
-                    let text = pattern_for_match(row, self.glob_options.delimiter);
+                    let key = match row {
+                        PrefixResult::Object(object) => &object.key,
+                        PrefixResult::Prefix(prefix) => prefix,
+                    };
+                    let text = pattern_for_match(key, self.glob_options.delimiter);
                     self.app.pattern.replace(text);
                     match then {
                         Then::Run => self.issue(),

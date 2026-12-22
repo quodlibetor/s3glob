@@ -3897,7 +3897,7 @@ the query table.
   rows are of the earlier query, as they are for a recalled glob before
   its deadline.
 
-**`glob_matcher::pattern_for_match(result: &PrefixResult, delimiter:
+**`glob_matcher::pattern_for_match(key: &str, delimiter:
 char) -> String` is the one function from a match to pattern text.** It
 lives with the glob parser, since what it writes is glob syntax:
 

@@ -1110,14 +1110,7 @@ proptest! {
         cross_delim in any::<bool>(),
     ) {
         prop_assert!(key.contains(super::GLOB_CHARS), "the population holds glob characters: {key}");
-        let result = if key.ends_with(delimiter) {
-            super::PrefixResult::Prefix(key.clone())
-        } else {
-            super::PrefixResult::Object(crate::bucket::s3_object_for_test(
-                aws_sdk_s3::types::Object::builder().key(&key).build(),
-            ))
-        };
-        let pattern = super::pattern_for_match(&result, delimiter);
+        let pattern = super::pattern_for_match(&key, delimiter);
         let matcher = S3GlobMatcher::parse(pattern.clone(), &delimiter.to_string(), cross_delim)
             .map_err(|e| TestCaseError::fail(format!("{pattern} for {key:?}: {e:#}")))?;
         match matcher.parts.as_slice() {

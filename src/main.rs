@@ -1331,16 +1331,21 @@ pub(crate) struct MatchColumns<'a> {
 
 pub(crate) fn match_columns(result: &PrefixResult, sizes: FormatSizeOptions) -> MatchColumns<'_> {
     match result {
-        PrefixResult::Object(obj) => MatchColumns {
-            date: Some(obj.last_modified.to_string()),
-            size: SizeFormatter::new(obj.size as u64, sizes).to_string(),
-            key: &obj.key,
-        },
+        PrefixResult::Object(obj) => object_columns(obj, sizes),
         PrefixResult::Prefix(prefix) => MatchColumns {
             date: None,
             size: "PRE".to_owned(),
             key: prefix,
         },
+    }
+}
+
+/// [`match_columns`] of an object.
+pub(crate) fn object_columns(object: &S3Object, sizes: FormatSizeOptions) -> MatchColumns<'_> {
+    MatchColumns {
+        date: Some(object.last_modified.to_string()),
+        size: SizeFormatter::new(object.size as u64, sizes).to_string(),
+        key: &object.key,
     }
 }
 

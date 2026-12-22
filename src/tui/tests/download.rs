@@ -1113,8 +1113,7 @@ async fn what_starts_is_what_the_sheet_showed() {
 
     // A picked folder's escaped glob character is literal, so the file
     // lands in the destination itself.
-    let folder = PrefixResult::Prefix("logs/a*b/".to_owned());
-    let picked = pattern_for_match(&folder, '/');
+    let picked = pattern_for_match("logs/a*b/", '/');
     assert_eq!(picked, "logs/a[*]b/*");
     let dir = TempDir::new().unwrap();
     let mut h = sheet_on(&["logs/a*b/whole-1", "logs/aXb/whole-2"], &picked, &dir).await;
