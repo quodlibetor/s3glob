@@ -23,16 +23,18 @@ jobs:
           SIGN_RELEASES: ${{ vars.SIGN_RELEASES }}
         run: |
           case "$SIGN_RELEASES" in
-            windows) say='Signing is on for Windows.' ;;
+            windows) say='Signing is on for Windows and off for macOS.' ;;
+            macos) say='Signing is on for macOS and off for Windows.' ;;
+            all) say='Signing is on for Windows and macOS.' ;;
             '' | off) say='Signing is off.' ;;
-            *) echo "::error::SIGN_RELEASES is '$SIGN_RELEASES', not 'windows' or 'off'"; exit 1 ;;
+            *) echo "::error::SIGN_RELEASES is '$SIGN_RELEASES', not 'off', 'windows', 'macos' or 'all'"; exit 1 ;;
           esac
           echo "::notice::$say"
           echo "$say" >> "$GITHUB_STEP_SUMMARY"
 
   windows:
     needs: switch
-    if: ${{ vars.SIGN_RELEASES == 'windows' }}
+    if: ${{ contains(fromJSON('["windows", "all"]'), vars.SIGN_RELEASES) }}
     runs-on: windows-2022
     steps:
       - uses: actions/download-artifact@v8

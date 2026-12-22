@@ -133,13 +133,13 @@ jobs:
           fi
       - name: "Log in to Azure"
         uses: "azure/login@v3"
-        if: "${{ vars.SIGN_RELEASES == 'windows' && contains(join(matrix.targets, ','), 'windows') }}"
+        if: "${{ contains(fromJSON('[\"windows\", \"all\"]'), vars.SIGN_RELEASES) && contains(join(matrix.targets, ','), 'windows') }}"
         with:
           "client-id": "${{ vars.AZURE_CLIENT_ID }}"
           "subscription-id": "${{ vars.AZURE_SUBSCRIPTION_ID }}"
           "tenant-id": "${{ vars.AZURE_TENANT_ID }}"
       - name: "Turn on Windows signing"
-        if: "${{ vars.SIGN_RELEASES == 'windows' && contains(join(matrix.targets, ','), 'windows') }}"
+        if: "${{ contains(fromJSON('[\"windows\", \"all\"]'), vars.SIGN_RELEASES) && contains(join(matrix.targets, ','), 'windows') }}"
         run: ".github/scripts/sign-windows.sh \"$AZURE_SIGNING_ENDPOINT\" \"$AZURE_SIGNING_ACCOUNT\" \"$AZURE_SIGNING_PROFILE\""
         shell: "bash"
         env:

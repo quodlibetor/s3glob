@@ -14,17 +14,23 @@ Actions → Variables:
 | --- | --- |
 | not set, or `off` | nothing is signed, and no account is needed |
 | `windows` | the `.exe` and `.msi` files for Windows are signed |
+| `macos` | the Mac app is signed and notarized |
+| `all` | both |
 | anything else | the release stops before it publishes |
+
+**Releases don't contain the Mac app yet**, so for now `macos` only matters to the workflow
+*Package for macOS*, which is run by hand. The command-line programs for macOS are never signed.
 
 The PowerShell installer, `s3glob-installer.ps1`, is never signed: Windows doesn't warn about
 a script that is run the way the README says.
 
 ```sh
-gh variable set SIGN_RELEASES --body windows
+gh variable set SIGN_RELEASES --body all
 gh variable set SIGN_RELEASES --body off
 ```
 
-While it is on, a file without a valid signature stops the release before it publishes.
+While it is on, a file that can't be signed, or has no valid signature, stops the release
+before it publishes.
 **To get out of that,** turn the variable off and choose "Re-run all jobs" on the release's
 run, within 30 days. That needs no commit and no new tag. Don't choose "Re-run failed jobs": the
 files that were built already would keep the signatures they have, and nothing would check them.
@@ -78,7 +84,7 @@ git push origin vX.Y.Z
    | `AZURE_SIGNING_ACCOUNT` | the signing account's name |
    | `AZURE_SIGNING_PROFILE` | the certificate profile's name |
 
-6. Set `SIGN_RELEASES` to `windows` and release a prerelease first:
+6. Set `SIGN_RELEASES` to `windows`, or to `all`, and release a prerelease first:
    `cargo release rc --execute`.
 
 With the test profile that release never publishes: it stops at the check of the signatures,
@@ -86,8 +92,62 @@ whose log shows each file's signature and why Windows doesn't trust it. If the r
 only the test certificate, all the rest works. Its version and tag are taken by then, so
 change `AZURE_SIGNING_PROFILE` to the real profile, or turn signing off, and re-run all jobs.
 
+### Setting up macOS
+
+1. In the Apple developer account make a certificate of the type *Developer ID
+   Application*. No other type works, and only the Account Holder can make it, which an
+   individual is. If Apple asks for an intermediary, choose *G2 Sub-CA*: certificates of the
+   older one stop signing on 1 February 2027. Then get it as a `.p12` file with a password:
+   - **on a Mac**, export it from Keychain Access together with its private key;
+   - **elsewhere**, make the request with openssl, upload `request.csr`, and join the `.cer`
+     file that Apple gives back with the key. The old algorithms are needed: macOS reports a
+     wrong password for the ones that openssl uses by itself.
+
+     ```sh
+     openssl req -new -newkey rsa:2048 -nodes -keyout key.pem -out request.csr -subj "/CN=s3glob"
+     openssl x509 -inform DER -in developerID_application.cer -out certificate.pem
+     openssl pkcs12 -export -inkey key.pem -in certificate.pem -out certificate.p12 \
+       -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1
+     ```
+
+   **The certificate lasts one year.** Before it ends, make a new one and replace both
+   certificate secrets, or turn signing off for macOS.
+2. In App Store Connect, under Users and Access → Integrations, make a *team* key with
+   the access *Developer*. Its `.p8` file can be downloaded once. Note the key's id and the
+   issuer's id above the list.
+3. In GitHub, limit the environment `Apple GUI Build` to tags: under *Deployment branches
+   and tags* choose *Selected branches and tags*, and add a rule of the type *Tag* with the
+   pattern `*`. Do this before the next step, or any branch's workflow can read the secrets.
+4. Put the secrets in that environment:
+
+   ```sh
+   base64 < certificate.p12 | gh secret set APPLE_CERTIFICATE --env "Apple GUI Build"
+   gh secret set APPLE_CERTIFICATE_PASSWORD --env "Apple GUI Build"
+   gh secret set APPLE_API_KEY --env "Apple GUI Build" < AuthKey_XXXXXXXXXX.p8
+   gh secret set APPLE_API_KEY_ID --env "Apple GUI Build"
+   gh secret set APPLE_API_ISSUER --env "Apple GUI Build"
+   ```
+
+5. Set `SIGN_RELEASES` to `macos`, or to `all`, and try it without a release. The workflow has
+   to be on the default branch first. The tag must contain it too, and must not look like a
+   version, which would start a release:
+
+   ```sh
+   git tag try-mac && git push origin try-mac
+   gh workflow run package-macos.yml --ref try-mac
+   ```
+
+   The disk image is then an artifact of the run.
+
+Unsigned, the app still runs, but macOS refuses it at first. The user has to try to open it,
+then choose *Open Anyway* under System Settings → Privacy & Security, which is there for about
+an hour, and enter their password.
+
 ### How it works
 
 `.github/release-build-setup.yml` holds two steps that run before the build for Windows. They
 log in to Azure and run `.github/scripts/sign-windows.sh`, which turns on dist's own signing
 for that one build. `.github/workflows/release-signatures.yml` then checks the result.
+
+`.github/workflows/package-macos.yml` builds the Mac app for both processors, and
+`.github/scripts/package-macos.sh` puts it in a disk image, signed or not.
