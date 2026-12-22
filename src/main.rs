@@ -5,44 +5,32 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use columns::{MatchColumns, decimal_format, match_columns};
-use connect::{connect_bucket, new_retrier};
-use glob_matcher::{ListResult, ListingError, MatchSender, PrefixLimit, PrefixResult, S3Engine};
 use humansize::{FormatSizeOptions, SizeFormatter};
-use logging::setup_logging;
-use messaging::{MESSAGE_LEVEL, MessageLevel};
 use num_format::{Locale, ToFormattedString};
-use object::{RestoreStatus, S3Object, fmt_rfc3339};
-use options::GlobalOpts;
-use path_mode::PathMode;
-use run_control::{FailureKind, Lost, ReportOutcome, RunControl, RunEnd, StopCause};
+use s3glob::columns::{MatchColumns, decimal_format, match_columns};
+use s3glob::connect::{connect_bucket, new_retrier};
+use s3glob::glob_matcher::{
+    ListResult, ListingError, MatchSender, PrefixLimit, PrefixResult, S3Engine,
+};
+use s3glob::logging::setup_logging;
+use s3glob::messaging::{MESSAGE_LEVEL, MessageLevel};
+use s3glob::object::{RestoreStatus, S3Object, fmt_rfc3339};
+use s3glob::options::GlobalOpts;
+use s3glob::path_mode::PathMode;
+use s3glob::run_control::{FailureKind, Lost, ReportOutcome, RunControl, RunEnd, StopCause};
 use serde::Serialize;
 use tokio::runtime::Runtime;
 use tracing::debug;
 
-mod bucket;
-mod cache;
-mod columns;
-mod connect;
+// The engine's modules, so `crate::session` names the same one here, in the
+// daemon and in the TUI.
+use s3glob::{
+    bucket, cache, download, glob_matcher, listing, message_err, progress, progressln, retry,
+    run_control, session, stderr_capture,
+};
+
 #[cfg(unix)]
 mod daemon;
-mod download;
-mod glob_matcher;
-mod listing;
-mod logging;
-mod messaging;
-mod object;
-mod options;
-mod path_mode;
-mod platform_tls;
-mod progress;
-#[cfg(test)]
-mod proptest_support;
-mod retry;
-mod run_control;
-mod session;
-mod spawn;
-mod stderr_capture;
 mod tui;
 
 #[derive(Debug, Subcommand)]
@@ -1256,7 +1244,8 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::run_control::ErrorPolicy;
+    use s3glob::run_control::ErrorPolicy;
+    use s3glob::spawn;
 
     /// Every form of the argument: what `tui` opens with (the split), and
     /// what `ls` and `dl` do with it, which is to refuse a bare bucket with

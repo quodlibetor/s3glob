@@ -175,7 +175,7 @@ const CAPTURE_BUTTONS: ratatui::crossterm::event::EnableMouseCapture =
 /// the message lands on the normal screen; dropping the guard restores it
 /// on any other way out. The hook restores only for a panic on the TUI's
 /// own thread: a task's panic elsewhere is caught and recorded by
-/// `crate::spawn`, and the TUI keeps running.
+/// `s3glob::spawn`, and the TUI keeps running.
 struct TerminalGuard {
     held: Arc<Held>,
 }

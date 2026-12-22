@@ -50,11 +50,11 @@ use crate::glob_matcher::{GlobOptions, PrefixLimit, PrefixResult};
 use crate::listing::fake::{FakeKeyspace, FakeRequest};
 use crate::listing::parked::Parked;
 use crate::listing::{PageRequest, PageSource};
-use crate::object::S3Object;
 use crate::run_control::{ErrorPolicy, Lost};
 use crate::session::{
     Clock, CoverageReport, Failure, ListedAt, Partial, QueryEvent, RunState, TerminalStatus,
 };
+use s3glob::object::S3Object;
 
 const WIDTH: u16 = 120;
 const HEIGHT: u16 = 36;

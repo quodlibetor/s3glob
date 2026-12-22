@@ -13,7 +13,7 @@ use super::driver::Matched;
 use super::scroll::Scroll;
 use crate::download::CommonDir;
 use crate::glob_matcher::{LiteralLead, PrefixResult};
-use crate::object::S3Object;
+use s3glob::object::S3Object;
 
 /// A search, as far as its matches need it: its rows and every mark made on
 /// them share one.
@@ -277,7 +277,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(crate::proptest_support::config(256))]
+        #![proptest_config(s3glob::proptest_support::config(256))]
 
         /// What is kept as marks come and go is what a plain list of them,
         /// counted afresh after every step, gives.

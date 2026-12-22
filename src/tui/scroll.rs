@@ -333,7 +333,7 @@ mod tests {
     #[test]
     fn scroll_follow_matches_the_brute_force_window() {
         let seen = Seen::default();
-        proptest!(crate::proptest_support::config(256), |(
+        proptest!(s3glob::proptest_support::config(256), |(
             mut len in 0usize..40,
             mut height in 0usize..10,
             start in (0usize..45, 0usize..45),

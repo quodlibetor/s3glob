@@ -11,11 +11,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::cache::{CacheStats, PassThroughReason, Question, Recording, ServeMode};
 use crate::glob_matcher::{PrefixLimit, PrefixResult};
-use crate::object::{S3Object, fmt_rfc3339};
 use crate::run_control::Lost;
 use crate::session::{
     CoverageEntry, CoverageReport, EntryReason, Failure, ListedAt, QueryEvent, TerminalStatus,
 };
+use s3glob::object::{S3Object, fmt_rfc3339};
 
 /// The longest id a request may carry, in bytes.
 const MAX_ID_LEN: usize = 128;

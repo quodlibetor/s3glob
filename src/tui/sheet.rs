@@ -20,8 +20,8 @@ use super::line_edit::{LineBox, request};
 use super::marks::Marks;
 use crate::download::{CommonDir, KeyRefusal, local_path, prefix_to_strip};
 use crate::glob_matcher::PrefixResult;
-use crate::object::S3Object;
-use crate::path_mode::PathMode;
+use s3glob::object::S3Object;
+use s3glob::path_mode::PathMode;
 
 /// What the sheet opens with: the last started download's.
 #[derive(Debug, Clone, PartialEq)]

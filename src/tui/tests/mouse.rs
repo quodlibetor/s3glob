@@ -948,7 +948,7 @@ mod properties {
     ];
 
     proptest! {
-        #![proptest_config(crate::proptest_support::config(1024))]
+        #![proptest_config(s3glob::proptest_support::config(1024))]
 
         /// On the text `shown` makes of a key.
         #[test]

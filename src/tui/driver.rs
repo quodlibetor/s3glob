@@ -38,13 +38,13 @@ use crate::cache::Cache;
 use crate::download::CommonDir;
 use crate::glob_matcher::{GlobOptions, LiteralLead, PrefixResult, pattern_for_match};
 use crate::listing::PageSource;
-use crate::object::S3Object;
 use crate::run_control::{ErrorPolicy, Lost};
 use crate::session::history::EntryId;
 use crate::session::{
     Failure, HistoryEntry, ListedAt, QueryEvent, QueryHandle, Session, SessionOptions,
     Supersession, TerminalStatus,
 };
+use s3glob::object::S3Object;
 
 /// How long typing must pause before the pattern is issued. About the pause
 /// between words for a quick typist; the choice would be the same at 150 or

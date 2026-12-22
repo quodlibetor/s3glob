@@ -6,28 +6,32 @@
 them to `ls` or `dl`.
 
 - `main` parses options and reads results from the matcher's channel. The
-  options every command takes are `GlobalOpts` (`src/options.rs`), and
-  `connect_bucket` (`src/connect.rs`) builds the S3 client from them.
-- `S3GlobMatcher` (`src/glob_matcher.rs`) does discovery: it walks the
-  glob part by part and turns it into a set of prefixes, using
+  options every command takes are `GlobalOpts`
+  (`crates/s3glob-core/src/options.rs`), and `connect_bucket`
+  (`crates/s3glob-core/src/connect.rs`) builds the S3 client from them.
+- `S3GlobMatcher` (`crates/s3glob-core/src/glob_matcher.rs`) does discovery:
+  it walks the glob part by part and turns it into a set of prefixes, using
   `find_prefixes` and, at `**`, `expand_recursive_frontier`. It then fans
   out over those prefixes (`get_objects`) and sends `MatchBatch`es down an
   unbounded channel. A `MatchBatch` is `Ok(results)` or `Err(error)`. An
   error means part of the keyspace could not be listed.
-- `Engine` / `S3Engine` (`src/glob_matcher/engine.rs`) turn the matcher's
-  questions (scan a level, probe a prefix, check that prefixes exist, get
-  exact matches, list everything under a prefix) into requests. `S3Engine`
-  is generic over a `ListingSource`, its only way to reach S3.
-- The listing seam (`src/listing.rs`) holds the `PageSource` and
-  `ListingSource` traits, `Pages`, which follows continuation tokens and
-  turns a stuck listing into an error, and `Direct`, the uncached
-  `ListingSource` that `ls` and `dl` use. See *Session cache § The seam*.
-- `Bucket` (`src/bucket.rs`) is the only holder of the S3 client and the
-  `PageSource` for real S3. Every request goes through the shared
-  `Retrier` (`src/retry.rs`), which retries and adapts parallelism.
-- The session cache (`src/cache.rs`): `Cache<S>` owns a `PageSource` and
-  keeps listing and head records; `CachedSource` is the `ListingSource`
-  one query lists through. See *Session cache*.
+- `Engine` / `S3Engine` (`crates/s3glob-core/src/glob_matcher/engine.rs`)
+  turn the matcher's questions (scan a level, probe a prefix, check that
+  prefixes exist, get exact matches, list everything under a prefix) into
+  requests. `S3Engine` is generic over a `ListingSource`, its only way to
+  reach S3.
+- The listing seam (`crates/s3glob-core/src/listing.rs`) holds the
+  `PageSource` and `ListingSource` traits, `Pages`, which follows
+  continuation tokens and turns a stuck listing into an error, and `Direct`,
+  the uncached `ListingSource` that `ls` and `dl` use. See *Session cache §
+  The seam*.
+- `Bucket` (`crates/s3glob-core/src/bucket.rs`) is the only holder of the S3
+  client and the `PageSource` for real S3. Every request goes through the
+  shared `Retrier` (`crates/s3glob-core/src/retry.rs`), which retries and
+  adapts parallelism.
+- The session cache (`crates/s3glob-core/src/cache.rs`): `Cache<S>` owns a
+  `PageSource` and keeps listing and head records; `CachedSource` is the
+  `ListingSource` one query lists through. See *Session cache*.
 - The daemon (`src/daemon.rs`): a Unix-socket NDJSON
   server over one `Cache` shared by every connection, one `Session` per
   connection. See *Daemon*.
@@ -55,14 +59,14 @@ matches when either holds:
 2. `e` is a name `x` followed by one delimiter, `x` does not itself end
    in the delimiter, and the regex matches `x`.
 
-The second arm is what lets a pattern that names `x` also accept the
-folder `x/`. The regex crate has no look-behind to ask what `x` ends in,
-so the arm is code around the regex (`strip_suffix`, `ends_with`), not
-text in it. `EntityMatcher` lives in a leaf module of its own,
-`src/glob_matcher/entity.rs`, with private fields, one constructor
-(`EntityMatcher::new(part_res, delimiter)`), `is_match` and the text for a
-debug line. So asking the regex alone doesn't compile anywhere else,
-`glob_matcher.rs` and `engine.rs` included.
+The second arm is what lets a pattern that names `x` also accept the folder
+`x/`. The regex crate has no look-behind to ask what `x` ends in, so the arm
+is code around the regex (`strip_suffix`, `ends_with`), not text in it.
+`EntityMatcher` lives in a leaf module of its own,
+`crates/s3glob-core/src/glob_matcher/entity.rs`, with private fields, one
+constructor (`EntityMatcher::new(part_res, delimiter)`), `is_match` and the
+text for a debug line. So asking the regex alone doesn't compile anywhere
+else, `glob_matcher.rs` and `engine.rs` included.
 
 Discovery may hold looser candidates while it walks the parts, but every
 entity the matcher emits has passed `is_match` first, whichever path
@@ -433,13 +437,13 @@ classification is in both the pipeline and the oracle.
 ## Session cache
 
 **Status: the seam, the fake keyspace, the run's cancellation and error
-control (`RunControl`), a minimal session (`src/session.rs`), the cache
-that stores nothing (`PassThrough`), the page cache (`src/cache.rs`) and
-the session oracle over both are built. No subcommand runs a session
-yet.** This section is the design for the
-persistent-mode work: a long-lived session that caches what it has
-listed. Implementation tasks build against it. A rule decided during
-implementation is changed here first.
+control (`RunControl`), a minimal session
+(`crates/s3glob-core/src/session.rs`), the cache that stores nothing
+(`PassThrough`), the page cache (`crates/s3glob-core/src/cache.rs`) and the
+session oracle over both are built. No subcommand runs a session yet.** This
+section is the design for the persistent-mode work: a long-lived session
+that caches what it has listed. Implementation tasks build against it. A
+rule decided during implementation is changed here first.
 
 ### Scope
 
@@ -477,9 +481,9 @@ Session<C> ──► S3GlobMatcher ──► S3Engine<L: ListingSource>
     parallelism)
 ```
 
-**`PageSource`** is one ListObjectsV2 call and one HeadObject call.
-`Bucket` implements it (retried by the `Retrier`), and the test fake
-(`FakeKeyspace`, `src/listing/fake.rs`) implements it with real
+**`PageSource`** is one ListObjectsV2 call and one HeadObject call. `Bucket`
+implements it (retried by the `Retrier`), and the test fake (`FakeKeyspace`,
+`crates/s3glob-core/src/listing/fake.rs`) implements it with real
 ListObjectsV2 semantics. It is the only trait that carries continuation
 tokens.
 
@@ -532,15 +536,14 @@ The single-request methods return errors with no context: the engine
 says what it was doing ("checking that … exists", "listing …"), as one
 method serves several purposes. A listing's errors name the listing.
 
-`Page` and `FirstPage` hold `S3Object`s and common-prefix strings. They
-are allowlists: only the fields the engine reads cross the seam, as plain
-data. They never carry the SDK output type or a continuation token. The
-matcher's own object lists, `ScanResult.objects` and
-`PrefixSearchResult.objects`, hold `S3Object` too, not the SDK `Object`.
-The conversion from the SDK type happens once, in `Bucket`: the
-conversion functions are private to `src/bucket.rs`, so outside tests no
-other module can build an `S3Object` from SDK output (tests use a
-`#[cfg(test)]` helper).
+`Page` and `FirstPage` hold `S3Object`s and common-prefix strings. They are
+allowlists: only the fields the engine reads cross the seam, as plain data.
+They never carry the SDK output type or a continuation token. The matcher's
+own object lists, `ScanResult.objects` and `PrefixSearchResult.objects`,
+hold `S3Object` too, not the SDK `Object`. The conversion from the SDK type
+happens once, in `Bucket`: the conversion functions are private to
+`crates/s3glob-core/src/bucket.rs`, so outside tests no other module can
+build an `S3Object` from SDK output (tests use a `test-support` helper).
 
 Two types implement `ListingSource`:
 
@@ -718,8 +721,8 @@ decider.
   retries.
 
 The seam's errors map onto events like this. `Pages::next` returns a
-`listing::ListingError` (`src/listing.rs`), and a single page or a head
-returns a `PageError`:
+`listing::ListingError` (`crates/s3glob-core/src/listing.rs`), and a single
+page or a head returns a `PageError`:
 
 | Error | Event |
 | --- | --- |
@@ -936,9 +939,9 @@ page it replays and every live page after them. Pages within one record
 can therefore have different times, and an answer that spans them
 reports the oldest.
 
-A query's `CoverageReport` (`src/session.rs`) holds one entry per
-question its source served, in the order of the `plan` calls that made
-them. The session makes an empty report for each query and hands it to
+A query's `CoverageReport` (`crates/s3glob-core/src/session.rs`) holds one
+entry per question its source served, in the order of the `plan` calls that
+made them. The session makes an empty report for each query and hands it to
 `SessionCache::source`. Each `CachedSource` appends one entry for every
 question it serves:
 
@@ -1202,9 +1205,9 @@ it; nothing else about the run changes.**
 
 - **The helper catches the unwind inside the tracked future.**
   `spawn_until_cancelled(token, lost, fut)` polls `fut` through a small
-  wrapper in `src/spawn.rs` that holds it as `Option<Pin<Box<F>>>` and
-  runs each poll under `std::panic::catch_unwind`. On a caught panic,
-  in that same poll, the wrapper:
+  wrapper in `crates/s3glob-core/src/spawn.rs` that holds it as
+  `Option<Pin<Box<F>>>` and runs each poll under `std::panic::catch_unwind`.
+  On a caught panic, in that same poll, the wrapper:
   1. calls `RunToken::record_panic(lost)`;
   2. `take()`s the future and drops it under a second `catch_unwind`
      (a destructor's panic is discarded: the loss is already recorded);
@@ -1480,16 +1483,16 @@ repeats), by `a_run_of_question_marks_is_decided_quickly`, by the
 `delimited_listing_returns_one_level_of_common_prefixes`, and end to end
 by `test_any_after_filter_finds_deep_literal`.
 
-**A listing covers its level, for every later step.** A delimited
-listing of `L` returns every key in `L`'s level: each key `L` + `x`
-where `x` holds no delimiter. A string `c` is *covered* by `L` when
-`c` is `L` + `x` and `x` holds no delimiter (`x` may be empty).
-`level_covers(levels, c, delimiter, proper)` (`src/glob_matcher/listed.rs`)
-is the one predicate: some `L` in `levels` covers `c` (with `proper`,
-by a non-empty `x`). It decides for prefixes and for keys alike. The rule is the same with `cross_delim`
-on. A scan is a delimited listing in both modes, so it reaches exactly
-`L`'s level. Text past a delimiter after `L` is a deeper level, which
-the listing reached only through a common prefix, so it is not covered
+**A listing covers its level, for every later step.** A delimited listing of
+`L` returns every key in `L`'s level: each key `L` + `x` where `x` holds no
+delimiter. A string `c` is *covered* by `L` when `c` is `L` + `x` and `x`
+holds no delimiter (`x` may be empty). `level_covers(levels, c, delimiter,
+proper)` (`crates/s3glob-core/src/glob_matcher/listed.rs`) is the one
+predicate: some `L` in `levels` covers `c` (with `proper`, by a non-empty
+`x`). It decides for prefixes and for keys alike. The rule is the same with
+`cross_delim` on. A scan is a delimited listing in both modes, so it reaches
+exactly `L`'s level. Text past a delimiter after `L` is a deeper level,
+which the listing reached only through a common prefix, so it is not covered
 (see the proof).
 
 Two sets cover:
@@ -1738,10 +1741,10 @@ to `max_prefixes` constructed prefixes, so a separate, lower limit for
 the simple-append site had no cost reason and would need a second knob.
 
 **The frontier is a type, `Frontier`.** It lives in its own module,
-`src/glob_matcher/frontier.rs`, and wraps the prefix set in a private
-field. It has no `DerefMut`, `Extend`, `FromIterator` or
-`From<BTreeSet<_>>`, so code outside the module can't grow it except
-through two operations, and both apply the limit:
+`crates/s3glob-core/src/glob_matcher/frontier.rs`, and wraps the prefix set
+in a private field. It has no `DerefMut`, `Extend`, `FromIterator` or
+`From<BTreeSet<_>>`, so code outside the module can't grow it except through
+two operations, and both apply the limit:
 
 - `Frontier::checked(set, limit, glob_so_far) -> Result<Frontier, PrefixLimit>`
 - `Frontier::checked_extend(&mut self, prefixes, limit, glob_so_far) -> Result<(), PrefixLimit>`
@@ -2467,7 +2470,7 @@ review:
 | A listing stop never drops an already-found download | the cell (`Running`, `report(Listing)`, `FailFast`) fires only the listing token, checked by its `RunControl` unit test asserting the root is not cancelled. The CLI characterization test `test_dl_listing_failure_exits_nonzero::fail_fast` also covers it, but can't reliably catch firing the root, because downloads usually finish first under `--max-parallelism=1`. |
 | `MatchSender` forwards nothing after its run's listing stops | one check: `RunControl` says the state is not `Running`, made under `RunControl`'s lock together with the send, so no match slips in after the stopping error. An error is forwarded only on `Continue` or `Stopped`. Checked by `match_sender_forwards_nothing_after_the_stopping_error` and `match_sender_keeps_going_until_cancelled`. `match_sender_no_match_after_the_stopping_error_under_contention` races sender threads against the stopping error; a race can't be forced, so it catches a send made after the lock is released only most of the time, and the guarantee is the send under the lock. |
 | A cancel stops a run without requesting more pages | `cancel_mid_listing_requests_no_further_page`: over `FakeKeyspace`, a listing parked on a page is cancelled and then released, and the fake records no page requested afterwards. `dropping_the_receiver_stops_the_listing`: dropping the match stream's receiver cancels the run, and the page in flight is the last one requested |
-| A request-spending step only consumes a checked frontier of at most `max_prefixes` prefixes, and discovery that would exceed it reports the limit and sends no match twice | type: the scanning `Any` (`scan_roots`), `check_prefixes` and the `**` expansion take a `Frontier` (`get_exact` heads only candidates, which `check_prefixes` found in a `Frontier`), a private field in its own module `src/glob_matcher/frontier.rs`. Its only growing operations are `Frontier::checked` and `checked_extend`, each returning `Err(PrefixLimit)` past the limit, which goes to `stop_discovery`. An unchecked set reaches them only through `Stage::into_frontier`, which checks it. Checked by `discovery_stopped_at_max_prefixes_reports_the_limit` (one fixture per stop site), and by `full_pipeline_equals_oracle` under an injected small limit: a run with the error gives a repeat-free sub-multiset of the oracle, a run without it equals the oracle. `prefix_limit_populations` guards both populations |
+| A request-spending step only consumes a checked frontier of at most `max_prefixes` prefixes, and discovery that would exceed it reports the limit and sends no match twice | type: the scanning `Any` (`scan_roots`), `check_prefixes` and the `**` expansion take a `Frontier` (`get_exact` heads only candidates, which `check_prefixes` found in a `Frontier`), a private field in its own module `crates/s3glob-core/src/glob_matcher/frontier.rs`. Its only growing operations are `Frontier::checked` and `checked_extend`, each returning `Err(PrefixLimit)` past the limit, which goes to `stop_discovery`. An unchecked set reaches them only through `Stage::into_frontier`, which checks it. Checked by `discovery_stopped_at_max_prefixes_reports_the_limit` (one fixture per stop site), and by `full_pipeline_equals_oracle` under an injected small limit: a run with the error gives a repeat-free sub-multiset of the oracle, a run without it equals the oracle. `prefix_limit_populations` guards both populations |
 | The `**` expansion cap loses nothing | `full_pipeline_equals_oracle` with `min_prefixes` above an injected limit: the cap sends no error, so the output must equal the oracle. `prefix_limit_populations` guards that cases reach the cap, and replacing the cap's frontier retention with `frontier.clear()` turns the oracle red |
 | A limit error is never worded as a failed request | type: `ListingError` is a closed enum, and `Failures::finish` words the summary from one exhaustive `match` |
 | A stopped run reports no missing prefixes | `missing_prefixes_message_only_while_running`: a cancelled check finds nothing, which says nothing about the bucket |
@@ -2529,7 +2532,7 @@ review:
 | What a `Choice` after part 0 makes of a prefix: kept, continued into candidates, or dropped | `ChoiceStep` (`keeps`, `continuations`) | the `Choice` step in `find_prefixes` |
 | Whether a listing already reached a prefix or a key: a listed `L` covers `L` + `x`, `x` holding no delimiter | `level_covers`, through `ListedLevels` (`record`, `drop_covered`, `covers_key`) and a step's own roots | `find_prefixes`: every `Any` step (its common prefixes, carried prefixes and the keys its scans return) and every `Choice` step after part 0 (kept and continued prefixes); `scan_roots`; `expand_recursive_frontier` (the keys its probes and scans return); the engine's `get_all_children` (keys of the full listing, through `PrefixSearchResult::listed`) |
 | Whether an `Any`'s output will have requests spent on it, so it is checked as it arrives | `S3GlobMatcher::any_output_is_spent`, from the parsed pattern by `step_cost` | the `Any` step in `find_prefixes`, which builds a `Frontier` or an unchecked set from it |
-| Whether a frontier may grow (more than `max_prefixes` prefixes is a stop) | `Frontier::checked` and `Frontier::checked_extend`, the only growing operations (module privacy in `src/glob_matcher/frontier.rs`) | every growing step in `find_prefixes`, which passes an `Err` to `stop_discovery` |
+| Whether a frontier may grow (more than `max_prefixes` prefixes is a stop) | `Frontier::checked` and `Frontier::checked_extend`, the only growing operations (module privacy in `crates/s3glob-core/src/glob_matcher/frontier.rs`) | every growing step in `find_prefixes`, which passes an `Err` to `stop_discovery` |
 | What held state becomes output (unsent objects, directory matches, a stopped step's matching common prefixes, no directories for a recursive pattern) | `held_output`, which returns `HeldOutput` and sends nothing | two ways out: the normal end of `find_prefixes` (objects into `PrefixSearchResult::objects`, directories unioned into the candidate set, both sent by the engine) and `stop_discovery` (sent through `MatchSender`) |
 | How an incomplete run is worded (failed requests, limit hit, fail-fast, reader gone, losses), and how a limit error is printed | `Failures::finish` and `Failures::record`, each one exhaustive `match`; `PrefixLimit`'s `Display` names no flag | `ls` and `dl` in `main` |
 | Where a key is downloaded to, or why it is refused | `download::local_path`; wording is `KeyRefusal`'s `Display` | `Downloader::try_download_object`; the download sheet's preview |
@@ -2552,9 +2555,9 @@ The records and every answer derived from them are derived state. The
 source of truth is the bucket, which in tests is the fake. The fake
 follows AWS's documented ListObjectsV2 behaviour, and is compared with an
 S3-compatible reference. The two oracle proptests use a fresh random
-seed on each run, replay a failing seed from `proptest-regressions/`, and
-run a bounded number of cases in the normal suite, with a deeper run on
-demand through a mise task.
+seed on each run, replay a failing seed from the package's
+`proptest-regressions/`, and run a bounded number of cases in the normal
+suite, with a deeper run on demand through a mise task.
 
 - **`prop_session_matches_uncached`** (task 003) is the end-to-end
   oracle.
@@ -2738,7 +2741,8 @@ Render it with `d2 docs/diagrams/session-lifecycle.d2 docs/diagrams/session-life
 ## Downloads
 
 `main` chooses the objects and the settings, and `download`
-(`src/download.rs`) maps keys to paths, fetches, writes and counts:
+(`crates/s3glob-core/src/download.rs`) maps keys to paths, fetches, writes
+and counts:
 
 | Function | Does |
 | --- | --- |
@@ -2767,21 +2771,20 @@ Render it with `d2 docs/diagrams/session-lifecycle.d2 docs/diagrams/session-life
   of files in flight and of files that then failed. `dl` prints failures
   as they come and reads only `files` and `received`.
 
-**`from-first-glob` strips the directories of the pattern's literal
-lead.** The lead is the text before the first part that could match more
-than one text. `S3GlobMatcher::parse` decides it once, from the parsed
-parts before it merges them, and `S3GlobMatcher::literal_lead` returns it.
-It is a `LiteralLead`, a newtype with a private field in a leaf module of
-its own (`src/glob_matcher/lead.rs`). `LiteralLead::of` makes one from the
-parsed parts, and `LiteralLead::shared_with` from two others (*TUI § Marking
-files § Downloading marked files*), so none is made from text.
+**`from-first-glob` strips the directories of the pattern's literal lead.**
+The lead is the text before the first part that could match more than one
+text. `S3GlobMatcher::parse` decides it once, from the parsed parts before
+it merges them, and `S3GlobMatcher::literal_lead` returns it. It is a
+`LiteralLead`, a newtype with a private field in a leaf module of its own
+(`crates/s3glob-core/src/glob_matcher/lead.rs`). `LiteralLead::of` makes one
+from the parsed parts, and `LiteralLead::shared_with` from two others (*TUI
+§ Marking files § Downloading marked files*), so none is made from text.
 `prefix_to_strip` takes a `&LiteralLead`, so passing it a raw pattern
-doesn't compile.
-A part belongs to the lead when it can only be one text: plain text, or a
-class or brace whose alternatives are all the same (`[*]`, `[a]`, `{a}`).
-`[a]` is a way to write `a`, as `[*]` is for `*`. The parts are read
-before the merge because `x/{a/b,a/c}` merges into two texts that share
-`x/a/`, while the first glob is the brace.
+doesn't compile. A part belongs to the lead when it can only be one text:
+plain text, or a class or brace whose alternatives are all the same (`[*]`,
+`[a]`, `{a}`). `[a]` is a way to write `a`, as `[*]` is for `*`. The parts
+are read before the merge because `x/{a/b,a/c}` merges into two texts that
+share `x/a/`, while the first glob is the brace.
 
 `prefix_to_strip` cuts the lead after its last `/`, whatever the
 delimiter, since local paths are made of `/`. A lead with no `/` strips
@@ -3656,8 +3659,9 @@ the least that gives a compiler-checked core and a GUI program of its own.
 
 **A build of the command line never builds gpui.** The workspace's
 `default-members` are the root and `s3glob-core`, so plain `cargo build`,
-`clippy`, `nextest` and `llvm-cov` leave the GUI out; it gets its own CI
-job and mise task.
+`clippy` and `nextest` leave the GUI out; it gets its own CI job and mise
+task. `cargo llvm-cov` runs the core's tests too, but silently reports only
+the packages it is given, so every coverage command names both.
 
 - `dist` builds `--workspace` by default, gpui and the musl target
   included. `dist-workspace.toml` therefore sets `precise-builds = true` when
@@ -3872,9 +3876,12 @@ a tokio timer in it, so it is polled with a runtime entered. Stop signals, the
   optional dependencies that it turns on, on every platform: `FakeS3` uses
   `bytes`, which the daemon needs on Unix only, so a build that got it from there
   would fail on Windows alone. Only dev-dependencies turn the feature on.
-- **Production code can't lean on it.** `cargo clippy --all-targets` builds the
-  tests too, so the feature is on for everything it checks. The gate and both of
-  CI's lint jobs therefore also run `cargo clippy -- -D warnings`, where it is off.
+- **Production code can't lean on it, and it changes nothing else.** Cargo
+  builds the program that an integration test runs with the feature on too, so
+  what it adds is inert until a test asks for it. `cargo clippy --all-targets`
+  builds the tests too, so the feature is on for everything it checks. The gate
+  and both of CI's lint jobs therefore also run `cargo clippy -- -D warnings`,
+  where it is off.
 
 ### Deciders and invariants
 
@@ -3907,7 +3914,7 @@ paths and visibility.
 | Step | Change | What could go wrong |
 | --- | --- | --- |
 | 1 | `S3Object`, `PathMode`, the columns, `GlobalOpts` and `connect` leave `main.rs` for modules | flattened options reorder `--help`: compare its text before and after |
-| 2 | Move the engine to `crates/s3glob-core`, with `test-support`, the workspace's lints, the clippy run without `--all-targets`, the release settings and `no_terminal_crate_is_under_the_core`. The root imports its modules, so `crate::session` still resolves in the daemon and the TUI | checks that go quiet: the lints, each ban in `clippy.toml`, the `cases:` scan of `src`, the `proptest-regressions` paths and the CI artifact. Break each one once, in the core and in the root, and see it fail. `pub` ends dead-code warnings for the engine, and its `expect(dead_code)`s go |
+| 2 | Move the engine to `crates/s3glob-core`, with `test-support`, the workspace's lints, the clippy run without `--all-targets`, the release settings and `no_terminal_crate_is_under_the_core`. The root imports its modules, so `crate::session` still resolves in the daemon and the TUI | checks that go quiet: the lints, each ban in `clippy.toml`, the `cases:` scan of `src`, the `proptest-regressions` paths and the CI artifact. Break each one once, in the core and in the root, and see it fail. `pub` ends dead-code warnings, so an item is `pub` only when another package, or its tests, use it, and only those lose their `expect(dead_code)` |
 | 3 | The core's `Key`, in place in `tui`; `tui::keys::key` maps crossterm's; `line_edit::request` is one table, and `tui-input` loses its default features | a modifier, a release or a binding lost: the `KeyClass` tests go through the map, and the line-editing table keeps every row. `KeyClass::Release` goes, since a release is no `Key`; `tui::keys`' tests take over its assertions, that a release does nothing and drops neither a selection nor a question. It is the one exception to moving an assertion only because a type moved |
 | 4 | `Screen` takes size, selection, mouse and clipboard out of `Driver`; `Input` splits, `Viewport`, `Target` and `RowRef` come in | the order around a press: E2, the question, `Selection::check`. `Screen` captures the pressed line before it sends `Press`, since `apply` refreshes the history, which can move the rows. No assertion of the mouse and Esc tables may change |
 | 5 | Words apart from fitting, over `Fit` | a line that fits differently by a column: the word tests assert whole lines |
@@ -5201,10 +5208,11 @@ Annotation                           an enum with no variants (task 007)
 ```
 
 `HistoryEntry` has no non-test constructor: outside `session::history`
-the only way to hold one is `Session::history()`. A `#[cfg(test)]`
+the only way to hold one is `Session::history()`.
 `HistoryEntry::for_test(glob, state, matches, listed_at)` lets the
 wording tests build each `RunState` without running a query. It is the
-only other constructor, and it is compiled only into tests.
+only other constructor, and it is part of `test-support`, which only
+tests turn on.
 
 `HistoryEntry` is the history's boundary type: the TUI reads it now and
 task 009's `list_history` will. It holds plain values, and no
@@ -6426,8 +6434,8 @@ how it ended and how many were lost are never cut at 80 columns.
 #### Tests for downloading
 
 Driver tests need objects to fetch, and the downloader takes a concrete
-`Bucket`. `FakeS3` in `download::fake`, a `#[cfg(test)]` module that
-`download`'s tests share, is an in-memory `HttpConnector` under the real
+`Bucket`. `FakeS3` in `download::fake`, a `test-support` module that
+its tests and the TUI's share, is an in-memory `HttpConnector` under the real
 client, `Retrier` and body streaming. It answers by the key's file name: a
 whole body, a 404, or a body held after its first chunk that then
 completes, or panics (D12). `DiskFault`, beside it, holds one kind of
@@ -7258,7 +7266,7 @@ process-global; its tests rely on nextest's one process per test.
 | The deadline is the last edit plus `DEBOUNCE`, and issuing clears it | `apply` is its only writer; `an_edit_arms_the_debounce_and_the_next_edit_resets_it` on a paused clock: no request at the old deadline, one at the new |
 | Every issued query is finished, or dropped (and so cancelled) at quit | a handle leaves `Phase::Running` only into `finishing`, and the driver owns both |
 | The age shown is the age of the rows shown | `status::line` reads `Age` from `Rows` only |
-| Every field the history pane shows comes from the session | type: `HistoryEntry`'s fields are private to `session::history` and it has no non-test constructor (`for_test` is `#[cfg(test)]`), so production TUI code can only hold what `Session::history()` returned; the driver has no query log of its own. `the_history_lists_queries_newest_first_and_enter_recalls_one` asserts the pane's entries against `Session::history()` |
+| Every field the history pane shows comes from the session | type: `HistoryEntry`'s fields are private to `session::history` and it has no non-test constructor (`for_test` is under `test-support`), so production TUI code can only hold what `Session::history()` returned; the driver has no query log of its own. `the_history_lists_queries_newest_first_and_enter_recalls_one` asserts the pane's entries against `Session::history()` |
 | An entry shows its latest run: a superseded run's matches, end or drop never change it | the `RunId` check in each of `Recorder::add`, `end` and `Drop`, the only mutators after `begin` (`session::history`'s privacy); `a_superseded_run_never_overwrites_the_newer_one` re-issues a parked glob, grows the keyspace, then lets the old run add and complete, fail, be cancelled or be dropped after the new one completes |
 | The history equals a from-scratch model of the runs the session was asked for | `prop_session_matches_uncached` compares `Session::history()` with its model after every step (*Tests*); `oracle_catches_a_stale_run_overwriting_the_newer_one` shows it red with the `RunId` check off |
 | For the current query, its entry's `matches` equals the driver's `Progress.matched.total()` | the two count the same `next()` returns; `the_history_lists_queries_newest_first_and_enter_recalls_one` asserts the equality after each step while a query runs |

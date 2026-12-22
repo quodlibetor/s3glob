@@ -34,8 +34,8 @@ use super::select::{Selection, runs};
 use super::sheet::{self, Field, PlannedSet, Sheet, What};
 use super::state::{App, Focus, LimitShown};
 use super::status;
-use crate::columns::{MatchColumns, decimal_format, match_columns, object_columns};
 use crate::session::ListedAt;
+use s3glob::columns::{MatchColumns, decimal_format, match_columns, object_columns};
 
 /// The pattern row's height: a border, one line of text, a border. The
 /// Download button is the same height so it adds no row.

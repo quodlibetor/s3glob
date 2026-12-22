@@ -84,7 +84,7 @@ description = """
 Coverage of the matcher under the proptest module (text + missing lines).
 """
 env = { CLICOLOR = "1" }
-run = "cargo llvm-cov nextest --no-fail-fast --show-missing-lines --ignore-filename-regex 'proptests\\.rs|tests/' -E 'binary(s3glob) and test(proptests)'"
+run = "cargo llvm-cov nextest -p s3glob -p s3glob-core --no-fail-fast --show-missing-lines --ignore-filename-regex 'proptests\\.rs|tests/' -E 'binary(s3glob) and test(proptests)'"
 
 [tasks.cov-unit]
 description = """
@@ -92,9 +92,9 @@ Coverage of all unit tests (no integration).
 """
 env = { CLICOLOR = "1" }
 run = """
-cargo llvm-cov nextest --no-fail-fast --ignore-filename-regex 'tests/' -E 'not binary(integration)'
-cargo llvm-cov report --color=always
-cargo llvm-cov report --html
+cargo llvm-cov nextest -p s3glob -p s3glob-core --no-fail-fast --ignore-filename-regex 'tests/' -E 'not binary(integration)'
+cargo llvm-cov report -p s3glob -p s3glob-core --color=always
+cargo llvm-cov report -p s3glob -p s3glob-core --html
 """
 
 [tasks.cov-all]
@@ -107,9 +107,9 @@ profile=
 if [ "$(uname)" = "Darwin" ]; then
   profile=--profile=macos
 fi
-cargo llvm-cov nextest $profile --no-fail-fast --show-missing-lines --ignore-filename-regex 'tests/'
-cargo llvm-cov report --color=always
-cargo llvm-cov report --html
+cargo llvm-cov nextest -p s3glob -p s3glob-core $profile --no-fail-fast --show-missing-lines --ignore-filename-regex 'tests/'
+cargo llvm-cov report -p s3glob -p s3glob-core --color=always
+cargo llvm-cov report -p s3glob -p s3glob-core --html
 '''
 
 [tasks.proptest-fetch-seeds]
@@ -119,8 +119,9 @@ Download proptest regression seeds from a failed CI run.
 Argument is either a bare GitHub Actions run ID or any URL containing
 `/runs/<id>` (e.g. the URL of a failed check on a PR — both the run
 URL and a deeper /runs/<id>/jobs/<jobid> URL work; the run ID is
-extracted, the job ID ignored). The artifact is extracted into
-`proptest-regressions/` so the next test run replays the seed.
+extracted, the job ID ignored). The artifact holds each package's
+`proptest-regressions/`, and is extracted over them so the next test run
+replays the seed.
 """
 env = { CLICOLOR = "1" }
 run = '''
@@ -137,7 +138,7 @@ if [ -z "$run_id" ]; then
 fi
 echo "Downloading proptest-regressions artifact from run $run_id..."
 gh run download "$run_id" -n proptest-regressions
-echo "Saved to proptest-regressions/"
+echo "Saved to each package's proptest-regressions/"
 '''
 
 [tasks.proptest-replay-ci]
@@ -145,10 +146,11 @@ description = """
 Fetch seeds from a CI run (same arg as proptest-fetch-seeds) and
 replay proptests locally.
 
-Proptest auto-loads seeds from `proptest-regressions/glob_matcher/proptests.txt`,
+Proptest auto-loads seeds from
+`crates/s3glob-core/proptest-regressions/glob_matcher/proptests.txt`,
 so the just-downloaded counter-example is replayed before any new
 cases. Once a maintainer confirms the seed reproduces the failure,
-commit `proptest-regressions/` so future runs always replay it.
+commit it so future runs always replay it.
 """
 env = { CLICOLOR = "1" }
 run = '''

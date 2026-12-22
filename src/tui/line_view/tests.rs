@@ -77,7 +77,7 @@ fn a_character_that_takes_no_column_shows_as_a_mark() {
 }
 
 proptest! {
-    #![proptest_config(crate::proptest_support::config(1024))]
+    #![proptest_config(s3glob::proptest_support::config(1024))]
 
     /// The cursor is inside the box and on its character; a hidden side has
     /// its marker, a marker hides something, and the bucket's prefix is
