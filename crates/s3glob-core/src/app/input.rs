@@ -76,7 +76,7 @@ pub(crate) fn handle_click(focus: &mut StoredFocus, click: Click) -> KeyOutcome 
 
 /// A pane with a selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Pane {
+pub enum Pane {
     Results,
     History,
 }
@@ -190,7 +190,7 @@ pub(crate) enum ResultsAt {
 
 /// What the results pane shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ResultsShow {
+pub enum ResultsShow {
     /// The rows of a search, if there are any.
     Search,
     MarkedList,
@@ -198,7 +198,7 @@ pub(crate) enum ResultsShow {
 
 /// Which kind of entry the history's selection is on; `Query` with none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HistoryAt {
+pub enum HistoryAt {
     Query,
     /// The marked files' entry.
     Marked,
@@ -208,7 +208,7 @@ pub(crate) enum HistoryAt {
 
 /// What the panes hold, as far as a key's meaning turns on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Panes {
+pub struct Panes {
     pub(crate) results_at: ResultsAt,
     pub(crate) results: ResultsShow,
     pub(crate) history: HistoryAt,
@@ -471,11 +471,7 @@ macro_rules! key_classes {
         /// and keys. The key hints name keys by class, so a test can check
         /// that each hinted key does something where it is hinted.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        #[cfg_attr(
-            not(test),
-            expect(dead_code, reason = "some classes only exist for the key table's test")
-        )]
-        pub(crate) enum KeyClass {
+        pub enum KeyClass {
             $($(#[$meta])* $class),*
         }
 
@@ -524,10 +520,10 @@ key_classes!(
     Unused,
 );
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl KeyClass {
     /// A representative key of the class.
-    pub(crate) fn example(self) -> Key {
+    pub fn example(self) -> Key {
         let plain = |code| Key::new(code, Modifiers::NONE);
         let ctrl = |code| Key::new(code, Modifiers::CTRL);
         match self {
@@ -569,14 +565,14 @@ impl KeyClass {
 
 /// One entry of a focus's key hints.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Hint {
+pub struct Hint {
     /// The keys the words name.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "`key_table_is_exhaustive` checks the words by it")
     )]
     pub(crate) keys: &'static [KeyClass],
-    pub(crate) words: &'static str,
+    pub words: &'static str,
     /// The control the words say the key goes to, if they name one.
     #[cfg_attr(
         not(test),

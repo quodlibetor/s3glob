@@ -54,6 +54,7 @@ scopeguard = "1.2"
 tower = "0.5"
 clap.workspace = true
 fastrand = "2"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 humansize.workspace = true
 indicatif = "0.18"
 itertools = "0.15.0"
@@ -66,6 +67,8 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio-util.workspace = true
+# Without its default features, which are its terminal backend.
+tui-input = { version = "0.15.6", default-features = false }
 parking_lot.workspace = true
 
 bytes = { workspace = true, optional = true }

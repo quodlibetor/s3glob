@@ -1,6 +1,6 @@
 //! What a terminal shows and sends: the layout, the drawn panes and controls,
 //! and what the loop does with each input of the terminal's. The query state
-//! machine and the keys are tested in [`super::app_tests`], which has their
+//! machine and the keys are tested in `s3glob::app::tests`, which has their
 //! tables. Each test here drives a `Screen` and its `Driver` through the real
 //! `next_input` and `apply`. The mouse's are in [`mouse`], what the wheel
 //! leaves behind in [`wheel`], the downloads' in [`download`] and the marked
@@ -26,24 +26,24 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::clipboard;
-use super::driver::{self, Config, DEBOUNCE, Driver, PhaseView};
-use super::input::{Hint, HistoryAt, KeyClass, Pane, ResultsShow};
-use super::key::{Key, KeyCode, Modifiers};
 use super::keys::tests::event_of;
 use super::render::{TextSelection, draw};
 use super::screen::{Flow, Input, Screen};
-use super::scroll::Scroll;
-use super::state::{App, Focus, LimitShown};
-use super::status;
 use super::stop::{Stop, StopSignal};
-use super::testing::*;
-use crate::glob_matcher::{PrefixLimit, PrefixResult};
 use crate::listing::fake::FakeKeyspace;
 use crate::listing::parked::Parked;
 use crate::listing::{PageRequest, PageSource};
-use crate::run_control::ErrorPolicy;
 use crate::session::{Clock as _, ListedAt, QueryEvent, RunState};
+use s3glob::app::driver::{self, Config, DEBOUNCE, Driver, PhaseView};
+use s3glob::app::input::{Hint, HistoryAt, KeyClass, Pane, ResultsShow};
+use s3glob::app::key::{Key, KeyCode, Modifiers};
+use s3glob::app::scroll::Scroll;
+use s3glob::app::state::{App, Focus, LimitShown};
+use s3glob::app::status;
+use s3glob::app::testing::*;
+use s3glob::glob_matcher::{PrefixLimit, PrefixResult};
 use s3glob::object::S3Object;
+use s3glob::run_control::ErrorPolicy;
 
 const WIDTH: u16 = 120;
 

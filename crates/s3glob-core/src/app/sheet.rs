@@ -20,8 +20,8 @@ use super::line_edit::{LineBox, request};
 use super::marks::Marks;
 use crate::download::{CommonDir, KeyRefusal, local_path, prefix_to_strip};
 use crate::glob_matcher::PrefixResult;
-use s3glob::object::S3Object;
-use s3glob::path_mode::PathMode;
+use crate::object::S3Object;
+use crate::path_mode::PathMode;
 
 /// What the sheet opens with: the last started download's.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,7 +41,7 @@ impl Default for SheetSettings {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl SheetSettings {
     pub(super) fn set_to(&mut self, to: &str) {
         to.clone_into(&mut self.to);
@@ -50,7 +50,7 @@ impl SheetSettings {
 
 /// The sheet's fields, top to bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Field {
+pub enum Field {
     What,
     To,
     Paths,
@@ -58,7 +58,7 @@ pub(crate) enum Field {
 }
 
 impl Field {
-    pub(crate) const ALL: [Field; 4] = [Field::What, Field::To, Field::Paths, Field::Flatten];
+    pub const ALL: [Field; 4] = [Field::What, Field::To, Field::Paths, Field::Flatten];
 
     fn next(self) -> Self {
         match self {
@@ -78,7 +78,7 @@ impl Field {
         }
     }
 
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Field::What => "What",
             Field::To => "To",
@@ -90,7 +90,7 @@ impl Field {
 
 /// Which files to take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum What {
+pub enum What {
     /// The matches there are.
     Matched,
     /// Those, and the ones the listing still finds.
@@ -204,7 +204,7 @@ impl Listing {
 
 /// The open sheet.
 #[derive(Debug)]
-pub(crate) struct Sheet {
+pub struct Sheet {
     about: About,
     field: Field,
     /// Read it through [`Sheet::what`].
@@ -234,12 +234,12 @@ impl Sheet {
         }
     }
 
-    pub(crate) fn field(&self) -> Field {
+    pub fn field(&self) -> Field {
         self.field
     }
 
     /// What What can be now.
-    pub(crate) fn choices(&self, view: &QueryView) -> &'static [What] {
+    pub fn choices(&self, view: &QueryView) -> &'static [What] {
         choices(self.about, Listing::of(view), view.marks())
     }
 
@@ -253,15 +253,15 @@ impl Sheet {
         }
     }
 
-    pub(crate) fn to(&self) -> &LineBox {
+    pub fn to(&self) -> &LineBox {
         &self.to
     }
 
-    pub(crate) fn untouched(&self) -> bool {
+    pub fn untouched(&self) -> bool {
         self.untouched
     }
 
-    pub(crate) fn paths_words(&self) -> &'static str {
+    pub fn paths_words(&self) -> &'static str {
         match self.paths {
             PathMode::FromFirstGlob | PathMode::G => "from first glob",
             PathMode::Absolute | PathMode::Abs => "absolute",
@@ -269,7 +269,7 @@ impl Sheet {
         }
     }
 
-    pub(crate) fn flatten_words(&self) -> &'static str {
+    pub fn flatten_words(&self) -> &'static str {
         if self.flatten { "yes" } else { "no" }
     }
 
@@ -328,7 +328,7 @@ impl Step {
 
 /// What a start would take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PlannedSet {
+pub enum PlannedSet {
     Fixed(SetOf),
     /// The matches there are, and the later ones as they arrive.
     Growing,
@@ -384,7 +384,7 @@ enum Objects<'a> {
 /// What Enter would start. Making one costs the same for any number of
 /// matches, and of marks.
 #[derive(Debug)]
-pub(crate) struct Plan<'a> {
+pub struct Plan<'a> {
     of: DownloadOf,
     objects: Objects<'a>,
     strip: String,
@@ -397,22 +397,22 @@ pub(crate) struct Plan<'a> {
 }
 
 impl Plan<'_> {
-    pub(crate) fn total(&self) -> Matched {
+    pub fn total(&self) -> Matched {
         self.total
     }
 
-    pub(crate) fn set(&self) -> PlannedSet {
+    pub fn set(&self) -> PlannedSet {
         self.set
     }
 
     /// How many of the marked files that it takes were marked in searches
     /// for another glob than the sheet's.
-    pub(crate) fn elsewhere(&self) -> usize {
+    pub fn elsewhere(&self) -> usize {
         self.elsewhere
     }
 
     /// Where the first `n` objects go, or why one can't be downloaded.
-    pub(crate) fn preview(&self, n: usize) -> Vec<Result<PathBuf, KeyRefusal>> {
+    pub fn preview(&self, n: usize) -> Vec<Result<PathBuf, KeyRefusal>> {
         let path = |object: &S3Object| local_path(&self.to, &object.key, &self.strip, self.flatten);
         match self.objects {
             Objects::All(items) => objects(items).take(n).map(path).collect(),
@@ -500,7 +500,7 @@ pub(super) struct Request {
 
 /// Why a download can't start.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StartRefusal {
+pub enum StartRefusal {
     /// The query has sent none and is still listing.
     NoMatchesYet,
     /// It ended with none.
@@ -529,7 +529,7 @@ fn current_rows(view: &QueryView) -> Option<&Rows> {
 }
 
 /// What a start would do, or why it can't: the one decider.
-pub(crate) fn plan<'a>(sheet: &Sheet, view: &'a QueryView) -> Result<Plan<'a>, StartRefusal> {
+pub fn plan<'a>(sheet: &Sheet, view: &'a QueryView) -> Result<Plan<'a>, StartRefusal> {
     let shortest = matches!(sheet.paths, PathMode::Shortest | PathMode::S);
     let set = PlannedSet::of(sheet, view);
     let finish = |of, objects, strip, total, elsewhere| {
@@ -634,10 +634,10 @@ pub(crate) fn plan<'a>(sheet: &Sheet, view: &'a QueryView) -> Result<Plan<'a>, S
 }
 
 /// The sheet's line about files that are there already.
-pub(crate) const OVERWRITES: &str = "Overwrites files already there.";
+pub const OVERWRITES: &str = "Overwrites files already there.";
 
 /// The name of what What is on.
-pub(crate) fn what_words(sheet: &Sheet, view: &QueryView) -> String {
+pub fn what_words(sheet: &Sheet, view: &QueryView) -> String {
     let (_, name) = set_words(PlannedSet::of(sheet, view));
     let name = match sheet.what(sheet.choices(view)) {
         What::Row => row_key(view).map(str::to_owned),
@@ -656,7 +656,7 @@ pub(crate) fn row_key(view: &QueryView) -> Option<&str> {
 }
 
 /// Why a download can't start, and what to do about it.
-pub(crate) fn refusal_words(refusal: &StartRefusal) -> String {
+pub fn refusal_words(refusal: &StartRefusal) -> String {
     const PREFIXES: &str =
         "prefixes hold no data: end the glob with `**` to match the objects under them";
     match refusal {

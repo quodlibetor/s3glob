@@ -23,7 +23,7 @@ use super::state::{App, Focus, LimitShown};
 use crate::session::{HistoryEntry, ListedAt, Partial, RunState};
 
 /// How an app measures and draws text.
-pub(crate) trait Fit {
+pub trait Fit {
     /// How much of a line `text` takes.
     fn width(&self, text: &str) -> usize;
 
@@ -34,14 +34,14 @@ pub(crate) trait Fit {
 }
 
 /// Stands for text that is cut off or hidden.
-pub(crate) const HIDDEN: &str = "…";
+pub const HIDDEN: &str = "…";
 
 /// What the history says while it has no entry.
-pub(crate) const NO_QUERIES: &str = "No queries yet";
+pub const NO_QUERIES: &str = "No queries yet";
 
 /// What the status line says.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct StatusLine {
+pub struct StatusLine {
     pub(crate) state: QueryState,
     pub(crate) cache_bytes: usize,
     pub(crate) age: Age,
@@ -106,7 +106,7 @@ pub(crate) enum Age {
 }
 
 /// The status line for `app` at `now`.
-pub(crate) fn line(app: &App, now: ListedAt) -> StatusLine {
+pub fn line(app: &App, now: ListedAt) -> StatusLine {
     let view = &app.view;
     let download = if app.focus() == Focus::History {
         view.selected_download()
@@ -196,7 +196,7 @@ pub(crate) fn age(live: bool, listed_at: Option<ListedAt>, now: ListedAt) -> Age
 /// its newest download ended. Words for every `RunState` and `Annotation`;
 /// the age in the status line's words, without "listed" before a time (the
 /// pane is narrow, and it is implied there).
-pub(crate) fn history_state(
+pub fn history_state(
     entry: &HistoryEntry,
     download: Option<&EntryDownload>,
     now: ListedAt,
@@ -233,11 +233,7 @@ pub(crate) fn history_state(
 
 /// The second line of the marked files' entry, `width` wide: how its
 /// newest download is doing, else what Enter does there.
-pub(crate) fn marked_state(
-    download: Option<&EntryDownload>,
-    fit: &dyn Fit,
-    width: usize,
-) -> String {
+pub fn marked_state(download: Option<&EntryDownload>, fit: &dyn Fit, width: usize) -> String {
     match download {
         None => "  Enter: show them".to_owned(),
         Some(EntryDownload::Live {
@@ -262,7 +258,7 @@ pub(crate) fn marked_state(
 }
 
 /// The first line of the marked files' entry.
-pub(crate) fn marked_words(total: Matched) -> String {
+pub fn marked_words(total: Matched) -> String {
     match total.objects {
         0 => "Marked: no files".to_owned(),
         n => {
@@ -274,14 +270,14 @@ pub(crate) fn marked_words(total: Matched) -> String {
 
 /// The count and size of the marked files, for the border of the results'
 /// place; `None` with none.
-pub(crate) fn marks_words(total: Matched) -> Option<String> {
+pub fn marks_words(total: Matched) -> Option<String> {
     let size = SizeFormatter::new(total.bytes, DECIMAL);
     (total.objects > 0).then(|| format!("{} marked · {size}", total.objects))
 }
 
 /// Why a row wasn't marked, and what to do about it, in place of the key
 /// hints.
-pub(crate) fn mark_refusal_words(refusal: MarkRefusal) -> &'static str {
+pub fn mark_refusal_words(refusal: MarkRefusal) -> &'static str {
     match refusal {
         MarkRefusal::Prefix => "only files can be marked · Tab: list what is under this prefix",
     }
@@ -392,7 +388,7 @@ fn prefixes_left_out(total: Matched) -> Option<String> {
 /// What the sheet's plan takes: the count and size, what they cover, how
 /// many were marked `elsewhere` than in the sheet's search, and the prefixes
 /// left out.
-pub(crate) fn plan_words(total: Matched, set: PlannedSet, elsewhere: usize) -> String {
+pub fn plan_words(total: Matched, set: PlannedSet, elsewhere: usize) -> String {
     let s = if total.objects == 1 { "" } else { "s" };
     let size = SizeFormatter::new(total.bytes, DECIMAL);
     let mut words = format!("{} object{s} · {size}", total.objects);
@@ -549,7 +545,7 @@ fn joined(parts: &[Part], kept: Option<usize>) -> String {
 /// The status line's words: (left, right), in a line `width` wide.
 /// The one wording map. A download and a question take the whole line: the
 /// right side describes the rows.
-pub(crate) fn words(line: &StatusLine, fit: &dyn Fit, width: usize) -> (String, String) {
+pub fn words(line: &StatusLine, fit: &dyn Fit, width: usize) -> (String, String) {
     let StatusLine {
         state,
         cache_bytes,
@@ -624,7 +620,7 @@ pub(crate) fn words(line: &StatusLine, fit: &dyn Fit, width: usize) -> (String, 
 
 /// The limit control's words, for its top border and its bottom one. The
 /// bottom one says why the text is refused, before Enter is tried.
-pub(crate) fn limit_words(limit: &LimitBox) -> (String, String) {
+pub fn limit_words(limit: &LimitBox) -> (String, String) {
     let hit = limit.hit();
     let below = match limit.raised() {
         // A lower bound: scans aborted at the stop might have added more.
@@ -638,7 +634,7 @@ pub(crate) fn limit_words(limit: &LimitBox) -> (String, String) {
 
 /// The results pane's title, and whether it, and its rows, are dim: the
 /// rows belong to an earlier query than the current one.
-pub(crate) fn results_title(app: &App) -> (String, bool) {
+pub fn results_title(app: &App) -> (String, bool) {
     let view = &app.view;
     match view.results_show() {
         ResultsShow::MarkedList => return (" Marked files ".to_owned(), false),
@@ -663,7 +659,7 @@ pub(crate) fn results_title(app: &App) -> (String, bool) {
 
 /// What the results say in place of rows, when they show none for want of a
 /// search or of marks.
-pub(crate) fn instead_of_rows(app: &App) -> Option<String> {
+pub fn instead_of_rows(app: &App) -> Option<String> {
     match app.view.results_show() {
         ResultsShow::MarkedList if app.view.results_len() == 0 => {
             Some("no marked files".to_owned())
@@ -676,7 +672,7 @@ pub(crate) fn instead_of_rows(app: &App) -> Option<String> {
 }
 
 /// The hints for where the keys go.
-pub(crate) fn current_hints(app: &App) -> &'static [input::Hint] {
+pub fn current_hints(app: &App) -> &'static [input::Hint] {
     match &app.sheet {
         Some(sheet) => sheet::hints(
             sheet.field(),

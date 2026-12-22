@@ -6,7 +6,7 @@ use ratatui::buffer::CellWidth as _;
 use ratatui::style::{Style, Stylize as _};
 use ratatui::text::{Line, Span};
 
-use super::status::{Fit, HIDDEN};
+use s3glob::app::status::{Fit, HIDDEN};
 
 /// The columns the glob keeps beside a long bucket name, cursor and markers
 /// included. A date path and a file glob fit.

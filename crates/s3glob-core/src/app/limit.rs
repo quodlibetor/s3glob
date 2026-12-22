@@ -12,7 +12,7 @@ use crate::glob_matcher::PrefixLimit;
 /// The limit control of a query that stopped at the prefix limit: the
 /// limit in force and the text of the one to raise it to.
 #[derive(Debug)]
-pub(crate) struct LimitBox {
+pub struct LimitBox {
     hit: PrefixLimit,
     text: LineBox,
 }
@@ -41,7 +41,7 @@ impl LimitBox {
         &self.hit
     }
 
-    pub(crate) fn text(&self) -> &LineBox {
+    pub fn text(&self) -> &LineBox {
         &self.text
     }
 

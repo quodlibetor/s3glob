@@ -23,18 +23,18 @@ use ratatui::style::{Color, Style, Stylize as _};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 
-use super::downloads;
-use super::driver::{HistoryItem, QueryView, ResultsRow};
-use super::input::Pane;
-use super::limit::LimitBox;
-use super::line_edit::LineBox;
 use super::line_view::{Columns, LineView, columns, graphemes};
-use super::scroll::Window;
 use super::select::{Selection, copy_words, runs};
-use super::sheet::{self, Field, Sheet};
-use super::state::{App, Focus, LimitShown};
-use super::status;
 use crate::session::ListedAt;
+use s3glob::app::downloads;
+use s3glob::app::driver::{HistoryItem, QueryView, ResultsRow};
+use s3glob::app::input::Pane;
+use s3glob::app::limit::LimitBox;
+use s3glob::app::line_edit::LineBox;
+use s3glob::app::scroll::Window;
+use s3glob::app::sheet::{self, Field, Sheet};
+use s3glob::app::state::{App, Focus, LimitShown};
+use s3glob::app::status;
 use s3glob::columns::{MatchColumns, decimal_format, match_columns, object_columns};
 
 /// The pattern row's height: a border, one line of text, a border. The

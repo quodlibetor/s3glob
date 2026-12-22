@@ -3562,7 +3562,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "tui-input",
  "tui-panel-select",
  "url",
 ]
@@ -3585,6 +3584,7 @@ dependencies = [
  "clap",
  "fastrand",
  "futures",
+ "futures-util",
  "http-body-util",
  "humansize",
  "hyper",
@@ -3608,6 +3608,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "tui-input",
 ]
 
 [[package]]

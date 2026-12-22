@@ -94,7 +94,7 @@ pub(crate) enum Applied {
 
 /// A one-line text box.
 #[derive(Debug, Default)]
-pub(crate) struct LineBox {
+pub struct LineBox {
     input: Input,
 }
 
@@ -147,12 +147,12 @@ impl LineBox {
         self.handle(InputRequest::GoToEnd);
     }
 
-    pub(crate) fn value(&self) -> &str {
+    pub fn value(&self) -> &str {
         self.input.value()
     }
 
     /// The cursor, in characters from the start.
-    pub(crate) fn cursor(&self) -> usize {
+    pub fn cursor(&self) -> usize {
         self.input.cursor()
     }
 

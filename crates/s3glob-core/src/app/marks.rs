@@ -13,7 +13,7 @@ use super::driver::Matched;
 use super::scroll::Scroll;
 use crate::download::CommonDir;
 use crate::glob_matcher::{LiteralLead, PrefixResult};
-use s3glob::object::S3Object;
+use crate::object::S3Object;
 
 /// A search, as far as its matches need it: its rows and every mark made on
 /// them share one.
@@ -25,14 +25,14 @@ pub(crate) struct Source {
 
 /// A marked file, as it was listed when it was marked.
 #[derive(Debug, Clone)]
-pub(crate) struct Mark {
+pub struct Mark {
     pub(crate) object: S3Object,
     /// The search it was marked in.
     pub(crate) source: Arc<Source>,
 }
 
 impl Mark {
-    pub(crate) fn object(&self) -> &S3Object {
+    pub fn object(&self) -> &S3Object {
         &self.object
     }
 }
@@ -52,7 +52,7 @@ pub(crate) enum Marking {
 
 /// Why a row can't be marked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MarkRefusal {
+pub enum MarkRefusal {
     /// A common prefix, which holds no data.
     Prefix,
 }
@@ -67,7 +67,7 @@ pub(crate) fn can_mark(row: &PrefixResult) -> Result<&S3Object, MarkRefusal> {
 
 /// Every marked file, by key. There is one bucket, so a key is one file.
 #[derive(Debug, Default)]
-pub(crate) struct Marks {
+pub struct Marks {
     files: BTreeMap<String, Mark>,
     /// The count and size of `files`.
     total: Matched,
@@ -75,7 +75,7 @@ pub(crate) struct Marks {
     /// each. Never one with none.
     sources: BTreeMap<String, (Arc<Source>, usize)>,
     /// Marks and searches looked at by reads, to test what a draw costs.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     looked: std::sync::atomic::AtomicUsize,
 }
 
@@ -116,20 +116,20 @@ impl Marks {
         *self = Marks::default();
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn look(&self) {
         self.looked
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// How much reads have looked at since this was last asked.
-    #[cfg(test)]
-    pub(super) fn take_looked(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn take_looked(&self) -> usize {
         self.looked.swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub(crate) fn contains(&self, key: &str) -> bool {
-        #[cfg(test)]
+    pub fn contains(&self, key: &str) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
         self.look();
         self.files.contains_key(key)
     }
@@ -138,7 +138,7 @@ impl Marks {
         self.files.is_empty()
     }
 
-    pub(crate) fn total(&self) -> Matched {
+    pub fn total(&self) -> Matched {
         self.total
     }
 
@@ -151,7 +151,7 @@ impl Marks {
     /// key; `None` with no marks.
     pub(crate) fn lead(&self) -> Option<LiteralLead> {
         let mut leads = self.sources.values().map(|(source, _)| {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             self.look();
             &source.lead
         });
@@ -178,7 +178,7 @@ impl Marks {
     /// Every walk over the marks is this one.
     fn marks(&self) -> impl Iterator<Item = &Mark> {
         self.files.values().inspect(|_| {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             self.look();
         })
     }
@@ -223,7 +223,7 @@ mod tests {
     impl Source {
         /// The source of a search for `glob`, its lead read by the real
         /// parser.
-        pub(in crate::tui) fn of(glob: &str) -> Arc<Source> {
+        pub(in crate::app) fn of(glob: &str) -> Arc<Source> {
             let options = GlobOptions {
                 delimiter: '/',
                 cross_delim: false,
@@ -289,7 +289,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(s3glob::proptest_support::config(256))]
+        #![proptest_config(crate::proptest_support::config(256))]
 
         /// What is kept as marks come and go is what a plain list of them,
         /// counted afresh after every step, gives.

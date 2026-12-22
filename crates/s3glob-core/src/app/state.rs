@@ -7,10 +7,10 @@ use super::limit::LimitBox;
 use super::line_edit::LineBox;
 use super::sheet::Sheet;
 
-/// The control that keys go to. Keys and clicks move it (`tui::input`, its
+/// The control that keys go to. Keys and clicks move it (`app::input`, its
 /// only writer); the focused control draws a thick border.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Focus {
+pub enum Focus {
     /// The glob pattern box: printable keys edit the pattern.
     Pattern,
     /// The Download button beside the pattern box.
@@ -26,8 +26,8 @@ pub(crate) enum Focus {
 
 impl Focus {
     /// Every control, in Tab order.
-    #[cfg(test)]
-    pub(crate) const ALL: [Focus; 5] = [
+    #[cfg(any(test, feature = "test-support"))]
+    pub const ALL: [Focus; 5] = [
         Focus::Pattern,
         Focus::Download,
         Focus::Limit,
@@ -69,14 +69,14 @@ impl Focus {
 
 /// Whether the limit control is on the screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LimitShown {
+pub enum LimitShown {
     Yes,
     No,
 }
 
 impl LimitShown {
     /// Shown exactly when there is a box to show.
-    pub(crate) fn of(limit: Option<&LimitBox>) -> Self {
+    pub fn of(limit: Option<&LimitBox>) -> Self {
         match limit {
             Some(_) => LimitShown::Yes,
             None => LimitShown::No,
@@ -84,7 +84,7 @@ impl LimitShown {
     }
 }
 
-pub(crate) struct App {
+pub struct App {
     /// The bucket every pattern is matched in.
     pub(super) bucket: String,
     /// Read it through [`App::focus`].
@@ -114,39 +114,39 @@ impl App {
     }
 
     /// The bucket every pattern is matched in.
-    pub(crate) fn bucket(&self) -> &str {
+    pub fn bucket(&self) -> &str {
         &self.bucket
     }
 
     /// The pattern box.
-    pub(crate) fn pattern(&self) -> &LineBox {
+    pub fn pattern(&self) -> &LineBox {
         &self.pattern
     }
 
     /// The download sheet, while it is open.
-    pub(crate) fn sheet(&self) -> Option<&Sheet> {
+    pub fn sheet(&self) -> Option<&Sheet> {
         self.sheet.as_ref()
     }
 
     /// The queries' and the downloads' state.
-    pub(crate) fn view(&self) -> &QueryView {
+    pub fn view(&self) -> &QueryView {
         &self.view
     }
 
     /// The control that has focus.
-    pub(crate) fn focus(&self) -> Focus {
+    pub fn focus(&self) -> Focus {
         self.focus.get(LimitShown::of(self.limit_box()))
     }
 
     /// Whether a press, a click or the wheel does anything. The open sheet
     /// covers the rows, and a click elsewhere would move the focus from under
     /// it.
-    pub(crate) fn takes_mouse(&self) -> bool {
+    pub fn takes_mouse(&self) -> bool {
         self.sheet.is_none()
     }
 
     /// The limit control, while it is shown.
-    pub(crate) fn limit_box(&self) -> Option<&LimitBox> {
+    pub fn limit_box(&self) -> Option<&LimitBox> {
         self.view.limit_box(self.pattern.value())
     }
 }

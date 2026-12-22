@@ -26,19 +26,19 @@ use crate::glob_matcher::{GlobOptions, PrefixResult};
 use crate::listing::fake::FakeKeyspace;
 use crate::listing::parked::Parked;
 use crate::listing::{PageRequest, PageSource};
+use crate::object::S3Object;
 use crate::run_control::ErrorPolicy;
 use crate::session::{Clock, ListedAt, QueryEvent, RunState};
-use s3glob::object::S3Object;
 
-pub(crate) fn at(secs: u64) -> ListedAt {
+pub fn at(secs: u64) -> ListedAt {
     ListedAt::from_clock(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
 }
 
 /// Listing times the cache and the status line read.
-pub(crate) struct TestClock(AtomicU64);
+pub struct TestClock(AtomicU64);
 
 impl TestClock {
-    pub(crate) fn set(&self, secs: u64) {
+    pub fn set(&self, secs: u64) {
         self.0.store(secs, Ordering::SeqCst);
     }
 }
@@ -49,7 +49,7 @@ impl Clock for TestClock {
     }
 }
 
-pub(crate) fn glob_options(max_prefixes: usize) -> GlobOptions {
+pub fn glob_options(max_prefixes: usize) -> GlobOptions {
     GlobOptions {
         delimiter: '/',
         cross_delim: false,
@@ -59,17 +59,17 @@ pub(crate) fn glob_options(max_prefixes: usize) -> GlobOptions {
     }
 }
 
-pub(crate) fn small(n: usize) -> NonZeroUsize {
+pub fn small(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).unwrap()
 }
 
-pub(crate) const KEYS: [&str; 4] = ["foo/a", "foo/b", "foo/c", "bar/x"];
+pub const KEYS: [&str; 4] = ["foo/a", "foo/b", "foo/c", "bar/x"];
 
-pub(crate) const CANCELLED: RunState = RunState::Incomplete(crate::session::Partial::Cancelled);
-pub(crate) const FAILED: RunState = RunState::Incomplete(crate::session::Partial::Failed);
+pub const CANCELLED: RunState = RunState::Incomplete(crate::session::Partial::Cancelled);
+pub const FAILED: RunState = RunState::Incomplete(crate::session::Partial::Failed);
 
 /// A measure in which each character is this wide.
-pub(crate) struct Chars(pub(crate) usize);
+pub struct Chars(pub(crate) usize);
 
 impl Fit for Chars {
     fn width(&self, text: &str) -> usize {
@@ -82,22 +82,22 @@ impl Fit for Chars {
 }
 
 /// What the driver under test runs on.
-pub(crate) struct Fixture<S: PageSource> {
-    pub(crate) clock: Arc<TestClock>,
-    pub(crate) cache: Arc<Cache<S>>,
+pub struct Fixture<S: PageSource> {
+    pub clock: Arc<TestClock>,
+    pub cache: Arc<Cache<S>>,
     /// What downloads come from.
-    pub(crate) s3: FakeS3,
+    pub s3: FakeS3,
 }
 
 /// What one step woke for, and what the loop does next.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Step<F> {
-    pub(crate) input: &'static str,
-    pub(crate) flow: F,
+pub struct Step<F> {
+    pub input: &'static str,
+    pub flow: F,
 }
 
 /// The name a [`Step`] gives `input`.
-pub(crate) fn input_name(input: &Input) -> &'static str {
+pub fn input_name(input: &Input) -> &'static str {
     match input {
         Input::Key { .. } => "key",
         Input::Press | Input::Click(_) | Input::Wheel { .. } => "mouse",
@@ -114,14 +114,14 @@ pub(crate) fn input_name(input: &Input) -> &'static str {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum PhaseKind {
+pub enum PhaseKind {
     Idle,
     Running,
     Ending,
     Ended,
 }
 
-pub(crate) const PHASES: [PhaseKind; 4] = [
+pub const PHASES: [PhaseKind; 4] = [
     PhaseKind::Idle,
     PhaseKind::Running,
     PhaseKind::Ending,
@@ -129,7 +129,7 @@ pub(crate) const PHASES: [PhaseKind; 4] = [
 ];
 
 /// The name of the current phase, as [`PhaseKind`]'s `Debug` has it.
-pub(crate) fn phase(h: &impl Drive) -> &'static str {
+pub fn phase(h: &impl Drive) -> &'static str {
     match h.app().view().phase() {
         Phase::Idle => "Idle",
         Phase::Running(_) => "Running",
@@ -145,9 +145,9 @@ fn park_late_foo(request: &PageRequest, _n: usize) -> bool {
 }
 
 /// `p/` pages of a recursive listing from this one on park.
-pub(crate) const PARK_AT: usize = 5;
+pub const PARK_AT: usize = 5;
 
-pub(crate) fn park_late_p(request: &PageRequest, n: usize) -> bool {
+pub fn park_late_p(request: &PageRequest, n: usize) -> bool {
     request.prefix == "p/"
         && request.delimiter.is_none()
         && request.max_keys.is_none()
@@ -155,14 +155,14 @@ pub(crate) fn park_late_p(request: &PageRequest, n: usize) -> bool {
 }
 
 /// Five directories, each holding `x`, `y` and `z`.
-pub(crate) fn five_dirs() -> Vec<String> {
+pub fn five_dirs() -> Vec<String> {
     (0..5)
         .flat_map(|i| ["x", "y", "z"].map(|k| format!("d{i}/{k}")))
         .collect()
 }
 
 /// Every file under `dir`, relative to it, sorted.
-pub(crate) fn files(dir: &Path) -> Vec<String> {
+pub fn files(dir: &Path) -> Vec<String> {
     let mut found = Vec::new();
     let mut dirs = vec![dir.to_owned()];
     while let Some(next) = dirs.pop() {
@@ -180,19 +180,19 @@ pub(crate) fn files(dir: &Path) -> Vec<String> {
     found
 }
 
-pub(crate) fn file(key: &str, size: i64) -> PrefixResult {
+pub fn file(key: &str, size: i64) -> PrefixResult {
     PrefixResult::Object(S3Object {
         size,
         ..object(key)
     })
 }
 
-pub(crate) fn prefix(key: &str) -> PrefixResult {
+pub fn prefix(key: &str) -> PrefixResult {
     PrefixResult::Prefix(key.to_owned())
 }
 
 /// One of every refusal: a new one fails to compile in [`refusal_index`].
-pub(crate) fn refusals() -> [StartRefusal; 8] {
+pub fn refusals() -> [StartRefusal; 8] {
     let all = [
         StartRefusal::NoMatchesYet,
         StartRefusal::NoMatches,
@@ -226,16 +226,16 @@ fn refusal_index(refusal: &StartRefusal) -> usize {
 }
 
 /// Why the open sheet can't start, if it can't.
-pub(crate) fn plan_refusal(h: &impl Drive) -> Option<StartRefusal> {
+pub fn plan_refusal(h: &impl Drive) -> Option<StartRefusal> {
     sheet::plan(h.app().sheet().unwrap(), h.app().view()).err()
 }
 
-pub(crate) const RESULTS_SHOW: [ResultsShow; 2] = [ResultsShow::Search, ResultsShow::MarkedList];
+pub const RESULTS_SHOW: [ResultsShow; 2] = [ResultsShow::Search, ResultsShow::MarkedList];
 
-pub(crate) const LIMIT_SHOWN: [LimitShown; 2] = [LimitShown::No, LimitShown::Yes];
+pub const LIMIT_SHOWN: [LimitShown; 2] = [LimitShown::No, LimitShown::Yes];
 
 /// Every value of `Panes`.
-pub(crate) fn all_panes() -> Vec<Panes> {
+pub fn all_panes() -> Vec<Panes> {
     let mut all = Vec::new();
     for results_at in [ResultsAt::FirstRow, ResultsAt::Below, ResultsAt::OffScreen] {
         for results in RESULTS_SHOW {
@@ -252,7 +252,7 @@ pub(crate) fn all_panes() -> Vec<Panes> {
 }
 
 /// The hints of `focus` with a download running or not, and marks or none.
-pub(crate) fn every_hint(focus: Focus, shown: LimitShown, panes: Panes) -> Vec<&'static [Hint]> {
+pub fn every_hint(focus: Focus, shown: LimitShown, panes: Panes) -> Vec<&'static [Hint]> {
     [LiveDownload::No, LiveDownload::Yes]
         .into_iter()
         .flat_map(|live| {
@@ -262,7 +262,11 @@ pub(crate) fn every_hint(focus: Focus, shown: LimitShown, panes: Panes) -> Vec<&
 }
 
 /// A driver under test, in an app: the core's own tests, or a toolkit's.
-pub(crate) trait Drive: Sized {
+#[expect(
+    async_fn_in_trait,
+    reason = "only tests await these, on one thread, so no caller needs them to be `Send`"
+)]
+pub trait Drive: Sized {
     type Source: PageSource;
     /// What the app's loop does after an input.
     type Flow;

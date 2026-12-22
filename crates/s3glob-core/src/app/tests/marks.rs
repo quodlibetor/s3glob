@@ -5,11 +5,11 @@
 use assert_fs::TempDir;
 
 use super::*;
-use crate::tui::downloads::DownloadOf;
-use crate::tui::driver::{EscDoes, Question, Target};
-use crate::tui::input::HasMarks;
-use crate::tui::marks::{Marks, Source};
-use crate::tui::sheet::{About, BoxHolds, Listing, Offer, Opener, StartRefusal, What};
+use crate::app::downloads::DownloadOf;
+use crate::app::driver::{EscDoes, Question, Target};
+use crate::app::input::HasMarks;
+use crate::app::marks::{Marks, Source};
+use crate::app::sheet::{About, BoxHolds, Listing, Offer, Opener, StartRefusal, What};
 
 const SPACE: KeyCode = KeyCode::Char(' ');
 const D: KeyCode = KeyCode::Char('d');

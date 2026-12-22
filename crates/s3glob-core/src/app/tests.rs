@@ -41,9 +41,9 @@ use crate::glob_matcher::{PrefixLimit, PrefixResult};
 use crate::listing::fake::{FakeKeyspace, FakeRequest};
 use crate::listing::parked::Parked;
 use crate::listing::{PageRequest, PageSource};
+use crate::object::S3Object;
 use crate::run_control::{ErrorPolicy, Lost};
 use crate::session::{Clock as _, CoverageReport, Failure, QueryEvent, RunState, TerminalStatus};
-use s3glob::object::S3Object;
 
 /// An app with nothing of its own: the driver, and the inputs sent to it.
 struct Harness<S: PageSource> {

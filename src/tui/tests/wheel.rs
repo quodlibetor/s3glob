@@ -9,7 +9,7 @@ use assert_fs::TempDir;
 use ratatui::style::Modifier;
 
 use super::*;
-use crate::tui::sheet::Field;
+use s3glob::app::sheet::Field;
 
 /// A list that the wheel turns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

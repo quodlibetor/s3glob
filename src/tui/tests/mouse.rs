@@ -10,8 +10,8 @@ use tui_panel_select::ClipboardMode;
 
 use super::*;
 use crate::tui::render;
-use crate::tui::scroll::Wheel;
 use crate::tui::select::{Notice, Run, Selection, runs};
+use s3glob::app::scroll::Wheel;
 
 pub(super) const LEFT_DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
 pub(super) const LEFT_DRAG: MouseEventKind = MouseEventKind::Drag(MouseButton::Left);

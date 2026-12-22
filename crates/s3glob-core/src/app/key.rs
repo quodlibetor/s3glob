@@ -3,14 +3,14 @@
 
 /// A key that was pressed. A release or a repeat is none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Key {
-    pub(crate) code: KeyCode,
-    pub(crate) modifiers: Modifiers,
+pub struct Key {
+    pub code: KeyCode,
+    pub modifiers: Modifiers,
 }
 
 /// Which key, as far as any rule tells keys apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum KeyCode {
+pub enum KeyCode {
     /// The character it types, in the case that Shift gives it.
     Char(char),
     Enter,
@@ -36,20 +36,20 @@ pub(crate) enum KeyCode {
 /// The modifiers held with a key. The line edits match them exactly, so an
 /// app gives every one it is told of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Modifiers {
-    pub(crate) shift: bool,
-    pub(crate) ctrl: bool,
+pub struct Modifiers {
+    pub shift: bool,
+    pub ctrl: bool,
     /// Option on a Mac.
-    pub(crate) alt: bool,
+    pub alt: bool,
     /// Cmd on a Mac, the Windows key elsewhere.
-    pub(crate) sup: bool,
+    pub sup: bool,
     /// A Meta key apart from Alt, which only some terminals report.
-    pub(crate) meta: bool,
-    pub(crate) hyper: bool,
+    pub meta: bool,
+    pub hyper: bool,
 }
 
 impl Modifiers {
-    pub(crate) const NONE: Modifiers = Modifiers {
+    pub const NONE: Modifiers = Modifiers {
         shift: false,
         ctrl: false,
         alt: false,
@@ -91,7 +91,7 @@ impl Modifiers {
 }
 
 impl Key {
-    pub(crate) fn new(code: KeyCode, modifiers: Modifiers) -> Self {
+    pub fn new(code: KeyCode, modifiers: Modifiers) -> Self {
         Key { code, modifiers }
     }
 

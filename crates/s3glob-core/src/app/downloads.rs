@@ -18,7 +18,7 @@ use crate::run_control::{ErrorPolicy, Lost, RunControl, RunEnd, StopCause};
 /// What a download covers: which part of its query's matches, or the
 /// marked files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SetOf {
+pub enum SetOf {
     /// Every match of a listing that completed.
     Whole,
     /// The matches there were while the listing was still running.
@@ -36,7 +36,7 @@ pub(crate) enum SetOf {
 
 /// What a download is of, and so the history entry that shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum DownloadOf {
+pub enum DownloadOf {
     /// The matches of a glob.
     Glob(String),
     /// The marked files.
@@ -94,7 +94,7 @@ impl DownloadOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct DownloadEnd {
+pub struct DownloadEnd {
     pub(crate) outcome: DownloadOutcome,
     pub(crate) set: SetOf,
     pub(crate) lost: Vec<Lost>,
@@ -118,7 +118,7 @@ enum State {
 }
 
 /// One download.
-pub(crate) struct Download {
+pub struct Download {
     of: DownloadOf,
     to: PathBuf,
     /// What it takes, the prefixes it leaves out included.
@@ -271,13 +271,13 @@ impl Download {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn failed(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn failed(&self) -> usize {
         self.tally.failed
     }
 
-    #[cfg(test)]
-    pub(crate) fn state_name(&self) -> &'static str {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn state_name(&self) -> &'static str {
         match &self.state {
             State::Live {
                 feed: Feed::Growing(_),
@@ -294,7 +294,7 @@ impl Download {
 
 /// What a history entry shows of its downloads.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum EntryDownload {
+pub enum EntryDownload {
     /// Every live one, summed.
     Live {
         files: usize,
@@ -321,7 +321,7 @@ pub(crate) enum EntryDownload {
 
 /// The one summary of the downloads on an entry: those of `downloads`, in
 /// start order, that are `of` what it stands for.
-pub(crate) fn of_entry(downloads: &[Download], of: &DownloadOf) -> Option<EntryDownload> {
+pub fn of_entry(downloads: &[Download], of: &DownloadOf) -> Option<EntryDownload> {
     let mut live: Option<EntryDownload> = None;
     let mut ended = None;
     for download in downloads.iter().filter(|d| d.of == *of) {

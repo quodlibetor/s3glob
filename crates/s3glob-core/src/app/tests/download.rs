@@ -8,16 +8,16 @@
 use assert_fs::TempDir;
 
 use super::*;
+use crate::app::downloads::{DownloadEnd, DownloadOutcome, EntryDownload, SetOf};
+use crate::app::driver::STOP_WAIT;
+use crate::app::scroll::Wheel;
+use crate::app::sheet::{
+    About, Offer, PlannedSet, Sheet, SheetOutcome, SheetSettings, StartRefusal, What, set_words,
+};
+use crate::app::status::{Age, QueryState, StatusLine};
 use crate::cache::{Break, Cache};
 use crate::download::fake::{Disk, DiskFault, names};
 use crate::session::HistoryEntry;
-use crate::tui::downloads::{DownloadEnd, DownloadOutcome, EntryDownload, SetOf};
-use crate::tui::driver::STOP_WAIT;
-use crate::tui::scroll::Wheel;
-use crate::tui::sheet::{
-    About, Offer, PlannedSet, Sheet, SheetOutcome, SheetSettings, StartRefusal, What, set_words,
-};
-use crate::tui::status::{Age, QueryState, StatusLine};
 
 impl<S: PageSource> Harness<S> {
     /// Until every notification sent by now has been read: on the paused

@@ -1,38 +1,20 @@
 //! `s3glob tui`: the interactive terminal app.
 //!
-//! ARCHITECTURE.md § *TUI* is the design. [`state`] holds what is shown
-//! and where focus is, [`render`] draws it ([`line_view`] decides what a
-//! text box shows), [`input`] maps keys and clicks onto it, [`select`]
-//! holds the text selected with the mouse and [`clipboard`] sends it,
-//! [`limit`] is the limit control's number, [`sheet`] what a download will
-//! take and [`downloads`] the ones started, [`driver`] runs the queries,
-//! [`screen`] turns the terminal's events into its inputs, [`status`] words
-//! their state, [`stop`] says when a signal or the end of
-//! the input must end the TUI; this module owns the terminal and the event
-//! loop.
+//! ARCHITECTURE.md § *TUI* is the design. What is shown, what a key or a
+//! click does and the queries behind it are the shared core's, [`s3glob::app`].
+//! Here [`screen`] turns the terminal's events into the core's inputs, with
+//! [`keys`] for the keys; [`render`] draws its state ([`line_view`] decides
+//! what a text box shows); [`select`] holds the text selected with the mouse
+//! and [`clipboard`] sends it; [`stop`] says when a signal or the end of the
+//! input must end the TUI; this module owns the terminal and the event loop.
 
-#[cfg(test)]
-mod app_tests;
 mod clipboard;
-mod downloads;
-mod driver;
-mod input;
-mod key;
 mod keys;
-mod limit;
-mod line_edit;
 mod line_view;
-mod marks;
 mod render;
 mod screen;
-mod scroll;
 mod select;
-mod sheet;
-mod state;
-mod status;
 mod stop;
-#[cfg(test)]
-mod testing;
 #[cfg(test)]
 mod tests;
 
@@ -60,7 +42,7 @@ use ratatui::crossterm::terminal::{
 use tui_panel_select::ClipboardMode;
 
 pub(crate) use clipboard::Env as ClipboardEnv;
-pub(crate) use driver::Config;
+pub(crate) use s3glob::app::driver::Config;
 use screen::{Flow, Screen};
 use stop::{Stop, Stops};
 

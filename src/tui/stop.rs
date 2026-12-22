@@ -73,7 +73,7 @@ mod sources {
     /// How long a clean exit may take after a stop signal, in seconds: the
     /// downloads' `STOP_WAIT`, and as much again.
     const END_WITHIN: libc::c_uint = 4;
-    const _: () = assert!(END_WITHIN as u64 >= 2 * crate::tui::driver::STOP_WAIT.as_secs());
+    const _: () = assert!(END_WITHIN as u64 >= 2 * s3glob::app::driver::STOP_WAIT.as_secs());
 
     /// The process's stop signals and the end of the terminal's input.
     pub(crate) struct Stops {

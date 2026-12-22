@@ -11,7 +11,7 @@
 
 /// The selection's index and the first index shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Scroll {
+pub struct Scroll {
     pub(crate) selected: usize,
     pub(crate) offset: usize,
     /// Set afresh by whatever returns a `Scroll`. `follow` needs what was so
@@ -31,15 +31,15 @@ enum Keeps {
 /// What to draw: `shown` items from `offset`, then, when `more > 0`, a line
 /// counting the items below the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Window {
-    pub(crate) offset: usize,
+pub struct Window {
+    pub offset: usize,
     pub(crate) shown: usize,
-    pub(crate) more: usize,
+    pub more: usize,
 }
 
 impl Window {
     /// The indices of the items shown.
-    pub(crate) fn items(self) -> std::ops::Range<usize> {
+    pub fn items(self) -> std::ops::Range<usize> {
         self.offset..self.offset + self.shown
     }
 }
@@ -57,19 +57,19 @@ pub(crate) enum Move {
 
 /// A turn of the wheel, in items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Wheel {
+pub enum Wheel {
     Up(usize),
     Down(usize),
 }
 
 impl Scroll {
     /// The selected item.
-    pub(crate) fn selected(&self) -> usize {
+    pub fn selected(&self) -> usize {
         self.selected
     }
 
     /// The first item shown.
-    pub(crate) fn offset(&self) -> usize {
+    pub fn offset(&self) -> usize {
         self.offset
     }
 
@@ -97,7 +97,7 @@ impl Scroll {
     }
 
     /// Whether the wheel has left the selection outside the window.
-    pub(crate) fn off_screen(self) -> bool {
+    pub fn off_screen(self) -> bool {
         self.keeps == Keeps::Window
     }
 
@@ -150,7 +150,7 @@ impl Scroll {
     }
 
     /// The window to draw for `len` items in `height`.
-    pub(crate) fn window(self, len: usize, height: usize) -> Window {
+    pub fn window(self, len: usize, height: usize) -> Window {
         let Scroll {
             selected: _,
             offset,
@@ -341,7 +341,7 @@ mod tests {
     #[test]
     fn scroll_follow_matches_the_brute_force_window() {
         let seen = Seen::default();
-        proptest!(s3glob::proptest_support::config(256), |(
+        proptest!(crate::proptest_support::config(256), |(
             mut len in 0usize..40,
             mut height in 0usize..10,
             start in (0usize..45, 0usize..45),

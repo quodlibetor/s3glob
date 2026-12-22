@@ -17,17 +17,17 @@ use ratatui::layout::{Position, Rect, Size};
 use tui_panel_select::ClipboardMode;
 
 use super::clipboard;
-use super::driver::{self, Config, Driver, Selected, Target, Viewport};
-use super::input::Pane;
 use super::keys;
 use super::render::{self, Shown, TextSelection};
-use super::scroll::Wheel;
 use super::select::{Act, Button, PaneText, Selection};
-use super::state::{App, Focus, LimitShown};
 use super::stop::Stop;
 use crate::cache::Cache;
 use crate::listing::PageSource;
 use crate::session::ListedAt;
+use s3glob::app::driver::{self, Config, Driver, Selected, Target, Viewport};
+use s3glob::app::input::Pane;
+use s3glob::app::scroll::Wheel;
+use s3glob::app::state::{App, Focus, LimitShown};
 
 /// How far one turn of the wheel scrolls a pane, in screen rows.
 const WHEEL_ROWS: u16 = 3;

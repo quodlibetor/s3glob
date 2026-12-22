@@ -32,19 +32,19 @@ use crate::cache::Cache;
 use crate::download::CommonDir;
 use crate::glob_matcher::{GlobOptions, LiteralLead, PrefixResult, pattern_for_match};
 use crate::listing::PageSource;
+use crate::object::S3Object;
 use crate::run_control::{ErrorPolicy, Lost};
 use crate::session::history::EntryId;
 use crate::session::{
     Failure, HistoryEntry, ListedAt, QueryEvent, QueryHandle, Session, SessionOptions,
     Supersession, TerminalStatus,
 };
-use s3glob::object::S3Object;
 
 /// How long typing must pause before the pattern is issued. About the pause
 /// between words for a quick typist; the choice would be the same at 150 or
 /// 300 ms, since a needless query costs a cancel and a cache-served replan,
 /// never a wrong answer.
-pub(crate) const DEBOUNCE: Duration = Duration::from_millis(200);
+pub const DEBOUNCE: Duration = Duration::from_millis(200);
 
 /// How often the age's words and a stale cache size are refreshed.
 const TICK: Duration = Duration::from_secs(1);
@@ -56,7 +56,7 @@ pub(crate) const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
 /// How long the TUI's end waits for the downloads it stopped to remove
 /// their temporary files. It takes a disk that doesn't answer to need more.
-pub(crate) const STOP_WAIT: Duration = Duration::from_secs(2);
+pub const STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// One issued query, numbered by the driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,14 +65,14 @@ pub(crate) struct QueryId(u64);
 /// What a query matched. A common prefix has no size, so `bytes` is the
 /// objects' alone and the two are counted apart.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Matched {
-    pub(crate) objects: usize,
-    pub(crate) prefixes: usize,
-    pub(crate) bytes: u64,
+pub struct Matched {
+    pub objects: usize,
+    pub prefixes: usize,
+    pub bytes: u64,
 }
 
 impl Matched {
-    pub(crate) fn total(self) -> usize {
+    pub fn total(self) -> usize {
         self.objects + self.prefixes
     }
 
@@ -112,8 +112,8 @@ fn size_of(object: &S3Object) -> u64 {
 
 /// What a query has sent so far.
 #[derive(Debug, Default)]
-pub(crate) struct Progress {
-    pub(crate) matched: Matched,
+pub struct Progress {
+    pub matched: Matched,
     /// The messages of its `ListingFailed` events.
     pub(crate) failures: Vec<String>,
     /// The limit control, once the query stopped at the prefix limit.
@@ -121,7 +121,7 @@ pub(crate) struct Progress {
 }
 
 /// The current query while its events are read.
-pub(crate) struct Running {
+pub struct Running {
     id: QueryId,
     pattern: String,
     /// The only handle whose events the loop reads.
@@ -130,7 +130,7 @@ pub(crate) struct Running {
 }
 
 /// The current query once its stream has ended, until its finish resolves.
-pub(crate) struct Ending {
+pub struct Ending {
     id: QueryId,
     pattern: String,
     /// `QueryHandle::literal_lead`: `None` exactly for a rejected glob.
@@ -139,7 +139,7 @@ pub(crate) struct Ending {
 }
 
 /// The current query with its terminal status.
-pub(crate) struct Ended {
+pub struct Ended {
     id: QueryId,
     pattern: String,
     matched: Matched,
@@ -147,7 +147,7 @@ pub(crate) struct Ended {
     limit: Option<LimitBox>,
 }
 
-pub(crate) enum Phase {
+pub enum Phase {
     /// The pattern is empty, or nothing has been issued.
     Idle,
     Running(Running),
@@ -167,7 +167,7 @@ impl Phase {
     }
 
     /// The current query's pattern, the last issued; `None` in `Idle`.
-    pub(crate) fn pattern(&self) -> Option<&str> {
+    pub fn pattern(&self) -> Option<&str> {
         match self {
             Phase::Idle => None,
             Phase::Running(r) => Some(&r.pattern),
@@ -197,7 +197,7 @@ impl Phase {
 }
 
 /// The view of a phase that the status line reads.
-pub(crate) enum PhaseView<'a> {
+pub enum PhaseView<'a> {
     Idle,
     /// `Running` or `Ending`.
     Listing(&'a Progress),
@@ -208,7 +208,7 @@ pub(crate) enum PhaseView<'a> {
 }
 
 impl Phase {
-    pub(crate) fn view(&self) -> PhaseView<'_> {
+    pub fn view(&self) -> PhaseView<'_> {
         match self {
             Phase::Idle => PhaseView::Idle,
             Phase::Running(r) => PhaseView::Listing(&r.progress),
@@ -223,7 +223,7 @@ impl Phase {
 
 /// How a query ended, from its `TerminalStatus`.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Outcome {
+pub enum Outcome {
     Complete,
     Incomplete {
         messages: Vec<String>,
@@ -245,7 +245,7 @@ pub(crate) enum RowsState {
 }
 
 /// The matches of one query, its owner.
-pub(crate) struct Rows {
+pub struct Rows {
     owner: QueryId,
     /// The owner's glob and its lead. A rejected glob has no lead, so it
     /// never builds rows.
@@ -329,7 +329,7 @@ impl Rows {
 /// What the person was asked. The next press of a key or of the left button
 /// withdraws it; the same key again answers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Question {
+pub enum Question {
     /// By `q`, while a download runs: stop it and quit?
     Quit,
     /// By Esc in the results: clear all the marks?
@@ -378,7 +378,7 @@ enum HistorySelected {
 
 /// An item of the history pane.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum HistoryItem<'a> {
+pub enum HistoryItem<'a> {
     /// The marked files, above the newest query.
     Marked,
     Query(&'a HistoryEntry),
@@ -386,7 +386,7 @@ pub(crate) enum HistoryItem<'a> {
 
 impl HistoryItem<'_> {
     /// The downloads that are shown on it.
-    pub(crate) fn download_of(self) -> DownloadOf {
+    pub fn download_of(self) -> DownloadOf {
         match self {
             HistoryItem::Marked => DownloadOf::Marked,
             HistoryItem::Query(entry) => DownloadOf::Glob(entry.glob().to_owned()),
@@ -396,14 +396,14 @@ impl HistoryItem<'_> {
 
 /// A row of what the results show.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum ResultsRow<'a> {
+pub enum ResultsRow<'a> {
     Match(&'a PrefixResult),
     /// A file of the marked list.
     Marked(&'a Mark),
 }
 
 impl<'a> ResultsRow<'a> {
-    pub(crate) fn key(self) -> &'a str {
+    pub fn key(self) -> &'a str {
         match self {
             ResultsRow::Match(PrefixResult::Object(object)) => &object.key,
             ResultsRow::Match(PrefixResult::Prefix(prefix)) => prefix,
@@ -414,15 +414,15 @@ impl<'a> ResultsRow<'a> {
 
 /// How many whole items each pane has room for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Viewport {
-    pub(crate) results: usize,
-    pub(crate) history: usize,
+pub struct Viewport {
+    pub results: usize,
+    pub history: usize,
 }
 
 /// Whether the app holds text that is selected on the screen. The app drops
 /// it at a key press, whatever the key does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Selected {
+pub enum Selected {
     Nothing,
     /// In a pane, or a press or a drag there still goes on.
     InPane,
@@ -431,7 +431,7 @@ pub(crate) enum Selected {
 /// A row of a pane, from [`QueryView::row_ref`]. It goes on naming that row,
 /// or nothing once the row is gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RowRef(RowAt);
+pub struct RowRef(RowAt);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowAt {
@@ -445,7 +445,7 @@ enum RowAt {
 
 /// What a click is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Target {
+pub enum Target {
     Pattern,
     Limit,
     Download,
@@ -455,7 +455,7 @@ pub(crate) enum Target {
 }
 
 /// The queries' and the downloads' state as shown. Only `Driver::apply` writes it.
-pub(crate) struct QueryView {
+pub struct QueryView {
     phase: Phase,
     rows: Option<Rows>,
     /// `Session::history()` as of the last input: the TUI keeps no record
@@ -506,24 +506,24 @@ impl Default for QueryView {
 }
 
 impl QueryView {
-    pub(crate) fn phase(&self) -> &Phase {
+    pub fn phase(&self) -> &Phase {
         &self.phase
     }
 
     /// The search's rows, which the marked list can be in place of.
-    pub(crate) fn rows(&self) -> Option<&Rows> {
+    pub fn rows(&self) -> Option<&Rows> {
         self.rows.as_ref()
     }
 
-    pub(crate) fn marks(&self) -> &Marks {
+    pub fn marks(&self) -> &Marks {
         &self.marks
     }
 
-    pub(crate) fn mark_refused(&self) -> Option<MarkRefusal> {
+    pub fn mark_refused(&self) -> Option<MarkRefusal> {
         self.mark_refused
     }
 
-    pub(crate) fn results_show(&self) -> ResultsShow {
+    pub fn results_show(&self) -> ResultsShow {
         match &self.marked_list {
             Some(_) => ResultsShow::MarkedList,
             None => ResultsShow::Search,
@@ -531,7 +531,7 @@ impl QueryView {
     }
 
     /// How many rows the results have, on screen or not.
-    pub(crate) fn results_len(&self) -> usize {
+    pub fn results_len(&self) -> usize {
         match (&self.marked_list, &self.rows) {
             (Some(list), _) => list.files().len(),
             (None, Some(rows)) => rows.items.len(),
@@ -539,7 +539,7 @@ impl QueryView {
         }
     }
 
-    pub(crate) fn results_scroll(&self) -> Scroll {
+    pub fn results_scroll(&self) -> Scroll {
         match (&self.marked_list, &self.rows) {
             (Some(list), _) => list.scroll,
             (None, Some(rows)) => rows.scroll,
@@ -547,7 +547,7 @@ impl QueryView {
         }
     }
 
-    pub(crate) fn results_row(&self, index: usize) -> Option<ResultsRow<'_>> {
+    pub fn results_row(&self, index: usize) -> Option<ResultsRow<'_>> {
         match (&self.marked_list, &self.rows) {
             (Some(list), _) => list.files().get(index).map(ResultsRow::Marked),
             (None, Some(rows)) => rows.items.get(index).map(ResultsRow::Match),
@@ -557,8 +557,8 @@ impl QueryView {
 
     /// The queries of the history, newest first, as the session last
     /// reported them.
-    #[cfg(test)]
-    pub(crate) fn history(&self) -> &[HistoryEntry] {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn history(&self) -> &[HistoryEntry] {
         &self.history
     }
 
@@ -571,11 +571,11 @@ impl QueryView {
     }
 
     /// How many items the history pane has.
-    pub(crate) fn history_len(&self) -> usize {
+    pub fn history_len(&self) -> usize {
         usize::from(self.marked_entry()) + self.history.len()
     }
 
-    pub(crate) fn history_item(&self, index: usize) -> Option<HistoryItem<'_>> {
+    pub fn history_item(&self, index: usize) -> Option<HistoryItem<'_>> {
         let query = match (self.marked_entry(), index) {
             (true, 0) => return Some(HistoryItem::Marked),
             (true, _) => index - 1,
@@ -584,7 +584,7 @@ impl QueryView {
         self.history.get(query).map(HistoryItem::Query)
     }
 
-    pub(crate) fn history_scroll(&self) -> Scroll {
+    pub fn history_scroll(&self) -> Scroll {
         self.history_scroll
     }
 
@@ -593,7 +593,7 @@ impl QueryView {
         self.history_item(self.history_scroll.selected)
     }
 
-    pub(crate) fn history_at(&self) -> HistoryAt {
+    pub fn history_at(&self) -> HistoryAt {
         if self.history_scroll.off_screen() {
             return HistoryAt::OffScreen;
         }
@@ -604,14 +604,14 @@ impl QueryView {
     }
 
     /// The selected query's entry.
-    pub(crate) fn selected_entry(&self) -> Option<&HistoryEntry> {
+    pub fn selected_entry(&self) -> Option<&HistoryEntry> {
         match self.selected_item()? {
             HistoryItem::Marked => None,
             HistoryItem::Query(entry) => Some(entry),
         }
     }
 
-    pub(crate) fn downloads(&self) -> &[Download] {
+    pub fn downloads(&self) -> &[Download] {
         &self.downloads
     }
 
@@ -620,12 +620,12 @@ impl QueryView {
         downloads::of_entry(&self.downloads, &self.selected_item()?.download_of())
     }
 
-    pub(crate) fn live_downloads(&self) -> usize {
+    pub fn live_downloads(&self) -> usize {
         self.downloads.iter().filter(|d| d.is_live()).count()
     }
 
     /// The question on the screen.
-    pub(crate) fn asked(&self) -> Option<Question> {
+    pub fn asked(&self) -> Option<Question> {
         self.asked
     }
 
@@ -637,7 +637,7 @@ impl QueryView {
     }
 
     /// Whether the debounce deadline is set.
-    pub(crate) fn typing(&self) -> bool {
+    pub fn typing(&self) -> bool {
         self.deadline.is_some()
     }
 
@@ -701,7 +701,7 @@ impl QueryView {
         self.follow_history();
     }
 
-    pub(crate) fn scroll(&self, pane: Pane) -> Scroll {
+    pub fn scroll(&self, pane: Pane) -> Scroll {
         match pane {
             Pane::Results => self.results_scroll(),
             Pane::History => self.history_scroll(),
@@ -709,7 +709,7 @@ impl QueryView {
     }
 
     /// A name for the item at `index` of a pane, if it has one there.
-    pub(crate) fn row_ref(&self, pane: Pane, index: usize) -> Option<RowRef> {
+    pub fn row_ref(&self, pane: Pane, index: usize) -> Option<RowRef> {
         let at = match pane {
             Pane::Results => {
                 self.results_row(index)?;
@@ -932,20 +932,20 @@ impl QueryView {
 }
 
 /// What the TUI's queries are run with.
-pub(crate) struct Config {
+pub struct Config {
     /// The bucket's name.
-    pub(crate) bucket: String,
+    pub bucket: String,
     /// What downloads come from: the bucket that the cache lists.
-    pub(crate) objects: Bucket,
-    pub(crate) max_parallelism: usize,
+    pub objects: Bucket,
+    pub max_parallelism: usize,
     /// The pattern box's first text, issued at once when non-empty.
-    pub(crate) glob: String,
-    pub(crate) glob_options: GlobOptions,
-    pub(crate) error_policy: ErrorPolicy,
+    pub glob: String,
+    pub glob_options: GlobOptions,
+    pub error_policy: ErrorPolicy,
 }
 
 /// A query's finish, resolved.
-pub(crate) struct Finished {
+pub struct Finished {
     id: QueryId,
     pattern: String,
     matched: Matched,
@@ -970,7 +970,7 @@ impl Finished {
 }
 
 /// What the app did, or the driver waited for.
-pub(crate) enum Input {
+pub enum Input {
     Key {
         key: Key,
         selected: Selected,
@@ -1003,13 +1003,13 @@ pub(crate) enum Input {
 
 /// What the app does after an input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Flow {
+pub enum Flow {
     Continue,
     Quit,
 }
 
 /// The session, the queries still finishing, and what is shown.
-pub(crate) struct Driver<S: PageSource> {
+pub struct Driver<S: PageSource> {
     app: App,
     session: Session<Cache<S>>,
     cache: Arc<Cache<S>>,
@@ -1031,7 +1031,7 @@ pub(crate) struct Driver<S: PageSource> {
 
 impl<S: PageSource> Driver<S> {
     /// Must be called inside a tokio runtime.
-    pub(crate) fn new(cache: Arc<Cache<S>>, config: Config, viewport: Viewport) -> Self {
+    pub fn new(cache: Arc<Cache<S>>, config: Config, viewport: Viewport) -> Self {
         let Config {
             bucket,
             objects,
@@ -1079,23 +1079,23 @@ impl<S: PageSource> Driver<S> {
         driver
     }
 
-    pub(crate) fn app(&self) -> &App {
+    pub fn app(&self) -> &App {
         &self.app
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn finishing(&self) -> usize {
         self.finishing.len()
     }
 
     /// The session's history now, to check the driver's snapshot against.
-    #[cfg(test)]
-    pub(crate) fn session_history(&self) -> Vec<HistoryEntry> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn session_history(&self) -> Vec<HistoryEntry> {
         self.session.history()
     }
 
     /// Open the next sheet with this text in To.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_destination(&mut self, to: &str) {
         self.sheet_settings.set_to(to);
     }
@@ -1104,7 +1104,7 @@ impl<S: PageSource> Driver<S> {
     /// query events, so a long stream can't delay a refinement, and so do
     /// the downloads, whose clock can't starve what is below it. Every arm
     /// is cancel-safe.
-    pub(crate) async fn next_input(&mut self) -> Input {
+    pub async fn next_input(&mut self) -> Input {
         let Driver {
             app,
             session: _,
@@ -1145,7 +1145,7 @@ impl<S: PageSource> Driver<S> {
     /// Apply `input`: the one decider for the query state machine. After
     /// every input, whatever it was, the history snapshot is refreshed
     /// from the session.
-    pub(crate) fn apply(&mut self, input: Input) -> Flow {
+    pub fn apply(&mut self, input: Input) -> Flow {
         let flow = self.apply_input(input);
         let history = self.session.history();
         self.app.view.refresh_history(history);
@@ -1360,7 +1360,7 @@ impl<S: PageSource> Driver<S> {
 
     /// Row D11: cancel every running download, and wait, for at most
     /// [`STOP_WAIT`] in all, until they have removed their temporary files.
-    pub(crate) async fn stop_downloads(&mut self) {
+    pub async fn stop_downloads(&mut self) {
         for download in &mut self.app.view.downloads {
             download.cancel();
         }

@@ -1,7 +1,7 @@
 //! Marking files, as a terminal shows it: the mark column, the border's and
 //! the entry's words, clicks, and the files a marked download writes. The
 //! tables of what marks a row, what Esc takes away and what the sheet opens
-//! on are tested in [`crate::tui::app_tests`].
+//! on are tested in `s3glob::app::tests`.
 
 use std::path::Path;
 
@@ -10,8 +10,8 @@ use ratatui::style::Modifier;
 
 use super::mouse::{LEFT_DOWN, LEFT_DRAG, LEFT_UP};
 use super::*;
-use crate::tui::driver::{Matched, Question};
-use crate::tui::sheet::Field;
+use s3glob::app::driver::{Matched, Question};
+use s3glob::app::sheet::Field;
 
 const SPACE: KeyCode = KeyCode::Char(' ');
 const D: KeyCode = KeyCode::Char('d');

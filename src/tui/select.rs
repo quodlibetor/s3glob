@@ -12,10 +12,10 @@ use ratatui::layout::{Position, Rect};
 use tui_panel_select::{ClipboardMode, SelectablePanel, WrapMode};
 
 use super::clipboard::{self, Env};
-use super::input::Pane;
 use super::line_view::{Drawn, columns, graphemes};
 use super::render::Shown;
-use super::status::HIDDEN;
+use s3glob::app::input::Pane;
+use s3glob::app::status::HIDDEN;
 
 /// One unit of a line as drawn: a grapheme, or the `…` that ends a cut line
 /// with everything it hides. It is selected whole or not at all.

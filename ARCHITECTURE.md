@@ -3609,9 +3609,9 @@ state. The rules themselves are in *TUI*: its tables are the spec for both
 apps, except for the cells, the terminal and the mouse's text selection,
 which are the TUI's alone.
 
-This section is the decided structure. Until *Order of work* is done, the
-code is where *TUI § Modules* says. What only the GUI calls is in *What the GUI
-adds* and comes with the GUI, so the core has no public item without a caller.
+*TUI § Modules* lists what is where. What only the GUI calls is in *What the
+GUI adds* and comes with the GUI, so the core has no public item without a
+caller.
 
 ### Crates
 
@@ -3677,7 +3677,7 @@ the packages it is given, so every coverage command names both.
   and still get the new version. `tag = false` is not enough: the changelog hook
   would run for each of them.
 
-**What holds for the root has to be said for each member.** The lints move to
+**What holds for the root has to be said for each member.** The lints are in
 `[workspace.lints]`, and every package says `lints.workspace = true`; a
 package's own `[lints]` reaches no other. `clippy.toml` is found from a member's
 directory upwards, so the one file serves all.
@@ -3697,7 +3697,7 @@ A package that holds both programs side by side makes `s3glob gui` work
 from one install. A double-clicked app starts `s3glob-gui` directly, which
 on Windows is built for the windows subsystem, so no console opens.
 
-**The global options are one type.** `GlobalOpts`, a clap `Args`, moves to
+**The global options are one type.** `GlobalOpts`, a clap `Args`, is in
 the core with `glob_options`, `error_policy` and `connect`. Both programs
 flatten it into their command line. A start screen fills in the same type
 and calls the same `connect`, so an app can connect while it runs, and to
@@ -3873,15 +3873,18 @@ a tokio timer in it, so it is polled with a runtime entered. Stop signals, the
 
 - **In the core, once**: the tables that need no screen (key, query, mark,
   Esc, sheet keys, download), `Scroll`'s and `Marks`' properties, line edits
-  and words. They run on a core harness: `Driver` over the fakes, a paused
-  clock and `Input`s in place of terminal events.
+  and words, in `app::tests`. They run on a harness that is a `Driver` over the
+  fakes, a paused clock and `Input`s in place of terminal events.
 - **In the TUI**: everything that reads a buffer, the mouse and text-selection
-  tables, the clipboard, restoring the terminal and the pty tests.
+  tables, the clipboard, restoring the terminal and the pty tests. A test
+  belongs here when it reads a cell, the layout, the text selection, the
+  terminal or the loop; one that reads only state or the core's words doesn't.
 - **The core's `test-support` feature** holds what another package's tests need:
   `FakeKeyspace`, `Parked`, `FakeS3`, `proptest_support` and the `for_test`
-  constructors, each under `cfg(any(test, feature = "test-support"))`. From step 6
-  it also holds the hooks into `app` that the TUI's remaining tests use:
-  `Driver::finishing`, `set_destination`, `Focus::ALL` and `KeyClass::example`.
+  constructors, each under `cfg(any(test, feature = "test-support"))`. It also
+  holds `app::testing`, whose `Drive` trait is the one set of scenarios and waits
+  that both harnesses run on, and the hooks into `app` that tests use, such as
+  `Driver::finishing`, `Focus::ALL` and `KeyClass::example`.
   The crates they use (proptest, hyper, http-body-util, futures, bytes) are
   optional dependencies that it turns on, on every platform: `FakeS3` uses
   `bytes`, which the daemon needs on Unix only, so a build that got it from there
@@ -3911,8 +3914,8 @@ a tokio timer in it, so it is polled with a runtime entered. Stop signals, the
 | --- | --- |
 | No app rule names a terminal or a GUI type | the compiler: neither is a dependency of `s3glob-core` |
 | No other package's features bring a terminal crate under the core | `no_terminal_crate_is_under_the_core` |
-| Neither app works out what a key means | type: `Input::Key` is the only way to a table row, and `KeyOutcome` is private to `app` |
-| A click never acts on a row other than the one clicked | type: `Target::Row` and `Mark` hold a `RowRef`, whose fields are private to `app`; a test replaces the query and the marked list between taking one and clicking it |
+| Neither app works out what a key means | type: `Input::Key` is the only way to a table row, and `KeyOutcome` is private to the core |
+| A click never acts on a row other than the one clicked | type: `Target::Row` and `Mark` hold a `RowRef`, whose fields are private to `app::driver`; a test replaces the query and the marked list between taking one and clicking it |
 | Production code uses no test support | `cargo clippy` without `--all-targets` |
 | A pending `poll_input` wakes for whatever `apply` armed | a test on an executor that is not tokio's, which arms the deadline and issues a query between two polls |
 
@@ -4399,7 +4402,7 @@ data: `input::hints(Focus, LimitShown) -> &'static [Hint]`, joined with
 " · " by `render`. A `Hint` is `{ keys: &'static [KeyClass], words:
 &'static str, to: Option<Focus> }`: the key classes it names, its words
 and, when the words name a control as where the key goes, that control.
-`KeyClass` is in `tui::input`, declared with its list by one macro, with
+`KeyClass` is in `app::input`, declared with its list by one macro, with
 `KeyClass::example(self) -> Key`, a representative key. So a hint
 names keys, and `key_table_is_exhaustive` checks every hint through
 `handle_key`, under both `LimitShown` values and every value of `Panes`:
@@ -4570,7 +4573,7 @@ implements, and it costs no new dependency and no render change. `ratatui-textar
 keys but would need as many overrides, plus suppressing a multi-line
 editor's keys, and still could not see Cmd.
 
-**The map and the box.** `tui::line_edit` holds both:
+**The map and the box.** `app::line_edit` holds both:
 
 ```text
 line_edit::EDITS: &[(KeyCode, Modifiers, InputRequest)]       every key that edits, but those that type
@@ -4724,7 +4727,7 @@ are, through synthetic `KeyEvent`s.
 ### Queries
 
 The person types; the TUI waits for a pause, then asks the session. The
-state machine lives in `tui::driver`: `Driver` holds the `Session`, the
+state machine lives in `app::driver`: `Driver` holds the `Session`, the
 debounce deadline, the current query and the queries still finishing,
 and `Driver::apply(input)` is **the one decider** for what every input
 does. It names no terminal type and counts in items: `tui::screen::Screen`
@@ -4732,7 +4735,7 @@ holds the `Driver`, the terminal's size and the text selection, and turns the
 terminal's events into the driver's inputs (*The event loop*). The query view
 (`Phase`, `Rows` with their scroll, the history snapshot with its scroll, the
 panes' heights in items, the deadline and whether the cache size is stale) is
-`QueryView`, a struct defined in `tui::driver`
+`QueryView`, a struct defined in `app::driver`
 whose fields are private to that module; `App` holds one, and render
 reads it through read-only accessors (`phase()`, `rows()`, `history()`,
 `typing()`). So module privacy enforces that only `apply` writes them.
@@ -4918,7 +4921,7 @@ counts them all. The box starts
 out holding a limit that lets that step pass, so from the pattern box the
 whole raise is Tab, Tab, Enter.
 
-**The box.** `tui::limit` holds it:
+**The box.** `app::limit` holds it:
 
 ```text
 LimitBox { hit: PrefixLimit, text: LineBox }      fields private
@@ -5004,10 +5007,10 @@ the arrows take a `LimitShown` (`Yes` or `No`) and skip it when hidden.
 `handle_key` takes the box as `Option<&mut LimitBox>`, `Some` only from
 `limit_box_mut`, so `Raise` needs a shown box.
 
-`App::focus` is a `StoredFocus`, a newtype in `tui::input` whose `Focus`
+`App::focus` is a `StoredFocus`, a newtype in `app::input` whose `Focus`
 is private. `StoredFocus::get(LimitShown) -> Focus` is the only way to
 read it, and reads a stored `Limit` as `Pattern` when the control is
-hidden. `set` is the only way to write it and is private to `tui::input`,
+hidden. `set` is the only way to write it and is private to `app::input`,
 where `handle_key`, `handle_sheet_key` and `handle_click` are its callers; `new` takes no
 argument and starts at the pattern box. `render` reads it through
 `App::focus()`, and `handle_key` with whether it was given a box, after
@@ -5517,7 +5520,7 @@ Marking = ToggleAndDown | Toggle | RunDown | RunUp
 MarkRefusal = Prefix
 ```
 
-`Marks` is a field of `QueryView`, its fields are private to `tui::marks`,
+`Marks` is a field of `QueryView`, its fields are private to `app::marks`,
 and only `Driver::apply` changes it. One TUI has one bucket, so a key names
 one file. `sources` counts the marks made for each glob. A search is its glob
 here: a re-run, a raised limit, and the same glob typed or recalled again are
@@ -6135,7 +6138,7 @@ complete: the words may claim too little, never too much.
 
 `sheet::handle_key(&mut Sheet, &[What], Result<Plan, StartRefusal>, Key) ->
 SheetOutcome` is the decider. `input::handle_sheet_key` calls it, applies
-the focus change, and returns a `KeyOutcome`, so `tui::input` stays the
+the focus change, and returns a `KeyOutcome`, so `app::input` stays the
 only writer of focus. What's choices, `Sheet::choices(&QueryView)`, are apart
 from the plan because a refused plan doesn't tell them. `StartRequest` owns
 the objects, so `KeyOutcome` can't be `Copy`.
@@ -6570,7 +6573,7 @@ the selected item is outside the window, and only the wheel can put it there.
 With no height or no items it is `Selection`. While it is `Selection`, `follow`
 moves the window as little as shows the selection; while it is `Window`,
 `follow` leaves the window where it is. `keeps` is private to
-`tui::scroll`, so a `Scroll` is made only there, and each function that returns
+`app::scroll`, so a `Scroll` is made only there, and each function that returns
 one sets it afresh, from whether the selected item is shown. So nobody clears it: a selection that comes
 into the window, by the wheel, a taller pane or its entry moving there, is
 followed again.
@@ -7306,12 +7309,12 @@ process-global; its tests rely on nextest's one process per test.
 | The keyboard protocol the TUI pushes is popped on every way out | `TerminalGuard` records the push and `restore_once` pops it, on return, on drop and in the panic hook; the protocol's per-screen stack drops it with the alternate screen anyway. `a_signal_ends_the_tui_and_restores_the_terminal` |
 | Once the TUI holds the terminal, the first stop signal, and the end of the terminal's input, end it as an error does, unless its thread is blocked: the terminal restored, the downloads stopped, exit 1 | `Stops`, first in `next_input`'s select, and row 29a; the tests in `tests/tui_pty.rs`, `a_stop_during_a_download_leaves_no_partial_file` |
 | A TUI whose thread is blocked ends within `END_WITHIN` of the first stop signal, and at once on a second SIGINT or SIGTERM | both are decided in the signal handler; `one_signal_ends_a_blocked_tui_in_time`, `a_second_signal_ends_a_tui_that_is_blocked` |
-| In a pane with height, the selection is inside the window unless the wheel left it outside, and "… N more" counts only items below the window | type: `Scroll`'s `keeps` is private to `tui::scroll`, where every function that returns a `Scroll` sets it from whether the selection is shown, and `follow` keeps a shown one shown; `scroll_follow_matches_the_brute_force_window`, a property test of all of them against an oracle that tries every offset and has no `keeps` |
+| In a pane with height, the selection is inside the window unless the wheel left it outside, and "… N more" counts only items below the window | type: `Scroll`'s `keeps` is private to `app::scroll`, where every function that returns a `Scroll` sets it from whether the selection is shown, and `follow` keeps a shown one shown; `scroll_follow_matches_the_brute_force_window`, a property test of all of them against an oracle that tries every offset and has no `keeps` |
 | The wheel never changes what is selected | `scrolled` returns the `selected` it was given, clamped to the list, and `QueryView::wheel` writes nothing else; the same property, and `the_wheel_scrolls_the_pane_under_the_pointer` |
 | A window the wheel moved stays until the wheel, a key that moves the selection or acts on it, a click on a row, a download's start (the history) or other rows move it, the list shrinks past it, the pane has no height, or the selected row comes back into the window, after which it is followed | `follow` under `Keeps::Window`; `the_window_stays_where_the_wheel_left_it` |
 | In a pane with height, no key acts on a selected row that is off screen, but for Enter on the sheet's "selected row", whose key the sheet shows | `KeyOutcome::needs_row`, an exhaustive `match` that `handle_key` asks last, for every outcome; `key_table_is_exhaustive` over `OffScreen` in both panes, `a_key_shows_an_off_screen_row_before_it_acts` |
 | Arriving rows keep a visible selected row visible, and on its line, except once: when the count line first appears under a view that showed the last row, the window moves down one so the selection stays above it | `Rows::items` is private and only appended to while its owner is unchanged; row 13 follows the scroll after the append and stores it, so a move starts from the drawn window. `arriving_rows_keep_the_selected_row_in_place` checks both: a mid-list selection keeps its line exactly, and the bottom case shifts by exactly one with the selection still visible, then Up moves the highlight one line with the content unchanged |
-| Only Space, a click in the mark column and a confirmed clear remove a mark | `Marks`' fields are private to `tui::marks`, and `QueryView::mark` and E1 are the only callers that remove; `a_mark_outlives_its_search`, `a_marked_download_lives_on_the_marked_entry` |
+| Only Space, a click in the mark column and a confirmed clear remove a mark | `Marks`' fields are private to `app::marks`, and `QueryView::mark` and E1 are the only callers that remove; `a_mark_outlives_its_search`, `a_marked_download_lives_on_the_marked_entry` |
 | Only an object can be marked | type: `Marks::add` takes the `&S3Object` that `marks::can_mark` returns; `mark_table_is_exhaustive` |
 | The marks' count, size, lead and common directory are those of the marked files | `prop_marks_match_a_from_scratch_count` |
 | All the files of one download lose the same prefix, and each starts with it | `Settings` holds one `strip`; `LiteralLead::shared_with` only shortens; `prop_shared_with_is_a_lead_of_both`, `marked_files_from_two_searches_keep_apart` |
@@ -7324,8 +7327,8 @@ process-global; its tests rely on nextest's one process per test.
 | The limit control's box is the current query's | type: it is inside `Phase`, so it goes when the phase is replaced |
 | The TUI's limit never goes down, and the control's limit in force is the driver's | type: `KeyOutcome::Raise`'s number comes only from `LimitBox::raised`, which is above the hit limit; row 33a is the only writer of `max_prefixes`, and it issues, which replaces the phase and the box in it. `a_raised_limit_holds_for_later_queries` |
 | A raised re-run requests no page the stopped run received, and its results equal a fresh uncached run's | the cache's questions carry no limit, so the re-run asks the same ones; `a_raised_limit_requests_only_what_the_stopped_run_did_not_receive`, one case per stop site |
-| Only `tui::input` moves focus | type: `StoredFocus::set` is private to it (assigning a new `StoredFocus` would get round it, and nothing does), and its callers are `handle_key` (with its helper `type_into_pattern`), `handle_sheet_key` and `handle_click`, whose `Click` can't name a hidden limit control; `Recall`'s move to the pattern is `handle_key`'s row, not the driver's |
-| A drag moves neither the focus nor a selected row, and a click lands only on the row that was pressed | only M8 selects a row, from `Pressed`, which `Selection::check` drops when its line changes; and type: `Target::Row` and `Mark` hold a `RowRef`, whose insides are private to `tui::driver`. `a_drag_selects_and_the_release_copies_it`, `a_click_is_lost_when_its_row_moves`, `a_click_on_a_row_that_is_gone_does_nothing` |
+| Only `app::input` moves focus | type: `StoredFocus::set` is private to it (assigning a new `StoredFocus` would get round it, and nothing does), and its callers are `handle_key` (with its helper `type_into_pattern`), `handle_sheet_key` and `handle_click`, whose `Click` can't name a hidden limit control; `Recall`'s move to the pattern is `handle_key`'s row, not the driver's |
+| A drag moves neither the focus nor a selected row, and a click lands only on the row that was pressed | only M8 selects a row, from `Pressed`, which `Selection::check` drops when its line changes; and type: `Target::Row` and `Mark` hold a `RowRef`, whose insides are private to `app::driver`. `a_drag_selects_and_the_release_copies_it`, `a_click_is_lost_when_its_row_moves`, `a_click_on_a_row_that_is_gone_does_nothing` |
 | A text box marks everything it hides, and its cursor is inside it and on its character, unless the box is too narrow for that (*The pattern box*) | `LineView::new` decides both; `prop_a_line_view_marks_what_it_hides_and_holds_the_cursor`, over bucket names, texts, cursors and widths, drawn into a ratatui buffer |
 | No TUI download writes outside its destination | it runs on `dl`'s downloader, whose paths come only from `download::local_path` (*Downloads*) |
 | Ending the TUI removes the temporary files of the downloads it stops, unless their tasks outlast `STOP_WAIT` | dropping a download removes its own (*Downloads*), and `tui::run` waits for the drops on every return, errors and stops included; a second SIGINT or SIGTERM, or the first stop signal's clock, skips the wait. `quitting_stops_downloads_and_leaves_no_partial_file`, `a_stop_during_a_download_leaves_no_partial_file`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file`, `a_disk_that_hangs_blocks_neither_the_timers_nor_the_stop` |
@@ -7337,7 +7340,7 @@ process-global; its tests rely on nextest's one process per test.
 | The sheet's count and preview are of what it would download: the current query's, or the marks | keys go to the sheet and the deadline is clear while it is open, so nothing issues; `sheet::plan` reads the rows only when the current query owns them; `opening_the_sheet_issues_the_pattern_in_the_box` |
 | While the sheet is open no text is selected and no mouse event does anything | each way to open it is a key press or a press on the button, and both drop the selection; `App::takes_mouse` is asked by `Screen::on_mouse` before `Selection::on_mouse`, and by `Driver::apply` for `Press`, `Click` and `Wheel`. `the_open_sheet_ignores_the_mouse`, `a_click_on_a_row_that_is_gone_does_nothing` |
 | Text from a key, in the sheet or a download's words, shows every character | the sheet's boxes, keys and paths go through `LineView`, the words through `Fit::symbols`, which is `line_view::graphemes`; `keys_in_the_sheet_and_the_words_are_marked` |
-| A key acts once | `keys::key` makes no `Key` of a release or a repeat; `a_press_is_its_key_and_a_release_or_a_repeat_is_none`; `keys_that_leave_the_text_alone_change_no_query` sends a release |
+| A key acts once | `keys::key` makes no `Key` of a release or a repeat; `a_press_is_its_key_and_a_release_or_a_repeat_is_none`; `other_terminal_events_change_nothing` sends a release |
 | Mouse capture is undone on every way out | `TerminalGuard` records it before it asks, and `restore_once` undoes it, first; `the_terminal_is_restored_in_order_and_once`, `a_signal_ends_the_tui_and_restores_the_terminal` |
 | A selection's highlight is over the text it copies | `Selection::check` after every input drops one whose lines changed, and a new terminal size drops any; drawing and copying read the same `render::shown`; `a_selection_lasts_while_its_lines_stay_put` compares, after each step, the highlighted cells of the buffer with the panel's text |
 | Every copied grapheme is drawn, in at least one column | `render::shown` replaces the ones that would not be; `runs_cover_the_text_and_fit_the_width` |
@@ -7407,16 +7410,18 @@ process-global; its tests rely on nextest's one process per test.
 
 ### Tests
 
-All but `tests/tui_pty.rs` are in `src/tui/tests.rs`, the mouse's in
+Those that need no screen are in the core, in `app::tests` with its `download`
+and `marks`; those that do are in `src/tui/tests.rs`, the mouse's in
 `src/tui/tests/mouse.rs`, what the wheel leaves behind in
-`src/tui/tests/wheel.rs` and the downloads' in
-`src/tui/tests/download.rs`, on
-`#[tokio::test(start_paused = true)]` (current-thread, paused tokio
-clock; one download test needs a real one, *Tests for downloading*),
-each driving a `Screen` and its `Driver` through the real `next_input` and `apply` over a
-`Session` on a `Cache` over the fake keyspace, with keys sent through
-the event channel and assertions on the `TestBackend` buffer and the
-fake's request log. The paused clock makes the debounce exact:
+`src/tui/tests/wheel.rs`, the downloads' and the marks' in `download.rs` and
+`marks.rs` beside them, and the built program's in `tests/tui_pty.rs`. All but
+the last run on `#[tokio::test(start_paused = true)]` (current-thread, paused
+tokio clock; one download test needs a real one, *Tests for downloading*),
+over a `Session` on a `Cache` over the fake keyspace. The core's drive a
+`Driver` through the real `next_input` and `apply` and assert on `App` and the
+fake's request log. The TUI's drive a `Screen` with its `Driver` in the same way,
+with keys sent through the event channel, and assert on the `TestBackend` buffer
+too. The paused clock makes the debounce exact:
 `tokio::time::advance` moves time, and a step polled with `now_or_never`
 shows that nothing is ready yet. A test that needs a query held
 mid-listing uses the daemon tests' `Parked` source, which is in a
@@ -7442,7 +7447,8 @@ test `Clock` shared by the cache and the driver.
   its input in the phases its test names. A test that covers a row in
   several phases loops over them, bringing a harness to each phase
   through real inputs.
-- `query_table_is_exhaustive`: the exhaustiveness guard. It enumerates
+- `query_table_is_exhaustive`: the exhaustiveness guard over the driver's inputs
+  (the terminal's own are `every_input_of_the_terminal_has_its_test`'s). It enumerates
   every (`Phase` kind, input kind, guard case) triple through exhaustive
   `match`es with no `_` arm: over `Phase`, over `Input`, and over each
   guard that splits a row. Those guards are whether the pattern is empty
@@ -7510,7 +7516,7 @@ test `Clock` shared by the cache and the driver.
   - `a_started_download_shows_its_entry`: with the history's window turned away,
     for a glob and for marked files. Mutation: D1 only stores the selection.
 - `line_editing_keys_do_what_they_say`: the table test of the line-editing
-  keymap, in `tui::line_edit`'s unit tests, at the lowest layer that sees
+  keymap, in `app::line_edit`'s unit tests, at the lowest layer that sees
   it (a `LineBox`, no driver). Its rows are one plain list, `rows()`;
   the product guard below, not a macro, keeps it complete. A row is a key pattern (one
   key and one modifier set, or "any letter" with a modifier set, for the
@@ -7612,7 +7618,7 @@ test `Clock` shared by the cache and the driver.
     `Raise`, and no query is issued under a higher limit. Mutation:
     `next(Pattern)` gives `Limit` when shown.
   - `a_stored_limit_focus_without_its_box_is_the_pattern_box`, a unit
-    test in `tui::input`: `handle_key` with a stored `Limit` and no box takes a character
+    test in `app::input`: `handle_key` with a stored `Limit` and no box takes a character
     as the pattern box does (`Edited`, and the stored focus is then
     `Pattern`), and Enter gives `RunNow`; `StoredFocus::get` reads
     `Limit` only when shown.
@@ -7698,7 +7704,7 @@ test `Clock` shared by the cache and the driver.
   `history_table_is_exhaustive`) sit beside the session's tests. Wording
   tests build entries with `HistoryEntry::for_test`.
 - 011's deferrals: `keys_that_leave_the_text_alone_change_no_query`
-  (the `Press` filter), `ctrl_c_quits_from_the_download_button`, and
+  (with releases in `other_terminal_events_change_nothing`), `ctrl_c_quits_from_the_download_button`, and
   `a_long_wide_pattern_keeps_the_cursor_inside_the_box`.
 - Unit tests: `every_status_has_words` (one case per `QueryState` and
   `Age` variant, and per `RunState` in `history_state`, each entry built
@@ -7717,19 +7723,19 @@ test `Clock` shared by the cache and the driver.
 
 ### Modules
 
-- `tui::state`: `App`, what is shown: focus, the pattern (a `LineBox`),
+What the TUI shares with the GUI is in `s3glob-core`'s `app` (*The shared app
+core*), here `app::…`; what needs the terminal is in the binary's `tui`. In
+`app`:
+
+- `app::state`: `App`, what is shown: focus, the pattern (a `LineBox`),
   the cache size, and the `QueryView`; `Focus` with `next`, `prev` and
   `ALL`; and `LimitShown`.
-- `tui::select`: `Selection`, `Notice`, `Run` and `runs`, and what
-  `on_mouse` takes and returns, `PaneText`, `Button` and `Act`: the text
-  selected with the mouse, over the crate's `SelectablePanel`; and `copy_words`.
-- `tui::marks`: `Marks`, `Mark`, `Source`, `MarkedList`, `Marking` and
+- `app::marks`: `Marks`, `Mark`, `Source`, `MarkedList`, `Marking` and
   `MarkRefusal`: the marked files, and what is worked out from them.
-- `tui::clipboard`: `Env`, `mode` and `copy`, the one way to the clipboard.
-- `tui::scroll`: `Scroll`, `Window`, `Move` and `Wheel`; `follow`, `follow_at`,
+- `app::scroll`: `Scroll`, `Window`, `Move` and `Wheel`; `follow`, `follow_at`,
   `show`, `window`, `moved`, `select`, `scrolled` and `off_screen`. Pure, with no ratatui
   types, so its property test needs no terminal.
-- `tui::driver`: `Driver`, the session, the current and finishing
+- `app::driver`: `Driver`, the session, the current and finishing
   queries; `next_input` and `apply`; and `QueryView` (`Phase`, `Rows` with
   their scroll, the history snapshot with its
   scroll and selected entry, the marks and the marked list, the question asked,
@@ -7737,45 +7743,54 @@ test `Clock` shared by the cache and the driver.
   deadline, the stale-size mark), with fields private to
   this module and read-only accessors. `Input`, with `Selected`, `Target`,
   `Viewport` and `RowRef`, is what it is told, and its `Flow` what it answers.
+- `app::status`: the deciders and wording of the status line, the
+  results title and the history's entries, `status::age`, `current_hints`, and
+  `Fit`, the app's measure of a line.
+- `app::input`: `StoredFocus`; `handle_key`, which maps a key onto `App`'s
+  focus and pattern and returns a `KeyOutcome`, `Move`, `Pane` and `Then`
+  included; `handle_sheet_key`, the same while the sheet is open; and
+  `handle_click`, which moves the focus to a `Click` and presses the
+  Download button.
+- `app::limit`: `LimitBox`, `NotALimit` and `suggested`: the limit
+  control's number, over a `LineBox`.
+- `app::sheet`: `Sheet`, its fields and keys, `plan` with `Plan` and
+  `StartRequest`, `refusal_words`, `what_words`, `destination` and `hints`.
+- `app::downloads`: `Download`, `Feed`, `SetOf`, `DownloadOutcome` and
+  `of_entry`.
+- `app::key`: `Key`, `KeyCode` and `Modifiers`, a key press in the app's own
+  type, which every rule about keys is over.
+- `app::line_edit`: `EDITS`, `request` and `LineBox` (`apply`, `replace`,
+  `go_to_end` and read accessors), the line-editing keymap and the text
+  box every box is, over a private `tui-input` `Input`.
+
+In `tui`, `tui` itself owning the terminal, the panic hook and the event loop:
+
+- `tui::select`: `Selection`, `Notice`, `Run` and `runs`, and what
+  `on_mouse` takes and returns, `PaneText`, `Button` and `Act`: the text
+  selected with the mouse, over the crate's `SelectablePanel`; and `copy_words`.
+- `tui::clipboard`: `Env`, `mode` and `copy`, the one way to the clipboard.
 - `tui::screen`: `Screen`, the `Driver` with the terminal's size, the text
   selection and the clipboard's `Env`; its `Input`, a terminal event, a stop or
   the driver's own; and its `Flow`, the driver's with `Copy`.
-- `tui::status`: the deciders and wording of the status line, the
-  results title and the history's entries, `status::age`, `current_hints`, and
-  `Fit`, the app's measure of a line.
 - `tui::stop`: `Stop`, `StopSignal` and `Stops`: the signals and the ended
   input that end the TUI.
 - `tui::render`: `layout`, the screen's geometry, `shown`, the panes'
   lines, and `draw`, which draws an `App` and the `TextSelection` over it into a
   frame. It reads state
   only, so tests render it into a `TestBackend`.
-- `tui::input`: `StoredFocus`; `handle_key`, which maps a key onto `App`'s
-  focus and pattern and returns a `KeyOutcome`, `Move`, `Pane` and `Then`
-  included; `handle_sheet_key`, the same while the sheet is open; and
-  `handle_click`, which moves the focus to a `Click` and presses the
-  Download button.
-- `tui::limit`: `LimitBox`, `NotALimit` and `suggested`: the limit
-  control's number, over a `LineBox`.
-- `tui::sheet`: `Sheet`, its fields and keys, `plan` with `Plan` and
-  `StartRequest`, `refusal_words`, `what_words`, `destination` and `hints`.
-- `tui::downloads`: `Download`, `Feed`, `SetOf`, `DownloadOutcome` and
-  `of_entry`.
-- `tui::key`: `Key`, `KeyCode` and `Modifiers`, a key press in the app's own
-  type, which every rule about keys is over.
 - `tui::keys`: `key`, crossterm's key events to `Key`s.
-- `tui::line_edit`: `EDITS`, `request` and `LineBox` (`apply`, `replace`,
-  `go_to_end` and read accessors), the line-editing keymap and the text
-  box every box is, over a private `tui-input` `Input`.
 - `tui::line_view`: `LineView`, what a text box shows of its line;
   `graphemes`, how any text is drawn; and `Columns`, the TUI's `Fit`.
-- `glob_matcher` (outside `tui`) gains `escape_literal` and
+
+Elsewhere in the core:
+
+- `glob_matcher` gains `escape_literal` and
   `pattern_for_match`, beside `GLOB_CHARS` and the parser.
-- `session::history` (outside `tui`): `History`, `HistoryEntry`,
+- `session::history`: `History`, `HistoryEntry`,
   `EntryId`, `RunId`, `RunState`, `Partial`, `Annotation` and the
   `Recorder` a `RunningQuery` carries. Its fields are private to it, and
   its only mutators are `History::begin`, `History::keep` and the
   `Recorder`.
-- `tui`: owns the terminal, the panic hook and the event loop.
 - `stderr_capture` (crate level, since `main`'s hook, `setup_logging` and
   `progress` use it): the held-output buffer.
 

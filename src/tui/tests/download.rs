@@ -1,7 +1,7 @@
 //! Downloading, as a terminal shows it: the sheet's lines, the panes' and
 //! the status line's words at 80 columns, and how the loop's end stops a
 //! download. The lifecycle and the sheet's keys are tested in
-//! [`crate::tui::app_tests`]. Objects come from `FakeS3`, which answers by
+//! `s3glob::app::tests`. Objects come from `FakeS3`, which answers by
 //! the key's file name; every file goes to a temporary directory.
 
 use std::collections::BTreeSet;
@@ -16,9 +16,9 @@ use ratatui::style::Modifier;
 use super::mouse::{LEFT_DOWN, LEFT_DRAG, LEFT_UP};
 use super::*;
 use crate::download::fake::names;
-use crate::glob_matcher::pattern_for_match;
 use crate::tui::render;
-use crate::tui::sheet::{Field, StartRefusal, refusal_words};
+use s3glob::app::sheet::{Field, StartRefusal, refusal_words};
+use s3glob::glob_matcher::pattern_for_match;
 
 impl<S: PageSource> Harness<S> {
     /// The status line without its frame.

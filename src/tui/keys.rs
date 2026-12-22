@@ -3,7 +3,7 @@
 
 use ratatui::crossterm::event::{KeyCode as TerminalCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use super::key::{Key, KeyCode, Modifiers};
+use s3glob::app::key::{Key, KeyCode, Modifiers};
 
 /// The key that `event` presses. `None` for a release, which some terminals
 /// (Windows) also report, and for a repeat: a key acts once.

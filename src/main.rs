@@ -25,9 +25,10 @@ use tracing::debug;
 // The engine's modules, so `crate::session` names the same one here, in the
 // daemon and in the TUI.
 use s3glob::{
-    bucket, cache, download, glob_matcher, listing, message_err, progress, progressln, retry,
-    run_control, session, stderr_capture,
+    cache, download, listing, message_err, progress, progressln, retry, session, stderr_capture,
 };
+#[cfg(unix)]
+use s3glob::{glob_matcher, run_control};
 
 #[cfg(unix)]
 mod daemon;
@@ -1233,6 +1234,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use s3glob::bucket;
     use s3glob::run_control::ErrorPolicy;
     use s3glob::spawn;
 
@@ -1489,7 +1491,7 @@ mod tests {
             let failures = Failures {
                 count,
                 limit: limit.then(|| {
-                    glob_matcher::PrefixLimit::at(
+                    s3glob::glob_matcher::PrefixLimit::at(
                         NonZeroUsize::new(100_000).unwrap(),
                         "x/*",
                         100_001,

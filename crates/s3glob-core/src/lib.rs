@@ -1,6 +1,7 @@
-//! The engine `s3glob`'s programs share: the matcher and the listing seam,
-//! the session and its cache, the bucket, retries, downloads, and the
-//! options and connection every program starts from.
+//! What `s3glob`'s programs share: the matcher and the listing seam, the
+//! session and its cache, the bucket, retries, downloads, the options and
+//! connection every program starts from, and [`app`], what an app with a
+//! person in front of it does whatever its toolkit is.
 //!
 //! It names no terminal and no GUI toolkit: none is among its dependencies.
 //! ARCHITECTURE.md § *The shared app core* has the design. An item is `pub`
@@ -8,6 +9,7 @@
 //! by the compiler's dead-code warnings. The fakes that `test-support` turns
 //! on are shared whole.
 
+pub mod app;
 pub mod bucket;
 pub mod cache;
 pub mod columns;
