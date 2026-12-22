@@ -357,7 +357,7 @@ fn untriaged_loss(entity: &str, delimiter: char, cross_delim: bool) -> Option<&'
     if cross_delim && entity.ends_with(&doubled) {
         // A `?` or `[!x]` that takes a delimiter matches `p/`; the key
         // `p//` matches too, through the trailing `delimiter?`, and nothing
-        // lists beneath `p/` to find it.
+        // lists beneath `p/` to find it. `p` may itself end in delimiters.
         return Some("034");
     }
     if entity.starts_with(delimiter) {
@@ -368,13 +368,11 @@ fn untriaged_loss(entity: &str, delimiter: char, cross_delim: bool) -> Option<&'
     None
 }
 
-/// True if `entity` has an empty component with more of the key after
-/// it: two delimiters in a row that are not the entity's end.
+/// True if `entity` has an empty component with a non-empty one after it:
+/// two delimiters in a row that are not in the run that ends the entity.
 fn has_empty_middle_component(entity: &str, delimiter: char) -> bool {
     let doubled = format!("{delimiter}{delimiter}");
-    entity
-        .match_indices(&doubled)
-        .any(|(i, d)| i + d.len() < entity.len())
+    entity.trim_end_matches(delimiter).contains(&doubled)
 }
 
 /// The share of cases that may need the untriaged allowlist: a few, plus
@@ -1122,6 +1120,7 @@ fn untriaged_losses_stay_parked() {
     );
     let parked: &[Parked] = &[
         ("034", ':', true, "[!a]", &["::"], "::"),
+        ("034", ':', true, "*:?", &["a:::"], "a:::"),
         ("035", '/', false, "{bac,}", &["/b"], "/"),
     ];
     for (task, delim, cross_delim, pattern, keys, entity) in parked {
