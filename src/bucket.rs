@@ -20,8 +20,8 @@ use aws_sdk_s3::types::Object;
 use tracing::warn;
 
 use crate::listing::{BucketIdentity, PageError, PageRequest, PageSource, Position, RawPage};
+use crate::object::{RestoreStatus, S3Object};
 use crate::retry::{Retrier, RetryError, Slot};
-use crate::{RestoreStatus, S3Object};
 
 /// S3's default and maximum `max-keys`.
 pub(crate) const S3_MAX_KEYS: i32 = 1000;
@@ -37,7 +37,7 @@ pub(crate) struct Bucket {
 }
 
 impl Bucket {
-    /// `endpoint` labels the bucket's identity; see `main::s3_endpoint_url`.
+    /// `endpoint` labels the bucket's identity; see `connect::s3_endpoint_url`.
     pub(crate) fn new(
         client: Client,
         retrier: Retrier,

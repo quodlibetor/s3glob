@@ -298,8 +298,9 @@ mod tests {
     use assert2::{assert, check};
 
     use super::*;
+    use crate::assert_scanner_part;
     use crate::glob_matcher::S3GlobMatcher;
-    use crate::{assert_scanner_part, setup_logging};
+    use crate::logging::setup_logging;
 
     //
     // parse tests

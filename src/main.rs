@@ -1,33 +1,39 @@
-use std::io::{self, IsTerminal as _, Write as _};
-use std::num::{NonZeroU16, NonZeroUsize};
+use std::io::{self, Write as _};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, bail};
-use aws_config::meta::region::RegionProviderChain;
-use aws_sdk_s3::primitives::DateTime;
-use aws_sdk_s3::{Client, config::BehaviorVersion, config::Region};
-use clap::{ArgAction, Parser, Subcommand, ValueEnum};
-use glob_matcher::{
-    GlobOptions, ListResult, ListingError, MatchSender, PrefixLimit, PrefixResult, S3Engine,
-};
-use humansize::{DECIMAL, FormatSizeOptions, SizeFormatter};
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use columns::{MatchColumns, decimal_format, match_columns};
+use connect::{connect_bucket, new_retrier};
+use glob_matcher::{ListResult, ListingError, MatchSender, PrefixLimit, PrefixResult, S3Engine};
+use humansize::{FormatSizeOptions, SizeFormatter};
+use logging::setup_logging;
 use messaging::{MESSAGE_LEVEL, MessageLevel};
 use num_format::{Locale, ToFormattedString};
-use run_control::{ErrorPolicy, FailureKind, Lost, ReportOutcome, RunControl, RunEnd, StopCause};
+use object::{RestoreStatus, S3Object, fmt_rfc3339};
+use options::GlobalOpts;
+use path_mode::PathMode;
+use run_control::{FailureKind, Lost, ReportOutcome, RunControl, RunEnd, StopCause};
 use serde::Serialize;
 use tokio::runtime::Runtime;
 use tracing::debug;
 
 mod bucket;
 mod cache;
+mod columns;
+mod connect;
 #[cfg(unix)]
 mod daemon;
 mod download;
 mod glob_matcher;
 mod listing;
+mod logging;
 mod messaging;
+mod object;
+mod options;
+mod path_mode;
 mod platform_tls;
 mod progress;
 #[cfg(test)]
@@ -250,49 +256,6 @@ enum OutputFormat {
     Ndjson,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PathMode {
-    Abs,
-    Absolute,
-    G,
-    FromFirstGlob,
-    S,
-    Shortest,
-}
-
-impl ValueEnum for PathMode {
-    fn value_variants<'a>() -> &'a [Self] {
-        &[
-            PathMode::Absolute,
-            PathMode::Abs,
-            PathMode::FromFirstGlob,
-            PathMode::G,
-            PathMode::S,
-            PathMode::Shortest,
-        ]
-    }
-
-    fn from_str(s: &str, _ignore_case: bool) -> Result<Self, String> {
-        match s {
-            "absolute" | "abs" => Ok(PathMode::Absolute),
-            "from-first-glob" | "g" => Ok(PathMode::FromFirstGlob),
-            "shortest" | "s" => Ok(PathMode::Shortest),
-            _ => Err(format!("invalid path type: {}", s)),
-        }
-    }
-
-    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
-        match self {
-            PathMode::Abs => Some(clap::builder::PossibleValue::new("abs")),
-            PathMode::Absolute => Some(clap::builder::PossibleValue::new("absolute")),
-            PathMode::FromFirstGlob => Some(clap::builder::PossibleValue::new("from-first-glob")),
-            PathMode::G => Some(clap::builder::PossibleValue::new("g")),
-            PathMode::Shortest => Some(clap::builder::PossibleValue::new("shortest")),
-            PathMode::S => Some(clap::builder::PossibleValue::new("s")),
-        }
-    }
-}
-
 #[derive(Debug, Parser)]
 #[command(version, author, about, max_term_width = 80)]
 /// A fast aws s3 ls and downloader that supports glob patterns
@@ -308,257 +271,8 @@ struct Opts {
     #[clap(subcommand)]
     command: Command,
 
-    /// A region to begin bucket region auto-discovery in
-    ///
-    /// You should be able to ignore this option if you are using AWS S3.
-    #[clap(short, long, default_value = "us-east-1", global = true)]
-    region: String,
-
-    /// S3 delimiter to use when listing objects
-    ///
-    /// This will be used to create a filtered list of prefixes at the first "directory"
-    /// that includes a glob character.
-    ///
-    /// Example:
-    ///     my_prefix/2024-12-*/something_else/*
-    ///
-    /// will first find all the prefixes that match this pattern, with no
-    /// slashes between the dash and the slash:
-    ///
-    ///     my_prefix/2024-12-*/
-    ///
-    /// and then will list all the objects in these prefixes, filtering them
-    /// with the remainder of the pattern.
-    ///
-    /// Any one character works. One that is glob syntax (`*`, `?`, `[` or `{`)
-    /// keeps its glob meaning in the pattern; write it in brackets to mean the
-    /// delimiter: with `--delimiter '*'`, `logs[*]a*` is what `logs/a*` is with
-    /// the default.
-    #[clap(short, long, default_value = "/", global = true)]
-    delimiter: char,
-
-    /// How verbose to be, specify multiple times to increase verbosity
-    ///
-    /// - `-v` will show debug logs from s3glob
-    /// - `-vv` will show trace logs from s3glob
-    /// - `-vvv` will show trace logs from s3glob and debug logs from all
-    ///   dependencies
-    ///
-    /// If you want more control you can set the S3GLOB_LOG env var
-    /// using rust-tracing's EnvFilter syntax.
-    #[clap(short, long, global = true, action = ArgAction::Count, verbatim_doc_comment)]
-    verbose: u8,
-
-    /// Be more quiet, specify multiple times to increase quietness
-    ///
-    /// - `-q` will not show progress messages, only errors
-    /// - `-qq` will not even show error messages
-    ///
-    /// This overrides the --verbose flag if both are set.
-    #[clap(short, long, global = true, action = ArgAction::Count, verbatim_doc_comment)]
-    quiet: u8,
-
-    /// Do not provide your credentials when issuing requests
-    ///
-    /// This is useful for downloading objects from a bucket that is not
-    /// associated with your AWS account, such as a public bucket.
-    #[clap(long, global = true, alias = "no-sign-requests")]
-    no_sign_request: bool,
-
-    /// Maximum number of parallel requests to make
-    ///
-    /// When S3 throttles requests (a SlowDown error) s3glob halves its
-    /// parallelism and then slowly raises it again, never above this
-    /// value. Lower it if you want to start out gentler on a bucket that
-    /// you know is busy.
-    #[clap(short = 'M', long, global = true, default_value = "10000")]
-    max_parallelism: usize,
-
-    /// How many times to retry a failed S3 request before giving up
-    ///
-    /// Throttling (SlowDown) and transient errors (timeouts, 500s) are
-    /// retried with exponential backoff. Other errors, like access denied,
-    /// are not retried.
-    #[clap(long, global = true, default_value = "10")]
-    max_retries: u32,
-
-    /// Longest time, in seconds, to back off between retries
-    ///
-    /// If S3 says how long to wait (the `x-amz-retry-after` header)
-    /// s3glob waits exactly that long, even if it is longer than this.
-    #[clap(long, global = true, default_value = "20", value_name = "SECONDS")]
-    max_backoff: f64,
-
-    /// Disable automatic parallelization of `**` (recursive) listings
-    ///
-    /// At a `**` glob component s3glob expands the frontier one
-    /// directory level at a time to discover sub-prefixes it can list
-    /// in parallel. This flag skips that expansion and lists the `**`
-    /// parent serially.
-    ///
-    /// Use this if the expansion is firing too many `LIST` calls for
-    /// your bucket's shape, or if you want predictable serial listing.
-    #[clap(long, global = true, action = ArgAction::SetTrue)]
-    no_recursive_auto_parallel: bool,
-
-    /// Target prefix count for `**` BFS expansion (escape hatch)
-    ///
-    /// The expansion loop at `**` runs while the discovered prefix
-    /// set is smaller than this. Lower to reduce expansion API
-    /// calls, raise to fan out more aggressively, `0` to skip the
-    /// loop entirely (`--no-recursive-auto-parallel` is the
-    /// supported way to do that).
-    #[clap(long, global = true, default_value = "25", hide = true)]
-    min_prefixes: usize,
-
-    /// Keys per listing page, 1 to 1000 (testing only)
-    ///
-    /// Sent as `max-keys` on every listing request that sets none.
-    /// Unset, S3's default of 1000 applies. Lets a test make several
-    /// pages from a few keys.
-    #[clap(long, global = true, hide = true, value_parser = parse_page_size)]
-    page_size: Option<NonZeroU16>,
-
-    /// Most prefixes one step of pattern discovery may expand to
-    ///
-    /// A pattern like `*/x/*` makes s3glob list every prefix that `*`
-    /// matches. If one step of the pattern expands to more than N
-    /// prefixes, s3glob stops, prints the matches it has found, and exits
-    /// non-zero because the listing may be incomplete. Raise this to let it
-    /// go further, at the cost of one or more requests for each prefix it
-    /// goes on to search.
-    #[clap(
-        long,
-        global = true,
-        value_name = "N",
-        default_value = "100000",
-        verbatim_doc_comment
-    )]
-    max_prefixes: NonZeroUsize,
-
-    /// Use path-style S3 addressing
-    ///
-    /// By default s3glob uses the standard virtualhost-style addressing,
-    /// where the bucket name is prepended to the endpoint hostname
-    /// (e.g. http://bucket.host/key).
-    ///
-    /// Use this flag when connecting to S3-compatible servers accessed by
-    /// hostname (e.g. MinIO at http://my.local.server:9000) that do not
-    /// support virtualhost-style addressing.
-    #[clap(long, global = true)]
-    force_path_style: bool,
-
-    /// Allow `?` and `[!...]` to match the delimiter (default: true)
-    ///
-    /// When true (the default), `?` matches any single character including
-    /// the delimiter, and a negated character class like `[!abc]` matches
-    /// any single character not in the set, including the delimiter. This
-    /// preserves the historical behavior of s3glob.
-    ///
-    /// Pass `--no-cross-delim` to make these patterns single-segment:
-    /// `?` becomes "any single non-delimiter character" and `[!abc]`
-    /// becomes "any single character not in the set and not the
-    /// delimiter". `*` is always single-segment regardless of this flag.
-    ///
-    /// A future major release will flip the default to `false`.
-    #[clap(
-        long,
-        global = true,
-        default_value_t = true,
-        env = "S3GLOB_CROSS_DELIM",
-        action = ArgAction::Set,
-        num_args = 0..=1,
-        default_missing_value = "true",
-        overrides_with = "no_cross_delim",
-        verbatim_doc_comment,
-    )]
-    cross_delim: bool,
-
-    /// Negated form of `--cross-delim`; setting this is equivalent to
-    /// `--cross-delim=false`. Hidden because `--cross-delim` already
-    /// documents both directions.
-    #[clap(
-        long = "no-cross-delim",
-        global = true,
-        action = ArgAction::SetTrue,
-        hide = true,
-        overrides_with = "cross_delim",
-    )]
-    no_cross_delim: bool,
-
-    /// Stop at the first S3 error instead of finishing the run
-    ///
-    /// By default when a request to S3 fails s3glob prints the error,
-    /// keeps listing (or downloading) everything else, and exits non-zero
-    /// at the end because the results are incomplete.
-    ///
-    /// With `--fail-fast` s3glob stops at the first error. Matches found
-    /// before the error are still printed.
-    ///
-    /// `--no-fail-fast` restores the default.
-    #[clap(
-        long,
-        global = true,
-        action = ArgAction::SetTrue,
-        overrides_with = "no_fail_fast",
-        verbatim_doc_comment,
-    )]
-    fail_fast: bool,
-
-    /// Negated form of `--fail-fast`. Hidden because `--fail-fast` already
-    /// documents both directions.
-    #[clap(
-        long = "no-fail-fast",
-        global = true,
-        action = ArgAction::SetTrue,
-        hide = true,
-        overrides_with = "fail_fast",
-    )]
-    no_fail_fast: bool,
-}
-
-impl Opts {
-    /// Resolve the effective `cross_delim` value.
-    ///
-    /// `--no-cross-delim` and `--cross-delim` use clap's `overrides_with`
-    /// so the last one wins on the command line; this combiner produces
-    /// the final boolean by treating `--no-cross-delim` as the canonical
-    /// "off" signal.
-    fn cross_delim(&self) -> bool {
-        if self.no_cross_delim {
-            false
-        } else {
-            self.cross_delim
-        }
-    }
-
-    /// The matcher settings the flags give, for every glob this run
-    /// parses: the one place flags become matcher settings.
-    fn glob_options(&self) -> GlobOptions {
-        GlobOptions {
-            delimiter: self.delimiter,
-            cross_delim: self.cross_delim(),
-            max_prefixes: self.max_prefixes,
-            // `--no-recursive-auto-parallel` is the supported way to skip
-            // the `**` expansion loop.
-            min_prefixes: if self.no_recursive_auto_parallel {
-                0
-            } else {
-                self.min_prefixes
-            },
-            max_parallelism: self.max_parallelism,
-        }
-    }
-
-    /// Resolve the effective error policy from `--fail-fast` and
-    /// `--no-fail-fast`; see [`Self::cross_delim`].
-    fn error_policy(&self) -> ErrorPolicy {
-        if self.fail_fast && !self.no_fail_fast {
-            ErrorPolicy::FailFast
-        } else {
-            ErrorPolicy::KeepGoing
-        }
-    }
+    #[clap(flatten)]
+    global: GlobalOpts,
 }
 
 /// Errors that made this run's results incomplete.
@@ -699,10 +413,10 @@ fn main() {
         }
     }));
     let opts = Opts::parse();
-    setup_logging(log_directive(opts.verbose, opts.quiet));
-    let level = if opts.quiet >= 2 {
+    setup_logging(log_directive(opts.global.verbose, opts.global.quiet));
+    let level = if opts.global.quiet >= 2 {
         MessageLevel::VeryQuiet
-    } else if opts.quiet == 1 {
+    } else if opts.global.quiet == 1 {
         MessageLevel::Quiet
     } else {
         MessageLevel::Normal
@@ -752,43 +466,6 @@ fn main() {
     rt.shutdown_timeout(Duration::from_millis(1));
 }
 
-/// `--page-size`: 1 to [`bucket::S3_MAX_KEYS`].
-fn parse_page_size(arg: &str) -> Result<NonZeroU16, String> {
-    let n: NonZeroU16 = arg
-        .parse()
-        .map_err(|e| format!("{arg:?} is not a page size: {e}"))?;
-    if i32::from(n.get()) > bucket::S3_MAX_KEYS {
-        return Err(format!(
-            "{n} is more than S3's maximum of {}",
-            bucket::S3_MAX_KEYS
-        ));
-    }
-    Ok(n)
-}
-
-fn new_retrier(opts: &Opts) -> Result<retry::Retrier> {
-    let max_backoff = Duration::try_from_secs_f64(opts.max_backoff)
-        .map_err(|e| anyhow!("invalid --max-backoff {}: {e}", opts.max_backoff))?;
-    Ok(retry::Retrier::new(
-        opts.max_parallelism,
-        opts.max_retries,
-        max_backoff,
-    ))
-}
-
-/// The bucket every request goes through, after checking it exists.
-async fn connect_bucket(
-    opts: &Opts,
-    bucket: &String,
-    retrier: &retry::Retrier,
-) -> Result<bucket::Bucket> {
-    let (client, endpoint) = create_s3_client(opts, bucket, retrier).await?;
-    Ok(
-        bucket::Bucket::new(client, retrier.clone(), bucket.clone(), endpoint)
-            .with_page_size(opts.page_size),
-    )
-}
-
 /// `s3glob daemon`.
 #[cfg(unix)]
 async fn run_daemon(
@@ -797,16 +474,16 @@ async fn run_daemon(
     bucket: &String,
     retrier: &mut Option<retry::Retrier>,
 ) -> Result<()> {
-    let retrier = retrier.insert(new_retrier(opts)?);
-    let s3_bucket = connect_bucket(opts, bucket, retrier).await?;
+    let retrier = retrier.insert(new_retrier(&opts.global)?);
+    let s3_bucket = connect_bucket(&opts.global, bucket, retrier).await?;
     let clock: std::sync::Arc<dyn session::Clock> = std::sync::Arc::new(session::WallClock);
     let cache = std::sync::Arc::new(cache::Cache::new(s3_bucket, clock));
     daemon::run(
         socket,
         cache,
         daemon::ConnectionConfig {
-            glob_options: opts.glob_options(),
-            error_policy: opts.error_policy(),
+            glob_options: opts.global.glob_options(),
+            error_policy: opts.global.error_policy(),
         },
     )
     .await
@@ -856,8 +533,8 @@ fn split_for_listing(arg: &str) -> Result<(String, String)> {
 async fn run_tui(opts: &Opts, pattern: &str, retrier: &mut Option<retry::Retrier>) -> Result<()> {
     let PatternArg { bucket, glob } = split_pattern(pattern)?;
     let glob = glob.unwrap_or_default();
-    let retrier = retrier.insert(new_retrier(opts)?);
-    let s3_bucket = connect_bucket(opts, &bucket, retrier).await?;
+    let retrier = retrier.insert(new_retrier(&opts.global)?);
+    let s3_bucket = connect_bucket(&opts.global, &bucket, retrier).await?;
     let clock: std::sync::Arc<dyn session::Clock> = std::sync::Arc::new(session::WallClock);
     let cache = std::sync::Arc::new(cache::Cache::new(
         s3_bucket.clone(),
@@ -868,10 +545,10 @@ async fn run_tui(opts: &Opts, pattern: &str, retrier: &mut Option<retry::Retrier
         tui::Config {
             bucket,
             objects: s3_bucket,
-            max_parallelism: opts.max_parallelism,
+            max_parallelism: opts.global.max_parallelism,
             glob,
-            glob_options: opts.glob_options(),
-            error_policy: opts.error_policy(),
+            glob_options: opts.global.glob_options(),
+            error_policy: opts.global.error_policy(),
             clipboard: tui::ClipboardEnv::read(),
         },
         clock,
@@ -906,11 +583,11 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
     };
     let (bucket, raw_pattern) = split_for_listing(pat)?;
 
-    let retrier = retrier.insert(new_retrier(&opts)?);
-    let s3_bucket = connect_bucket(&opts, &bucket, retrier).await?;
+    let retrier = retrier.insert(new_retrier(&opts.global)?);
+    let s3_bucket = connect_bucket(&opts.global, &bucket, retrier).await?;
     let engine = S3Engine::new(listing::Direct::new(s3_bucket.clone()));
-    let matcher = opts.glob_options().matcher(&raw_pattern)?;
-    let run = RunControl::new(opts.error_policy());
+    let matcher = opts.global.glob_options().matcher(&raw_pattern)?;
+    let run = RunControl::new(opts.global.error_policy());
     let (sender, mut rx) = MatchSender::channel(&run);
     let ListResult { status, totals } = matcher.get_objects(engine, sender).await?;
     let mut failures = Failures::new();
@@ -1085,7 +762,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                     strip,
                     flatten,
                     base: base.clone(),
-                    max_parallelism: opts.max_parallelism,
+                    max_parallelism: opts.global.max_parallelism,
                 };
                 download::begin(s3_bucket.clone(), &run, settings)
             };
@@ -1320,42 +997,8 @@ fn write_prefix_result(
     }
 }
 
-/// How a match is shown as text: its date, size and key. A common prefix
-/// has no date, and `PRE` for its size. `ls`'s text output and the TUI's
-/// results both read their columns here.
-pub(crate) struct MatchColumns<'a> {
-    pub date: Option<String>,
-    pub size: String,
-    pub key: &'a str,
-}
-
-pub(crate) fn match_columns(result: &PrefixResult, sizes: FormatSizeOptions) -> MatchColumns<'_> {
-    match result {
-        PrefixResult::Object(obj) => object_columns(obj, sizes),
-        PrefixResult::Prefix(prefix) => MatchColumns {
-            date: None,
-            size: "PRE".to_owned(),
-            key: prefix,
-        },
-    }
-}
-
-/// [`match_columns`] of an object.
-pub(crate) fn object_columns(object: &S3Object, sizes: FormatSizeOptions) -> MatchColumns<'_> {
-    MatchColumns {
-        date: Some(object.last_modified.to_string()),
-        size: SizeFormatter::new(object.size as u64, sizes).to_string(),
-        key: &object.key,
-    }
-}
-
 fn s3_uri(bucket: &str, key: &str) -> String {
     format!("s3://{bucket}/{key}")
-}
-
-fn fmt_rfc3339(d: &DateTime) -> String {
-    d.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime)
-        .unwrap_or_default()
 }
 
 fn write_json_line<W: io::Write, T: Serialize>(w: &mut W, value: &T) -> io::Result<()> {
@@ -1489,167 +1132,6 @@ fn keep_writing(result: io::Result<()>) -> Result<bool> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct S3Object {
-    key: String,
-    size: i64,
-    last_modified: DateTime,
-    etag: Option<String>,
-    storage_class: Option<String>,
-    checksum_algorithms: Option<Vec<String>>,
-    restore_status: Option<RestoreStatus>,
-}
-
-impl S3Object {
-    /// The bytes of the strings this object owns on the heap.
-    fn heap_bytes(&self) -> usize {
-        let Self {
-            key,
-            size: _,
-            last_modified: _,
-            etag,
-            storage_class,
-            checksum_algorithms,
-            restore_status,
-        } = self;
-        let restore = restore_status.as_ref().map_or(0, |status| {
-            let RestoreStatus {
-                in_progress: _,
-                expiry,
-            } = status;
-            std::mem::size_of::<RestoreStatus>() + expiry.as_ref().map_or(0, String::len)
-        });
-        key.len()
-            + etag.as_ref().map_or(0, String::len)
-            + storage_class.as_ref().map_or(0, String::len)
-            + checksum_algorithms
-                .as_ref()
-                .map_or(0, |algos| algos.iter().map(String::len).sum())
-            + restore
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-struct RestoreStatus {
-    in_progress: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    expiry: Option<String>,
-}
-
-/// Whether to verify TLS with the OS verifier instead of the AWS SDK's
-/// default webpki client. On unless `S3GLOB_PLATFORM_TLS` is set to
-/// `0`, `false`, `no` or `off`.
-fn platform_tls_enabled() -> bool {
-    !std::env::var("S3GLOB_PLATFORM_TLS").is_ok_and(|v| {
-        matches!(
-            v.to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        )
-    })
-}
-
-/// Create a new S3 client with region auto-detection
-///
-/// Also returns the bucket identity's endpoint label (see
-/// [`s3_endpoint_url`]).
-async fn create_s3_client(
-    opts: &Opts,
-    bucket: &String,
-    retrier: &retry::Retrier,
-) -> Result<(Client, Option<String>)> {
-    let region = RegionProviderChain::first_try(Region::new(opts.region.clone()));
-    let mut config = aws_config::defaults(BehaviorVersion::latest()).region(region);
-    if opts.no_sign_request {
-        config = config.no_credentials();
-    }
-    if platform_tls_enabled() {
-        config = config.http_client(platform_tls::build());
-    }
-    let config = config.load().await;
-    let (client, endpoint) = build_s3_client(&config, opts.force_path_style);
-
-    let res = retrier
-        .send(|| client.head_bucket().bucket(bucket).send())
-        .await;
-
-    let bucket_region = match res {
-        Ok(_) => return Ok((client, endpoint)),
-        Err(err) => err
-            .sdk_error()
-            .raw_response()
-            .and_then(|res| res.headers().get("x-amz-bucket-region"))
-            .map(str::to_owned)
-            .ok_or_else(|| anyhow!(err).context("failed to extract bucket region"))?,
-    };
-
-    let region = Region::new(bucket_region);
-
-    let mut config = aws_config::defaults(BehaviorVersion::latest()).region(region);
-    if opts.no_sign_request {
-        config = config.no_credentials();
-    }
-    if platform_tls_enabled() {
-        config = config.http_client(platform_tls::build());
-    }
-    let config = config.load().await;
-    Ok(build_s3_client(&config, opts.force_path_style))
-}
-
-/// The client, and the bucket identity's endpoint label.
-fn build_s3_client(
-    config: &aws_config::SdkConfig,
-    force_path_style: bool,
-) -> (Client, Option<String>) {
-    let endpoint = s3_endpoint_url(config);
-    let client = Client::from_conf(
-        aws_sdk_s3::config::Builder::from(config)
-            .force_path_style(force_path_style)
-            // Every call retries through `retry::Retrier`, which also adapts
-            // parallelism to throttling; SDK retries would hide throttling
-            // from it.
-            .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
-            .build(),
-    );
-    (client, endpoint)
-}
-
-/// A best-effort label for the endpoint the S3 client uses, for the
-/// bucket's identity; `None` means AWS's own.
-///
-/// The client resolves its endpoint itself; this repeats the precedence the
-/// SDK's S3 config builder applies to `config` when this was written (an
-/// endpoint set in code, then the S3-specific setting, `AWS_ENDPOINT_URL_S3`
-/// or the profile's `s3` section, then the general `AWS_ENDPOINT_URL` /
-/// `endpoint_url`). If the SDK grows another source, the label can differ
-/// from what the client uses.
-fn s3_endpoint_url(config: &aws_config::SdkConfig) -> Option<String> {
-    let general = config.endpoint_url().map(str::to_owned);
-    if config.get_origin("endpoint_url").is_client_config() {
-        return general;
-    }
-    #[expect(
-        clippy::expect_used,
-        reason = "the builder fails only on a missing field, and every field is set here"
-    )]
-    let key = aws_types::service_config::ServiceConfigKey::builder()
-        .service_id("S3")
-        .env("AWS_ENDPOINT_URL")
-        .profile("endpoint_url")
-        .build()
-        .expect("every field of the key is set above");
-    config
-        .service_config()
-        .and_then(|conf| conf.load_config(key))
-        .or(general)
-}
-
-/// The size format of `ls`'s text output and the TUI's results.
-pub(crate) fn decimal_format() -> FormatSizeOptions {
-    FormatSizeOptions::from(DECIMAL)
-        .decimal_places(1)
-        .space_after_value(false)
-}
-
 #[derive(Debug)]
 enum FormatToken {
     Literal(String),
@@ -1753,11 +1235,6 @@ fn format_user(bucket: &str, obj: &PrefixResult, tokens: &[FormatToken]) -> Stri
     result
 }
 
-fn add_atomic(atomic: &AtomicUsize, value: usize) -> usize {
-    atomic.fetch_add(value, Ordering::Relaxed);
-    atomic.load(Ordering::Relaxed)
-}
-
 fn log_directive(loglevel: u8, quiet: u8) -> Option<&'static str> {
     if quiet >= 2 {
         return Some("s3glob=error");
@@ -1770,46 +1247,16 @@ fn log_directive(loglevel: u8, quiet: u8) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn setup_logging(directive: Option<&str>) {
-    let mut env_filter = tracing_subscriber::EnvFilter::new("s3glob=warn");
-    let env_var = std::env::var("S3GLOB_LOG")
-        .or_else(|_| std::env::var("RUST_LOG"))
-        .ok();
-    if let Some(directive) = directive.or(env_var.as_deref()) {
-        for d in directive.split(',') {
-            match d.parse() {
-                Ok(d) => env_filter = env_filter.add_directive(d),
-                Err(e) => stderr_capture::write_line(format_args!(
-                    "ERROR: failed to parse logging directive '{d}': {e:#}"
-                )),
-            }
-        }
-    }
-
-    let use_ansi = std::io::stderr().is_terminal()
-        || std::env::var("CLICOLOR").is_ok_and(|v| ["1", "true"].contains(&v.as_str()))
-        || std::env::var("CLICOLOR_FORCE").is_ok_and(|v| ["1", "true"].contains(&v.as_str()));
-
-    // Unit tests call this once per test, and `cargo test` runs them all in
-    // one process, so every call after the first finds a subscriber already
-    // installed. Keep the first one instead of panicking.
-    let _ = tracing_subscriber::fmt()
-        .with_target(false)
-        .with_file(true)
-        .with_line_number(true)
-        .with_ansi(use_ansi)
-        .with_env_filter(env_filter)
-        .with_writer(stderr_capture::Writer)
-        .try_init();
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::comparison_to_empty)]
+    use std::num::NonZeroUsize;
+
     use aws_sdk_s3::types::Object;
     use rstest::rstest;
 
     use super::*;
+    use crate::run_control::ErrorPolicy;
 
     /// Every form of the argument: what `tui` opens with (the split), and
     /// what `ls` and `dl` do with it, which is to refuse a bare bucket with
@@ -2152,15 +1599,5 @@ mod tests {
         assert_eq!(v["uri"], "s3://bkt/dir/");
         assert!(v.get("size").is_none());
         assert!(v.get("last_modified").is_none());
-    }
-
-    #[rstest]
-    #[case("1", Some(1))]
-    #[case("1000", Some(1000))]
-    #[case("0", None)]
-    #[case("1001", None)]
-    #[case("two", None)]
-    fn page_size_is_one_to_s3s_maximum(#[case] arg: &str, #[case] want: Option<u16>) {
-        assert_eq!(parse_page_size(arg).ok().map(NonZeroU16::get), want);
     }
 }

@@ -13,9 +13,10 @@ use std::sync::Mutex;
 use tracing::info;
 
 use crate::listing::{FirstPage, ListingSource, Page, PageStream as _};
+use crate::object::S3Object;
+use crate::progressln;
 use crate::run_control::{Lost, RunToken};
 use crate::spawn::spawn_until_cancelled;
-use crate::{S3Object, add_atomic, progressln};
 
 #[cfg(test)]
 use aws_sdk_s3::types::Object;
@@ -460,6 +461,11 @@ impl<L: ListingSource> Engine for S3Engine<L> {
         );
         Ok(())
     }
+}
+
+fn add_atomic(atomic: &AtomicUsize, value: usize) -> usize {
+    atomic.fetch_add(value, Ordering::Relaxed);
+    atomic.load(Ordering::Relaxed)
 }
 
 /// A test engine that simulates a real S3 bucket with a set of paths

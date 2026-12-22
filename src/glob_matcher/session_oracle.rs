@@ -56,7 +56,6 @@ use super::{
     DEFAULT_MAX_PREFIXES, DESIRED_MIN_PREFIXES, GlobOptions, ListingError, PrefixLimit,
     PrefixResult, S3Engine, S3GlobMatcher,
 };
-use crate::S3Object;
 use crate::cache::{self, Cache, Question, Recording, ServeMode};
 use crate::listing::fake::{FakeKeyspace, FakeRequest};
 use crate::listing::{
@@ -64,6 +63,7 @@ use crate::listing::{
     PageRequest, PageSource, PageStream, Pages, Position, RawPage,
 };
 use crate::messaging;
+use crate::object::S3Object;
 use crate::run_control::ErrorPolicy;
 use crate::session::history::EntryId;
 use crate::session::{

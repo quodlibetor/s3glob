@@ -19,8 +19,8 @@ use hyper::body::Frame;
 use parking_lot::{Condvar, Mutex};
 
 use super::{DownloadQueue, Downloads, Settings, begin};
-use crate::S3Object;
 use crate::bucket::Bucket;
+use crate::object::S3Object;
 use crate::run_control::RunControl;
 
 /// An S3 whose `GetObject` answers by the key's file name:

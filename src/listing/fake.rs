@@ -33,7 +33,7 @@ use aws_sdk_s3::primitives::DateTime;
 use parking_lot::{Mutex, MutexGuard};
 
 use super::{BucketIdentity, PageError, PageRequest, PageSource, Position, RawPage};
-use crate::S3Object;
+use crate::object::S3Object;
 
 const TOKEN_PREFIX: &str = "fake-token";
 

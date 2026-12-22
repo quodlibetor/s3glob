@@ -34,6 +34,7 @@ use super::select::{Selection, runs};
 use super::sheet::{self, Field, PlannedSet, Sheet, What};
 use super::state::{App, Focus, LimitShown};
 use super::status;
+use crate::columns::{MatchColumns, decimal_format, match_columns, object_columns};
 use crate::session::ListedAt;
 
 /// The pattern row's height: a border, one line of text, a border. The
@@ -173,14 +174,14 @@ pub(crate) fn shown(view: &QueryView, pane: Pane, height: usize) -> Vec<Shown> {
     match pane {
         Pane::Results => {
             let window = view.results_scroll().window(view.results_len(), height);
-            let sizes = crate::decimal_format();
+            let sizes = decimal_format();
             window
                 .items()
                 .filter_map(|i| view.results_row(i))
                 .map(|row| {
-                    let crate::MatchColumns { date, size, key } = match row {
-                        ResultsRow::Match(item) => crate::match_columns(item, sizes),
-                        ResultsRow::Marked(mark) => crate::object_columns(&mark.object, sizes),
+                    let MatchColumns { date, size, key } = match row {
+                        ResultsRow::Match(item) => match_columns(item, sizes),
+                        ResultsRow::Marked(mark) => object_columns(&mark.object, sizes),
                     };
                     // `MARK_WIDTH` columns, then the rest.
                     let mark = if view.marks().contains(key) {

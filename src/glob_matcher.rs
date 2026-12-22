@@ -25,10 +25,11 @@ mod frontier;
 pub(crate) use frontier::PrefixLimit;
 use frontier::{Frontier, Stage};
 
+use crate::object::S3Object;
 use crate::progress;
+use crate::progressln;
 use crate::run_control::{FailureKind, Lost, RunControl, RunToken};
 use crate::spawn::spawn_until_cancelled;
-use crate::{S3Object, progressln};
 
 mod glob;
 
@@ -1888,10 +1889,11 @@ mod tests {
     }
 
     use super::*;
+    use crate::assert_scanner_part;
     use crate::glob_matcher::engine::MockS3Engine;
     use crate::listing::Direct;
     use crate::listing::fake::{FakeKeyspace, FakeRequest};
-    use crate::{assert_scanner_part, setup_logging};
+    use crate::logging::setup_logging;
     use tracing::info;
 
     //

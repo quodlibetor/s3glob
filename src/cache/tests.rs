@@ -984,7 +984,7 @@ async fn stats_count_what_is_stored() {
                 // nothing.
                 stored_bytes: 7 * std::mem::size_of::<crate::cache::Entry>()
                     + 22
-                    + std::mem::size_of::<Option<crate::S3Object>>(),
+                    + std::mem::size_of::<Option<crate::object::S3Object>>(),
                 oldest: Some(at(1)),
                 newest: Some(at(4)),
             }

@@ -16,10 +16,10 @@ use tempfile::TempPath;
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use super::PathMode;
-use super::S3Object;
 use crate::bucket::Bucket;
 use crate::glob_matcher::LiteralLead;
+use crate::object::S3Object;
+use crate::path_mode::PathMode;
 use crate::run_control::{FailureKind, Lost, ReportOutcome, RunControl, RunEnd, RunToken};
 use crate::spawn::{clean_up_blocking, run_blocking, spawn_until_cancelled};
 

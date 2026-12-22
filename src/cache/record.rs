@@ -15,8 +15,8 @@ use std::sync::{Arc, Weak};
 use parking_lot::Mutex;
 
 use super::{Entry, OrderViolation, PassThroughReason, RecordKey, Recording};
-use crate::S3Object;
 use crate::listing::{PageEnd, Position};
+use crate::object::S3Object;
 use crate::session::ListedAt;
 
 mod answer;

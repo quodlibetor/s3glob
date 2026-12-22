@@ -8,10 +8,10 @@
 use std::sync::Arc;
 
 use super::{HeadRecord, ListingRecord, StoredPage};
-use crate::S3Object;
 #[cfg(test)]
 use crate::cache::Break;
 use crate::cache::{Entry, Question, RecordKey, Tweaks};
+use crate::object::S3Object;
 use crate::session::ListedAt;
 
 /// The entries S3 would return for a question.

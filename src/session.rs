@@ -19,7 +19,6 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::debug;
 
-use crate::S3Object;
 use crate::cache::{Question, Recording, ServeMode};
 use crate::glob_matcher::{
     GlobOptions, ListingError, LiteralLead, MatchBatch, MatchSender, PrefixLimit, PrefixResult,
@@ -28,6 +27,7 @@ use crate::glob_matcher::{
 use crate::listing::{
     BucketIdentity, Direct, DirectPages, FirstPage, ListingSource, Page, PageSource, PageStream,
 };
+use crate::object::S3Object;
 use crate::run_control::{ErrorPolicy, Lost, RunControl, RunEnd, StopCause};
 use crate::spawn::spawn_until_cancelled;
 use history::{History, Recorder};
@@ -70,7 +70,7 @@ impl ListedAt {
         expect(dead_code, reason = "only the daemon, unix-only, reads it")
     )]
     pub(crate) fn rfc3339(self) -> String {
-        crate::fmt_rfc3339(&aws_smithy_types::DateTime::from(self.0))
+        crate::object::fmt_rfc3339(&aws_smithy_types::DateTime::from(self.0))
     }
 
     /// The oldest of `times`; `None` if there are none.

@@ -16,7 +16,7 @@ use anyhow::Result;
 use aws_sdk_s3::operation::head_object::HeadObjectError;
 use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error;
 
-use crate::S3Object;
+use crate::object::S3Object;
 use crate::retry::RetryError;
 
 #[cfg(test)]

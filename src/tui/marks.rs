@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use super::driver::Matched;
 use super::scroll::Scroll;
-use crate::S3Object;
 use crate::download::CommonDir;
 use crate::glob_matcher::{LiteralLead, PrefixResult};
+use crate::object::S3Object;
 
 /// A search, as far as its matches need it: its rows and every mark made on
 /// them share one.

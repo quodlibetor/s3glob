@@ -5,8 +5,9 @@
 `s3glob` turns a glob into S3 listings, filters the results, and streams
 them to `ls` or `dl`.
 
-- `main` parses options, builds the S3 client, and reads results from the
-  matcher's channel.
+- `main` parses options and reads results from the matcher's channel. The
+  options every command takes are `GlobalOpts` (`src/options.rs`), and
+  `connect_bucket` (`src/connect.rs`) builds the S3 client from them.
 - `S3GlobMatcher` (`src/glob_matcher.rs`) does discovery: it walks the
   glob part by part and turns it into a set of prefixes, using
   `find_prefixes` and, at `**`, `expand_recursive_frontier`. It then fans
@@ -495,7 +496,7 @@ tokens.
   for the fake.
 - `identity() -> BucketIdentity`: bucket name, region and endpoint. The
   endpoint is a best-effort label: the client resolves its own endpoint,
-  and `main::s3_endpoint_url` repeats the SDK's precedence to name it, so
+  and `connect::s3_endpoint_url` repeats the SDK's precedence to name it, so
   a new SDK endpoint source could make the two differ. On-disk storage
   (task 015) must settle exactly how the identity is obtained before a
   cache outlives its process.
@@ -2916,7 +2917,7 @@ What this design adds:
 - a **clean shutdown** on a signal, with a bound;
 - `Cache::stats()`, the one source of the cache's counts, for the
   daemon's `stats` op and the TUI's status line;
-- `Opts::glob_options()` and `GlobOptions::matcher`: the one place flags
+- `GlobalOpts::glob_options()` and `GlobOptions::matcher`: the one place flags
   become matcher settings, and the one place those settings reach a
   matcher, for the daemon and `ls`/`dl` alike;
 - a **peer check** at accept: only the daemon's own user is served.
@@ -2958,7 +2959,7 @@ cancel discipline; `CancelPrevious` matches how the TUI uses a session,
 so the daemon exercises the session the way its main surface does.
 
 **What a query is configured with.** The daemon turns its flags into a
-`GlobOptions` once, through `Opts::glob_options()`, the one place flags
+`GlobOptions` once, through `GlobalOpts::glob_options()`, the one place flags
 become matcher settings (including `--no-recursive-auto-parallel`
 forcing `min_prefixes` to 0). `GlobOptions` lives in
 `crate::glob_matcher`, and `GlobOptions::matcher(&self, glob)` is the
@@ -3442,7 +3443,7 @@ counts.
 | A malformed line never ends the connection | `LineFramer` yields `TooLong` rather than an error and never fails on content; `parse_request` checks UTF-8. Covered by the request table test above (over-long line, invalid UTF-8, each followed by an answered request) |
 | A send never ignores the shutdown notice or the slow-reader grace | type: `Connection` is the only holder of the channel's `Sender`, and `send` selects on capacity, the grace and the notice. Paused-clock tests: a send parked on a full channel when the notice arrives cancels with cause `shutdown`; `SHUTDOWN_BOUND` then ends the daemon's wait |
 | The cache's counts have one source | `Cache::stats()`; `CacheStats` is built only by `Records`. A unit test over a fake checks the counts after one listing of known shape |
-| Every daemon query is configured exactly as `ls` would configure it | `Opts::glob_options()` and `GlobOptions::matcher`, each the one place; `main`'s `ls`/`dl` and `Session::query_glob` both call `matcher`. Visibility: the matcher's setters are `pub(in crate::glob_matcher)`, so configuring a matcher by hand outside the module doesn't compile |
+| Every daemon query is configured exactly as `ls` would configure it | `GlobalOpts::glob_options()` and `GlobOptions::matcher`, each the one place; `main`'s `ls`/`dl` and `Session::query_glob` both call `matcher`. Visibility: the matcher's setters are `pub(in crate::glob_matcher)`, so configuring a matcher by hand outside the module doesn't compile |
 | A clean exit means every connection closed and every query drained | the shutdown sequence; a unit test with a query parked mid-listing that triggers shutdown and reads `cancelled` (cause `shutdown`), `shutdown`, EOF, then sees the server future return; a paused-clock test whose client never reads sees the bound expire and the server report the open connection |
 | No task is spawned by the daemon outside a session | the spawn lint, with no exception for the daemon |
 
@@ -3459,7 +3460,7 @@ counts.
 | When a slow reader's queries are cancelled, and when its connection is closed | `Connection::send`, with deadline `max(last_progress, wait_start) + SLOW_READER_GRACE` (and the same rule from the first expiry for the second) | every send of the driver |
 | Whether a peer is served | `daemon::peer_is_owner` | the accept loop |
 | The cache's counts | `Cache::stats()` | the daemon's `stats`; the TUI's status line |
-| A query's matcher settings | `Opts::glob_options()` (flags to settings), `GlobOptions::matcher` (settings to matcher) | the daemon, `ls`, `dl`, `Session::query_glob` |
+| A query's matcher settings | `GlobalOpts::glob_options()` (flags to settings), `GlobOptions::matcher` (settings to matcher) | the daemon, `ls`, `dl`, `Session::query_glob` |
 | Whether the socket path may be taken | the daemon's bind step under `flock(<path>.lock)` (lock, probe, temporary bind and rename) | — |
 | When the daemon exits, and with what status | the shutdown sequence, bounded by `SHUTDOWN_BOUND` | `main` |
 
@@ -5157,8 +5158,8 @@ and never on a typing pause.
 
 **Matches.** A row shows the date, size and key as `ls`'s text output
 does; a common prefix shows `PRE` and the key. Both surfaces read the
-columns from one function in `main.rs`, `match_columns`,
-and `ls` keeps its line layout exactly. The pane reads them through
+columns from one function, `columns::match_columns`, and `ls` keeps its line
+layout exactly. The pane reads them through
 `render::shown`, which replaces control characters in the key. Rows are
 in arrival order, as `ls`
 prints them. The pane shows the rows of its window, and when rows lie

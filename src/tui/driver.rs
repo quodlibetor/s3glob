@@ -33,12 +33,12 @@ use super::select::{Act, Button, PaneText, Selection};
 use super::sheet::{self, About, BoxHolds, Opener, Sheet, SheetSettings, StartRequest};
 use super::state::{App, Focus, LimitShown};
 use super::stop::Stop;
-use crate::S3Object;
 use crate::bucket::Bucket;
 use crate::cache::Cache;
 use crate::download::CommonDir;
 use crate::glob_matcher::{GlobOptions, LiteralLead, PrefixResult, pattern_for_match};
 use crate::listing::PageSource;
+use crate::object::S3Object;
 use crate::run_control::{ErrorPolicy, Lost};
 use crate::session::history::EntryId;
 use crate::session::{

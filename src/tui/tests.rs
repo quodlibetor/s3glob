@@ -44,13 +44,13 @@ use super::scroll::{Move, Scroll};
 use super::sheet::StartRequest;
 use super::state::{App, Focus, LimitShown};
 use super::stop::{Stop, StopSignal};
-use crate::S3Object;
 use crate::cache::Cache;
 use crate::download::fake::FakeS3;
 use crate::glob_matcher::{GlobOptions, PrefixLimit, PrefixResult};
 use crate::listing::fake::{FakeKeyspace, FakeRequest};
 use crate::listing::parked::Parked;
 use crate::listing::{PageRequest, PageSource};
+use crate::object::S3Object;
 use crate::run_control::{ErrorPolicy, Lost};
 use crate::session::{
     Clock, CoverageReport, Failure, ListedAt, Partial, QueryEvent, RunState, TerminalStatus,

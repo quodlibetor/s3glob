@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::fake::FakeKeyspace;
 use super::{BucketIdentity, PageError, PageRequest, PageSource, RawPage};
-use crate::S3Object;
+use crate::object::S3Object;
 
 /// A request's prefix, delimiter and `max_keys`.
 type RequestShape = (String, Option<String>, Option<i32>);

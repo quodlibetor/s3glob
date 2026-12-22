@@ -16,11 +16,11 @@ use anyhow::Result;
 use itertools::Itertools;
 use parking_lot::Mutex;
 
-use crate::S3Object;
 use crate::listing::{
     BucketIdentity, FirstPage, ListedPage, ListingError, ListingSource, Page, PageRequest,
     PageSource, PageStream, Pages, RawPage, page_end,
 };
+use crate::object::S3Object;
 use crate::session::{Clock, CoverageReport, EntryId, ListedAt, SessionCache};
 use record::{
     Answer, Answered, Event, HeadEvent, Lease, ListingEvent, NewPage, Records, Resumption,
