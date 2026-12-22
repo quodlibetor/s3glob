@@ -12,8 +12,12 @@ mod marks;
 use std::collections::{BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
+use assert_fs::TempDir;
 use aws_sdk_s3::primitives::DateTime;
 use futures::FutureExt as _;
 use tokio::time::Instant;
@@ -2333,4 +2337,147 @@ async fn a_raised_limit_holds_for_later_queries() {
         h.history(),
         ["*/y", "*/z", "*/x"].map(|glob| (glob, RunState::Complete))
     );
+}
+
+// ---------------------------------------------------------------------
+// The driver's loop
+// ---------------------------------------------------------------------
+
+/// With each of the driver's own inputs ready at once.
+#[tokio::test(start_paused = true)]
+async fn the_drivers_own_inputs_come_in_their_order() {
+    let dir = TempDir::new().unwrap();
+    let mut h = Harness::sheet_on(&["d/held-1", "e/1"], "d/*", dir.path()).await;
+    h.start().await;
+    h.focus_on(Focus::Pattern).await;
+    h.clear_line().await;
+    h.type_text("e/*").await;
+    // The second supersedes the first, and the deadline is of an edit that
+    // leaves the pattern as it was issued.
+    for code in [
+        KeyCode::Enter,
+        KeyCode::Enter,
+        KeyCode::Char('x'),
+        KeyCode::Backspace,
+    ] {
+        h.press(code).await;
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    let mut seen = Vec::new();
+    while seen.last() != Some(&"tick") {
+        seen.push(h.step().await.input);
+    }
+    assert_eq!(
+        seen,
+        [
+            "deadline",
+            "finished",
+            "progress",
+            "matches",
+            "stream_ended",
+            "finished",
+            "tick"
+        ]
+    );
+}
+
+/// Counts its wake-ups.
+#[derive(Default)]
+struct Woken(AtomicUsize);
+
+impl Woken {
+    fn take(&self) -> usize {
+        self.0.swap(0, Ordering::SeqCst)
+    }
+}
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// An app whose executor isn't tokio's enters the runtime around `apply`
+/// alone, and polls again only when it is woken.
+#[test]
+fn a_pending_poll_wakes_for_whatever_apply_set() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let woken = Arc::new(Woken::default());
+    let waker = Waker::from(Arc::clone(&woken));
+    // `FuturesUnordered` asks for one more poll when it has polled everything
+    // in it, and the next must then rest: more would be a busy loop.
+    let poll = |h: &mut Harness<FakeKeyspace>| {
+        for _ in 0..2 {
+            woken.take();
+            let next = h.driver.poll_input(&mut Context::from_waker(&waker));
+            if next.is_ready() || woken.take() == 0 {
+                return next;
+            }
+        }
+        panic!("each pending poll wakes itself");
+    };
+    let apply = |h: &mut Harness<FakeKeyspace>, input| {
+        let _entered = runtime.enter();
+        h.driver.apply(input);
+    };
+    let key = |code| Input::Key {
+        key: Key::new(code, Modifiers::NONE),
+        selected: Selected::Nothing,
+    };
+    let (mut h, _fake) = {
+        let _entered = runtime.enter();
+        Harness::fake(&KEYS, 1)
+    };
+
+    // A deadline, set between two polls and by the one after.
+    for c in "foo/*".chars() {
+        assert!(poll(&mut h).is_pending());
+        apply(&mut h, key(KeyCode::Char(c)));
+        assert_eq!(woken.take(), 1, "the poll before knew of no deadline");
+    }
+    assert!(poll(&mut h).is_pending());
+    runtime.block_on(tokio::time::advance(DEBOUNCE / 2));
+    assert_eq!(woken.take(), 0);
+    runtime.block_on(tokio::time::advance(DEBOUNCE / 2));
+    assert_eq!(woken.take(), 1, "the deadline passed");
+    let Poll::Ready(deadline @ Input::Deadline) = poll(&mut h) else {
+        panic!("no deadline");
+    };
+    apply(&mut h, deadline);
+    assert_eq!(woken.take(), 0, "no poll was pending");
+
+    // A query, issued between two polls and then read to its end.
+    assert!(poll(&mut h).is_pending());
+    apply(&mut h, key(KeyCode::Enter));
+    assert_eq!(
+        woken.take(),
+        1,
+        "the poll before knew of the old query only"
+    );
+    let mut seen = Vec::new();
+    while phase(&h) != "Ended" {
+        match poll(&mut h) {
+            Poll::Ready(input) => {
+                seen.push(input_name(&input));
+                apply(&mut h, input);
+            }
+            Poll::Pending => {
+                runtime.block_on(async {
+                    for _ in 0..50 {
+                        tokio::task::yield_now().await;
+                    }
+                });
+                assert!(woken.take() > 0, "nothing wakes the poll after {seen:?}");
+            }
+        }
+    }
+    assert!(seen.contains(&"matches"), "{seen:?}");
+    assert!(!seen.contains(&"tick"), "{seen:?}");
 }

@@ -1,4 +1,4 @@
-//! The text box every TUI text box is, over `tui-input`, and its line-editing
+//! The text box every text box of an app is, over `tui-input`, and its line-editing
 //! keymap, `EDITS`. ARCHITECTURE.md § TUI § Line editing.
 //!
 //! `LineBox`'s `Input` is private here, and clippy's `disallowed-methods`

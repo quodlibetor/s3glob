@@ -6,7 +6,8 @@
 //! It names no terminal and no GUI toolkit: none is among its dependencies.
 //! ARCHITECTURE.md § *The shared app core* has the design. An item is `pub`
 //! only when another package, or its tests, use it, so the rest stays covered
-//! by the compiler's dead-code warnings. The fakes that `test-support` turns
+//! by the compiler's dead-code warnings; `Driver::poll_input` alone is `pub`
+//! ahead of its user, the GUI. The fakes that `test-support` turns
 //! on are shared whole.
 
 pub mod app;

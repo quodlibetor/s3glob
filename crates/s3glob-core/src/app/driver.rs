@@ -1,20 +1,22 @@
 //! The query state machine (ARCHITECTURE.md § TUI § Queries).
 //!
-//! [`Driver::next_input`] waits for the next input of the driver's own, and
+//! [`Driver::poll_input`] gives the next input of the driver's own, and
 //! [`Driver::apply`] is the one decider for what any input does to the phase,
 //! the rows and their scroll, the history snapshot and its selection, the
 //! marks, the debounce deadline and the downloads. Those live in
 //! [`QueryView`], whose fields are private to this module, so nothing else
 //! writes them. [`QueryView::mark`] is the one decider for what marking does,
 //! and [`QueryView::esc_does`] for what Esc does in the results. All of it
-//! counts in items: which item a cell is on is `Screen`'s to know.
+//! counts in items: which item a point of the window is on is the app's to know.
 
+use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
-use tokio::time::{Instant, Interval, MissedTickBehavior};
+use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 
 use super::downloads::{self, Download, DownloadOf, EntryDownload, SetOf};
 use super::input::{
@@ -54,7 +56,7 @@ const TICK: Duration = Duration::from_secs(1);
 /// report.
 pub(crate) const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
-/// How long the TUI's end waits for the downloads it stopped to remove
+/// How long an app's end waits for the downloads it stopped to remove
 /// their temporary files. It takes a disk that doesn't answer to need more.
 pub const STOP_WAIT: Duration = Duration::from_secs(2);
 
@@ -458,8 +460,8 @@ pub enum Target {
 pub struct QueryView {
     phase: Phase,
     rows: Option<Rows>,
-    /// `Session::history()` as of the last input: the TUI keeps no record
-    /// of past queries of its own.
+    /// `Session::history()` as of the last input: the driver keeps no
+    /// record of past queries of its own.
     history: Vec<HistoryEntry>,
     /// The history's window; its `selected` is `history_selected`'s index.
     history_scroll: Scroll,
@@ -473,8 +475,7 @@ pub struct QueryView {
     next_list: ListId,
     /// Why the last key or click marked nothing, until the next press.
     mark_refused: Option<MarkRefusal>,
-    /// The debounce deadline: the last edit plus [`DEBOUNCE`], while set.
-    deadline: Option<Instant>,
+    debounce: Debounce,
     /// A query finished since the cache size was read.
     size_stale: bool,
     viewport: Viewport,
@@ -496,7 +497,7 @@ impl Default for QueryView {
             marked_list: None,
             next_list: ListId(0),
             mark_refused: None,
-            deadline: None,
+            debounce: Debounce::default(),
             size_stale: false,
             viewport: Viewport::default(),
             downloads: Vec::new(),
@@ -638,7 +639,7 @@ impl QueryView {
 
     /// Whether the debounce deadline is set.
     pub fn typing(&self) -> bool {
-        self.deadline.is_some()
+        self.debounce.typing()
     }
 
     /// Whether the current query stopped at the prefix limit, whatever the
@@ -931,7 +932,7 @@ impl QueryView {
     }
 }
 
-/// What the TUI's queries are run with.
+/// What the app's queries are run with.
 pub struct Config {
     /// The bucket's name.
     pub bucket: String,
@@ -1008,6 +1009,34 @@ pub enum Flow {
     Quit,
 }
 
+/// The debounce deadline: the last edit plus [`DEBOUNCE`], while set. It holds
+/// the timer, so a poll that finds it pending leaves its wake-up in place.
+#[derive(Default)]
+struct Debounce(Option<Pin<Box<Sleep>>>);
+
+impl Debounce {
+    /// Set it afresh. Must be called inside a tokio runtime.
+    fn arm(&mut self) {
+        self.0 = Some(Box::pin(tokio::time::sleep(DEBOUNCE)));
+    }
+
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    fn typing(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Ready while a deadline is set and has passed.
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        match &mut self.0 {
+            Some(sleep) => sleep.as_mut().poll(cx),
+            None => Poll::Pending,
+        }
+    }
+}
+
 /// The session, the queries still finishing, and what is shown.
 pub struct Driver<S: PageSource> {
     app: App,
@@ -1027,6 +1056,8 @@ pub struct Driver<S: PageSource> {
     /// Polled only while a download runs.
     progress: Interval,
     tick: Interval,
+    /// Who waits for the next input, when the last poll found none.
+    waker: Option<Waker>,
 }
 
 impl<S: PageSource> Driver<S> {
@@ -1068,6 +1099,7 @@ impl<S: PageSource> Driver<S> {
             finishing: FuturesUnordered::new(),
             progress: every(PROGRESS_EVERY),
             tick: every(TICK),
+            waker: None,
         };
         // Row 38: the startup glob is issued as Enter would, cursor at its end.
         if !glob.is_empty() {
@@ -1100,11 +1132,24 @@ impl<S: PageSource> Driver<S> {
         self.sheet_settings.set_to(to);
     }
 
-    /// Wait for the next input of the driver's own. The deadline comes before
-    /// query events, so a long stream can't delay a refinement, and so do
-    /// the downloads, whose clock can't starve what is below it. Every arm
-    /// is cancel-safe.
+    /// As [`Self::poll_input`]. Cancel-safe: a poll that finds nothing leaves
+    /// everything in the driver.
     pub async fn next_input(&mut self) -> Input {
+        std::future::poll_fn(|cx| self.poll_input(cx)).await
+    }
+
+    /// The next input of the driver's own, for an app that can't stay borrowed
+    /// across an await. The deadline comes before query events, so a long
+    /// stream can't delay a refinement, and so do the downloads, whose clock
+    /// can't starve what is below it. A pending poll is woken by each of them
+    /// and by [`Self::apply`]. Any executor can poll it.
+    pub fn poll_input(&mut self, cx: &mut Context<'_>) -> Poll<Input> {
+        let next = self.poll_sources(cx);
+        self.waker = next.is_pending().then(|| cx.waker().clone());
+        next
+    }
+
+    fn poll_sources(&mut self, cx: &mut Context<'_>) -> Poll<Input> {
         let Driver {
             app,
             session: _,
@@ -1118,37 +1163,40 @@ impl<S: PageSource> Driver<S> {
             finishing,
             progress,
             tick,
+            waker: _,
         } = self;
-        let downloading = app.view.live_downloads() > 0;
-        let deadline = app.view.deadline;
-        let running = match &mut app.view.phase {
-            Phase::Running(r) => Some(&mut r.handle),
-            Phase::Idle | Phase::Ending(_) | Phase::Ended(_) => None,
-        };
-        let reading = running.is_some();
-        tokio::select! {
-            biased;
-            // The expression is built even when disabled, so it needs some
-            // instant; it is never polled then.
-            () = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)),
-                if deadline.is_some() => Input::Deadline,
-            Some(done) = finishing.next(), if !finishing.is_empty() => Input::Finished(done),
-            _ = progress.tick(), if downloading => Input::Progress,
-            event = next_event(running), if reading => match event {
-                Some(event) => Input::Query(event),
-                None => Input::StreamEnded,
-            },
-            _ = tick.tick() => Input::Tick,
+        if app.view.debounce.poll(cx).is_ready() {
+            return Poll::Ready(Input::Deadline);
         }
+        // `None` is that nothing is finishing.
+        if let Poll::Ready(Some(done)) = finishing.poll_next_unpin(cx) {
+            return Poll::Ready(Input::Finished(done));
+        }
+        if app.view.live_downloads() > 0 && progress.poll_tick(cx).is_ready() {
+            return Poll::Ready(Input::Progress);
+        }
+        if let Phase::Running(running) = &mut app.view.phase {
+            // The handle keeps what it waits on, so a new future each time
+            // loses neither an event nor the wake-up.
+            if let Poll::Ready(event) = pin!(running.handle.next()).poll(cx) {
+                return Poll::Ready(event.map_or(Input::StreamEnded, Input::Query));
+            }
+        }
+        tick.poll_tick(cx).map(|_| Input::Tick)
     }
 
     /// Apply `input`: the one decider for the query state machine. After
     /// every input, whatever it was, the history snapshot is refreshed
-    /// from the session.
+    /// from the session. Must be called inside a tokio runtime.
     pub fn apply(&mut self, input: Input) -> Flow {
         let flow = self.apply_input(input);
         let history = self.session.history();
         self.app.view.refresh_history(history);
+        // There may be a deadline, a query or a download to wait for that the
+        // pending poll knew nothing of.
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
         flow
     }
 
@@ -1195,7 +1243,7 @@ impl<S: PageSource> Driver<S> {
             Input::Viewport(viewport) => self.app.view.set_viewport(viewport),
             Input::Other => {}
             Input::Deadline => {
-                self.app.view.deadline = None;
+                self.app.view.debounce.clear();
                 let pattern = self.app.pattern.value();
                 // In `Idle` the rows are empty, so even a pattern an earlier
                 // query had is issued.
@@ -1253,7 +1301,7 @@ impl<S: PageSource> Driver<S> {
             KeyOutcome::Recall => {
                 if let Some(glob) = self.app.view.take_selected_glob() {
                     self.app.pattern.replace(glob);
-                    self.app.view.deadline = Some(Instant::now() + DEBOUNCE);
+                    self.app.view.debounce.arm();
                 }
             }
             KeyOutcome::Rerun => {
@@ -1270,7 +1318,7 @@ impl<S: PageSource> Driver<S> {
                     self.app.pattern.replace(text);
                     match then {
                         Then::Run => self.issue(),
-                        Then::Edit => self.app.view.deadline = None,
+                        Then::Edit => self.app.view.debounce.clear(),
                     }
                 }
             }
@@ -1288,7 +1336,7 @@ impl<S: PageSource> Driver<S> {
                 if self.app.pattern.value().is_empty() {
                     self.clear();
                 } else {
-                    self.app.view.deadline = Some(Instant::now() + DEBOUNCE);
+                    self.app.view.debounce.arm();
                 }
             }
             KeyOutcome::OpenSheet => self.open_sheet(Opener::Box),
@@ -1327,7 +1375,7 @@ impl<S: PageSource> Driver<S> {
         match (offer.about, holds) {
             (About::Search, BoxHolds::Other) => self.issue(),
             (About::Search, BoxHolds::Issued) | (About::Marked, _) => {
-                self.app.view.deadline = None;
+                self.app.view.debounce.clear();
             }
         }
         self.app.sheet = Some(Sheet::open(&self.sheet_settings, offer));
@@ -1358,25 +1406,25 @@ impl<S: PageSource> Driver<S> {
         ));
     }
 
-    /// Row D11: cancel every running download, and wait, for at most
-    /// [`STOP_WAIT`] in all, until they have removed their temporary files.
-    pub async fn stop_downloads(&mut self) {
+    /// Row D11: cancel every running download now. The future waits, for at
+    /// most [`STOP_WAIT`] in all, until they have removed their temporary
+    /// files; it borrows nothing, so the driver can be dropped before it, and
+    /// must be polled inside a tokio runtime.
+    pub fn stop_downloads(&mut self) -> impl Future<Output = ()> + Send + use<S> {
+        let mut runs = Vec::new();
         for download in &mut self.app.view.downloads {
+            runs.extend(download.live_run().cloned());
             download.cancel();
         }
-        let drained = async {
-            for run in self
-                .app
-                .view
-                .downloads
-                .iter()
-                .filter_map(Download::live_run)
-            {
-                run.drained().await;
-            }
-        };
-        // Past the bound the files may stay: a disk has stopped answering.
-        let _ = tokio::time::timeout(STOP_WAIT, drained).await;
+        async move {
+            let drained = async {
+                for run in runs {
+                    run.drained().await;
+                }
+            };
+            // Past the bound the files may stay: a disk has stopped answering.
+            let _ = tokio::time::timeout(STOP_WAIT, drained).await;
+        }
     }
 
     /// Apply a click: M8, M16, M18 and M20 of the table in ARCHITECTURE.md §
@@ -1425,7 +1473,7 @@ impl<S: PageSource> Driver<S> {
     /// query's finish, already there, becomes another's.
     fn issue(&mut self) {
         let pattern = self.app.pattern.value().to_owned();
-        self.app.view.deadline = None;
+        self.app.view.debounce.clear();
         let id = QueryId(self.next_id);
         self.next_id += 1;
         let handle = self.session.query_glob(&pattern, &self.glob_options);
@@ -1439,7 +1487,7 @@ impl<S: PageSource> Driver<S> {
 
     /// The pattern was emptied: cancel the running query, clear the rows.
     fn clear(&mut self) {
-        self.app.view.deadline = None;
+        self.app.view.debounce.clear();
         self.app.view.rows = None;
         self.retire_current(Phase::Idle);
     }
@@ -1486,7 +1534,7 @@ impl<S: PageSource> Driver<S> {
             marked_list: _,
             next_list: _,
             mark_refused: _,
-            deadline: _,
+            debounce: _,
             size_stale: _,
             viewport: _,
             downloads,
@@ -1600,13 +1648,6 @@ impl<S: PageSource> Driver<S> {
                 limit,
             });
         }
-    }
-}
-
-async fn next_event(handle: Option<&mut QueryHandle>) -> Option<QueryEvent> {
-    match handle {
-        Some(handle) => handle.next().await,
-        None => std::future::pending().await,
     }
 }
 

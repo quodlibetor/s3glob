@@ -3842,11 +3842,11 @@ orders the core's own events**: deadline, finishing, progress, query, tick,
 as *The event loop* gives them. `next_input` is `poll_fn` over it.
 
 The TUI's loop is a biased `select!` over `Stops`, the terminal, then
-`next_input`, so the order is today's. gpui can't await `next_input`: its driver
+`next_input`. gpui can't await `next_input`: its driver
 lives in an `Entity`, which can't stay borrowed across an await, so its loop
 borrows the entity for one poll at a time.
 
-Three things follow from polling and not awaiting:
+Four things follow from polling and not awaiting:
 
 - **Timers outlive a poll.** `Debounce` owns the deadline's `Sleep` and is the
   only thing that knows of a deadline: `arm`, `clear`, `typing` (what
@@ -3854,7 +3854,11 @@ Three things follow from polling and not awaiting:
   lose its wake-up when a poll that left it pending returned.
 - **`apply` wakes the waker the last poll left.** A key that arms the
   deadline or issues a query changes what there is to wait for, and the
-  pending poll was registered on the old one.
+  pending poll was registered on the old one. After a poll that gave an input
+  there is nobody to wake: the app polls again until one is pending.
+- **A pending poll can wake itself once**, after a query has begun to finish:
+  `FuturesUnordered` asks to be polled again whenever it has just polled all it
+  holds and none was done. The next poll rests.
 - **tokio is entered, not run on.** `query_glob`, a download's start and a new
   timer need a runtime entered, so an app that doesn't run on tokio enters its
   own around every call into the driver, and never holds the guard across an
@@ -3917,25 +3921,9 @@ a tokio timer in it, so it is polled with a runtime entered. Stop signals, the
 | Neither app works out what a key means | type: `Input::Key` is the only way to a table row, and `KeyOutcome` is private to the core |
 | A click never acts on a row other than the one clicked | type: `Target::Row` and `Mark` hold a `RowRef`, whose fields are private to `app::driver`; a test replaces the query and the marked list between taking one and clicking it |
 | Production code uses no test support | `cargo clippy` without `--all-targets` |
-| A pending `poll_input` wakes for whatever `apply` armed | a test on an executor that is not tokio's, which arms the deadline and issues a query between two polls |
-
-### Order of work
-
-Each step is one commit that passes the whole gate. A move changes only
-paths and visibility.
-
-| Step | Change | What could go wrong |
-| --- | --- | --- |
-| 1 | `S3Object`, `PathMode`, the columns, `GlobalOpts` and `connect` leave `main.rs` for modules | flattened options reorder `--help`: compare its text before and after |
-| 2 | Move the engine to `crates/s3glob-core`, with `test-support`, the workspace's lints, the clippy run without `--all-targets`, the release settings and `no_terminal_crate_is_under_the_core`. The root imports its modules, so `crate::session` still resolves in the daemon and the TUI | checks that go quiet: the lints, each ban in `clippy.toml`, the `cases:` scan of `src`, the `proptest-regressions` paths and the CI artifact. Break each one once, in the core and in the root, and see it fail. `pub` ends dead-code warnings, so an item is `pub` only when another package, or its tests, use it, and only those lose their `expect(dead_code)` |
-| 3 | The core's `Key`, in place in `tui`; `tui::keys::key` maps crossterm's; `line_edit::request` is one table, and `tui-input` loses its default features | a modifier, a release or a binding lost: the `KeyClass` tests go through the map, and the line-editing table keeps every row. `KeyClass::Release` goes, since a release is no `Key`; `tui::keys`' tests take over its assertions, that a release does nothing and drops neither a selection nor a question. It is the one exception to moving an assertion only because a type moved |
-| 4 | `Screen` takes size, selection, mouse and clipboard out of `Driver`; `Input` splits, `Viewport`, `Target` and `RowRef` come in | the order around a press: E2, the question, `Selection::check`. `Screen` captures the pressed line before it sends `Press`, since `apply` refreshes the history, which can move the rows. No assertion of the mouse and Esc tables may change |
-| 5 | Words apart from fitting, over `Fit` | a line that fits differently by a column: the word tests assert whole lines |
-| 6 | Move the app's files, `tui-input` and the tests that need no screen to `s3glob-core`'s `app` | anything still naming a terminal type fails to compile, which is the point. A test dropped on the way: compare the list of test names before and after |
-| 7 | `poll_input`, `Debounce`, the waker, and `stop_downloads` returning its future | a missed wake-up, or a busy loop: the test on a plain executor counts its polls |
-
-Each step updates the parts of *TUI* that name what it moved, and the last one
-removes this section.
+| A pending `poll_input` wakes for whatever `apply` armed, and does not poll in a busy loop | `a_pending_poll_wakes_for_whatever_apply_set`, on an executor that is not tokio's: it arms the deadline and issues a query between two polls, and polls only when woken |
+| The core's own inputs come in one order | `the_drivers_own_inputs_come_in_their_order`, with all of them ready at once |
+| A stop needs no `Driver`, and cancels before it is awaited | type: the future borrows nothing; `a_stop_cancels_at_once_and_needs_no_driver` |
 
 ### What the GUI adds
 
@@ -4787,7 +4775,7 @@ or `ParseError { message }`, mapped from `TerminalStatus` field by
 field. The status's `limit` is not mapped: for the current query its
 `LimitReached` event has already put the `LimitBox` in its phase, the
 one place the view keeps it. The debounce deadline is a second,
-independent part of the state: `Option<Instant>`, set by an edit and
+independent part of the state: a `Debounce`, set by an edit and
 cleared by issuing, by Enter and by an edit that empties the pattern.
 
 **Finishing.** Every handle is finished: a superseded or emptied query's
@@ -6344,8 +6332,8 @@ and a failing backend. It takes the function that `Flow::Copy` hands its text
 to, which in `run` is `clipboard::copy`; a copy that fails doesn't end
 the loop.
 
-`stop_downloads` cancels every live run and waits for each to drain, for
-at most `STOP_WAIT` (2 s) in all, so that the dropped downloads remove
+`stop_downloads` cancels every live run at once, and its future waits for each
+to drain, for at most `STOP_WAIT` (2 s) in all, so that the dropped downloads remove
 their temporary files. The wait is normally as long as the filesystem
 calls under way and those removals take; the bound is for a disk that
 has stopped answering, and **a wait that times out may leave temporary
@@ -7087,12 +7075,13 @@ cache's, and dates the status line's ages. It enters the terminal, builds the
 `apply` says to stop. When `apply` returns `Flow::Copy`, the loop
 sends the text to the clipboard before the next draw (*The mouse §
 Copying*). `Screen::next_input` is a biased `tokio::select!` over the first two
-of these and `Driver::next_input`, which is one over the rest:
+of these and `Driver::next_input`, which polls the rest in this order
+(`Driver::poll_input`):
 
 1. `Stops`: a stop signal, or the terminal's input having ended (*The
    terminal § Ending without a key*);
 2. the terminal: crossterm's `EventStream`;
-3. the debounce deadline, `sleep_until`, only while it is set;
+3. the debounce deadline, `Debounce`, only while it is set;
 4. `finishing.next()`, only while it is non-empty;
 5. the progress clock, every 100 ms, only while a download is live
    (*Downloading § Progress*);
@@ -7105,10 +7094,11 @@ terminal comes next so typing stays responsive under a stream of matches;
 the deadline comes before query events so a long stream can't delay a
 refinement. Every arm is cancel-safe, which a losing arm in a `select!`
 must be: `Stops` keeps what it has not yielded in tokio's signal streams
-and in the terminal; `EventStream::next`, `FuturesUnordered::next` and
-`Interval::tick` are documented so, the sleep is rebuilt each pass, and
-`QueryHandle::next` changes the handle's state only after its channel's
-`recv` returns (its doc comment says so, since the loop relies on it).
+and in the terminal; `EventStream::next` is documented so; and a pending
+`poll_input` leaves everything in the `Driver`, the timers too.
+`QueryHandle::next` is made anew for each poll, and changes the handle's state
+only after its channel's `recv` returns (its doc comment says so, since the
+loop relies on it).
 
 **The TUI spawns nothing.** Every future it drives is polled by this one
 loop on `main`'s `block_on` thread; the queries' tasks are the session's
@@ -7736,7 +7726,7 @@ core*), here `app::…`; what needs the terminal is in the binary's `tui`. In
   `show`, `window`, `moved`, `select`, `scrolled` and `off_screen`. Pure, with no ratatui
   types, so its property test needs no terminal.
 - `app::driver`: `Driver`, the session, the current and finishing
-  queries; `next_input` and `apply`; and `QueryView` (`Phase`, `Rows` with
+  queries; `poll_input`, `next_input` and `apply`; `Debounce`; and `QueryView` (`Phase`, `Rows` with
   their scroll, the history snapshot with its
   scroll and selected entry, the marks and the marked list, the question asked,
   the panes' heights, the

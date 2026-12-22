@@ -416,6 +416,38 @@ fn every_input_of_the_terminal_has_its_test() {
     }
 }
 
+/// The core's tables name the tests here that hold a row by what is drawn. The
+/// core can't see this package's tests, so a renamed one is found from here.
+#[test]
+fn every_test_the_core_names_in_the_tui_is_here() {
+    let tables = [
+        include_str!("../../crates/s3glob-core/src/app/tests.rs"),
+        include_str!("../../crates/s3glob-core/src/app/tests/download.rs"),
+    ];
+    let here = [
+        include_str!("tests.rs"),
+        include_str!("tests/download.rs"),
+        include_str!("tests/marks.rs"),
+        include_str!("tests/mouse.rs"),
+        include_str!("tests/wheel.rs"),
+    ];
+    for table in tables {
+        let named: Vec<&str> = table
+            .split("\"in the TUI: ")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .filter(|name| !name.is_empty())
+            .collect();
+        assert!(!named.is_empty(), "the tables' marker has changed");
+        for name in named {
+            let written = here
+                .iter()
+                .any(|file| file.contains(&format!("fn {name}()")));
+            assert!(written, "no test {name}");
+        }
+    }
+}
+
 /// Row 28, in every phase.
 #[tokio::test(start_paused = true)]
 async fn the_input_ending_quits() {

@@ -1,4 +1,4 @@
-//! What the TUI shows and where focus is. Rendering reads it; input and
+//! What an app shows and where focus is. Rendering reads it; input and
 //! the driver change it.
 
 use super::driver::QueryView;

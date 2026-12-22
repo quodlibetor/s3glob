@@ -374,6 +374,21 @@ async fn a_stop_that_cannot_drain_returns_after_the_bound() {
     drop(stuck);
 }
 
+/// D11 for an app that waits for the files with its driver gone.
+#[tokio::test(start_paused = true)]
+async fn a_stop_cancels_at_once_and_needs_no_driver() {
+    let dir = TempDir::new().unwrap();
+    let mut h = Harness::half_saved(dir.path()).await;
+    let run = h.download(0).live_run().unwrap().clone();
+    let stopped = h.driver_mut().stop_downloads();
+    tokio::time::timeout(STOP_WAIT, run.drained())
+        .await
+        .expect("cancelled before the future is polled");
+    drop(h);
+    stopped.await;
+    assert_eq!(names(dir.path()), ["whole-1"]);
+}
+
 /// D12.
 #[tokio::test(start_paused = true)]
 async fn a_panicking_download_is_lost_and_the_rest_are_saved() {

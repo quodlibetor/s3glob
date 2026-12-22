@@ -96,8 +96,8 @@ impl<S: PageSource> Screen<S> {
     }
 
     /// As [`Driver::stop_downloads`].
-    pub(crate) async fn stop_downloads(&mut self) {
-        self.driver.stop_downloads().await;
+    pub(crate) fn stop_downloads(&mut self) -> impl Future<Output = ()> + use<S> {
+        self.driver.stop_downloads()
     }
 
     /// Wait for the next input. A stop comes first: it must not wait behind

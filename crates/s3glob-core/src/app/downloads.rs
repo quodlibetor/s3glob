@@ -1,4 +1,4 @@
-//! The TUI's downloads: what each one takes, how far it is, and how it
+//! The app's downloads: what each one takes, how far it is, and how it
 //! ended (ARCHITECTURE.md § TUI § Downloading § A download's lifecycle).
 //!
 //! A [`Download`] is a run of [`crate::download`]. Only the driver changes
