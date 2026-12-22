@@ -2311,6 +2311,51 @@ async fn test_cross_delim_part_goes_on_beneath_the_level() -> anyhow::Result<()>
     Ok(())
 }
 
+/// `S3GLOB_CROSS_DELIM` is only the default: either flag wins over it, and the
+/// later flag wins over the earlier one. What was in force shows in whether
+/// `a[!x]b*` finds `a/bc`.
+#[tokio::test]
+async fn test_cross_delim_flags_win_over_the_variable() -> anyhow::Result<()> {
+    let (_node, port, client) = s3_server_and_client().await;
+    let bucket = "cross-delim-variable";
+    client.create_bucket().bucket(bucket).send().await?;
+    create_object(&client, bucket, "a/bc").await?;
+
+    let pattern = format!("s3://{bucket}/a[!x]b*");
+    const ON: &str = "--cross-delim=true";
+    const OFF: &str = "--no-cross-delim";
+    for variable in [None, Some("true"), Some("false")] {
+        for (flags, set) in [
+            (&[][..], None),
+            (&[ON], Some(true)),
+            (&["--cross-delim=false"], Some(false)),
+            (&[OFF], Some(false)),
+            (&[ON, OFF], Some(false)),
+            (&[OFF, ON], Some(true)),
+        ] {
+            let case = format!("{variable:?} {flags:?}");
+            let mut command = run_s3glob(port, &[&["ls"], flags, &[&pattern]].concat())?;
+            match variable {
+                Some(value) => command.env("S3GLOB_CROSS_DELIM", value),
+                None => command.env_remove("S3GLOB_CROSS_DELIM"),
+            };
+            let output = command.output()?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{case} stderr:\n{stderr}");
+            let on = set.unwrap_or(variable != Some("false"));
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(stdout.contains("a/bc"), on, "{case} stdout:\n{stdout}");
+        }
+    }
+
+    let output = run_s3glob(port, &["ls", &pattern])?
+        .env("S3GLOB_CROSS_DELIM", "nope")
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && stderr.contains("S3GLOB_CROSS_DELIM"));
+    Ok(())
+}
+
 /// A literal after a level the second `*` listed is anchored where the
 /// pattern before it ends: `*{d,d/e}*/q/r` lists beneath `xd/` (viable
 /// through `d/e`) and still finds `xd/q/r`, in both `cross_delim` modes.

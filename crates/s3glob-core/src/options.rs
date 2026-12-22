@@ -163,19 +163,33 @@ pub struct GlobalOpts {
     /// becomes "any single character not in the set and not the
     /// delimiter". `*` is always single-segment regardless of this flag.
     ///
-    /// A future major release will flip the default to `false`.
+    /// A future major release will flip the default to `false`. Set
+    /// `S3GLOB_CROSS_DELIM` to `true` or `false` to choose your own; either
+    /// flag wins over it.
     #[clap(
         long,
         global = true,
-        default_value_t = true,
-        env = "S3GLOB_CROSS_DELIM",
         action = ArgAction::Set,
         num_args = 0..=1,
         default_missing_value = "true",
         overrides_with = "no_cross_delim",
         verbatim_doc_comment,
     )]
-    pub(crate) cross_delim: bool,
+    pub(crate) cross_delim: Option<bool>,
+
+    /// What the variable says. An option of its own, since clap takes a
+    /// variable's value for a typed flag, and refuses it beside another flag
+    /// that overrides it. The value's name is what an error about it shows.
+    #[clap(
+        long = "cross-delim-default",
+        value_name = "S3GLOB_CROSS_DELIM",
+        env = "S3GLOB_CROSS_DELIM",
+        global = true,
+        default_value_t = true,
+        action = ArgAction::Set,
+        hide = true,
+    )]
+    pub(crate) cross_delim_default: bool,
 
     /// Negated form of `--cross-delim`; setting this is equivalent to
     /// `--cross-delim=false`. Hidden because `--cross-delim` already
@@ -224,14 +238,13 @@ impl GlobalOpts {
     /// Resolve the effective `cross_delim` value.
     ///
     /// `--no-cross-delim` and `--cross-delim` use clap's `overrides_with`
-    /// so the last one wins on the command line; this combiner produces
-    /// the final boolean by treating `--no-cross-delim` as the canonical
-    /// "off" signal.
+    /// so the last one wins on the command line, and at most one of them is
+    /// set here. With neither, the variable or the default decides.
     fn cross_delim(&self) -> bool {
         if self.no_cross_delim {
             false
         } else {
-            self.cross_delim
+            self.cross_delim.unwrap_or(self.cross_delim_default)
         }
     }
 
