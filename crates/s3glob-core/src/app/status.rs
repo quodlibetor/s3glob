@@ -7,19 +7,19 @@
 //! [`limit_words`] the limit control, [`mark_refusal_words`] a row that can't
 //! be marked and [`instead_of_rows`] a results pane with none, and [`age`] is
 //! the one rule from a listing's time to an [`Age`]. A line that must fit is
-//! measured by the app's [`Fit`].
+//! measured by the app's [`Fit`]. [`Said`] is words with their [`Tone`].
 
 use std::time::Duration;
 
 use humansize::{DECIMAL, FixedAt, SizeFormatter};
 
-use super::downloads::{DownloadEnd, DownloadOutcome, EntryDownload, SetOf};
+use super::downloads::{self, DownloadEnd, DownloadOutcome, EntryDownload, News, SetOf};
 use super::driver::{Matched, Outcome, PhaseView, Question, RowsState};
 use super::input::{self, HasMarks, LiveDownload, ResultsShow};
 use super::limit::{LimitBox, NotALimit};
 use super::marks::MarkRefusal;
 use super::sheet::{self, PlannedSet, set_words};
-use super::state::{App, Focus, LimitShown};
+use super::state::{App, LimitShown};
 use crate::session::{Ended, HistoryEntry, ListedAt, Partial, RunState};
 
 /// How an app measures and draws text.
@@ -36,13 +36,50 @@ pub trait Fit {
 /// Stands for text that is cut off or hidden.
 pub const HIDDEN: &str = "…";
 
+/// How words ask to be noticed. What that looks like is the app's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Plain,
+    /// The next key answers it.
+    Question,
+    /// Something the person asked for can't be done, or wasn't.
+    Alert,
+}
+
+/// Words and their tone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Said {
+    pub words: String,
+    pub tone: Tone,
+}
+
+impl Said {
+    fn plain(words: String) -> Self {
+        Said {
+            words,
+            tone: Tone::Plain,
+        }
+    }
+
+    fn alert(words: String) -> Self {
+        Said {
+            words,
+            tone: Tone::Alert,
+        }
+    }
+}
+
 /// What the history says while it has no entry.
-pub const NO_QUERIES: &str = "No queries yet";
+pub fn no_queries() -> Said {
+    Said::plain("No queries yet".to_owned())
+}
 
 /// What the status line says.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusLine {
     pub(crate) state: QueryState,
+    /// Of the downloads. It is drawn unless `state` takes the whole line.
+    pub(crate) news: Option<News>,
     pub(crate) cache_bytes: usize,
     pub(crate) age: Age,
 }
@@ -108,11 +145,9 @@ pub(crate) enum Age {
 /// The status line for `app` at `now`.
 pub fn line(app: &App, now: ListedAt) -> StatusLine {
     let view = &app.view;
-    let download = if app.focus() == Focus::History {
-        view.selected_download()
-    } else {
-        None
-    };
+    let download = app
+        .followed()
+        .and_then(|of| downloads::of_entry(view.downloads(), &of));
     let state = match (view.asked(), download) {
         (Some(Question::Quit), _) => QueryState::QuitAsked {
             downloads: view.live_downloads(),
@@ -129,6 +164,7 @@ pub fn line(app: &App, now: ListedAt) -> StatusLine {
     };
     StatusLine {
         state,
+        news: downloads::news(view.downloads()),
         cache_bytes: app.cache_bytes,
         age,
     }
@@ -239,6 +275,14 @@ pub fn history_state(
         match annotation {}
     }
     words
+}
+
+/// The tone of an entry's second line.
+pub fn entry_tone(download: Option<&EntryDownload>) -> Tone {
+    match download {
+        Some(EntryDownload::Ended { end, .. }) if end.failed() => Tone::Alert,
+        Some(EntryDownload::Ended { .. } | EntryDownload::Live { .. }) | None => Tone::Plain,
+    }
 }
 
 /// The second line of the marked files' entry, `width` wide: how its
@@ -500,7 +544,7 @@ fn download_words(download: &EntryDownload, fit: &dyn Fit, width: usize) -> Stri
                 let heading = format!("{} lost", lost.len());
                 parts.push(Part::Message(heading, fit.symbols(&first.to_string())));
             }
-            parts.push(to_part(to, fit));
+            parts.extend(to.as_deref().map(|to| to_part(to, fit)));
         }
     }
     fitted(parts, fit, width)
@@ -552,30 +596,59 @@ fn joined(parts: &[Part], kept: Option<usize>) -> String {
     words.join(" · ")
 }
 
-/// The status line's words: (left, right), in a line `width` wide.
-/// The one wording map. A download and a question take the whole line: the
-/// right side describes the rows.
-pub fn words(line: &StatusLine, fit: &dyn Fit, width: usize) -> (String, String) {
+/// The status line's words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusWords {
+    pub left: Said,
+    /// At the line's other end, drawn one right after the other.
+    pub right: Vec<Said>,
+}
+
+impl StatusWords {
+    /// Words that take the whole line.
+    fn alone(words: String, tone: Tone) -> Self {
+        StatusWords {
+            left: Said { words, tone },
+            right: Vec::new(),
+        }
+    }
+}
+
+/// The first line of what the parser says.
+pub(super) fn parse_error_words(message: &str) -> String {
+    let first = message.lines().next().unwrap_or_default();
+    format!("parse error: {first}")
+}
+
+/// The status line's words, in a line `width` wide. The one wording map. A
+/// download and a question take the whole line: the right side is about
+/// something else.
+pub fn words(line: &StatusLine, fit: &dyn Fit, width: usize) -> StatusWords {
     let StatusLine {
         state,
+        news,
         cache_bytes,
         age,
     } = line;
+    let mut tone = Tone::Plain;
     let left = match state {
         QueryState::QuitAsked { downloads } => {
             let (s, them) = match downloads {
                 1 => ("", "it"),
                 _ => ("s", "them"),
             };
-            let words = format!("{downloads} download{s} running · q again: stop {them} and quit");
-            return (words, String::new());
+            let words = format!(
+                "{downloads} download{s} running · q again: stop {them} and quit · Esc or n: stay"
+            );
+            return StatusWords::alone(words, Tone::Question);
         }
         QueryState::ClearAsked { marks } => {
             let words = format!("clear {}? · Esc again: clear", plural(*marks, "mark"));
-            return (words, String::new());
+            return StatusWords::alone(words, Tone::Question);
         }
         QueryState::Download(download) => {
-            return (download_words(download, fit, width), String::new());
+            let words = download_words(download, fit, width);
+            return StatusWords::alone(words, entry_tone(Some(download)));
         }
         QueryState::Prompt => "type a glob".to_owned(),
         QueryState::Typing => "…".to_owned(),
@@ -614,32 +687,106 @@ pub fn words(line: &StatusLine, fit: &dyn Fit, width: usize) -> (String, String)
             )
         }
         QueryState::ParseError { message } => {
-            format!(
-                "parse error: {}",
-                message.lines().next().unwrap_or_default()
-            )
+            tone = Tone::Alert;
+            parse_error_words(message)
         }
     };
+    let cache = SizeFormatter::new(*cache_bytes as u64, DECIMAL);
     let age = age_words(*age, "listed ");
-    let right = format!(
-        "cache {} · {age}",
-        SizeFormatter::new(*cache_bytes as u64, DECIMAL)
-    );
-    (left, right)
+    let news = news.as_ref().map(news_words);
+    let after_news = |words: String| {
+        let words = match &news {
+            Some(_) => format!(" · {words}"),
+            None => words,
+        };
+        news.iter().cloned().chain([Said::plain(words)]).collect()
+    };
+    // What the left says comes first: the least of the right goes for it.
+    let gap = if news.is_some() { NEWS_GAP } else { GAP };
+    let room = |right: &[Said]| {
+        let right: usize = right.iter().map(|said| fit.width(&said.words)).sum();
+        let taken = if right == 0 {
+            0
+        } else {
+            fit.width(gap) + right
+        };
+        width.saturating_sub(taken)
+    };
+    let mut right: Vec<Said> = after_news(format!("cache {cache} · {age}"));
+    if fit.width(&left) > room(&right) {
+        right = after_news(age);
+    }
+    if fit.width(&left) > room(&right) {
+        right = news.into_iter().collect();
+    }
+    let left = first_line(&left, fit, room(&right));
+    StatusWords {
+        left: Said { words: left, tone },
+        right,
+    }
 }
 
-/// The limit control's words, for its top border and its bottom one. The
-/// bottom one says why the text is refused, before Enter is tried.
-pub fn limit_words(limit: &LimitBox) -> (String, String) {
+/// The least that is left clear between the status line's ends.
+const GAP: &str = " ";
+/// The same before news, which would read as the end of what the left says.
+const NEWS_GAP: &str = "   ";
+
+/// `words` in one line `width` wide, marked at its end when that is left out.
+fn first_line(words: &str, fit: &dyn Fit, width: usize) -> String {
+    if fit.width(words) <= width {
+        return words.to_owned();
+    }
+    let mut line = String::new();
+    for symbol in fit.symbols(words) {
+        let longer = format!("{line}{symbol}");
+        if fit.width(&format!("{longer}{HIDDEN}")) > width {
+            break;
+        }
+        line = longer;
+    }
+    line + HIDDEN
+}
+
+fn news_words(news: &News) -> Said {
+    match news {
+        News::Live {
+            files,
+            total,
+            growing,
+        } => Said::plain(format!(
+            "downloading {}",
+            files_of(*files, *total, *growing, "")
+        )),
+        News::Saved { files } => Said::plain(format!("saved {}", plural(*files, "file"))),
+        News::NotSaved { missing, total } => Said::alert(format!(
+            "{} not saved",
+            files_of(*missing, *total, false, "")
+        )),
+    }
+}
+
+/// The limit control's words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitWords {
+    /// For above its text.
+    pub label: String,
+    /// For below it: how much the stopped search needs, or why the text is
+    /// refused, before Enter is tried.
+    pub note: Said,
+}
+
+pub fn limit_words(limit: &LimitBox) -> LimitWords {
     let hit = limit.hit();
-    let below = match limit.raised() {
-        // A lower bound: scans aborted at the stop might have added more.
-        Ok(_) => format!("{}+ found", hit.found()),
-        Err(NotALimit::Empty) => "type a number".to_owned(),
-        Err(NotALimit::TooLarge) => "too large".to_owned(),
-        Err(NotALimit::NotAbove(limit)) => format!("not over {limit}"),
-    };
-    (format!("Raise {} to", hit.limit()), below)
+    LimitWords {
+        label: format!("Raise {} to", hit.limit()),
+        note: match limit.raised() {
+            // A lower bound: scans aborted at the stop might have added more.
+            Ok(_) => Said::plain(format!("{}+ found", hit.found())),
+            Err(NotALimit::Empty) => Said::alert("type a number".to_owned()),
+            Err(NotALimit::TooLarge) => Said::alert("too large".to_owned()),
+            Err(NotALimit::NotAbove(limit)) => Said::alert(format!("not over {limit}")),
+        },
+    }
 }
 
 /// The results pane's title, and whether it, and its rows, are dim: the
@@ -663,22 +810,80 @@ pub fn results_title(app: &App) -> (String, bool) {
             title.push(' ');
             (title, false)
         }
+        // There is nothing of theirs to name.
+        Some(rows) if rows.items().is_empty() => (" Results ".to_owned(), false),
         Some(rows) => (format!(" previous results: {} ", rows.pattern()), true),
     }
 }
 
-/// What the results say in place of rows, when they show none for want of a
-/// search or of marks.
-pub fn instead_of_rows(app: &App) -> Option<String> {
-    match app.view.results_show() {
-        ResultsShow::MarkedList if app.view.results_len() == 0 => {
-            Some("no marked files".to_owned())
-        }
-        ResultsShow::Search if app.view.rows().is_none() => {
-            Some(format!("Type a glob to list s3://{}/", app.bucket))
-        }
-        ResultsShow::MarkedList | ResultsShow::Search => None,
+/// What the results say when they have no rows, in lines that the app wraps:
+/// the one decider for why there are none.
+pub fn instead_of_rows(app: &App) -> Option<Vec<Said>> {
+    let view = &app.view;
+    if view.results_len() > 0 {
+        return None;
     }
+    let plain = |words: &str| Said::plain(words.to_owned());
+    Some(match (view.results_show(), view.phase().view()) {
+        (ResultsShow::MarkedList, _) => vec![plain("no marked files")],
+        (ResultsShow::Search, PhaseView::Idle) => vec![
+            Said::plain(format!("Type a glob to list s3://{}/", app.bucket)),
+            plain("For example: logs/**/*.gz"),
+        ],
+        (ResultsShow::Search, PhaseView::Listing(_)) => vec![plain("Listing: no matches yet")],
+        (
+            ResultsShow::Search,
+            PhaseView::Ended {
+                matched: _,
+                outcome,
+            },
+        ) => match outcome {
+            Outcome::Complete => vec![plain("No matches")],
+            Outcome::Cancelled => vec![plain("No matches before the listing stopped")],
+            Outcome::Incomplete { .. } if view.limit_hit() => {
+                let mut lines = vec![plain("No matches before the prefix limit")];
+                // It goes while the pattern box holds another glob.
+                if app.limit_box().is_some() {
+                    lines.push(plain("Raise it in the box beside Download"));
+                }
+                lines
+            }
+            Outcome::Incomplete { .. } => vec![plain("No matches, but part was not listed")],
+            Outcome::ParseError { message } => vec![Said::alert(parse_error_words(message))],
+        },
+    })
+}
+
+/// The most lines that the directory under To takes, for [`last_lines`].
+pub const DIRECTORY_LINES: usize = 2;
+
+/// The end of `text` in at most `most` lines `width` wide, each as full as it
+/// can be, after a mark when the start is left out: for a path, whose end says
+/// the most.
+pub fn last_lines(text: &str, fit: &dyn Fit, width: usize, most: usize) -> Vec<String> {
+    let measured = |symbol: String| (fit.width(&symbol), symbol);
+    let symbols: Vec<(usize, String)> = fit.symbols(text).into_iter().map(measured).collect();
+    let hidden = measured(HIDDEN.to_owned());
+    let lines_from = |from: usize| -> Option<Vec<String>> {
+        let mut lines: Vec<String> = Vec::new();
+        let mut used = 0;
+        let mark = (from > 0).then_some(&hidden);
+        for (wide, symbol) in mark.into_iter().chain(&symbols[from..]) {
+            used += wide;
+            if used > width || lines.is_empty() {
+                if lines.len() == most {
+                    return None;
+                }
+                lines.push(String::new());
+                used = *wide;
+            }
+            if let Some(line) = lines.last_mut() {
+                line.push_str(symbol);
+            }
+        }
+        Some(lines)
+    };
+    (0..=symbols.len()).find_map(lines_from).unwrap_or_default()
 }
 
 /// The hints for where the keys go.
@@ -788,7 +993,7 @@ mod tests {
                 set: SetOf::Whole,
                 lost: Vec::new(),
             },
-            to: "a/directory".into(),
+            to: Some("a/directory".into()),
         };
         let mut lengths = std::collections::BTreeSet::new();
         for download in [&live, &ended] {
@@ -804,15 +1009,83 @@ mod tests {
     }
 
     fn said(state: QueryState, age: Age) -> (String, String) {
-        words(
-            &StatusLine {
-                state,
-                cache_bytes: 1_200_000,
-                age,
+        let line = StatusLine {
+            state,
+            news: None,
+            cache_bytes: 1_200_000,
+            age,
+        };
+        ends(words(&line, &Chars(1), 120))
+    }
+
+    fn ends(StatusWords { left, right }: StatusWords) -> (String, String) {
+        let right = right.into_iter().map(|said| said.words).collect();
+        (left.words, right)
+    }
+
+    /// The right side gives way to the left: the cache's size first, then the
+    /// age. News never does.
+    #[test]
+    fn the_right_side_gives_up_all_but_the_news() {
+        let line = |news| StatusLine {
+            state: QueryState::Incomplete {
+                matched: matched(2, 0),
+                why: Why::Limit,
             },
-            &Chars(1),
-            78,
-        )
+            news,
+            cache_bytes: 1_200_000,
+            age: Age::Listing,
+        };
+        let right = |news, width| ends(words(&line(news), &Chars(1), width)).1;
+        for (width, want) in [
+            (78, "cache 1.20 MB · listing"),
+            (70, "listing"),
+            (55, "listing"),
+            (54, ""),
+        ] {
+            assert_eq!(right(None, width), want, "{width}");
+        }
+        let news = Some(News::NotSaved {
+            missing: 2,
+            total: matched(42, 0),
+        });
+        for (width, want) in [
+            (100, "2 of 42 files not saved · cache 1.20 MB · listing"),
+            (85, "2 of 42 files not saved · listing"),
+            (78, "2 of 42 files not saved"),
+            (0, "2 of 42 files not saved"),
+        ] {
+            assert_eq!(right(news, width), want, "{width}");
+        }
+        // The left's end is marked before it would run into the news.
+        let left = ends(words(&line(news), &Chars(1), 40)).0;
+        assert_eq!(left, "2 matches · 1…");
+    }
+
+    #[test]
+    fn the_question_before_quitting_fits_80_columns() {
+        let asked = QueryState::QuitAsked { downloads: 42 };
+        let (asked, _) = said(asked, Age::NotListed);
+        assert!(asked.contains("q again: stop them and quit"), "{asked}");
+        assert!(asked.ends_with(" · Esc or n: stay"), "{asked}");
+        assert!(Chars(1).width(&asked) <= 78, "{asked}");
+    }
+
+    #[test]
+    fn last_lines_keep_the_end_and_mark_what_is_left_out() {
+        let path = "/home/me/a/long/way/down";
+        for width in 0..30 {
+            let lines = last_lines(path, &Chars(1), width, 2);
+            assert_eq!(last_lines(path, &Chars(9), 9 * width, 2), lines);
+            let (whole, all) = (lines.concat(), 2 * width >= path.len());
+            assert_eq!(whole.starts_with(HIDDEN), !all, "{width}: {lines:?}");
+            assert!(path.ends_with(whole.trim_start_matches(HIDDEN)));
+            if width > 0 {
+                assert!(lines.iter().all(|line| Chars(1).width(line) <= width));
+                let shown = Chars(1).width(&whole);
+                assert_eq!(shown, path.len().min(2 * width), "{lines:?}");
+            }
+        }
     }
 
     /// `objects` objects of 1.5 MB in all, and `prefixes` common prefixes.

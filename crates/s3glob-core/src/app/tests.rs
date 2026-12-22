@@ -38,7 +38,7 @@ use super::marks::Marking;
 use super::scroll::{Move, Scroll, Wheel};
 use super::sheet::{self, Field, StartRequest, refusal_words};
 use super::state::{App, Focus, LimitShown};
-use super::status::{self, Fit as _};
+use super::status::{self, Fit as _, LimitWords, StatusWords, Tone};
 use super::testing::*;
 use crate::glob_matcher::{PrefixLimit, PrefixResult};
 use crate::listing::fake::{FakeKeyspace, FakeRequest};
@@ -116,12 +116,28 @@ impl<S: PageSource> Harness<S> {
     /// The status line, its two halves apart.
     fn says(&self) -> String {
         let line = status::line(self.app(), self.fixture.clock.now());
-        let (left, right) = status::words(&line, &Chars(1), 118);
-        format!("{left}  {right}").trim_end().to_owned()
+        let StatusWords { left, right } = status::words(&line, &Chars(1), 118);
+        let right: String = right.into_iter().map(|said| said.words).collect();
+        format!("{}  {right}", left.words).trim_end().to_owned()
+    }
+
+    /// The status line's news of the downloads.
+    fn news(&self) -> Option<(String, Tone)> {
+        let line = status::line(self.app(), self.fixture.clock.now());
+        let mut right = status::words(&line, &Chars(1), 118).right;
+        // The last is the rows' age.
+        right.pop()?;
+        right.pop().map(|said| (said.words, said.tone))
     }
 
     fn results_title(&self) -> String {
         status::results_title(self.app()).0
+    }
+
+    /// The lines that stand in the results in place of rows.
+    fn no_rows(&self) -> Vec<String> {
+        let said = status::instead_of_rows(self.app()).unwrap_or_default();
+        said.into_iter().map(|said| said.words).collect()
     }
 
     fn hint_line(&self) -> String {
@@ -149,8 +165,9 @@ impl<S: PageSource> Harness<S> {
     /// text, and the words below.
     fn limit_shown(&self) -> Option<[String; 3]> {
         let limit = self.app().limit_box()?;
-        let (above, below) = status::limit_words(limit);
-        Some([above, limit.text().value().to_owned(), below])
+        let LimitWords { label, note } = status::limit_words(limit);
+        assert_eq!(note.tone == Tone::Alert, limit.raised().is_err());
+        Some([label, limit.text().value().to_owned(), note.words])
     }
 
     /// The value of a field of the open sheet.
@@ -296,6 +313,58 @@ async fn a_parse_error_shows_in_the_status_line_and_keeps_the_results() {
     // The error stays while the person keeps typing.
     h.type_text("x").await;
     assert!(h.says().starts_with("parse error: "), "{}", h.says());
+}
+
+/// A pane with no rows says why, in lines that an 80-column terminal has room
+/// for, whatever the box holds by now.
+#[tokio::test(start_paused = true)]
+async fn the_results_say_why_they_have_no_rows() {
+    /// The columns of the results in an 80-column terminal.
+    const ROOM: usize = 38;
+    const LIMIT: &str = "No matches before the prefix limit";
+    const RAISE: &str = "Raise it in the box beside Download";
+
+    let (mut h, _fake) = Harness::fake(&["foo/a"], 10);
+    assert_eq!(
+        h.no_rows(),
+        ["Type a glob to list s3://bkt/", "For example: logs/**/*.gz"]
+    );
+    h.list("a[b").await;
+    let said = status::instead_of_rows(h.app()).unwrap();
+    assert!(h.says().starts_with(&said[0].words), "{}", h.says());
+    assert!(said[0].words.starts_with("parse error: "), "{said:?}");
+    assert_eq!((said.len(), said[0].tone), (1, Tone::Alert));
+
+    let (mut h, reached, release) = Harness::parked_p();
+    h.issue("p/**x").await;
+    h.until_parked(&reached, 1).await;
+    assert_eq!(h.no_rows(), ["Listing: no matches yet"]);
+    release.cancel();
+    h.run_to_end().await;
+    assert_eq!(h.no_rows(), ["No matches"]);
+    // The next search's words are not under the last one's name.
+    h.issue("p/**y").await;
+    assert_eq!(h.no_rows(), ["Listing: no matches yet"]);
+    assert_eq!(h.results_title(), " Results ");
+    h.run_to_end().await;
+    h.search("p/00?").await;
+    assert_eq!(h.no_rows(), [""; 0]);
+
+    let (mut h, fake) = Harness::fake(&["foo/a", "foo/b"], 1);
+    fake.fail_page("foo/", Some("/"), None, 1);
+    h.search("foo/*x").await;
+    assert_eq!(h.no_rows(), ["No matches, but part was not listed"]);
+    assert!(h.no_rows()[0].len() <= ROOM);
+
+    let (mut h, _fake) = Harness::limited();
+    h.search("*/x").await;
+    assert!(h.limit_shown().is_some());
+    assert_eq!(h.no_rows(), [LIMIT, RAISE]);
+    assert!(LIMIT.len() <= ROOM && RAISE.len() <= ROOM);
+    // The box that the second line names goes with the first edit.
+    h.type_text("y").await;
+    assert_eq!(h.limit_shown(), None);
+    assert_eq!(h.no_rows(), [LIMIT]);
 }
 
 /// Row 38: a glob the TUI starts with is in the box, cursor at its end,

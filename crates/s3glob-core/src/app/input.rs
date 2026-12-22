@@ -439,6 +439,12 @@ fn selection_move(code: KeyCode) -> Option<Move> {
     }
 }
 
+/// Whether `key` says no to `q`'s question. As text it would become part of
+/// the glob, and the search that this starts ends a download's later matches.
+pub(super) fn declines(key: &Key) -> bool {
+    matches!(key.code, KeyCode::Char('n' | 'N')) && key.modifiers.at_most_shift()
+}
+
 /// A printable character with no command where it lands moves focus to the
 /// pattern box and is typed there, so typing starts a new ls. Any other
 /// key does nothing.

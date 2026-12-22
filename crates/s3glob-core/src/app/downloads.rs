@@ -4,9 +4,9 @@
 //! A [`Download`] is a run of [`crate::download`]. Only the driver changes
 //! one. [`DownloadOutcome::of`] is the one decider for how it ended, and
 //! [`SetOf`] says which part of the matches it covers. [`of_entry`] is the
-//! one summary of a history entry's downloads.
+//! one summary of a history entry's downloads, and [`news`] of all of them.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::driver::{Matched, Outcome, RowsState};
 use super::sheet::{PlannedSet, Request};
@@ -100,6 +100,57 @@ pub struct DownloadEnd {
     pub(crate) lost: Vec<Lost>,
 }
 
+impl DownloadEnd {
+    /// Whether a file it was to save is missing, other than by a cancel.
+    pub(crate) fn failed(&self) -> bool {
+        let DownloadEnd {
+            outcome,
+            set: _,
+            lost,
+        } = self;
+        match outcome {
+            DownloadOutcome::SomeFailed | DownloadOutcome::StoppedAtFailure => true,
+            DownloadOutcome::Saved | DownloadOutcome::Cancelled => !lost.is_empty(),
+        }
+    }
+
+    /// Both ends in one: the worse outcome, of the set that promises less.
+    fn with(self, other: Self) -> Self {
+        let DownloadEnd {
+            outcome,
+            set,
+            mut lost,
+        } = self;
+        lost.extend(other.lost);
+        DownloadEnd {
+            outcome: std::cmp::max_by_key(outcome, other.outcome, |outcome| match outcome {
+                DownloadOutcome::Saved => 0,
+                DownloadOutcome::Cancelled => 1,
+                DownloadOutcome::SomeFailed => 2,
+                DownloadOutcome::StoppedAtFailure => 3,
+            }),
+            set: std::cmp::min_by_key(set, other.set, |set| match set {
+                SetOf::Incomplete => 0,
+                SetOf::ListingStopped => 1,
+                SetOf::SoFar => 2,
+                SetOf::Row => 3,
+                SetOf::Marked => 4,
+                SetOf::Whole => 5,
+            }),
+            lost,
+        }
+    }
+}
+
+/// What the person has heard of a download's end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Heard {
+    Untold,
+    /// The status line says it, and does until they leave the entry.
+    Shown,
+    Told,
+}
+
 /// Where a live download's objects come from.
 enum Feed {
     /// The current query's later matches join.
@@ -125,6 +176,8 @@ pub struct Download {
     total: Matched,
     tally: Tally,
     state: State,
+    /// `Untold` while it is live.
+    heard: Heard,
 }
 
 impl Download {
@@ -174,6 +227,7 @@ impl Download {
                 downloads,
                 feed,
             },
+            heard: Heard::Untold,
         }
     }
 
@@ -292,7 +346,7 @@ impl Download {
     }
 }
 
-/// What a history entry shows of its downloads.
+/// What a history entry shows of its downloads, one or several summed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EntryDownload {
     /// Every live one, summed.
@@ -306,7 +360,7 @@ pub enum EntryDownload {
         /// Where they go, if they all go to one directory.
         to: Option<PathBuf>,
     },
-    /// The newest, when none is live.
+    /// Those that ended and are not told, summed, or the newest.
     Ended {
         files: usize,
         /// The listed size of the finished files.
@@ -315,22 +369,173 @@ pub enum EntryDownload {
         first_error: Option<String>,
         total: Matched,
         end: DownloadEnd,
-        to: PathBuf,
+        /// Where they went, if they all went to one directory.
+        to: Option<PathBuf>,
     },
 }
 
-/// The one summary of the downloads on an entry: those of `downloads`, in
-/// start order, that are `of` what it stands for.
-pub fn of_entry(downloads: &[Download], of: &DownloadOf) -> Option<EntryDownload> {
-    let mut live: Option<EntryDownload> = None;
-    let mut ended = None;
-    for download in downloads.iter().filter(|d| d.of == *of) {
+impl EntryDownload {
+    fn one(download: &Download) -> Self {
         let Download {
             of: _,
             to,
             total,
             tally,
             state,
+            heard: _,
+        } = download;
+        match state {
+            State::Live {
+                run: _,
+                downloads: _,
+                feed,
+            } => EntryDownload::Live {
+                files: tally.files,
+                received: u64::try_from(tally.received).unwrap_or(u64::MAX),
+                total: *total,
+                growing: matches!(feed, Feed::Growing(_)),
+                to: Some(to.clone()),
+            },
+            State::Ended(end) => EntryDownload::Ended {
+                files: tally.files,
+                bytes: tally.bytes,
+                failed: tally.failed,
+                first_error: tally.first_error.clone(),
+                total: *total,
+                end: end.clone(),
+                to: Some(to.clone()),
+            },
+        }
+    }
+
+    /// Both in one. A live one hides one that ended.
+    fn with(self, other: Self) -> Self {
+        let same = |a: Option<PathBuf>, b: Option<PathBuf>| if a == b { a } else { None };
+        match (self, other) {
+            (
+                EntryDownload::Live {
+                    files,
+                    received,
+                    total,
+                    growing,
+                    to,
+                },
+                EntryDownload::Live {
+                    files: more_files,
+                    received: more_received,
+                    total: more_total,
+                    growing: other_grows,
+                    to: other_to,
+                },
+            ) => EntryDownload::Live {
+                files: files + more_files,
+                received: received.saturating_add(more_received),
+                total: total.plus(more_total),
+                growing: growing || other_grows,
+                to: same(to, other_to),
+            },
+            (
+                EntryDownload::Ended {
+                    files,
+                    bytes,
+                    failed,
+                    first_error,
+                    total,
+                    end,
+                    to,
+                },
+                EntryDownload::Ended {
+                    files: more_files,
+                    bytes: more_bytes,
+                    failed: more_failed,
+                    first_error: other_error,
+                    total: more_total,
+                    end: other_end,
+                    to: other_to,
+                },
+            ) => EntryDownload::Ended {
+                files: files + more_files,
+                bytes: bytes.saturating_add(more_bytes),
+                failed: failed + more_failed,
+                first_error: first_error.or(other_error),
+                total: total.plus(more_total),
+                end: end.with(other_end),
+                to: same(to, other_to),
+            },
+            (live @ EntryDownload::Live { .. }, EntryDownload::Ended { .. })
+            | (EntryDownload::Ended { .. }, live @ EntryDownload::Live { .. }) => live,
+        }
+    }
+}
+
+/// The one summary of the downloads on an entry: those of `downloads`, in
+/// start order, that are `of` what it stands for. The live ones; else those
+/// that ended and are not told; else the newest.
+pub fn of_entry(downloads: &[Download], of: &DownloadOf) -> Option<EntryDownload> {
+    let of_it = |download: &&Download| download.of == *of;
+    let sum = |shown: fn(&Download) -> bool| {
+        let shown = downloads
+            .iter()
+            .filter(of_it)
+            .filter(|download| shown(download));
+        shown.map(EntryDownload::one).reduce(EntryDownload::with)
+    };
+    sum(Download::is_live)
+        .or_else(|| sum(|download| download.heard != Heard::Told))
+        .or_else(|| downloads.iter().rfind(of_it).map(EntryDownload::one))
+}
+
+/// Rows D16 and D17, the one decider for what the person has heard of: `at` is
+/// the entry that they are at, and `followed` the one that the status line is
+/// about, which is `at` or none.
+pub(super) fn hear(
+    downloads: &mut [Download],
+    at: Option<&DownloadOf>,
+    followed: Option<&DownloadOf>,
+) {
+    let hidden = downloads
+        .iter()
+        .any(|download| download.is_live() && Some(&download.of) == at);
+    for download in downloads.iter_mut().filter(|download| !download.is_live()) {
+        let of = Some(&download.of);
+        let reads_on = of == at && !hidden;
+        download.heard = match download.heard {
+            Heard::Untold if reads_on && of == followed => Heard::Shown,
+            Heard::Shown if !reads_on => Heard::Told,
+            heard @ (Heard::Untold | Heard::Shown | Heard::Told) => heard,
+        };
+    }
+}
+
+/// What there is to say of the downloads to a person who looks elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum News {
+    /// Every live one, summed.
+    Live {
+        files: usize,
+        total: Matched,
+        /// Later matches still join one of them.
+        growing: bool,
+    },
+    /// All of those that ended and are not told, each file saved.
+    Saved { files: usize },
+    /// Those, when a file of theirs isn't there.
+    NotSaved { missing: usize, total: Matched },
+}
+
+/// The one decider for the news of `downloads`, a failure first. One that the
+/// person cancelled is none.
+pub(crate) fn news(downloads: &[Download]) -> Option<News> {
+    let mut live = None;
+    let mut ended = None;
+    for download in downloads {
+        let Download {
+            of: _,
+            to: _,
+            total,
+            tally,
+            state,
+            heard,
         } = download;
         match state {
             State::Live {
@@ -338,43 +543,31 @@ pub fn of_entry(downloads: &[Download], of: &DownloadOf) -> Option<EntryDownload
                 downloads: _,
                 feed,
             } => {
+                let (files, all, growing) = live.unwrap_or_default();
                 let one_grows = matches!(feed, Feed::Growing(_));
-                let received = u64::try_from(tally.received).unwrap_or(u64::MAX);
-                live = Some(match live.take() {
-                    Some(EntryDownload::Live {
-                        files,
-                        received: sum,
-                        total: all,
-                        growing,
-                        to: same,
-                    }) => EntryDownload::Live {
-                        files: files + tally.files,
-                        received: sum.saturating_add(received),
-                        total: all.plus(*total),
-                        growing: growing || one_grows,
-                        to: same.filter(|same| same == to),
-                    },
-                    Some(EntryDownload::Ended { .. }) | None => EntryDownload::Live {
-                        files: tally.files,
-                        received,
-                        total: *total,
-                        growing: one_grows,
-                        to: Some(to.clone()),
-                    },
-                });
+                live = Some((files + tally.files, total.plus(all), growing || one_grows));
             }
-            State::Ended(end) => ended = Some((to, total, tally, end)),
+            State::Ended(end)
+                if *heard != Heard::Told
+                    && (end.failed() || end.outcome == DownloadOutcome::Saved) =>
+            {
+                let (files, all, failed) = ended.unwrap_or_default();
+                ended = Some((files + tally.files, total.plus(all), failed || end.failed()));
+            }
+            State::Ended(_) => {}
         }
     }
-    live.or_else(|| {
-        ended.map(|(to, total, tally, end)| EntryDownload::Ended {
-            files: tally.files,
-            bytes: tally.bytes,
-            failed: tally.failed,
-            first_error: tally.first_error.clone(),
-            total: *total,
-            end: end.clone(),
-            to: Path::to_owned(to),
-        })
-    })
+    match (ended, live) {
+        (Some((files, total, true)), _) => Some(News::NotSaved {
+            missing: total.objects.saturating_sub(files),
+            total,
+        }),
+        (_, Some((files, total, growing))) => Some(News::Live {
+            files,
+            total,
+            growing,
+        }),
+        (Some((files, _, false)), None) => Some(News::Saved { files }),
+        (None, None) => None,
+    }
 }

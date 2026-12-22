@@ -107,18 +107,49 @@ impl<E> RetryError<E> {
     pub(crate) fn sdk_error(&self) -> &SdkError<E, HttpResponse> {
         &self.source
     }
+
+    fn after_retries(&self) -> String {
+        match self.exhausted {
+            Some(Class::Throttling { .. }) => {
+                format!(" (still throttled after {} retries)", self.retries)
+            }
+            Some(_) => format!(" (still failing after {} retries)", self.retries),
+            None => String::new(),
+        }
+    }
+}
+
+impl<E: ProvideErrorMetadata + std::error::Error + 'static> RetryError<E> {
+    /// Only the cause, where `Display` has all there is to know: S3's code and
+    /// message, the status of an answer with no code, or the innermost error of
+    /// a request that got no answer to read.
+    pub(crate) fn brief(&self) -> String {
+        let refusal = match &*self.source {
+            SdkError::ServiceError(refused) => match self.source.code() {
+                Some(code) => Some(code.to_owned()),
+                None => Some(format!("HTTP {}", refused.raw().status())),
+            },
+            _ => None,
+        };
+        let cause = match (refusal, self.source.message()) {
+            (Some(refusal), Some(message)) => format!("{refusal}: {message}"),
+            (Some(refusal), None) => refusal,
+            (None, _) => {
+                let mut innermost: &dyn std::error::Error = &*self.source;
+                while let Some(source) = innermost.source() {
+                    innermost = source;
+                }
+                innermost.to_string()
+            }
+        };
+        format!("{cause}{}", self.after_retries())
+    }
 }
 
 impl<E: std::error::Error + 'static> fmt::Display for RetryError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", DisplayErrorContext(&*self.source))?;
-        match self.exhausted {
-            Some(Class::Throttling { .. }) => {
-                write!(f, " (still throttled after {} retries)", self.retries)
-            }
-            Some(_) => write!(f, " (still failing after {} retries)", self.retries),
-            None => Ok(()),
-        }
+        let context = DisplayErrorContext(&*self.source);
+        write!(f, "{context}{}", self.after_retries())
     }
 }
 
@@ -452,6 +483,40 @@ mod tests {
         check!(classify(&service_error(400, Some("RequestTimeout"), None)) == Class::Transient);
         check!(classify(&service_error(403, Some("AccessDenied"), None)) == Class::Fatal);
         check!(classify(&service_error(404, Some("NoSuchBucket"), None)) == Class::Fatal);
+    }
+
+    /// S3's own answer if there is one, else the innermost error.
+    #[test]
+    fn brief_is_the_cause_alone() {
+        let brief = |source, exhausted| {
+            let error = RetryError {
+                retries: 3,
+                exhausted,
+                source: Box::new(source),
+            };
+            check!(error.to_string().contains(&error.after_retries()));
+            error.brief()
+        };
+        let denied = service_error(403, Some("AccessDenied"), None);
+        check!(brief(denied, None) == "AccessDenied");
+        let slow = service_error(503, Some("SlowDown"), None);
+        let throttled = Some(Class::Throttling { retry_after: None });
+        check!(brief(slow, throttled) == "SlowDown (still throttled after 3 retries)");
+        // A proxy's answer, or a HEAD's, may have no code.
+        for (status, want) in [(403, "HTTP 403"), (502, "HTTP 502"), (503, "HTTP 503")] {
+            check!(brief(service_error(status, None, None), None) == want);
+        }
+        let meta = ErrorMetadata::builder()
+            .code("AccessDenied")
+            .message("Not yours")
+            .build();
+        let raw = HttpResponse::new(StatusCode::try_from(403).unwrap(), SdkBody::empty());
+        let worded = SdkError::service_error(ListObjectsV2Error::generic(meta), raw);
+        check!(brief(worded, None) == "AccessDenied: Not yours");
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        let why = refused.to_string();
+        let timeout = SdkError::timeout_error(Box::new(refused));
+        check!(brief(timeout, None) == why);
     }
 
     #[test]

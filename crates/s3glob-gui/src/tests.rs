@@ -365,6 +365,7 @@ async fn the_empty_start_shows_every_control() {
             "(Download)",
             "Results",
             "Type a glob to list s3://bkt/",
+            "For example: logs/**/*.gz",
             "History",
             "No queries yet",
             "s3://bkt",
@@ -435,7 +436,14 @@ async fn the_status_line_says_every_state() {
     let (mut h, _fake) = Harness::limited();
     h.search("*/x").await;
     assert_eq!(h.said(), "0 matches · incomplete · prefix limit");
-    assert_eq!(h.pane("results")[0], "Results: */x · 0 · incomplete");
+    assert_eq!(
+        h.pane("results"),
+        [
+            "Results: */x · 0 · incomplete",
+            "No matches before the prefix limit",
+            "Raise it in the box beside Download",
+        ]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -444,7 +452,10 @@ async fn both_questions_are_asked_in_the_status_line_and_withdrawn() {
     let mut h = Harness::half_saved(dir.path()).await;
     let running = h.said();
     h.press(KeyCode::Char('q')).await;
-    assert_eq!(h.said(), "1 download running · q again: stop it and quit");
+    assert_eq!(
+        h.said(),
+        "1 download running · q again: stop it and quit · Esc or n: stay"
+    );
     h.press(KeyCode::Down).await;
     assert_eq!(h.said(), running);
 
@@ -809,12 +820,30 @@ async fn the_viewport_is_what_the_panes_have_room_for() {
 async fn a_small_window_keeps_what_matters_most() {
     let dir = TempDir::new().unwrap();
     let mut h = Harness::sheet_on(&["d/a", "d/b"], "d/*", dir.path()).await;
+    // To, with the directory it names under it.
+    h.choose(Field::To, 0).await;
+    h.clear_line().await;
+    h.type_text("out").await;
     for (width, height, paths) in [(800., 500., true), (480., 320., false)] {
         h.act(|cx, _| cx.simulate_resize(size(px(width), px(height))));
         let lines = h.lines();
         assert!(lines.contains(&"2 objects · 0 B".to_owned()), "{lines:#?}");
         let shown = lines.iter().any(|line| line.starts_with("→ "));
         assert_eq!(shown, paths, "at {width}x{height}");
+        let at = |start| {
+            lines
+                .iter()
+                .position(|line| line.starts_with(start))
+                .unwrap_or_else(|| panic!("{start}: {lines:#?}"))
+        };
+        let directory = lines[at("> To  [out]") + 1..at("Paths")].concat();
+        let whole = std::env::current_dir().unwrap().join("out");
+        let whole = whole.to_str().unwrap();
+        assert!(directory.ends_with("out"), "{lines:#?}");
+        assert!(
+            whole.ends_with(directory.trim_start_matches('…')),
+            "{directory}"
+        );
         let mut of = |part| h.act(|cx, _| cx.debug_bounds(part)).unwrap();
         // The paths' list ends where the sheet does, however little is left.
         let (plan, overwrites, end) = (of("plan"), of("overwrites"), of("preview").bottom());

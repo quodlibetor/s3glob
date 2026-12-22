@@ -32,7 +32,7 @@ use s3glob::app::input::Pane;
 use s3glob::app::line_edit::LineBox;
 use s3glob::app::sheet::{self, Field, Sheet};
 use s3glob::app::state::{App, Focus};
-use s3glob::app::status;
+use s3glob::app::status::{self, LimitWords, Said, StatusWords, Tone};
 use s3glob::columns::{MatchColumns, decimal_format, match_columns, object_columns};
 use s3glob::session::ListedAt;
 
@@ -58,6 +58,8 @@ const FIELD_HEIGHT: Pixels = px(30.);
 /// Of a field in a sheet that has no room for its words otherwise.
 const LEAST_FIELD_HEIGHT: Pixels = px(20.);
 const LABEL_WIDTH: Pixels = px(72.);
+/// From a field's label to its value's text: To's box has an edge and a space.
+const VALUE_INSET: Pixels = px(9.);
 /// Between a pane's edge and what is in it.
 const INSET: Pixels = px(10.);
 /// Of a result's columns, and what is between them.
@@ -153,6 +155,15 @@ impl Colors {
             alert: theme.red,
         }
     }
+
+    /// Of words of this tone, those that are plain being `plain`.
+    fn of(&self, tone: Tone, plain: Hsla) -> Hsla {
+        match tone {
+            Tone::Plain => plain,
+            Tone::Question => self.accent,
+            Tone::Alert => self.alert,
+        }
+    }
 }
 
 /// What every part is drawn with: the theme's colours and fonts, and how much
@@ -181,9 +192,13 @@ impl Look {
 
     /// The measure of small words.
     fn small(&self) -> Measure {
+        self.small_in(&self.words)
+    }
+
+    fn small_in(&self, family: &SharedString) -> Measure {
         Measure {
             text_system: self.text_system.clone(),
-            font: font(self.words.clone()),
+            font: font(family.clone()),
             size: SMALL_SIZE,
         }
     }
@@ -329,7 +344,8 @@ fn pattern(app: &App, look: &Look) -> impl gpui::IntoElement {
 /// The limit control, while the core shows it.
 fn limit(app: &App, look: &Look) -> Option<impl gpui::IntoElement> {
     let limit = app.limit_box()?;
-    let (above, below) = status::limit_words(limit);
+    let LimitWords { label, note } = status::limit_words(limit);
+    let note_color = look.colors.of(note.tone, look.colors.dim);
     let focused = app.has_keys(Focus::Limit);
     Some(
         div()
@@ -343,10 +359,10 @@ fn limit(app: &App, look: &Look) -> Option<impl gpui::IntoElement> {
                     .flex()
                     .justify_between()
                     .gap(px(8.))
-                    .child(look.aside("limit-label", &above).flex_none())
-                    .child(look.aside("limit-found", below)),
+                    .child(look.aside("limit-label", &label).flex_none())
+                    .child(look.aside("limit-found", note.words).text_color(note_color)),
             )
-            .child(text_box("limit", above, limit.text(), focused, false, look)),
+            .child(text_box("limit", label, limit.text(), focused, false, look)),
     )
 }
 
@@ -506,15 +522,23 @@ fn more(words: String, height: Pixels, look: &Look) -> Div {
         .line_height(height)
 }
 
-/// A pane that says why it has no items.
-fn empty(words: impl AsRef<str>, look: &Look) -> Div {
+/// A pane that says why it has no items. What is wider than it is wrapped.
+fn empty(said: &[Said], look: &Look) -> Div {
+    let lines = said.iter().enumerate().map(|(i, said)| {
+        div()
+            .w_full()
+            .text_center()
+            .text_color(look.colors.of(said.tone, look.colors.dim))
+            .child(text(("empty", i), &said.words))
+    });
     div()
         .size_full()
         .flex()
-        .items_center()
+        .flex_col()
         .justify_center()
+        .gap(px(4.))
         .px(INSET)
-        .child(look.line("empty", words).text_color(look.colors.dim))
+        .children(lines)
 }
 
 /// The rows, as `ls` shows them, after their marks; dim while they are an
@@ -528,8 +552,8 @@ fn results(app: &App, look: &Look) -> Stateful<Div> {
     let (frame, body) = pane("results", &title, marks, focused, look);
     let frame = has_keys(frame, focused).flex_1();
     let body = body.child(look.measured(Part::Results));
-    if let Some(words) = status::instead_of_rows(app) {
-        return frame.child(body.child(empty(words, look)));
+    if let Some(said) = status::instead_of_rows(app) {
+        return frame.child(body.child(empty(&said, look)));
     }
     let scroll = view.results_scroll();
     let height = items_in(Pane::Results, look.room.of(Part::Results).height);
@@ -656,7 +680,7 @@ fn history(app: &App, now: ListedAt, look: &Look) -> Stateful<Div> {
         .max_w(px(380.));
     let body = body.child(look.measured(Part::History));
     if view.history_len() == 0 {
-        return frame.child(body.child(empty(status::NO_QUERIES, look)));
+        return frame.child(body.child(empty(&[status::no_queries()], look)));
     }
     let scroll = view.history_scroll();
     let height = items_in(Pane::History, look.room.of(Part::History).height);
@@ -697,7 +721,8 @@ fn history(app: &App, now: ListedAt, look: &Look) -> Stateful<Div> {
                     .text_color(if selected {
                         look.colors.text
                     } else {
-                        look.colors.dim
+                        look.colors
+                            .of(status::entry_tone(download), look.colors.dim)
                     }),
             );
         Some(if selected {
@@ -716,6 +741,29 @@ fn space(height: f32) -> Div {
     div().h(px(height)).min_h_0()
 }
 
+/// The directory that the sheet's To names, under To's text, when the text
+/// doesn't say it. In a window too low for the sheet's words it gives way.
+fn directory(sheet: &Sheet, look: &Look) -> Option<Div> {
+    let directory = sheet.directory()?;
+    let before = f32::from(INSET + LABEL_WIDTH + VALUE_INSET);
+    let around = (before + f32::from(INSET)).ceil() as usize;
+    let lines = status::last_lines(
+        &directory.to_string_lossy(),
+        &look.small_in(&look.keys),
+        look.width(Part::Results).saturating_sub(around),
+        status::DIRECTORY_LINES,
+    );
+    let lines = lines.into_iter().enumerate();
+    Some(
+        div()
+            .min_h_0()
+            .overflow_hidden()
+            .pl(px(before))
+            .font_family(look.keys.clone())
+            .children(lines.map(|(i, line)| look.aside(("directory", i), line))),
+    )
+}
+
 /// The download sheet: its fields, then what a start would do or why it
 /// can't, then the first local paths.
 fn sheet_pane(app: &App, sheet: &Sheet, look: &Look) -> Stateful<Div> {
@@ -727,7 +775,14 @@ fn sheet_pane(app: &App, sheet: &Sheet, look: &Look) -> Stateful<Div> {
         Ok(plan) => status::plan_words(plan.total(), plan.set(), plan.elsewhere()),
         Err(refusal) => sheet::refusal_words(refusal),
     };
-    let fields = Field::ALL.map(|field| sheet_field(app, sheet, field, look));
+    let fields = Field::ALL.into_iter().flat_map(|field| {
+        let under = match field {
+            Field::To => directory(sheet, look).map(gpui::IntoElement::into_any_element),
+            Field::What | Field::Paths | Field::Flatten => None,
+        };
+        let field = sheet_field(app, sheet, field, look).into_any_element();
+        [Some(field), under].into_iter().flatten()
+    });
 
     // The paths take the room that the rest leaves.
     let room = whole(look.room.of(Part::Preview).height, PREVIEW_HEIGHT);
@@ -853,7 +908,7 @@ fn sheet_field(app: &App, sheet: &Sheet, field: Field, look: &Look) -> Stateful<
         .flex()
         .flex_1()
         .min_w_0()
-        .pl(px(9.))
+        .pl(VALUE_INSET)
         .gap(px(6.))
         .children(changes.then(|| arrow("previous", "‹")))
         .child(look.line("value", words))
@@ -866,15 +921,18 @@ fn sheet_field(app: &App, sheet: &Sheet, field: Field, look: &Look) -> Stateful<
 fn status_lines(app: &App, now: ListedAt, look: &Look) -> impl gpui::IntoElement {
     let view = app.view();
     let line = status::line(app, now);
-    let (left, right) = status::words(&line, &look.small(), look.width(Part::Status));
-    let asked = view.asked().is_some();
-    let left = look.line("said", left).flex_1();
-    let left = if asked {
-        left.font_weight(FontWeight::SEMIBOLD)
-            .text_color(look.colors.accent)
-    } else {
-        left
+    let StatusWords { left, right } = status::words(&line, &look.small(), look.width(Part::Status));
+    let color = look.colors.of(left.tone, look.colors.text);
+    let weight = match left.tone {
+        Tone::Question => FontWeight::SEMIBOLD,
+        Tone::Plain | Tone::Alert => FontWeight::NORMAL,
     };
+    let left = look.line("said", left.words).flex_1();
+    let left = left.font_weight(weight).text_color(color);
+    let right = right.into_iter().enumerate().map(|(i, said)| {
+        let color = look.colors.of(said.tone, look.colors.dim);
+        look.aside(("beside", i), said.words).text_color(color)
+    });
     let hints = match view.mark_refused() {
         Some(refusal) => look
             .line("hints", status::mark_refusal_words(refusal))
@@ -903,11 +961,10 @@ fn status_lines(app: &App, now: ListedAt, look: &Look) -> impl gpui::IntoElement
                 .relative()
                 .flex()
                 .justify_between()
-                .gap(px(16.))
                 .text_size(SMALL_SIZE)
                 .child(look.measured(Part::Status))
                 .child(left)
-                .child(look.aside("cache", right).flex_none()),
+                .child(div().flex().flex_none().children(right)),
         )
         .child(hints)
 }

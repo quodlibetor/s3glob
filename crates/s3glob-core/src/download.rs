@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
+use aws_sdk_s3::operation::get_object::GetObjectError;
 use scopeguard::ScopeGuard;
 use tempfile::TempPath;
 use tokio::io::AsyncWriteExt as _;
@@ -20,6 +21,7 @@ use crate::bucket::Bucket;
 use crate::glob_matcher::LiteralLead;
 use crate::object::S3Object;
 use crate::path_mode::PathMode;
+use crate::retry::RetryError;
 use crate::run_control::{FailureKind, Lost, ReportOutcome, RunControl, RunEnd, RunToken};
 use crate::spawn::{clean_up_blocking, run_blocking, spawn_until_cancelled};
 
@@ -210,7 +212,7 @@ pub struct Tally {
     pub received: usize,
     /// Downloads that failed.
     pub failed: usize,
-    /// The first failure's message, with its causes.
+    /// Why the first failure failed, as [`cause_first`] words it.
     pub first_error: Option<String>,
 }
 
@@ -235,11 +237,28 @@ impl Tally {
             }
             Notification::Failed(error) => {
                 self.failed += 1;
-                self.first_error.get_or_insert_with(|| format!("{error:#}"));
+                self.first_error.get_or_insert_with(|| cause_first(error));
                 run.report(FailureKind::Download)
             }
         }
     }
+}
+
+/// Why a file failed, in one line for a place that cuts its end: the root
+/// cause, then what was being done, from the inside out. Words said already
+/// are left out.
+fn cause_first(error: &anyhow::Error) -> String {
+    let mut said: Vec<String> = Vec::new();
+    for error in error.chain().rev() {
+        let words = match error.downcast_ref::<RetryError<GetObjectError>>() {
+            Some(refused) => refused.brief(),
+            None => error.to_string(),
+        };
+        if !said.contains(&words) {
+            said.push(words);
+        }
+    }
+    said.join(", ")
 }
 
 /// Fetches and writes one run's objects. The run's [`Downloads`] ends when
@@ -501,6 +520,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_failure_is_worded_from_its_cause_and_says_nothing_twice() {
+        let error = anyhow::anyhow!("denied")
+            .context("denied")
+            .context("creating directory out")
+            .context("downloading s3://b/k");
+        check!(cause_first(&error) == "denied, creating directory out, downloading s3://b/k");
+    }
+
     /// Queue `panics` and wait until its first chunk is written.
     async fn hold_one(queue: &DownloadQueue, downloads: &mut Downloads) {
         check!(queue.push(object("panics")) == Queued::Yes);
@@ -630,7 +658,7 @@ mod tests {
         check!((tally.files, tally.bytes, tally.received) == (2, 13, 13));
         check!(tally.failed == 1);
         let error = tally.first_error.unwrap_or_default();
-        check!(error.starts_with("downloading s3://bucket/missing: "));
+        check!(error == "NoSuchKey, downloading s3://bucket/missing");
         check!(let None = downloads.recv().await);
     }
 

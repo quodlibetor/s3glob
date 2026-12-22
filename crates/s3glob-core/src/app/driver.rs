@@ -22,8 +22,8 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 
 use super::downloads::{self, Download, DownloadOf, EntryDownload, SetOf};
 use super::input::{
-    Click, HistoryAt, KeyOutcome, Pane, Panes, Quit, ResultsAt, ResultsShow, Then, handle_click,
-    handle_key, handle_sheet_key,
+    Click, HistoryAt, KeyOutcome, Pane, Panes, Quit, ResultsAt, ResultsShow, Then, declines,
+    handle_click, handle_key, handle_sheet_key,
 };
 use super::key::Key;
 use super::limit::LimitBox;
@@ -337,7 +337,7 @@ impl Rows {
 }
 
 /// What the person was asked. The next press of a key or of the left button
-/// withdraws it; the same key again answers it.
+/// withdraws it; the same key again says yes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Question {
     /// By `q`, while a download runs: stop it and quit?
@@ -1268,6 +1268,8 @@ impl<S: PageSource> Driver<S> {
         let flow = self.apply_input(input);
         let history = self.session.history();
         self.app.view.refresh_history(history);
+        let (at, followed) = (self.app.at_entry(), self.app.followed());
+        downloads::hear(&mut self.app.view.downloads, at.as_ref(), followed.as_ref());
         // There may be a deadline, a query or a download to wait for that the
         // pending poll knew nothing of.
         if let Some(waker) = self.waker.take() {
@@ -1285,6 +1287,9 @@ impl<S: PageSource> Driver<S> {
                 };
                 self.app.view.asked = None;
                 self.app.view.mark_refused = None;
+                if before.asked == Some(Question::Quit) && declines(&key) {
+                    return Flow::Continue;
+                }
                 let App {
                     bucket: _,
                     focus,

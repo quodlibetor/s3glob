@@ -170,7 +170,7 @@ async fn fail_fast_stops_the_download_at_the_first_failure() {
     h.start().await;
     h.until_ended().await;
     let says = h.says();
-    let want = "saved 0 of 2 files · --fail-fast: downloading s3://bucket/d/missing: ";
+    let want = "saved 0 of 2 files · --fail-fast: NoSuchKey, downloading s3://bucket/d/missing · ";
     assert!(says.starts_with(want), "{says}");
     assert_eq!(names(dir.path()), [""; 0]);
     assert_eq!(h.entry_line(), "! 2 matches · just now");
@@ -199,11 +199,8 @@ async fn x_cancels_the_download_keeps_whole_files_and_leaves_no_partial_one() {
     assert!(h.download(2).is_live(), "another entry's goes on");
     assert_eq!(names(dir.path()), ["whole-1"]);
     assert_eq!(names(again.path()), ["whole-1"]);
-    assert!(
-        h.says().starts_with("saved 1 of 2 files · cancelled · to "),
-        "{}",
-        h.says()
-    );
+    // Both, which went to two directories.
+    assert_eq!(h.says(), "saved 2 of 4 files · cancelled");
     let line = h.entry_line_of(1);
     assert_eq!(line, "✗ 2 matches · just now");
 
@@ -237,6 +234,168 @@ async fn x_does_nothing_without_a_live_download() {
         assert_eq!(h.press(KeyCode::Char('x')).await.flow, Flow::Continue);
         assert_eq!((h.says(), h.entry_line()), before);
         assert_eq!(h.app().focus(), Focus::History);
+    }
+}
+
+/// D16.
+#[tokio::test(start_paused = true)]
+async fn a_download_that_ends_elsewhere_is_news_until_its_entry_is_looked_at() {
+    let news = |words: &str, tone| Some((words.to_owned(), tone));
+    let dir = TempDir::new().unwrap();
+    let mut h = Harness::half_saved(dir.path()).await;
+    assert_eq!(h.news(), None, "the line is about it");
+    h.focus_on(Focus::Results).await;
+    assert_eq!(h.news(), news("downloading 1 of 2 files", Tone::Plain));
+    h.search("d/w*").await;
+    h.focus_history().await;
+    h.press(KeyCode::Up).await;
+    assert_eq!(h.selected_glob().as_deref(), Some("d/w*"));
+
+    // Another entry's line has it too, until its own is selected.
+    h.fixture().s3.release.notify_one();
+    h.until_ended().await;
+    assert_eq!(h.app().focus(), Focus::History);
+    assert_eq!(h.selected_glob().as_deref(), Some("d/w*"));
+    assert_eq!(h.news(), news("saved 2 files", Tone::Plain));
+    h.focus_on(Focus::Results).await;
+    assert_eq!(h.news(), news("saved 2 files", Tone::Plain));
+    h.focus_on(Focus::History).await;
+    h.press(KeyCode::Down).await;
+    assert!(h.says().starts_with("saved all 2 files · "), "{}", h.says());
+    h.press(KeyCode::Up).await;
+    assert_eq!(h.news(), None);
+
+    let mut h = Harness::sheet_on(&["d/missing", "d/whole"], "d/*", dir.path()).await;
+    h.start().await;
+    h.focus_on(Focus::Results).await;
+    h.until_ended().await;
+    assert_eq!(h.news(), news("1 of 2 files not saved", Tone::Alert));
+    h.focus_on(Focus::History).await;
+    h.focus_on(Focus::Results).await;
+    assert_eq!(h.news(), None);
+
+    // The person knows of a cancel.
+    let dir = TempDir::new().unwrap();
+    let mut h = Harness::half_saved(dir.path()).await;
+    h.press(KeyCode::Char('x')).await;
+    h.focus_on(Focus::Results).await;
+    h.until_ended().await;
+    assert_eq!(h.news(), None);
+}
+
+/// D16: a live download hides one that ended, which so is not shown yet.
+#[tokio::test(start_paused = true)]
+async fn a_second_download_hides_no_failure_of_the_first() {
+    let not_saved = |words: &str| Some((words.to_owned(), Tone::Alert));
+    let dir = TempDir::new().unwrap();
+    let mut h = Harness::sheet_on(&["d/missing", "d/whole"], "d/*", dir.path()).await;
+    h.start().await;
+    h.focus_on(Focus::Results).await;
+    h.until_ended().await;
+    h.select_row("d/whole").await;
+    h.press(KeyCode::Char('d')).await;
+    h.press(KeyCode::Right).await;
+    h.start().await;
+    assert!(h.says().starts_with("downloading "), "{}", h.says());
+    h.focus_on(Focus::Results).await;
+    assert_eq!(h.app().view().live_downloads(), 1);
+    // A failure comes before what is under way.
+    assert_eq!(h.news(), not_saved("1 of 2 files not saved"));
+    h.until_ended().await;
+    assert_eq!(h.news(), not_saved("1 of 3 files not saved"));
+    assert_eq!(h.entry_line(), "! 2 matches · just now");
+    h.focus_on(Focus::History).await;
+    let reason = "saved 2 of 3 files · 1 failed: NoSuchKey, downloading ";
+    assert!(h.says().starts_with(reason), "{}", h.says());
+
+    // Two at once, that end in either order while the person is elsewhere.
+    let mut h = Harness::sheet_on(&["d/missing", "d/whole"], "d/*", dir.path()).await;
+    h.start().await;
+    h.focus_on(Focus::Results).await;
+    h.select_row("d/whole").await;
+    h.press(KeyCode::Char('d')).await;
+    h.press(KeyCode::Right).await;
+    h.start().await;
+    assert_eq!(h.app().view().live_downloads(), 2);
+    h.focus_on(Focus::Results).await;
+    h.until_ended().await;
+    assert_eq!(h.news(), not_saved("1 of 3 files not saved"));
+    h.focus_on(Focus::History).await;
+    assert!(h.says().starts_with(reason), "{}", h.says());
+
+    // All matches and one row again: together they are not all of anything.
+    let mut h = Harness::sheet_on(&["d/whole-1", "d/whole-2"], "d/*", dir.path()).await;
+    h.start().await;
+    h.focus_on(Focus::Results).await;
+    h.until_ended().await;
+    h.press(KeyCode::Char('d')).await;
+    h.press(KeyCode::Right).await;
+    h.start().await;
+    h.until_ended().await;
+    assert!(h.says().starts_with("saved 3 files · "), "{}", h.says());
+}
+
+/// D17: neither an input nor `q`'s question takes the reason away.
+#[tokio::test(start_paused = true)]
+async fn what_the_person_reads_stays_until_they_leave_it() {
+    let dir = TempDir::new().unwrap();
+    let keys = ["d/missing", "d/whole", "e/held"];
+    let mut h = Harness::sheet_on(&keys, "e/*", dir.path()).await;
+    h.start().await;
+    h.search("d/*").await;
+    // Two of `d/*`, the failure the older.
+    h.open_sheet().await;
+    h.start().await;
+    h.focus_on(Focus::Results).await;
+    h.select_row("d/whole").await;
+    h.press(KeyCode::Char('d')).await;
+    h.press(KeyCode::Right).await;
+    h.start().await;
+    h.step_until(|h| h.app().view().live_downloads() == 1).await;
+    let reads = h.says();
+    let reason = "saved 2 of 3 files · 1 failed: NoSuchKey, downloading ";
+    assert!(reads.starts_with(reason), "{reads}");
+    h.press(KeyCode::Char('q')).await;
+    assert!(h.says().contains("q again"), "{}", h.says());
+    h.press(KeyCode::Esc).await;
+    assert_eq!(h.says(), reads);
+
+    // Off it and back, there is only the newest.
+    h.press(KeyCode::Down).await;
+    assert_eq!(h.selected_glob().as_deref(), Some("e/*"));
+    h.press(KeyCode::Up).await;
+    assert!(h.says().starts_with("saved 1 file · "), "{}", h.says());
+    assert_eq!(h.entry_line(), "✓ 2 matches · just now");
+
+    // Another start from the entry leaves what it said, too.
+    for _ in 0..2 {
+        h.press(KeyCode::Char('d')).await;
+        h.start().await;
+        h.step_until(|h| h.app().view().live_downloads() == 1).await;
+        let one = "saved 1 of 2 files · 1 failed: ";
+        assert!(h.says().starts_with(one), "{}", h.says());
+    }
+}
+
+/// Both answers to `q`'s question that stay leave a download its later
+/// matches, which a new glob would end (D15).
+#[tokio::test(start_paused = true)]
+async fn n_and_esc_stay_and_change_nothing() {
+    let dir = TempDir::new().unwrap();
+    let (mut h, _release) = Harness::growing_of("whole", dir.path()).await;
+    let shift_n = Key::new(KeyCode::Char('N'), Modifiers::SHIFT);
+    for key in [plain(KeyCode::Char('n')), shift_n, plain(KeyCode::Esc)] {
+        h.press(KeyCode::Char('q')).await;
+        assert_eq!(
+            h.says(),
+            "1 download running · q again: stop it and quit · Esc or n: stay"
+        );
+        h.send_key(key);
+        assert_eq!(h.step().await.flow, Flow::Continue);
+        assert!(h.says().starts_with("downloading "), "{}", h.says());
+        assert_eq!(h.app().pattern().value(), "p/**", "{key:?}");
+        assert_eq!(h.app().focus(), Focus::History);
+        assert_eq!(h.download(0).state_name(), "Growing");
     }
 }
 
@@ -759,12 +918,13 @@ const SETS: [SetOf; 6] = [
 fn said(download: &EntryDownload, width: usize) -> String {
     let line = StatusLine {
         state: QueryState::Download(download.clone()),
+        news: None,
         cache_bytes: 0,
         age: Age::NotListed,
     };
-    let (left, right) = status::words(&line, &Chars(1), width);
-    assert_eq!(right, "", "the download takes the whole line");
-    left
+    let StatusWords { left, right } = status::words(&line, &Chars(1), width);
+    assert_eq!(right, [], "the download takes the whole line");
+    left.words
 }
 
 /// What an ended download of 42 objects must say at any width.
@@ -812,7 +972,7 @@ fn every_download_has_words() {
             bytes: 142_800_000,
         },
         end,
-        to: "out".into(),
+        to: Some("out".into()),
     };
     for outcome in OUTCOMES {
         for set in SETS {
@@ -864,6 +1024,12 @@ fn every_download_has_words() {
                     };
                     let line = status::marked_state(Some(&entry), &Chars(1), 38);
                     assert_eq!(line, format!("{sign}{saved}"), "{case}");
+                    let short = match outcome {
+                        DownloadOutcome::SomeFailed | DownloadOutcome::StoppedAtFailure => true,
+                        DownloadOutcome::Saved | DownloadOutcome::Cancelled => lost,
+                    };
+                    let alert = status::entry_tone(Some(&entry)) == Tone::Alert;
+                    assert_eq!(alert, short, "{case}");
                     if lost {
                         let words = Lost::Download("d/x".to_owned()).to_string();
                         assert!(wide.contains(&format!("1 lost: {words}")), "{wide}");
@@ -948,6 +1114,7 @@ enum Happens {
     QueryReplaced,
     EntryRerunEmpty,
     TuiEnds,
+    LookedAt,
 }
 
 /// The test of a cell of the lifecycle table, or why it can't happen.
@@ -990,6 +1157,9 @@ fn download_row(state: StateKind, happens: Happens, policy: ErrorPolicy) -> &'st
         (S::Ended, H::Matches | H::QueryFinished | H::QueryReplaced) => {
             "the_next_sheet_keeps_all_but_what"
         }
+        (S::Growing | S::Fixed | S::Ended, H::LookedAt) => {
+            "a_download_that_ends_elsewhere_is_news_until_its_entry_is_looked_at"
+        }
         (S::Growing, H::EntryRerunEmpty) => "unreachable: a re-run replaces the query first",
         (S::Fixed | S::Ended, H::EntryRerunEmpty) => {
             "an_entry_with_a_download_survives_a_rerun_that_matches_nothing"
@@ -1019,6 +1189,7 @@ fn download_table_is_exhaustive() {
             H::QueryReplaced,
             H::EntryRerunEmpty,
             H::TuiEnds,
+            H::LookedAt,
         ] {
             for policy in [ErrorPolicy::KeepGoing, ErrorPolicy::FailFast] {
                 let test = download_row(state, happens, policy);
@@ -1362,4 +1533,24 @@ async fn only_the_listed_strings_start_a_download() {
         }
     }
     assert!(started.iter().all(|&n| n > 0), "{started:?}");
+}
+
+/// The box keeps what was typed: the whole path is only said.
+#[tokio::test(start_paused = true)]
+async fn the_sheet_says_the_directory_that_the_box_does_not() {
+    let (mut h, _fake) = Harness::fake(&["d/whole"], 100);
+    h.list("d/*").await;
+    h.open_sheet().await;
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(h.sheet_value(Field::To), ".");
+    let directory = |h: &Harness<FakeKeyspace>| h.app().sheet().unwrap().directory();
+    assert_eq!(directory(&h), Some(here.clone()));
+    h.choose(Field::To, 0).await;
+    h.type_text("out").await;
+    assert_eq!(h.sheet_value(Field::To), "out");
+    assert_eq!(directory(&h), Some(here.join("out")));
+    h.clear_line().await;
+    assert_eq!(directory(&h), None, "a blank box names none");
+    h.type_text(here.to_str().unwrap()).await;
+    assert_eq!(directory(&h), None, "the box says it");
 }

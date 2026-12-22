@@ -34,7 +34,7 @@ use s3glob::app::line_edit::LineBox;
 use s3glob::app::scroll::Window;
 use s3glob::app::sheet::{self, Field, Sheet};
 use s3glob::app::state::{App, Focus, LimitShown};
-use s3glob::app::status;
+use s3glob::app::status::{self, LimitWords, StatusWords};
 use s3glob::columns::{MatchColumns, decimal_format, match_columns, object_columns};
 
 /// The pattern row's height: a border, one line of text, a border. The
@@ -311,8 +311,14 @@ fn draw_results(frame: &mut Frame, app: &App, text: TextSelection, area: Rect) {
     let (title, dim) = status::results_title(app);
     let focused = app.has_keys(Focus::Results);
     let block = results_block(app, focused).title(title);
-    if let Some(words) = status::instead_of_rows(app) {
-        frame.render_widget(Paragraph::new(words.dark_gray()).block(block), area);
+    if let Some(said) = status::instead_of_rows(app) {
+        let width = usize::from(inside(area).width);
+        let lines: Vec<Line> = said
+            .iter()
+            .flat_map(|said| wrapped(&said.words, width))
+            .map(|line| Line::from(line).dark_gray())
+            .collect();
+        frame.render_widget(Paragraph::new(lines).block(block), area);
         return;
     }
     let scroll = app.view().results_scroll();
@@ -345,7 +351,7 @@ fn draw_history(frame: &mut Frame, app: &App, text: TextSelection, now: ListedAt
     let block = control_block(focused).title(" History ");
     if app.view().history_len() == 0 {
         frame.render_widget(
-            Paragraph::new(status::NO_QUERIES.dark_gray()).block(block),
+            Paragraph::new(status::no_queries().words.dark_gray()).block(block),
             area,
         );
         return;
@@ -406,10 +412,10 @@ fn draw_pattern(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_limit(frame: &mut Frame, app: &App, limit: &LimitBox, area: Rect) {
     let focused = app.has_keys(Focus::Limit);
-    let (above, below) = status::limit_words(limit);
+    let LimitWords { label, note } = status::limit_words(limit);
     let block = control_block(focused)
-        .title(format!(" {above} "))
-        .title_bottom(format!(" {below} "));
+        .title(format!(" {label} "))
+        .title_bottom(format!(" {} ", note.words));
     draw_line_box(frame, block, None, limit.text(), focused, area);
 }
 
@@ -452,10 +458,10 @@ fn draw_download(frame: &mut Frame, app: &App, area: Rect) {
 /// The columns of a field's label.
 const LABEL_WIDTH: usize = 8;
 
-/// The download sheet, in `area`: its fields, then what a start would do or
-/// why it can't. When the area is too short the previews go first, then the
-/// count of those not shown, then the blank line, then the line about
-/// overwriting.
+/// The download sheet, in `area`: its fields, with the directory that To names
+/// under it, then what a start would do or why it can't. When the area is too
+/// short the previews go first, then the count of those not shown, then the
+/// blank line, then the line about overwriting, then the directory.
 fn draw_sheet(frame: &mut Frame, app: &App, sheet: &Sheet, area: Rect) {
     let block = results_block(app, true).title(" Download ");
     let inner = block.inner(area);
@@ -481,6 +487,18 @@ fn draw_sheet(frame: &mut Frame, app: &App, sheet: &Sheet, area: Rect) {
         }
         fits
     };
+    if let Some(directory) = sheet.directory() {
+        let room = width.saturating_sub(LABEL_WIDTH);
+        let directory = directory.to_string_lossy();
+        let directory = status::last_lines(&directory, &Columns, room, status::DIRECTORY_LINES);
+        if take(directory.len()) {
+            let under_to = to_row() + 1;
+            let directory = directory
+                .into_iter()
+                .map(|line| Line::from(format!("{:LABEL_WIDTH$}{line}", "")).dark_gray());
+            lines.splice(under_to..under_to, directory);
+        }
+    }
     let overwrites = plan.is_ok() && take(1);
     let blank = take(1);
     if blank {
@@ -512,14 +530,18 @@ fn draw_sheet(frame: &mut Frame, app: &App, sheet: &Sheet, area: Rect) {
 
     if sheet.field() == Field::To && width > LABEL_WIDTH {
         let to = to_view(sheet, width);
-        let row = Field::ALL.iter().position(|f| *f == Field::To).unwrap_or(0);
         let column = u16::try_from(LABEL_WIDTH + to.cursor()).unwrap_or(u16::MAX);
-        let row = u16::try_from(row).unwrap_or(u16::MAX);
+        let row = u16::try_from(to_row()).unwrap_or(u16::MAX);
         frame.set_cursor_position(Position::new(
             inner.x.saturating_add(column),
             inner.y.saturating_add(row),
         ));
     }
+}
+
+/// To's line in the sheet.
+fn to_row() -> usize {
+    Field::ALL.iter().position(|f| *f == Field::To).unwrap_or(0)
 }
 
 /// `text` in `width` columns with the character at `cursor` in view, a
@@ -620,13 +642,15 @@ fn draw_status(frame: &mut Frame, app: &App, text: TextSelection, now: ListedAt,
     frame.render_widget(block, area);
     let [status, hints] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
-    let (left, right) = status::words(&status::line(app, now), &Columns, usize::from(inner.width));
+    let StatusWords { left, right } =
+        status::words(&status::line(app, now), &Columns, usize::from(inner.width));
+    let right: String = right.into_iter().map(|said| said.words).collect();
     let [left_area, right_area] = Layout::horizontal([
         Constraint::Fill(1),
-        Constraint::Length(u16::try_from(right.chars().count()).unwrap_or(u16::MAX)),
+        Constraint::Length(u16::try_from(columns(&right)).unwrap_or(u16::MAX)),
     ])
     .areas(status);
-    frame.render_widget(Paragraph::new(left), left_area);
+    frame.render_widget(Paragraph::new(left.words), left_area);
     frame.render_widget(Paragraph::new(right).right_aligned(), right_area);
     if let Some(notice) = text.selection.and_then(Selection::notice) {
         frame.render_widget(Paragraph::new(copy_words(notice)), hints);

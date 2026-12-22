@@ -1,7 +1,8 @@
 //! What an app shows and where focus is. Rendering reads it; input and
 //! the driver change it.
 
-use super::driver::QueryView;
+use super::downloads::DownloadOf;
+use super::driver::{HistoryItem, QueryView};
 use super::input::StoredFocus;
 use super::limit::LimitBox;
 use super::line_edit::LineBox;
@@ -142,6 +143,21 @@ impl App {
     /// sheet is open its opener keeps the focus, but the keys go to the sheet.
     pub fn has_keys(&self, control: Focus) -> bool {
         self.sheet.is_none() && self.focus() == control
+    }
+
+    /// What the downloads are of at the entry where the person is: the
+    /// history's selected one, while the history has the focus.
+    pub(super) fn at_entry(&self) -> Option<DownloadOf> {
+        if self.focus() != Focus::History {
+            return None;
+        }
+        self.view.selected_item().map(HistoryItem::download_of)
+    }
+
+    /// What the downloads are of that the status line is about: those of
+    /// [`App::at_entry`], while nothing is asked.
+    pub(super) fn followed(&self) -> Option<DownloadOf> {
+        self.at_entry().filter(|_| self.view.asked().is_none())
     }
 
     /// Whether a press, a click or the wheel does anything. The open sheet

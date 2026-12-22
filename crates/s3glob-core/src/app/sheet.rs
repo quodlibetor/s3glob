@@ -20,6 +20,7 @@ use super::input::{Hint, KeyClass, ResultsShow};
 use super::key::{Key, KeyCode};
 use super::line_edit::{LineBox, request};
 use super::marks::Marks;
+use super::status::parse_error_words;
 use crate::download::{CommonDir, KeyRefusal, local_path, prefix_to_strip};
 use crate::glob_matcher::PrefixResult;
 use crate::object::S3Object;
@@ -267,6 +268,14 @@ impl Sheet {
 
     pub fn untouched(&self) -> bool {
         self.untouched
+    }
+
+    /// The whole path of the directory that To names, when that isn't what the
+    /// box says. Only to be shown: a start goes by the text.
+    pub fn directory(&self) -> Option<PathBuf> {
+        let text = self.to.value();
+        let whole = std::path::absolute(destination(text)?).ok()?;
+        (whole != Path::new(text)).then_some(whole)
     }
 
     pub fn paths_words(&self) -> &'static str {
@@ -755,10 +764,7 @@ pub fn refusal_words(refusal: &StartRefusal) -> String {
             "shortest is known only when the listing ends: wait, or take the matches so far"
                 .to_owned()
         }
-        StartRefusal::BadGlob { message } => format!(
-            "parse error: {}",
-            message.lines().next().unwrap_or_default()
-        ),
+        StartRefusal::BadGlob { message } => parse_error_words(message),
         StartRefusal::NoDestination => "no directory: type one in To".to_owned(),
     }
 }

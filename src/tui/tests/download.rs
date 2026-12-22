@@ -446,6 +446,18 @@ async fn the_sheet_and_the_result_fit_80_columns() {
         );
     }
 
+    // The directory is under a To that doesn't say it, its end in view.
+    let relative = Path::new("out").join("n".repeat(30)).join("to-the-end");
+    let h = Harness::sheet_on(&["d/a"], "d/*", &relative).await;
+    let lines = inside_sheet(&drawn(h.app()));
+    assert!(lines[1].starts_with("To      …nnn"), "{lines:#?}");
+    let (first, last) = (&lines[2], &lines[3]);
+    assert!(first.starts_with("        …"), "{lines:#?}");
+    assert!(last.starts_with("        "), "{lines:#?}");
+    assert!(last.ends_with("/to-the-end"), "{lines:#?}");
+    assert_eq!(lines[4], "Paths   from first glob");
+    assert_eq!(lines[7], "1 object · 0 B");
+
     let long = "n".repeat(60);
     let dir = TempDir::new().unwrap();
     let key = format!("d/sub/whole-{long}.gz");
@@ -488,7 +500,7 @@ async fn the_sheet_and_the_result_fit_80_columns() {
     h.start().await;
     h.until_ended().await;
     let line = row(&drawn(h.app()), 24 - 3);
-    let want = "│saved 21 of 22 files · 1 prefix left out · 1 failed: downloading s3://";
+    let want = "│saved 21 of 22 files · 1 prefix left out · 1 failed: NoSuchKey, d";
     assert!(line.starts_with(want), "{line}");
     assert!(line.trim_end_matches('│').trim_end().ends_with('…'));
 
@@ -522,7 +534,8 @@ async fn keys_in_the_sheet_and_the_words_are_marked() {
     h.start().await;
     h.until_ended().await;
     let says = h.says();
-    assert!(says.contains(&format!("/d/{marked}: ")), "{says}");
+    let failed = format!("NoSuchKey, downloading s3://bucket/d/{marked} · ");
+    assert!(says.contains(&failed), "{says}");
 
     // The destination too, which a person can paste.
     let to = dir.path().join("a\u{202e}b");
@@ -539,7 +552,7 @@ async fn keys_in_the_sheet_and_the_words_are_marked() {
 /// Row 44, in every phase.
 #[tokio::test(start_paused = true)]
 async fn q_asks_before_stopping_a_download_and_ctrl_c_does_not() {
-    const ASKED: &str = "1 download running · q again: stop it and quit";
+    const ASKED: &str = "1 download running · q again: stop it and quit · Esc or n: stay";
     let q = KeyCode::Char('q');
     for kind in PHASES {
         let dir = TempDir::new().unwrap();

@@ -3828,6 +3828,39 @@ So is its wording, since both apps say the same: the maps from those enums to
 text are in `status` and `sheet`, and `status::current_hints` says which hints
 there are.
 
+**A pane with no rows says why.** `status::instead_of_rows` is the one decider,
+over what the results show and the current query's phase. An 80-column terminal
+has 38 columns there, which every line fits but two: one names the bucket, and
+one is a parse error. Each app wraps those.
+
+| No rows, and | The pane says |
+| --- | --- |
+| the marked list is shown | "no marked files" |
+| nothing is issued | "Type a glob to list s3://bucket/", then "For example: logs/\*\*/\*.gz" |
+| the query lists | "Listing: no matches yet" |
+| it completed | "No matches" |
+| it stopped at the prefix limit | "No matches before the prefix limit", then "Raise it in the box beside Download" while the limit control is shown |
+| part of it failed or was lost | "No matches, but part was not listed" |
+| it was cancelled | "No matches before the listing stopped" |
+| the glob doesn't parse | the parse error, as on the status line, whole |
+
+An earlier query's rows stay, dim, until the next has a match, under a title that
+names them. When that query had none there is nothing to name, so the title is
+"Results".
+
+**Words that ask to be noticed say so as a `Tone`**: `Plain`, `Question` or
+`Alert`. The core gives it with the words, as a `Said`, and an app decides what
+it looks like. The GUI has a colour for each, and the TUI draws them alike.
+
+| `Alert` | Decider |
+| --- | --- |
+| a parse error, on the status line and in the pane | `status::words`, `instead_of_rows` |
+| a download that lacks a file, on the status line, in its news and on its entry | `DownloadEnd::failed` |
+| the limit control's text refused | `status::limit_words` |
+
+`Question` is for `q`'s and Esc's. The sheet's refusals are an `Err` of
+`sheet::plan`, and a refused mark has words of its own, so neither needs a tone.
+
 **Fitting stays one rule over the app's measure.** What a line gives up
 first when it is too long (`Part`, `fitted`, `joined`) is a rule, so it is
 the core's. It takes the room and a `Fit`:
@@ -4003,7 +4036,7 @@ handler, on the same thread, between two polls.
 **Sizes.** The window asks to be no smaller than 800 by 500. A tiling system can
 make it smaller still: a result then drops its date and its size before its key
 has less than 160 pixels, and the sheet gives up its paths, then the height of its
-fields, before its words. A pane tells how big it was drawn, and `draw::items_in`
+fields and the directory under To, before its words. A pane tells how big it was drawn, and `draw::items_in`
 is the one decider for how many items that holds. When that number changes the core
 gets a `Viewport`, after the frame. The last item gives way to "… and N more".
 
@@ -4354,6 +4387,7 @@ control*).
 | Key | Focus | Focus becomes | `KeyOutcome` |
 | --- | --- | --- | --- |
 | Ctrl-C | any | unchanged | `Quit(Now)` |
+| `n` or `N`, while `q`'s question is asked | any | unchanged | none: the question goes, and `handle_key` isn't asked (*Downloading § Focus, `d`, `x` and `q`*) |
 | a key that acts on the selected row (below), that row off screen | `Results`, `History` | unchanged | `Show(pane)`, and nothing else: the rows below don't apply |
 | Tab | `Results` | unchanged | `Pick(Then::Run)` |
 | Tab | `Pattern`, `Limit`, `Download`, `History` | `next()` | `Nothing` |
@@ -4949,7 +4983,7 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 41 | any | `OpenSheetForEntry` | the history is non-empty | `LineBox::replace` with the selected entry's glob, storing its id as the selection as in row 33; then row 39 or 40 | as there | `d_in_the_history_downloads_that_entry` |
 | 42 | any | `OpenSheetForEntry` | the history is empty | nothing | unchanged | `recall_and_rerun_on_an_empty_history_do_nothing` |
 | 43 | any | `StartDownload`, `CancelDownloads`, progress frame | — | D1, D6 or D8, and D3 to D7 (*Downloading § A download's lifecycle*); no query effect | unchanged | those rows' |
-| 44 | any | `Quit(Ask)` | a download is live and the question is not asked | asks it; the next key press of any other outcome, a press of the left button anywhere, or the last live download ending, withdraws it | unchanged | `q_asks_before_stopping_a_download_and_ctrl_c_does_not` |
+| 44 | any | `Quit(Ask)` | a download is live and the question is not asked | asks it; the next key press of any other outcome, a press of the left button anywhere, or the last live download ending, withdraws it. `n` only withdraws it | unchanged | `q_asks_before_stopping_a_download_and_ctrl_c_does_not`; `n_and_esc_stay_and_change_nothing` |
 | 45 | any | `Mark(m)` | — | K1 to K4 (*Marking files*); no query effect | unchanged | `mark_table_is_exhaustive` and the tests named there; `marks_and_esc_change_no_query` |
 | 46 | any | `ShowMarked` | (the Marked entry is selected) | shows the marked list; no query effect | unchanged | `the_marked_list_shows_unmarked_files_until_it_is_left`; `marks_and_esc_change_no_query` |
 | 47 | any | `Back` | — | what `QueryView::esc_does` answered, E1 to E5 (*Marking files*); no query effect | unchanged | `esc_table_is_exhaustive`; `marks_and_esc_change_no_query` |
@@ -5023,7 +5057,7 @@ NotALimit = Empty | TooLarge | NotAbove(NonZeroUsize)
   `--max-prefixes` accepts too. The box shows the size of the step it
   knows of, and a run that turns out too big is stopped like any other, by refining the
   pattern.
-- `status::limit_words(&LimitBox) -> (String, String)` words both
+- `status::limit_words(&LimitBox) -> LimitWords` words both
   borders, an exhaustive `match` over `NotALimit`: "Raise 100000 to", and
   below it "100437+ found" or, while `raised` refuses the text, "type a
   number", "too large" or "not over 100000". So the reason shows before
@@ -5168,12 +5202,12 @@ never brings up the control.
 ### The status line
 
 `status::line(&App, now: ListedAt) -> StatusLine` is **the one decider**
-for what the status line says; `status::words(&StatusLine, &dyn Fit, width)` is the one
-wording map, an exhaustive `match` with no `_` arm. Render calls both
+for what the status line says; `status::words(&StatusLine, &dyn Fit, width) -> StatusWords`
+is the one wording map, an exhaustive `match` with no `_` arm. Render calls both
 and nothing else words a query's state.
 
 ```text
-StatusLine = { state: QueryState, cache_bytes: usize, age: Age }
+StatusLine = { state: QueryState, news: Option<News>, cache_bytes: usize, age: Age }
 QueryState = QuitAsked  { downloads }                 q pressed with downloads live
            | ClearAsked { marks }                     Esc pressed in the results with marks
            | Download(EntryDownload)                  history focused, on an entry with one
@@ -5186,6 +5220,10 @@ QueryState = QuitAsked  { downloads }                 q pressed with downloads l
            | ParseError { message }
 Age        = NotListed | Listing | Listed(Duration)
 Matched    = { objects, prefixes: usize, bytes: u64 }  the query's matches so far
+News       = Live     { files, total, growing }        the downloads, while the line is about
+           | Saved    { files }                        something else (*Downloading § Progress*)
+           | NotSaved { missing, total }
+StatusWords = { left: Said, right: Vec<Said> }         the right's drawn one after the other
 ```
 
 The left side, decided in this order:
@@ -5193,6 +5231,7 @@ The left side, decided in this order:
 1. The question asked, if any, gives `QuitAsked` or `ClearAsked`
    (*Marking files § Keys and clicks*); then history focus on an entry
    with a download gives `Download` (*Downloading § Progress*).
+   `App::followed` says which entry that is.
 2. `Ended` with `ParseError` gives `ParseError`, even while the deadline
    is set: the error stays until the next query replaces it.
 3. A set deadline gives `Typing`.
@@ -5218,7 +5257,12 @@ has no size, so `bytes` is the objects' alone, and the words say so:
 none is an object. `count_and_size` is the one wording. The size is in
 the status line because the Download button is only as wide as its label.
 
-The right side describes **the search's rows**, so the age always belongs to
+The right side is the news of the downloads, if there is any, then the cache's
+size, then the age. **What the left side says comes first**: when the two don't
+fit, the cache's size goes, and then the age. The news is never left out: the
+left side loses its end to it, marked `…`.
+
+The age describes **the search's rows**, so it always belongs to
 the search on screen, or behind the marked list. `cache_bytes` is
 `App::cache_bytes`. `Age` comes from `status::age(live, listed_at, now)`,
 the one function from a listing's state and time to an `Age`, which the
@@ -5237,7 +5281,7 @@ otherwise, when the rows belong to the
 query of the current phase, "Results: <pattern> · <count>" and, for a
 state other than `Complete`, "· listing", "· incomplete" or
 "· cancelled"; when they belong to an earlier query (a new query has
-sent no match yet, or ended in a parse error), the dim "previous results:
+sent no match yet, or ended in a parse error) and there are any, the dim "previous results:
 <their pattern>". Its state words and the status line's share one map.
 
 **Cache size.** `CacheStats` has no size. It gains `stored_bytes`,
@@ -5951,7 +5995,8 @@ The question takes the status line whole, as `q`'s does:
 where `Question = Quit | ClearMarks`. `apply` takes it out before it acts on
 any key press or press of the left button, and only the same key puts its
 answer in force: Esc answers `ClearMarks` and `q` answers `Quit`. Any other
-key withdraws it and does its own work, so `q` under "clear 3 marks?" is a
+key withdraws it and does its own work, but for `n` under `Quit`
+(*Downloading § Focus, `d`, `x` and `q`*), so `q` under "clear 3 marks?" is a
 first `q`, which quits when no download is running, and the question promises
 nothing about other keys. The last live download ending withdraws `Quit`
 alone, never `ClearMarks`. `ClearMarks` is asked only by a key in the
@@ -5966,7 +6011,7 @@ typed text can't.
 
 **While there are marks, the first entry in the history is "Marked"**, above
 the newest query. Its first line is "Marked: 3 files · 12.40 MB" and its
-second how its newest download is doing (*Downloading § Progress*), or
+second how its downloads are doing (*Downloading § Progress*), or
 "  Enter: show them". It is the TUI's, not the session's, and stays without
 marks while the list is shown or a download of marked files has been started,
 since it is where that is followed. Its first line is then "Marked: no
@@ -6229,6 +6274,7 @@ On an 80-column terminal, while the query lists:
 ┏ Download ━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 ┃ What    ‹ matches so far ›           ┃
 ┃ To      .                            ┃
+┃         /home/me/work                ┃
 ┃ Paths   from first glob              ┃
 ┃ Flatten no                           ┃
 ┃                                      ┃
@@ -6288,6 +6334,14 @@ applied, and any line-editing key clears the mark and edits the text.
 To is drawn by `LineView` with no bucket, as the limit control's number
 is, so a long path is marked `…` where it is hidden, and the cursor shows
 while To has the keys.
+
+**Under To the sheet says which directory it names**, in full, when that isn't
+what the box says: `.` is where `s3glob` was started, which nobody can see from
+here. `Sheet::directory` gives it, from `destination`, through
+`std::path::absolute`, which reads no disk. It is only shown: the box keeps its
+text, and what starts and what the next sheet opens with are made from that
+text. It takes two lines at most, and a longer one loses its start, marked `…`
+(`status::last_lines`).
 
 `sheet::destination(&str) -> Option<PathBuf>` reads the To box. It expands
 a leading `~` or `~/` with `std::env::home_dir`, which a shell does for
@@ -6401,7 +6455,7 @@ since the file name is at the end: it is a `LineView` with the cursor at
 the end. So a control character or one that takes no column shows as `�`
 there, as in the results. To scrolls to its cursor.
 When the area is too short, preview lines go first, then "… and N more",
-then the blank line, then the overwrite line. The fields and the set line
+then the blank line, then the overwrite line, then the directory under To. The fields and the set line
 or refusal are never cut while the terminal has 24 rows.
 
 #### Matches that arrive later
@@ -6528,10 +6582,16 @@ again, while `q` also stops downloads the person may not be looking at.
 
 **`q` asks before it stops a download.** With a download running, `q`
 outside the pattern box shows "1 download running · q again: stop it and
-quit", and a second `q` quits. Any other key, a press of
+quit · Esc or n: stay", and a second `q` quits. Any other key, a press of
 the mouse's left button, or the last download ending, withdraws the
 question. Ctrl-C always quits at once. With no
 download running `q` quits at once.
+
+**`n` answers it, and does nothing else** (`input::declines`). As text it would
+go into the pattern box, whose glob is then issued, and a download that takes
+later matches would take no more: nothing brings those back. Esc has no other
+use while the question is asked (E2). Every other key does its own work, as
+ever.
 
 **A click on the Download button does what Enter on it does**, from any
 focus (*The mouse*, M18).
@@ -6633,6 +6693,8 @@ query stays current through `Ending`, and its feeds wait for the outcome
 | D13 | `Live`, `Growing` | the current query's `Matches` | — | queues the batch's objects and adds the batch to `total` | unchanged | `all_with_later_matches_saves_what_the_listing_finds_after_the_start` |
 | D14 | `Live`, `Growing` | the current query's `Finished` | — | drops the queue; `SetOf::of_outcome` | `Live`, `Fixed` | the same test for `Whole`; `an_incomplete_listing_never_reports_all`, one case each for a failed request and the prefix limit |
 | D15 | `Live`, `Growing` | the current query is replaced (a raised limit included, row 33a), or the pattern is emptied | — | drops the queue; `ListingStopped`; what is queued goes on | `Live`, `Fixed` | `a_new_glob_ends_the_later_matches_and_the_result_says_so`, one case per way of replacing it |
+| D16 | `Ended`, untold | any input after which `App::followed` is its entry, and the entry has no live download | — | it is *shown* (`Heard`) | `Ended`, shown | `a_second_download_hides_no_failure_of_the_first` |
+| D17 | `Ended`, shown | any input after which `App::at_entry` is not its entry, or the entry has a live download | — | it is *told*: no news any more, and off the entry once a newer one is there | `Ended`, told | `a_download_that_ends_elsewhere_is_news_until_its_entry_is_looked_at`, `what_the_person_reads_stays_until_they_leave_it` |
 
 `Ended` × `Growing` can't be written, since only `Live` has a feed.
 
@@ -6707,17 +6769,25 @@ an entry whose query has matches is never empty; `None` would leave the
 selection where it is.
 
 `downloads::of_entry(&[Download], &DownloadOf) -> Option<EntryDownload>` is the
-one summary of an entry's downloads: the sum over the live ones if any is
-live, else the newest ended one. `status::history_state` takes it beside
+one summary of an entry's downloads: the live ones, summed; when none is live,
+all that ended and are not told (D17), summed; when all are told, the newest.
+`status::history_state` takes it beside
 the entry. An entry keeps its two lines, so scrolling is unchanged:
 
 | The entry's downloads | Line 2 |
 | --- | --- |
 | none | as in *History § The pane* |
 | live | "↓ 12 of 42 files · 44.10 of 142.80 MB"; "42+" while the set is growing |
-| newest is `Saved`, and the set `Whole`, `Row` or `Marked` | "✓ " then the run's own words, "42 matches · 3m ago" |
-| newest is `Saved` with any other set, `SomeFailed`, `StoppedAtFailure`, or `Cancelled` with a loss | "! " then the run's own words |
-| newest is `Cancelled`, with nothing lost | "✗ " then the run's own words |
+| ended, `Saved`, and the set `Whole`, `Row` or `Marked` | "✓ " then the run's own words, "42 matches · 3m ago" |
+| ended, `Saved` with any other set, `SomeFailed`, `StoppedAtFailure`, or `Cancelled` with a loss | "! " then the run's own words |
+| ended, `Cancelled`, with nothing lost | "✗ " then the run's own words |
+
+Ended ones summed are one in words and mark (`DownloadEnd::with`): the files,
+sizes and failures add up, the first failure's reason stands for all, and the
+directory is named when it is the same. How they ended is the worst of
+`StoppedAtFailure`, `SomeFailed`, `Cancelled` and `Saved`, in that order, and
+their set is the one that promises least: `Incomplete`, `ListingStopped`, `SoFar`,
+`Row`, `Marked`, `Whole`.
 
 On the Marked entry, whose first line has the count, line 2 is the live line
 above, or for an ended download its sign and how many files it saved:
@@ -6730,7 +6800,7 @@ sizes first.
 
 **The details are on the status line** while the history has focus and
 the selected entry has a download, which is where a start puts the
-person. `status::line` gains two states, decided before the others:
+person. `status::line` has two states for them, decided before the others:
 `QuitAsked { downloads }`, then `Download(EntryDownload)`. The words are
 the count, then the set, then the rest:
 
@@ -6741,9 +6811,15 @@ the count, then the set, then the rest:
 | `Saved`, `Whole` | "saved all 42 files · 142.80 MB · to out"; "saved 1 file" for one |
 | `Saved`, `Marked` | "saved 3 marked files · 12.40 MB · to out"; in the three states below too, "marked" goes before "files" |
 | `Saved`, any other set | "saved 42 files", the set's words, then as above |
-| `SomeFailed` | "saved 40 of 42 files", the set's words, "2 failed: <first message>" when files failed, the loss, "to out" |
-| `StoppedAtFailure` | "saved 12 of 42 files", the set's words, "--fail-fast: <message>", the loss, "to out" |
+| `SomeFailed` | "saved 40 of 42 files", the set's words, "2 failed: <first failure>" when files failed, the loss, "to out" |
+| `StoppedAtFailure` | "saved 12 of 42 files", the set's words, "--fail-fast: <first failure>", the loss, "to out" |
 | `Cancelled` | "saved 12 of 42 files", the set's words, "cancelled", the loss, "to out" |
+
+**A failure is worded from its cause outwards**, by `download::cause_first`:
+"Permission denied (os error 13), creating directory out/a, downloading
+s3://bucket/a/b". What is too long loses its end, and the cause is what the
+person can act on. A refusal by S3 is its code and message, or "HTTP 503" when
+it gave no code (`RetryError::brief`). `Tally::first_error` holds it so.
 
 The set's words, one exhaustive `match` over `SetOf`: nothing for `Whole`,
 `Row` and `Marked`, "matches so far" for `SoFar`, "listing incomplete" for
@@ -6758,8 +6834,34 @@ through `line_view::graphemes`, as a key in the results does, and widths are
 counted by `line_view::columns`. `a_line_fits_by_the_apps_measure` holds the
 same words to another measure.
 
-In these two states the line takes the whole width: the cache size and age
-describe the rows, not the download, and are not drawn. When the words
+**While the line is about anything else, its right side has the news of the
+downloads**, so a person who has gone on to another search still hears of them.
+`downloads::news(&[Download]) -> Option<News>` is the one decider:
+
+| The downloads | The news |
+| --- | --- |
+| a file of those that ended and are not told is missing | "2 of 42 files not saved", summed over those, an `Alert` |
+| else, some are live | "downloading 12 of 42 files", summed over those; "42+" while one grows |
+| else, some ended and are not told | "saved 42 files", summed over those |
+| else | none |
+
+A download that ended is news until the person has seen that on the line, and
+then stays on the line until they leave it. `Heard` has the three steps, which
+`Driver::apply` takes after every input (`downloads::hear`):
+
+- *Untold.* A live download of the same entry hides it there, so it is not shown.
+- *Shown*: the line is about it (D16). What the person reads doesn't change
+  under them, so it stays.
+- *Told* (D17): they left the entry, or started another download from it.
+  `q`'s question covers the line but is no leaving, so this goes by
+  `App::at_entry`, the entry with the focus, and not by `App::followed`.
+
+So news of a failure stays until the person goes to see it, and one that ends
+under their eyes is never news. One they cancelled, with nothing lost, is no news
+either. News moves no focus and no selection.
+
+In `QuitAsked`, `ClearAsked` and `Download` the left side takes the whole width:
+the news, the cache size and the age are not drawn. When the words
 still don't fit, the destination goes first, then the sizes, then the ends of the
 messages, then the prefixes left out. The file counts, the set's words,
 how it ended and how many were lost are never cut at 80 columns.
@@ -6825,6 +6927,17 @@ a byte count) and never on elapsed time.
   from the history while a download runs. Its progress stays on the first
   line and the notice is on the second, and a `q` replaces both.
 - `q_asks_before_stopping_a_download_and_ctrl_c_does_not`.
+- `n_and_esc_stay_and_change_nothing`: neither ends the later matches of a
+  download that grows.
+- `a_download_that_ends_elsewhere_is_news_until_its_entry_is_looked_at`: live,
+  saved, with a file missing, and cancelled.
+- `a_second_download_hides_no_failure_of_the_first`, one after the other and
+  both at once; `what_the_person_reads_stays_until_they_leave_it`, through `q`'s
+  question too.
+- `the_sheet_says_the_directory_that_the_box_does_not`: a relative To, a blank
+  one and an absolute one, with the box's text as typed.
+- `the_results_say_why_they_have_no_rows`: each reason but a cancelled listing,
+  which nothing brings about (row 20), and the title over it.
 - In `download`: `drain_counts_everything_before_it_gives_the_end`, a
   held file released and drained with no wait between, against the count
   `recv` gives.
@@ -7654,7 +7767,7 @@ process-global; its tests rely on nextest's one process per test.
 | No TUI download writes outside its destination | it runs on `dl`'s downloader, whose paths come only from `download::local_path` (*Downloads*) |
 | Ending the TUI removes the temporary files of the downloads it stops, unless their tasks outlast `STOP_WAIT` | dropping a download removes its own (*Downloads*), and `tui::run` waits for the drops on every return, errors and stops included; a second SIGINT or SIGTERM, or the first stop signal's clock, skips the wait. `quitting_stops_downloads_and_leaves_no_partial_file`, `a_stop_during_a_download_leaves_no_partial_file`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file`, `a_disk_that_hangs_blocks_neither_the_timers_nor_the_stop` |
 | What starts is what the sheet showed | type: `StartRequest` is built only by `Plan::take`, from the one decider the sheet draws; `what_starts_is_what_the_sheet_showed` |
-| "Saved all" is said only when the listing completed and every matched object was queued; the prefixes left out are counted beside it | only `SetOf::Whole` is worded so, and `of_rows` and `of_outcome` give it only for a completed listing; a growing set that stops for another reason gets another `SetOf` (D6, D7, D15). `every_download_has_words`, `an_incomplete_listing_never_reports_all`, `a_new_glob_ends_the_later_matches_and_the_result_says_so` |
+| "Saved all" is said only when the listing completed and every matched object was queued; the prefixes left out are counted beside it. Of several downloads shown as one, each has to be so, and a file that two of them saved counts twice | only `SetOf::Whole` is worded so, and `of_rows` and `of_outcome` give it only for a completed listing; a growing set that stops for another reason gets another `SetOf` (D6, D7, D15). `every_download_has_words`, `an_incomplete_listing_never_reports_all`, `a_new_glob_ends_the_later_matches_and_the_result_says_so` |
 | Only a download asked for with later matches gets any, and only from the query it started on | type: only `Feed::Growing` holds a queue. Convention: `issue` and `clear` replace the phase only through `Driver::retire_current`, which fixes every growing feed; D15's test, with one case per way of replacing the query, catches a way that doesn't. `matches_so_far_are_the_matches_at_enter`, `a_new_glob_ends_the_later_matches_and_the_result_says_so` |
 | No query, re-run or fold cancels or hides a download; replacing the query only ends its later matches | it has its own `RunControl`; the TUI finds its entry by glob, and a kept entry never folds; `a_new_query_leaves_the_download_running`, `an_entry_with_a_download_survives_a_rerun_that_matches_nothing` |
 | A typed or pasted string of printable characters, then Enter, starts a download only when every character is a command where it lands and the last is `d` (text typed into To aside; a pasted tab or second line end acts as its key, *Downloading § Keys in the sheet*) | on the button and on every sheet field but To, a printable key that is not a command goes to the pattern box; `only_the_listed_strings_start_a_download` |
@@ -7697,8 +7810,14 @@ process-global; its tests rely on nextest's one process per test.
 | Whether the mouse does anything | `App::takes_mouse` | `Driver::apply`; `Screen::on_mouse`, before it starts a selection |
 | Which part of the matches a download covers | `PlannedSet::of` for the marked files and the selected row, `SetOf::of_rows` at the start, `SetOf::of_outcome` when a growing one's query ends, and D6, D7 and D15 | `status::history_state`, `status::line` |
 | Which directory the To box names | `sheet::destination` | `sheet::plan` |
+| What the sheet says of that directory | `Sheet::directory` | both apps, through `status::last_lines` |
 | How a download ended | `DownloadOutcome::of` | D7 |
 | What an entry shows of its downloads | `downloads::of_entry` | `status::history_state`, `status::line`, `input::hints`, `x` |
+| What the status line says of the downloads while it is about something else | `downloads::news`, worded by `status::words` | `status::line` |
+| Which entry's downloads the status line is about | `App::followed` | `status::line`; `Driver::apply`, for D16 |
+| Which of the history's entries the person is at | `App::at_entry` | `App::followed`; `Driver::apply`, for D17 |
+| Whether an ended download is untold, shown or told | `downloads::hear` | `of_entry`, `news` |
+| Whether a download lacks a file it was to save | `DownloadEnd::failed` | `downloads::news`; the tone of the status line and of an entry |
 | Which keys a focus's hints name | `input::hints` | `render`; checked by `key_table_is_exhaustive` |
 | The pattern text a match is picked as | `glob_matcher::pattern_for_match`, escaping through `glob_matcher::escape_literal` | `Driver::apply` (rows 35 and 36) |
 | Whether the terminal's keyboard protocol is pushed | `TerminalGuard::enter`, from `supports_keyboard_enhancement` | `restore_once` |
@@ -7724,6 +7843,8 @@ process-global; its tests rely on nextest's one process per test.
 | Whether a glob is valid | the session (`Session::query_glob`, through `GlobOptions::matcher`) | the TUI, which renders its `InvalidGlob` |
 | What the status line says | `status::line`, worded by `status::words` | `render` |
 | The results pane's title | `status::results_title` | `render` |
+| What the results say when they have no rows | `status::instead_of_rows` | both apps |
+| Whether words are a question or an alert | the `Tone` in `Said`, and `status::entry_tone` | the GUI's colours |
 | How a match is shown as text columns | `match_columns` | `ls`'s text output and `render` |
 | How old a listing is at a given time | `ListedAt::age_at` | `status::age` |
 | The cache's size | `Records::stats` (`stored_bytes`) | the TUI's status line, the daemon's `stats` |

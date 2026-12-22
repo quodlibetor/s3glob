@@ -919,6 +919,24 @@ async fn every_controls_hints_fit_80_columns() {
     assert_eq!(seen.len(), 2 * Focus::ALL.len() - 1, "{seen:?}");
 }
 
+/// On an 80-column terminal a pane with no rows wraps what is too long, a
+/// parse error here, and cuts nothing.
+#[tokio::test(start_paused = true)]
+async fn what_stands_in_place_of_rows_is_whole_at_80_columns() {
+    let (mut h, _fake) = Harness::fake(&["a"], 10);
+    h.list("a[b").await;
+    let said = status::instead_of_rows(h.app()).unwrap();
+    let buf = render_wide(h.app(), h.fixture().clock.now(), 80);
+    let pane =
+        super::render::inside(super::render::layout(buf.area, LimitShown::No).pane(Pane::Results));
+    let shown: Vec<String> = (pane.y..pane.bottom())
+        .map(|y| (pane.x..pane.right()).map(|x| cell(&buf, x, y)).collect())
+        .collect();
+    assert!(said[0].words.chars().count() > usize::from(pane.width));
+    let words = |text: &str| -> String { text.split_whitespace().collect() };
+    assert_eq!(words(&shown.concat()), words(&said[0].words));
+}
+
 /// On an 80-column terminal nothing of the control or the status it
 /// explains is cut, and the Download button doesn't move.
 #[tokio::test(start_paused = true)]
