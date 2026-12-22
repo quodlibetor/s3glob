@@ -55,6 +55,14 @@ jobs:
       - name: Clippy (without the tests' features)
         run: cargo clippy -- -D warnings
 
+      # Whether an append is whole and the open log can be renamed is the
+      # system's to say.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Test the query log's files
+        run: cargo nextest run -p s3glob-core -E 'test(query_log)'
+
   # Compile the instrumented tests once. The archive holds every binary that
   # running the tests and reporting their coverage need, so no job has to know
   # where cargo puts them.

@@ -3,11 +3,12 @@
 //! guard over (phase, input, guard case). Each drives a `Driver` through the
 //! real `next_input` and `apply` over a `Session` on a `Cache` over the fake
 //! keyspace, on a paused tokio clock, and reads the state and the core's
-//! words. The downloads' are in [`download`] and the marked files' in
-//! [`marks`]; what an app draws is that app's to test.
+//! words. The downloads' are in [`download`], the marked files' in [`marks`] and
+//! the query log's in [`past`]; what an app draws is that app's to test.
 
 mod download;
 mod marks;
+mod past;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
@@ -1430,6 +1431,7 @@ enum Case {
     FinishedCurrentIncomplete,
     FinishedCurrentInvalidGlob,
     FinishedOther,
+    Past,
     Progress,
     Tick,
 }
@@ -1521,6 +1523,7 @@ fn input_cases(input: &Input) -> Vec<Case> {
         },
         Input::StreamEnded => vec![Case::StreamEnded],
         Input::Finished(done) => finished_cases(done.status()),
+        Input::Past(_) => vec![Case::Past],
         Input::Progress => vec![Case::Progress],
         Input::Tick => vec![Case::Tick],
     }
@@ -1561,6 +1564,7 @@ fn sample_inputs() -> Vec<Input> {
         finished(TerminalStatus::Failed(Failure::InvalidGlob {
             message: String::new(),
         })),
+        Input::Past(Vec::new()),
         Input::Progress,
         Input::Tick,
     ]
@@ -1720,6 +1724,11 @@ fn classified() -> Vec<(PhaseKind, Case, &'static str)> {
             "unreachable: only Ending has a current finish (row 23)",
         );
     }
+    each(
+        &all,
+        C::Past,
+        "past_queries_show_below_this_runs_and_run_again",
+    );
     each(
         &all,
         C::Tick,

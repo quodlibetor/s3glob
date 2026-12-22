@@ -108,7 +108,7 @@ impl RanAt {
 
 /// A run that matched something, as it outlives its app.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Past {
+pub struct Past {
     pub(crate) glob: String,
     pub(crate) matches: usize,
     pub(crate) ended: Ended,

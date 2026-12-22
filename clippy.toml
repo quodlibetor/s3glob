@@ -56,6 +56,7 @@ disallowed-methods = [
   { path = "tokio::task::JoinError::is_cancelled", reason = "a task's end is observed only by the spawn helper; read a run's outcome from RunControl::end" },
   { path = "tokio::task::JoinError::into_panic", reason = "the spawn helper catches every task's panic and records it on the run; a payload can hold user data" },
   { path = "tokio::task::JoinError::try_into_panic", reason = "the spawn helper catches every task's panic and records it on the run; a payload can hold user data" },
+  { path = "s3glob::query_log::path", reason = "it is the person's own query log: only a program's start may name it, and a test gives Config a file of its own (ARCHITECTURE.md § TUI § History § History across runs)" },
   { path = "proptest::test_runner::Config::with_cases", reason = "build a config with s3glob::proptest_support::config, which honours PROPTEST_CASES" },
 ]
 

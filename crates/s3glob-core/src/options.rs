@@ -3,6 +3,7 @@
 
 use std::num::{NonZeroU16, NonZeroUsize};
 
+use clap::builder::BoolishValueParser;
 use clap::{ArgAction, Args};
 
 use crate::bucket;
@@ -232,6 +233,54 @@ pub struct GlobalOpts {
         overrides_with = "fail_fast",
     )]
     pub(crate) no_fail_fast: bool,
+
+    /// Neither show nor record the queries of earlier runs
+    ///
+    /// Only the apps, `tui` and `gui`, use this. They append each query that
+    /// matched something to `s3glob/queries.jsonl` in the directory your
+    /// system keeps state in (`~/.local/state` on Linux), and show the ones
+    /// for the same bucket in the history. The glob is stored as it was run,
+    /// and one picked from a result holds that result's key. No other key, no
+    /// size and no listing is stored.
+    ///
+    /// `S3GLOB_HISTORY=false` in the environment does the same.
+    #[clap(
+        long,
+        global = true,
+        action = ArgAction::SetTrue,
+        overrides_with = "history",
+    )]
+    pub(crate) no_history: bool,
+
+    /// Negated form of `--no-history`, which wins over the variable too.
+    /// Hidden because `--no-history` documents the pair.
+    #[clap(
+        long,
+        global = true,
+        hide = true,
+        action = ArgAction::Set,
+        num_args = 0..=1,
+        // Or `--history` would take the bucket after it for its value.
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = BoolishValueParser::new(),
+        overrides_with = "no_history",
+    )]
+    pub(crate) history: Option<bool>,
+
+    /// What the variable says; an option of its own for the reason
+    /// [`Self::cross_delim_default`] is.
+    #[clap(
+        long = "history-default",
+        value_name = "S3GLOB_HISTORY",
+        env = "S3GLOB_HISTORY",
+        global = true,
+        default_value_t = true,
+        action = ArgAction::Set,
+        value_parser = BoolishValueParser::new(),
+        hide = true,
+    )]
+    pub(crate) history_default: bool,
 }
 
 impl GlobalOpts {
@@ -266,6 +315,15 @@ impl GlobalOpts {
         }
     }
 
+    /// Whether the apps keep a query log; see [`Self::cross_delim`].
+    pub(crate) fn history(&self) -> bool {
+        if self.no_history {
+            false
+        } else {
+            self.history.unwrap_or(self.history_default)
+        }
+    }
+
     /// Resolve the effective error policy from `--fail-fast` and
     /// `--no-fail-fast`; see [`Self::cross_delim`].
     pub fn error_policy(&self) -> ErrorPolicy {
@@ -293,9 +351,68 @@ fn parse_page_size(arg: &str) -> Result<NonZeroU16, String> {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
     use rstest::rstest;
 
     use super::*;
+
+    #[derive(Parser)]
+    struct Command {
+        #[clap(flatten)]
+        global: GlobalOpts,
+        bucket: Option<String>,
+    }
+
+    /// A flag wins over the variable, the later flag over the earlier one, and
+    /// none takes the bucket for its value. A test can't change its own
+    /// environment, so this one runs itself once for each value.
+    #[test]
+    fn the_later_history_flag_wins_and_any_wins_over_the_variable() {
+        const NAME: &str =
+            "options::tests::the_later_history_flag_wins_and_any_wins_over_the_variable";
+        const VARIABLE: &str = "S3GLOB_HISTORY";
+        const INNER: &str = "S3GLOB_TEST_INNER";
+        if std::env::var_os(INNER).is_none() {
+            for value in [None, Some("true"), Some("false"), Some("off"), Some("nope")] {
+                let mut inner = std::process::Command::new(std::env::current_exe().unwrap());
+                inner.args(["--exact", NAME, "--nocapture"]);
+                inner.env(INNER, "1").env_remove(VARIABLE);
+                if let Some(value) = value {
+                    inner.env(VARIABLE, value);
+                }
+                let output = inner.output().unwrap();
+                let said = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && said.contains("1 passed"),
+                    "{value:?}: {said}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        }
+
+        let variable = std::env::var(VARIABLE).ok();
+        let parse =
+            |flags: &[&str]| Command::try_parse_from([&["s3glob"], flags, &["bucket"]].concat());
+        if variable.as_deref() == Some("nope") {
+            let error = parse(&[]).err().unwrap().to_string();
+            assert!(error.contains(VARIABLE), "{error}");
+            return;
+        }
+        let default = matches!(variable.as_deref(), None | Some("true"));
+        for (flags, want) in [
+            (&[][..], default),
+            (&["--history"], true),
+            (&["--history=off"], false),
+            (&["--no-history"], false),
+            (&["--history", "--no-history"], false),
+            (&["--no-history", "--history"], true),
+        ] {
+            let command = parse(flags).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
+            assert_eq!(command.global.history(), want, "{flags:?}");
+            assert_eq!(command.bucket.as_deref(), Some("bucket"), "{flags:?}");
+        }
+    }
 
     #[rstest]
     #[case("1", Some(1))]

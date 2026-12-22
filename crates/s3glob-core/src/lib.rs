@@ -1,6 +1,6 @@
 //! What `s3glob`'s programs share: the matcher and the listing seam, the
 //! session and its cache, the bucket, retries, downloads, the options and
-//! connection every program starts from, and [`app`], what an app with a
+//! connection every program starts from, the log of past queries, and [`app`], what an app with a
 //! person in front of it does whatever its toolkit is.
 //!
 //! It names no terminal and no GUI toolkit: none is among its dependencies.
@@ -27,11 +27,7 @@ mod platform_tls;
 pub mod progress;
 #[cfg(any(test, feature = "test-support"))]
 pub mod proptest_support;
-#[expect(
-    dead_code,
-    reason = "the driver starts it once an app can name its log"
-)]
-mod query_log;
+pub mod query_log;
 pub mod retry;
 pub mod run_control;
 pub mod session;

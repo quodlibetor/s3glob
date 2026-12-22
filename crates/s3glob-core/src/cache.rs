@@ -324,6 +324,11 @@ impl<S: PageSource> Cache<S> {
         self.shared.source.identity()
     }
 
+    /// What dates the listings, and so all that a session over it dates.
+    pub(crate) fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.shared.clock)
+    }
+
     /// The cache's counts, one consistent snapshot: the one source of
     /// them for every surface.
     pub fn stats(&self) -> CacheStats {

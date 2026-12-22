@@ -5623,11 +5623,14 @@ is like typing it, under the options now in force. As part of the key they would
 hide a whole history on the day a default changes.
 
 **Turning it off.** `--no-history`, or `S3GLOB_HISTORY=false` (`0`, `no` and `off`
-too), which `--history` (hidden) overrides. Off, the log is neither opened nor
-created. They are in `GlobalOpts`; the help says that only `tui` and `gui` use
-them. `GlobalOpts::history` is `history && !no_history`, so both flags together
-are off, in either order. Neither names the other in `overrides_with`: clap would
-then refuse `--no-history` whenever the variable is set.
+too). Off, the log is neither opened nor created. They are in `GlobalOpts`; the
+help says that only `tui` and `gui` use them. A flag wins over the variable, and
+the later of `--no-history` and `--history` (hidden) over the earlier: the two
+override each other, as `--cross-delim`'s pair does, and the variable is in a
+hidden option of its own, since clap takes a variable's value for a typed flag.
+`GlobalOpts::history` decides, and
+`the_later_history_flag_wins_and_any_wins_over_the_variable` checks each value of
+the variable against each flag and both orders.
 
 **No disk call is on the app's thread.** `Driver::new` starts one task, through
 `crate::spawn` and on a `RunControl` of its own. It reads the log, rotates it if
@@ -5708,8 +5711,8 @@ signatures.
 **What Linux can't show.** That an append in append mode is whole on macOS and
 Windows, and that Windows lets the log be renamed, and the old one replaced, while
 another app has it open, as Rust opens files for shared deletion. CI's Windows job
-runs only clippy, so it gains
-`cargo nextest run -p s3glob-core -E 'test(query_log)'`; the macOS run is by hand.
+runs `cargo nextest run -p s3glob-core -E 'test(query_log)'` for that, beside
+clippy; the macOS run is by hand.
 On a network file system two appends at once can overwrite each other, which costs
 a line.
 

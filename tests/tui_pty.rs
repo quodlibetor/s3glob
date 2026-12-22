@@ -1,18 +1,24 @@
 //! How `s3glob tui` ends when nobody quits it, on a real pseudo-terminal:
 //! what a signal, a closed terminal and an input that ends leave behind.
-//! Nothing is listed: the one request, the bucket's check at startup, is
-//! answered here, on a loopback port of its own.
+//! The bucket is here too, on a loopback port of its own: it answers the one
+//! request of a TUI that lists nothing, the bucket's check at startup, or
+//! holds one key.
+//!
+//! Each TUI has a cleared environment and a `HOME` of the test's, which is what
+//! keeps it off the person's own query log.
 #![cfg(unix)]
 
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read as _, Write as _};
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -98,7 +104,13 @@ fn answer_one_request(listener: &TcpListener) {
     let wait = Timespec::try_from(DEADLINE).unwrap();
     let mut fds = [PollFd::new(listener, PollFlags::IN)];
     assert_eq!(poll(&mut fds, Some(&wait)).unwrap(), 1, "no request came");
-    let (mut stream, _) = listener.accept().unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    answer(stream);
+}
+
+/// Answer a request: a listing with the bucket's one key, and anything else
+/// with an empty 200.
+fn answer(mut stream: TcpStream) {
     stream.set_read_timeout(Some(DEADLINE)).unwrap();
     let mut request = Vec::new();
     while !request.ends_with(b"\r\n\r\n") {
@@ -106,9 +118,45 @@ fn answer_one_request(listener: &TcpListener) {
         stream.read_exact(&mut byte).unwrap();
         request.extend(byte);
     }
-    stream
-        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-        .unwrap();
+    let listing = "<ListBucketResult><Name>bucket</Name><KeyCount>1</KeyCount>\
+        <IsTruncated>false</IsTruncated><Contents><Key>a-key</Key><Size>1</Size>\
+        <LastModified>2026-01-02T03:04:05.000Z</LastModified></Contents></ListBucketResult>";
+    let body = if request.starts_with(b"GET") {
+        listing
+    } else {
+        ""
+    };
+    let length = body.len();
+    let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n");
+    stream.write_all((head + body).as_bytes()).unwrap();
+}
+
+/// Run `test` beside a bucket that answers every request, at the endpoint it
+/// is given.
+fn with_bucket(test: impl FnOnce(&str)) {
+    /// Ends the bucket, however the test does: its next request is the last.
+    struct Last<'a>(&'a AtomicBool, SocketAddr);
+    impl Drop for Last<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(self.1);
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let last = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for stream in listener.incoming() {
+                if last.load(Ordering::SeqCst) {
+                    return;
+                }
+                answer(stream.unwrap());
+            }
+        });
+        let _last = Last(&last, address);
+        test(&format!("http://{address}"));
+    });
 }
 
 /// The settings a shell would find changed.
@@ -126,7 +174,8 @@ struct Tui {
     child: Child,
     /// Everything it has written.
     output: String,
-    _home: TempDir,
+    /// Its home, when no other TUI has it.
+    _home: Option<TempDir>,
 }
 
 impl Drop for Tui {
@@ -144,12 +193,22 @@ impl Tui {
         let home = TempDir::new().unwrap();
         let s3 = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", s3.local_addr().unwrap());
+        let mut tui = Self::spawn(terminal, stdin, home.path(), &endpoint, &["bucket"]);
+        tui._home = Some(home);
+        answer_one_request(&s3);
+        tui.read_until(terminal, KEYBOARD_QUERY);
+        tui
+    }
+
+    /// Start it with these arguments.
+    fn spawn(terminal: &Pty, stdin: Stdio, home: &Path, endpoint: &str, args: &[&str]) -> Self {
         // Not `env!`: CI runs these from an archive, where the path differs.
         let mut command = Command::new(assert_cmd::cargo::cargo_bin("s3glob"));
         command
-            .args(["tui", "bucket"])
+            .arg("tui")
+            .args(args)
             .env_clear()
-            .env("HOME", home.path())
+            .env("HOME", home)
             .env("TERM", "xterm-256color")
             .env("AWS_ENDPOINT_URL", endpoint)
             .env("AWS_EC2_METADATA_DISABLED", "true")
@@ -173,13 +232,21 @@ impl Tui {
                 Ok(())
             });
         }
-        let mut tui = Tui {
+        Tui {
             child: command.spawn().unwrap(),
             output: String::new(),
-            _home: home,
-        };
-        answer_one_request(&s3);
+            _home: None,
+        }
+    }
+
+    /// Start it at home in `home`, with a bucket that is there, and wait until
+    /// it holds the terminal.
+    fn at_home(terminal: &mut Pty, home: &Path, endpoint: &str, args: &[&str]) -> Self {
+        let stdin = terminal.stdio();
+        let mut tui = Self::spawn(terminal, stdin, home, endpoint, args);
         tui.read_until(terminal, KEYBOARD_QUERY);
+        terminal.master.write_all(KEYBOARD_REPLY).unwrap();
+        tui.read_until(terminal, CAPTURED);
         tui
     }
 
@@ -352,4 +419,56 @@ fn a_second_signal_ends_a_tui_that_is_blocked() {
         let status = tui.end(None, DEADLINE);
         assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status:?}");
     }
+}
+
+/// The next TUI shows what one that was killed had run, as an earlier app's.
+/// Turned off, one writes nothing, even when it ends by itself.
+#[test]
+fn a_killed_tui_leaves_its_history_to_the_next() {
+    let home = TempDir::new().unwrap();
+    let state = if cfg!(target_os = "macos") {
+        "Library/Application Support/s3glob"
+    } else {
+        ".local/state/s3glob"
+    };
+    let state = home.path().join(state);
+    let log = state.join("queries.jsonl");
+    // What only a past entry says, a word of "ran just now": the terminal is
+    // sent the words of a line apart.
+    let ran = "ran";
+    with_bucket(|endpoint| {
+        let mut terminal = Pty::open();
+        let off = ["--no-history", "bucket/a*"];
+        let mut tui = Tui::at_home(&mut terminal, home.path(), endpoint, &off);
+        tui.read_until(&mut terminal, "a-key");
+        // Ctrl-C, which waits for the log.
+        terminal.master.write_all(b"\x03").unwrap();
+        let status = tui.end(Some(&mut terminal), DEADLINE);
+        assert_eq!(status.code(), Some(0), "{:?}", tui.output);
+        assert!(!state.exists());
+
+        let mut terminal = Pty::open();
+        let mut tui = Tui::at_home(&mut terminal, home.path(), endpoint, &["bucket/a*"]);
+        let deadline = Instant::now() + DEADLINE;
+        while !std::fs::read_to_string(&log).is_ok_and(|text| text.ends_with('}')) {
+            assert!(
+                Instant::now() < deadline,
+                "nothing logged: {:?}",
+                tui.output
+            );
+            let read = terminal.read(Duration::from_millis(20));
+            tui.output.push_str(&String::from_utf8_lossy(&read));
+        }
+        assert!(!tui.output.contains(ran), "{:?}", tui.output);
+        tui.signal(Signal::KILL);
+        assert_eq!(
+            tui.end(None, DEADLINE).signal(),
+            Some(Signal::KILL.as_raw())
+        );
+
+        let mut terminal = Pty::open();
+        let mut tui = Tui::at_home(&mut terminal, home.path(), endpoint, &["bucket"]);
+        tui.read_until(&mut terminal, ran);
+        assert!(tui.output.contains("a*"), "{:?}", tui.output);
+    });
 }

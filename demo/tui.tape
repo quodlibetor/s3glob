@@ -6,6 +6,9 @@
 # scan, which not every radar has, so the download is a single file.
 Output static/s3glob-tui.gif
 
+# A demo neither shows the history of who records it nor adds to it.
+Env S3GLOB_HISTORY "false"
+
 Set Shell "bash"
 Set FontSize 20
 Set Width 1900

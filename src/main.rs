@@ -517,6 +517,11 @@ async fn run_tui(opts: &Opts, pattern: &str, retrier: &mut Option<retry::Retrier
         s3_bucket.clone(),
         std::sync::Arc::clone(&clock),
     ));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the program itself, whose log is the person's"
+    )]
+    let log = s3glob::query_log::path(&opts.global);
     tui::run(
         cache,
         tui::Config {
@@ -526,6 +531,7 @@ async fn run_tui(opts: &Opts, pattern: &str, retrier: &mut Option<retry::Retrier
             glob,
             glob_options: opts.global.glob_options(),
             error_policy: opts.global.error_policy(),
+            log,
         },
         tui::ClipboardEnv::read(),
         clock,

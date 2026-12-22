@@ -49,6 +49,23 @@ const WIDTH: u16 = 120;
 
 const HEIGHT: u16 = 36;
 
+/// A tape is recorded in the person's own environment.
+#[test]
+fn every_tape_turns_the_history_off() {
+    let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("demo");
+    let mut checked = 0;
+    for tape in std::fs::read_dir(demo).unwrap() {
+        let tape = tape.unwrap().path();
+        let text = std::fs::read_to_string(&tape).unwrap();
+        if text.contains("s3glob tui") {
+            let off = |line: &str| line.trim() == r#"Env S3GLOB_HISTORY "false""#;
+            assert!(text.lines().any(off), "{}", tape.display());
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
+}
+
 // ---------------------------------------------------------------------
 // Rendering helpers
 // ---------------------------------------------------------------------

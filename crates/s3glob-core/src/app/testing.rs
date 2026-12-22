@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
@@ -108,6 +108,7 @@ pub fn input_name(input: &Input) -> &'static str {
         Input::Query(QueryEvent::LimitReached(_)) => "limit_reached",
         Input::StreamEnded => "stream_ended",
         Input::Finished(_) => "finished",
+        Input::Past(_) => "past",
         Input::Progress => "progress",
         Input::Tick => "tick",
     }
@@ -354,6 +355,18 @@ pub trait Drive: Sized {
         glob_options: GlobOptions,
         error_policy: ErrorPolicy,
     ) -> Self {
+        Self::with_log(bucket, cache, glob, glob_options, error_policy, None)
+    }
+
+    /// As [`Drive::with_cache`], with the query log at `log`.
+    fn with_log(
+        bucket: &str,
+        cache: impl FnOnce(Arc<dyn Clock>) -> Cache<Self::Source>,
+        glob: &str,
+        glob_options: GlobOptions,
+        error_policy: ErrorPolicy,
+        log: Option<PathBuf>,
+    ) -> Self {
         let clock = Arc::new(TestClock(AtomicU64::new(1000)));
         let cache = Arc::new(cache(Arc::clone(&clock) as Arc<dyn Clock>));
         let s3 = FakeS3::default();
@@ -364,6 +377,7 @@ pub trait Drive: Sized {
             glob: glob.to_owned(),
             glob_options,
             error_policy,
+            log,
         };
         Self::on(Fixture { clock, cache, s3 }, config)
     }

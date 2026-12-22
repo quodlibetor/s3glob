@@ -455,20 +455,17 @@ impl<C: SessionCache> Session<C> {
 
     /// Show the queries that earlier apps left, the newest first, below this
     /// session's own.
-    #[expect(dead_code, reason = "the driver calls it once there is a query log")]
     pub(crate) fn adopt(&self, past: Vec<Past>) {
         self.history.lock().adopt(past);
     }
 
     /// Send each run that matches something to `log`, until
     /// [`Self::close_log`].
-    #[expect(dead_code, reason = "the driver calls it once there is a query log")]
     pub(crate) fn log_to(&self, log: Log) {
         self.history.lock().log_to(log);
     }
 
     /// Log the runs that are still listing, as cancelled, and let the log go.
-    #[expect(dead_code, reason = "the driver calls it once there is a query log")]
     pub(crate) fn close_log(&self) {
         self.history.lock().close();
     }

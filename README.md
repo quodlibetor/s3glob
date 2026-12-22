@@ -70,6 +70,16 @@ something else, and are counted on the results' bottom border. `d` then offers
 them, where Space unmarks one, and `d` downloads them all. Esc, twice, in the
 results clears every mark. Downloading leaves them marked.
 
+The history starts with the queries you ran on the same bucket before, newest
+first, below the ones of this session. Enter puts one in the pattern box and `r`
+runs it, which asks S3 again: what a query found isn't stored. Each query that
+matched something is, with its bucket, endpoint, time and match count, and a query
+you picked from a result holds that file's key. They are in
+`s3glob/queries.jsonl`, under `$XDG_STATE_HOME`, or else `~/.local/state` on Linux,
+`~/Library/Application Support` on macOS and `%LOCALAPPDATA%` on Windows. Delete
+the file, and `queries.old.jsonl` beside it, to forget them. To neither show nor
+store any, use `--no-history` or set `S3GLOB_HISTORY=false`.
+
 In the results and the history, click a row to select it, turn the wheel to
 scroll, and drag to select text, which is copied when you let go. The wheel
 leaves the selected row selected, on screen or not: the arrows and the paging

@@ -9,6 +9,7 @@
 //! and [`QueryView::esc_does`] for what Esc does in the results. All of it
 //! counts in items: which item a point of the window is on is the app's to know.
 
+use std::path::PathBuf;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -16,6 +17,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
+use tokio::sync::oneshot;
 use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 
 use super::downloads::{self, Download, DownloadOf, EntryDownload, SetOf};
@@ -35,8 +37,9 @@ use crate::download::CommonDir;
 use crate::glob_matcher::{GlobOptions, LiteralLead, PrefixResult, pattern_for_match};
 use crate::listing::PageSource;
 use crate::object::S3Object;
-use crate::run_control::{ErrorPolicy, Lost};
-use crate::session::history::EntryId;
+use crate::query_log::{self, Place, QueryLog};
+use crate::run_control::{ErrorPolicy, Lost, RunControl};
+use crate::session::history::{EntryId, Past};
 use crate::session::{
     Failure, HistoryEntry, ListedAt, QueryEvent, QueryHandle, Session, SessionOptions,
     Supersession, TerminalStatus,
@@ -59,6 +62,10 @@ pub(crate) const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 /// How long an app's end waits for the downloads it stopped to remove
 /// their temporary files. It takes a disk that doesn't answer to need more.
 pub const STOP_WAIT: Duration = Duration::from_secs(2);
+
+/// How long an app's end waits for its last queries to be in the query log.
+/// It is part of [`STOP_WAIT`], not after it.
+pub(crate) const LOG_WAIT: Duration = Duration::from_millis(500);
 
 /// One issued query, numbered by the driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -943,6 +950,8 @@ pub struct Config {
     pub glob: String,
     pub glob_options: GlobOptions,
     pub error_policy: ErrorPolicy,
+    /// The query log, `query_log::path`; `None` keeps no history across runs.
+    pub log: Option<PathBuf>,
 }
 
 /// A query's finish, resolved.
@@ -997,6 +1006,8 @@ pub enum Input {
     /// The current query's stream ended.
     StreamEnded,
     Finished(Finished),
+    /// The query log has been read, once: what earlier apps ran here.
+    Past(Vec<Past>),
     /// Time to read the running downloads.
     Progress,
     Tick,
@@ -1053,6 +1064,10 @@ pub struct Driver<S: PageSource> {
     next_id: u64,
     /// The `finish()` of every handle that left `Phase::Running`.
     finishing: FuturesUnordered<BoxFuture<'static, Finished>>,
+    /// What the query log held, until it has been read.
+    past: Option<oneshot::Receiver<Vec<Past>>>,
+    /// The query log's task, if there is a log.
+    log: Option<RunControl>,
     /// Polled only while a download runs.
     progress: Interval,
     tick: Interval,
@@ -1070,6 +1085,7 @@ impl<S: PageSource> Driver<S> {
             glob,
             glob_options,
             error_policy,
+            log,
         } = config;
         let session = Session::new(
             Arc::clone(&cache),
@@ -1078,6 +1094,18 @@ impl<S: PageSource> Driver<S> {
                 error_policy,
             },
         );
+        // Before any query is issued. An endpoint that names no host has no
+        // log, since its lines could not be told from another's.
+        let place = Place::of(cache.identity());
+        let (past, log) = match log.zip(place) {
+            Some((path, place)) => {
+                let (log, task) = query_log::start(path, place, cache.clock());
+                session.log_to(log);
+                let QueryLog { past, run } = task;
+                (Some(past), Some(run))
+            }
+            None => (None, None),
+        };
         let mut app = App::new(bucket);
         app.cache_bytes = cache.stats().stored_bytes;
         app.view.set_viewport(viewport);
@@ -1097,6 +1125,8 @@ impl<S: PageSource> Driver<S> {
             sheet_settings: SheetSettings::default(),
             next_id: 0,
             finishing: FuturesUnordered::new(),
+            past,
+            log,
             progress: every(PROGRESS_EVERY),
             tick: every(TICK),
             waker: None,
@@ -1118,6 +1148,18 @@ impl<S: PageSource> Driver<S> {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn finishing(&self) -> usize {
         self.finishing.len()
+    }
+
+    /// Whether the query log is still to be read.
+    #[cfg(test)]
+    pub(crate) fn reads_log(&self) -> bool {
+        self.past.is_some()
+    }
+
+    /// Take the read of the query log, so that a test says when it is done.
+    #[cfg(test)]
+    pub(crate) fn take_past(&mut self) -> Option<oneshot::Receiver<Vec<Past>>> {
+        self.past.take()
     }
 
     /// The session's history now, to check the driver's snapshot against.
@@ -1161,6 +1203,8 @@ impl<S: PageSource> Driver<S> {
             sheet_settings: _,
             next_id: _,
             finishing,
+            past,
+            log: _,
             progress,
             tick,
             waker: _,
@@ -1171,6 +1215,15 @@ impl<S: PageSource> Driver<S> {
         // `None` is that nothing is finishing.
         if let Poll::Ready(Some(done)) = finishing.poll_next_unpin(cx) {
             return Poll::Ready(Input::Finished(done));
+        }
+        if let Some(reading) = past
+            && let Poll::Ready(read) = Pin::new(reading).poll(cx)
+        {
+            *past = None;
+            // An error is that the log's task has died.
+            if let Ok(read) = read {
+                return Poll::Ready(Input::Past(read));
+            }
         }
         if app.view.live_downloads() > 0 && progress.poll_tick(cx).is_ready() {
             return Poll::Ready(Input::Progress);
@@ -1255,6 +1308,8 @@ impl<S: PageSource> Driver<S> {
             Input::Query(event) => self.on_event(event),
             Input::StreamEnded => self.on_stream_end(),
             Input::Finished(done) => self.on_finished(done),
+            // Row 49.
+            Input::Past(past) => self.session.adopt(past),
             Input::Progress => {
                 let view = &mut self.app.view;
                 for download in &mut view.downloads {
@@ -1406,24 +1461,35 @@ impl<S: PageSource> Driver<S> {
         ));
     }
 
-    /// Row D11: cancel every running download now. The future waits, for at
-    /// most [`STOP_WAIT`] in all, until they have removed their temporary
-    /// files; it borrows nothing, so the driver can be dropped before it, and
-    /// must be polled inside a tokio runtime.
+    /// Row D11: cancel every running download, and close the query log, now.
+    /// The future waits, for at most [`STOP_WAIT`] in all, until the downloads
+    /// have removed their temporary files and, for at most [`LOG_WAIT`] of it,
+    /// until the log is written; it borrows nothing, so the driver can be
+    /// dropped before it, and must be polled inside a tokio runtime.
     pub fn stop_downloads(&mut self) -> impl Future<Output = ()> + Send + use<S> {
         let mut runs = Vec::new();
         for download in &mut self.app.view.downloads {
             runs.extend(download.live_run().cloned());
             download.cancel();
         }
+        self.session.close_log();
+        let log = self.log.clone();
         async move {
+            let logged = async {
+                if let Some(log) = log {
+                    log.drained().await;
+                }
+            };
             let drained = async {
                 for run in runs {
                     run.drained().await;
                 }
             };
             // Past the bound the files may stay: a disk has stopped answering.
-            let _ = tokio::time::timeout(STOP_WAIT, drained).await;
+            let _ = tokio::join!(
+                tokio::time::timeout(STOP_WAIT, drained),
+                tokio::time::timeout(LOG_WAIT, logged),
+            );
         }
     }
 

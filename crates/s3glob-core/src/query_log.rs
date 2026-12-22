@@ -24,6 +24,7 @@ use tracing::debug;
 use url::Url;
 
 use crate::listing::BucketIdentity;
+use crate::options::GlobalOpts;
 use crate::run_control::{ErrorPolicy, Lost, RunControl};
 use crate::session::Clock;
 use crate::session::history::{Ended, Log, Partial, Past, RanAt};
@@ -174,6 +175,16 @@ fn newest(place: &Place, old: &[u8], current: &[u8], most: usize) -> Vec<Past> {
         .take(most)
         .map(LogLine::into_past)
         .collect()
+}
+
+/// The person's own log, or `None` when it is turned off or the system names
+/// no place for it. No test may call it (`clippy.toml`).
+pub fn path(opts: &GlobalOpts) -> Option<PathBuf> {
+    if !opts.history() {
+        return None;
+    }
+    let state = state_dir(std::env::consts::OS, |name| std::env::var_os(name))?;
+    Some(log_in(&state))
 }
 
 /// The directory the system keeps an app's state in: the first of these that

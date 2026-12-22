@@ -16,9 +16,12 @@ gui: "s3glob-gui (binary)\ngpui, gpui-component" {
 }
 
 core: "s3glob-core (library, crate name s3glob)\ntui-input without its terminal backend;\nno terminal and no GUI dependency" {
-  app: "app\nDriver::poll_input: deadline, finishing,\nprogress, query, tick\nDriver::apply: every rule\nApp: focus, texts, scrolls in items,\nmarks, sheet, downloads, words"
+  app: "app\nDriver::poll_input: deadline, finishing,\npast queries, progress, query, tick\nDriver::apply: every rule\nApp: focus, texts, scrolls in items,\nmarks, sheet, downloads, words"
   engine: "engine\nsession, cache, matcher, bucket,\ndownload, GlobalOpts, connect"
+  query_log: "query_log\nthe queries of earlier runs, in one file\nthat every app reads and appends to" {shape: cylinder}
   app -> engine: "query_glob, history,\ndownloads"
+  app -> query_log: "start, with Config's path;\nthe past queries come back"
+  engine -> query_log: "each run that matched"
 }
 
 cli.gui_cmd -> gui: "starts the program\n(no crate edge)" {style.stroke-dash: 4}
