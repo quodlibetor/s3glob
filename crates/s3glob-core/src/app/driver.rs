@@ -363,9 +363,10 @@ struct Asked {
     since: Instant,
 }
 
-/// How long after a question came up closing the window answers it. A double
-/// click on the close button only asks.
-pub const CLOSES_AFTER: Duration = Duration::from_millis(500);
+/// No second click of a double click comes later than this, by most systems'
+/// settings. So a click that means another thing than the last one did, on the
+/// close button or the start screen's, counts only from then on.
+pub const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 /// What Esc in the results takes away, the first of these that there is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1470,7 +1471,7 @@ impl<S: PageSource> Driver<S> {
 
     /// Quit, or ask first: while a download runs, unless `asked` is that
     /// question already, whichever way it was asked. Closing the window says
-    /// nothing to it before [`CLOSES_AFTER`].
+    /// nothing to it before [`DOUBLE_CLICK`].
     fn quit_or_ask(&mut self, by: QuitBy, asked: Option<Asked>) -> Flow {
         if self.app.view.live_downloads() == 0 {
             return Flow::Quit;
@@ -1480,7 +1481,7 @@ impl<S: PageSource> Driver<S> {
                 question: Question::Quit(_),
                 since,
             }) => match by {
-                QuitBy::Window if since.elapsed() < CLOSES_AFTER => Flow::Continue,
+                QuitBy::Window if since.elapsed() < DOUBLE_CLICK => Flow::Continue,
                 QuitBy::Window | QuitBy::Key => Flow::Quit,
             },
             Some(Asked {

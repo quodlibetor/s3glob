@@ -17,7 +17,7 @@ use futures_util::future::BoxFuture;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
-use super::driver::Held;
+use super::driver::{DOUBLE_CLICK, Held};
 use super::input::{at_end, leaves_box, selection_move};
 use super::key::{Key, KeyCode, Modifiers};
 use super::line_edit::{Applied, Edit, Keymap, LineBox, TextAct, request};
@@ -62,6 +62,8 @@ pub struct StartViewport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartFocus {
     Box,
+    /// The button that opens and stops.
+    Button,
     SignIn,
     /// Only while it has a row.
     List,
@@ -78,10 +80,21 @@ pub enum Turn {
     Next,
 }
 
+/// What the button does, and says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Open what the box has.
+    Open,
+    /// Stop opening it.
+    Stop,
+}
+
 /// What a click is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     Box,
+    /// The button, and what it said it does.
+    Button(Action),
     SignIn,
     /// One of the control's arrows.
     Change(Turn),
@@ -177,12 +190,15 @@ pub(crate) enum ListAt {
 }
 
 impl StartFocus {
-    /// In Tab's order, which wraps, and passes over a list with no row.
+    /// In Tab's order, which wraps, and passes over a list with no row. The
+    /// control comes before the button, which is drawn before it: a key opens
+    /// from the box, but only the control changes the sign-in.
     fn next(self, list: ListAt) -> Self {
         match (self, list) {
             (StartFocus::Box, _) => StartFocus::SignIn,
-            (StartFocus::SignIn, ListAt::NoRows) | (StartFocus::List, _) => StartFocus::Box,
-            (StartFocus::SignIn, ListAt::FirstRow | ListAt::Below | ListAt::OffScreen) => {
+            (StartFocus::SignIn, _) => StartFocus::Button,
+            (StartFocus::Button, ListAt::NoRows) | (StartFocus::List, _) => StartFocus::Box,
+            (StartFocus::Button, ListAt::FirstRow | ListAt::Below | ListAt::OffScreen) => {
                 StartFocus::List
             }
         }
@@ -190,10 +206,11 @@ impl StartFocus {
 
     fn prev(self, list: ListAt) -> Self {
         match (self, list) {
-            (StartFocus::Box, ListAt::NoRows) | (StartFocus::List, _) => StartFocus::SignIn,
+            (StartFocus::Box, ListAt::NoRows) | (StartFocus::List, _) => StartFocus::Button,
             (StartFocus::Box, ListAt::FirstRow | ListAt::Below | ListAt::OffScreen) => {
                 StartFocus::List
             }
+            (StartFocus::Button, _) => StartFocus::SignIn,
             (StartFocus::SignIn, _) => StartFocus::Box,
         }
     }
@@ -217,25 +234,27 @@ pub(crate) fn handle_key(
             Some(code) => code,
             None => return edited(text.apply(&key, keymap)),
         },
-        F::SignIn | F::List => key.code,
+        F::Button | F::SignIn | F::List => key.code,
     };
     match (*focus, code) {
         (at, KeyCode::Tab) => *focus = at.next(list),
         (at, KeyCode::BackTab) => *focus = at.prev(list),
-        (F::Box | F::SignIn, KeyCode::Down) => {
+        (F::Box | F::Button | F::SignIn, KeyCode::Down) => {
             if list != ListAt::NoRows {
                 *focus = F::List;
                 return KeyOutcome::Move(Move::Home);
             }
         }
-        (F::Box | F::SignIn, KeyCode::Enter) => return KeyOutcome::Open,
-        (F::Box, KeyCode::Right) if at_end(text) => *focus = F::SignIn,
+        (F::Box | F::Button | F::SignIn, KeyCode::Enter) => return KeyOutcome::Open,
+        (F::Box, KeyCode::Right) if at_end(text) => *focus = F::Button,
         (F::Box, _) => return edited(text.apply(&key, keymap)),
-        (F::SignIn | F::List, KeyCode::Esc) => *focus = F::Box,
-        (F::SignIn | F::List, KeyCode::Char('q')) => return KeyOutcome::Quit,
+        (F::Button | F::SignIn | F::List, KeyCode::Esc) => *focus = F::Box,
+        (F::Button | F::SignIn | F::List, KeyCode::Char('q')) => return KeyOutcome::Quit,
+        (F::Button, KeyCode::Left) => *focus = F::Box,
+        (F::Button, KeyCode::Right) => *focus = F::SignIn,
         (F::SignIn, KeyCode::Left) => return KeyOutcome::Change(Turn::Previous),
         (F::SignIn, KeyCode::Right) => return KeyOutcome::Change(Turn::Next),
-        (F::SignIn, _) => return type_into_box(focus, text, key, keymap),
+        (F::Button | F::SignIn, _) => return type_into_box(focus, text, key, keymap),
         (F::List, KeyCode::Up | KeyCode::Char('k')) if list == ListAt::FirstRow => {
             *focus = F::Box;
         }
@@ -395,6 +414,8 @@ pub struct Start {
     scroll: Scroll,
     viewport: StartViewport,
     state: State,
+    /// When an input last changed [`Self::action`].
+    acts_since: Option<Instant>,
     sources: Sources,
     keeps_history: bool,
     /// `sources.profiles` has answered.
@@ -478,6 +499,7 @@ impl Start {
             scroll: Scroll::TOP,
             viewport,
             state: State::Choosing(None),
+            acts_since: None,
             keeps_history: sources.saved.is_some(),
             sources,
             profiles_read: false,
@@ -533,6 +555,15 @@ impl Start {
     /// then.
     pub fn is_connecting(&self) -> bool {
         matches!(self.state, State::Connecting(_))
+    }
+
+    /// What the button does now.
+    pub fn action(&self) -> Action {
+        if self.is_connecting() {
+            Action::Stop
+        } else {
+            Action::Open
+        }
     }
 
     /// Whether the app is in a terminal, which a helper can ask in.
@@ -692,7 +723,11 @@ impl Start {
     /// Apply `input`: S1 to S19 of ARCHITECTURE.md § The start screen §
     /// States. Must be called inside a tokio runtime.
     pub fn apply(&mut self, input: Input) -> Flow {
+        let before = self.action();
         let flow = self.apply_input(input);
+        if self.action() != before {
+            self.acts_since = Some(Instant::now());
+        }
         // There may be an attempt to wait for that the pending poll knew
         // nothing of.
         if let Some(waker) = self.waker.take() {
@@ -742,7 +777,7 @@ impl Start {
         if self.is_connecting() {
             match key.code {
                 _ if key.is_ctrl_c() => return Flow::Quit,
-                KeyCode::Esc => self.state = State::Choosing(None),
+                KeyCode::Esc => self.stop(),
                 // Pasted into the box, after a line end that opened it, it is
                 // text that comes too late.
                 KeyCode::Char('q') if self.focus != StartFocus::Box => return Flow::Quit,
@@ -789,10 +824,9 @@ impl Start {
     }
 
     fn on_click(&mut self, target: Target) {
-        if self.is_connecting() {
-            return;
-        }
         match target {
+            Target::Button(action) => self.on_button(action),
+            _ if self.is_connecting() => {}
             Target::Box => self.focus = StartFocus::Box,
             Target::SignIn => self.focus = StartFocus::SignIn,
             Target::Change(turn) => {
@@ -807,6 +841,28 @@ impl Start {
                 }
             }
         }
+    }
+
+    /// Do what Enter in the box or Esc does. But a click that was for the other
+    /// action does nothing, nor one that may have been: the second of a double
+    /// click, or one that a refusal came before.
+    fn on_button(&mut self, action: Action) {
+        let stands = |since: Instant| since.elapsed() >= DOUBLE_CLICK;
+        if action != self.action() || !self.acts_since.is_none_or(stands) {
+            return;
+        }
+        match action {
+            Action::Open => {
+                self.focus = StartFocus::Box;
+                self.open(None);
+            }
+            Action::Stop => self.stop(),
+        }
+    }
+
+    /// Stop the attempt.
+    fn stop(&mut self) {
+        self.state = State::Choosing(None);
     }
 
     fn change(&mut self, turn: Turn) {

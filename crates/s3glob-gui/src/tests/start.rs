@@ -257,7 +257,7 @@ async fn the_start_screen_is_drawn() {
     assert_eq!(Seen::of(&mut window.cx).focused(), "sign-in");
     window.strike("right");
     assert_eq!(window.lines()[2], PROFILES[0]);
-    window.strike("tab down");
+    window.strike("tab tab down");
     assert_eq!(Seen::of(&mut window.cx).focused(), "searches");
     assert!(window.lines()[6].starts_with(&format!("> {GOES}")));
     assert_eq!(

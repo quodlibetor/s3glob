@@ -21,11 +21,13 @@ use crate::session::ListedAt;
 use s3glob::app::driver::Held;
 use s3glob::app::scroll::Wheel;
 use s3glob::app::start::{
-    self, Flow, SavedRef, Start, StartConfig, StartFocus, StartViewport, Target, Turn,
+    self, Action, Flow, SavedRef, Start, StartConfig, StartFocus, StartViewport, Target, Turn,
 };
 use s3glob::app::status;
 
 const BOX_HEIGHT: u16 = 3;
+/// The button's borders, and a space inside each.
+const AROUND_WORD: u16 = 4;
 /// The sign-in control: this, or as many tenths of a wide screen, for the long
 /// names that profiles have.
 const SIGN_IN_WIDTH: u16 = 24;
@@ -56,6 +58,7 @@ pub(super) enum Input {
 #[derive(Debug, Clone, Copy)]
 struct Areas {
     text: Rect,
+    button: Rect,
     sign_in: Rect,
     /// Empty without a list, or without room for one.
     list: Rect,
@@ -84,14 +87,27 @@ fn layout(area: Rect, has_list: bool, message: u16) -> Areas {
     ])
     .areas(area);
     let sign_in = (area.width / 10 * SIGN_IN_TENTHS).clamp(SIGN_IN_WIDTH, SIGN_IN_WIDEST);
-    let [text, sign_in] =
-        Layout::horizontal([Constraint::Fill(1), Constraint::Length(sign_in)]).areas(top);
+    // The box gives up what they need.
+    let [text, button, sign_in] = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length(button_width()),
+        Constraint::Length(sign_in),
+    ])
+    .areas(top);
     Areas {
         text,
+        button,
         sign_in,
         list,
         foot,
     }
+}
+
+/// The button's width, which is one for both words.
+fn button_width() -> u16 {
+    let words = [Action::Open, Action::Stop].map(|action| columns(status::action_words(action)));
+    let widest = words.into_iter().max().unwrap_or_default();
+    AROUND_WORD + u16::try_from(widest).unwrap_or_default()
 }
 
 /// The core's screen, with what only the terminal knows of it.
@@ -271,16 +287,20 @@ impl StartScreen {
         }
     }
 
-    /// The box, the control or one of its arrows.
+    /// The box, the button, the control or one of its arrows.
     fn control_at(&self, at: Position) -> Option<Target> {
         let Areas {
             text,
+            button,
             sign_in,
             list: _,
             foot: _,
         } = self.areas();
         if text.contains(at) {
             return Some(Target::Box);
+        }
+        if button.contains(at) {
+            return Some(Target::Button(self.start.action()));
         }
         if !sign_in.contains(at) {
             return None;
@@ -314,6 +334,7 @@ impl StartScreen {
     pub(super) fn draw(&self, frame: &mut Frame, now: ListedAt) {
         let Areas {
             text,
+            button,
             sign_in,
             list,
             foot,
@@ -322,6 +343,10 @@ impl StartScreen {
         let typing = has_keys(StartFocus::Box);
         let block = control_block(typing).title(format!(" {} ", status::START_BOX));
         draw_line_box(frame, block, None, self.start.text(), typing, text);
+        let word = Paragraph::new(status::action_words(self.start.action()))
+            .centered()
+            .block(control_block(has_keys(StartFocus::Button)));
+        frame.render_widget(word, button);
         self.draw_sign_in(frame, has_keys(StartFocus::SignIn), sign_in);
         if !list.is_empty() {
             self.draw_list(frame, has_keys(StartFocus::List), now, list);

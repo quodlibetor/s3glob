@@ -3,12 +3,20 @@
 
 use super::{Fit, HIDDEN, Said, count, first_line, middle_cut, past_words};
 use crate::app::input::{Hint, KeyClass as K};
-use crate::app::start::{ListAt, Message, Searches, Start, StartFocus};
+use crate::app::start::{Action, ListAt, Message, Searches, Start, StartFocus};
 use crate::connect::{Access, Refusal};
 use crate::session::ListedAt;
 
 /// What the box is for: its title, or its words while it is empty.
 pub const START_BOX: &str = "Bucket, or bucket/glob";
+
+/// The button's word. It is as wide with each of them, and so moves nothing.
+pub const fn action_words(action: Action) -> &'static str {
+    match action {
+        Action::Open => "Open",
+        Action::Stop => "Stop",
+    }
+}
 
 pub const SIGN_IN: &str = "Sign in with";
 
@@ -315,7 +323,9 @@ pub fn start_hints(start: &Start) -> &'static [Hint] {
         Message::Connecting { .. } => {
             return match focus {
                 StartFocus::Box => const { &[STOP, CTRL_C] },
-                StartFocus::SignIn | StartFocus::List => const { &[STOP, Q_QUITS] },
+                StartFocus::Button | StartFocus::SignIn | StartFocus::List => {
+                    const { &[STOP, Q_QUITS] }
+                }
             };
         }
         Message::Nothing => false,
@@ -332,14 +342,16 @@ pub fn start_hints(start: &Start) -> &'static [Hint] {
         }
         (StartFocus::Box, _, false) => const { &[OPEN, RECENT, SIGN_IN, CTRL_C] },
         (StartFocus::Box, _, true) => const { &[AGAIN, RECENT, SIGN_IN, CTRL_C] },
-        (StartFocus::SignIn, ListAt::NoRows, _) if !start.sign_in_changes() => {
+        (StartFocus::SignIn, ListAt::NoRows, _) if start.sign_in_changes() => {
+            const { &[CHANGE, OPEN, BACK, Q_QUITS] }
+        }
+        (StartFocus::SignIn, _, _) if start.sign_in_changes() => {
+            const { &[CHANGE, OPEN, RECENT, BACK, Q_QUITS] }
+        }
+        (StartFocus::Button | StartFocus::SignIn, ListAt::NoRows, _) => {
             const { &[OPEN, BACK, Q_QUITS] }
         }
-        (StartFocus::SignIn, _, _) if !start.sign_in_changes() => {
-            const { &[OPEN, RECENT, BACK, Q_QUITS] }
-        }
-        (StartFocus::SignIn, ListAt::NoRows, _) => const { &[CHANGE, OPEN, BACK, Q_QUITS] },
-        (StartFocus::SignIn, _, _) => const { &[CHANGE, OPEN, RECENT, BACK, Q_QUITS] },
+        (StartFocus::Button | StartFocus::SignIn, _, _) => const { &[OPEN, RECENT, BACK, Q_QUITS] },
         (StartFocus::List, ListAt::OffScreen, _) => {
             const {
                 &[

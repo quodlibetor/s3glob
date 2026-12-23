@@ -2,14 +2,16 @@
 //! is. What the screen then does is tested in the core.
 
 use ratatui::crossterm::event::MouseButton;
-use ratatui::layout::Size;
+use ratatui::layout::{Position, Rect, Size};
 
 use super::mouse::{LEFT_DOWN, LEFT_DRAG, LEFT_UP};
 use super::*;
 use crate::tui::line_view::Columns;
+use crate::tui::render;
 use crate::tui::start::{Input, StartScreen};
+use s3glob::app::driver::DOUBLE_CLICK;
 use s3glob::app::line_edit::Keymap;
-use s3glob::app::start::{Flow, StartFocus, StartViewport};
+use s3glob::app::start::{Action, Flow, StartFocus, StartViewport};
 use s3glob::app::testing::start as begin;
 
 /// A screen that has read [`LOG`], and has two profiles.
@@ -75,6 +77,31 @@ async fn a_click_is_on_what_is_drawn_there() {
     mouse(&mut screen, LEFT_DOWN, 5, 1);
     assert_eq!(screen.state().focus(), StartFocus::Box);
 
+    // The button's own corners, and the cells beside them.
+    let open = columns_of("Open", &lines);
+    for (x, focus) in [
+        (open.start - 1, StartFocus::Box),
+        (open.end, StartFocus::SignIn),
+    ] {
+        mouse(&mut screen, LEFT_DOWN, x, 0);
+        assert_eq!(screen.state().focus(), focus, "{x}");
+    }
+    for (x, y) in [
+        (open.start, 0),
+        (open.end - 1, 0),
+        (open.start, 2),
+        (open.end - 1, 2),
+    ] {
+        mouse(&mut screen, LEFT_DOWN, x, y);
+        assert!(status::start_message(screen.state(), &Columns, 78).len() == 1);
+        assert_eq!(screen.state().focus(), StartFocus::Box);
+        for code in [KeyCode::Char('x'), KeyCode::Backspace] {
+            let key = Event::Key(press_key(code));
+            screen.apply(Input::Terminal(key)).unwrap();
+        }
+        assert!(status::start_message(screen.state(), &Columns, 78).is_empty());
+    }
+
     // A row opens when it is let go on the row it was pressed on.
     for (press, release) in [
         (Some(goes), logs),
@@ -98,6 +125,74 @@ async fn a_click_is_on_what_is_drawn_there() {
     mouse(&mut screen, LEFT_UP, 60, goes);
     assert!(probe.attempted().is_some());
     assert!(screen.state().text().value().starts_with("noaa-goes16/ABI"));
+    // The release is no click on Stop, and a press there is one.
+    tokio::time::advance(DOUBLE_CLICK).await;
+    mouse(&mut screen, LEFT_UP, open.start, 1);
+    assert!(screen.state().is_connecting());
+    mouse(&mut screen, LEFT_DOWN, open.start, 1);
+    assert!(!screen.state().is_connecting());
+}
+
+/// Where the button with this word is.
+fn columns_of(word: &str, lines: &[String]) -> std::ops::Range<u16> {
+    let button = format!("│ {word} │");
+    let line = &lines[1];
+    let from = line[..line.find(&button).unwrap()].chars().count();
+    let from = u16::try_from(from).unwrap();
+    from..from + u16::try_from(button.chars().count()).unwrap()
+}
+
+/// Open becomes Stop, and nothing else of its row moves; at 52 columns too. In a
+/// narrower terminal the box has what is left.
+#[tokio::test(start_paused = true)]
+async fn the_button_changes_only_its_word() {
+    for width in [80, 52] {
+        let size = Size::new(width, 24);
+        let (mut screen, _probe) = screen(width, 24).await;
+        for code in [KeyCode::Char('b'), KeyCode::Tab, KeyCode::Tab] {
+            let key = Event::Key(press_key(code));
+            screen.apply(Input::Terminal(key)).unwrap();
+        }
+        assert_eq!(screen.state().focus(), StartFocus::Button);
+        // The thick frame is what says that it has the keys.
+        let focused = drawn(&screen, size);
+        assert!(focused[1].contains("┃ Open ┃"), "{focused:?}");
+        let esc = Event::Key(press_key(KeyCode::Esc));
+        screen.apply(Input::Terminal(esc)).unwrap();
+        let before = drawn(&screen, size);
+        let open = columns_of("Open", &before);
+        mouse(&mut screen, LEFT_DOWN, open.start, 1);
+        assert_eq!(screen.state().action(), Action::Stop);
+        let after = drawn(&screen, size);
+        assert_eq!(columns_of("Stop", &after), open);
+        let thin = |line: &String| line.replace(['┃', '│'], "|").replace('▏', " ");
+        assert_eq!(
+            thin(&after[1]).trim_end(),
+            thin(&before[1]).replace("Open", "Stop").trim_end()
+        );
+    }
+    for width in 0..52 {
+        let (screen, _probe) = screen(width, 24).await;
+        drawn(&screen, Size::new(width, 24));
+    }
+}
+
+/// A click that comes as the bucket opens is on none of the next screen's
+/// controls that start something: that is Download.
+#[tokio::test(start_paused = true)]
+async fn nothing_that_starts_lies_under_the_button() {
+    for width in 52..=200 {
+        let (screen, _probe) = screen(width, 24).await;
+        let size = Size::new(width, 24);
+        let open = columns_of("Open", &drawn(&screen, size));
+        let button = Rect::new(open.start, 0, open.end - open.start, 3);
+        for limit in [LimitShown::No, LimitShown::Yes] {
+            let next = render::layout(Rect::from((Position::ORIGIN, size)), limit);
+            assert!(!next.download.intersects(button), "{width} {limit:?}");
+            let covered = next.pattern.union(next.limit);
+            assert_eq!(covered.intersection(button), button, "{width} {limit:?}");
+        }
+    }
 }
 
 /// The rows stay under the pointer of a list that the wheel turned.
@@ -167,9 +262,9 @@ async fn the_start_screen_is_drawn() {
         .await;
     screen.apply(answered).unwrap();
     let expected = "\
-┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌ Sign in with ────────┐
-┃…BI-L1b-RadC/2026/001/*/OR_ABI-L1b-RadC-M6C01_G16*.nc ┃│◂   no credentials   ▸│
-┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────────────────┘
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┃…adC/2026/001/*/OR_ABI-L1b-RadC-M6C01_G16*.nc ┃│ Open ││◂   no credentials   ▸│
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
 ┌ Recent searches · 5 ─────────────────────────────────────────────────────────┐
 │  logs/2026-*/*.gz                                     42 matches · ran 1h ago│
 │  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│

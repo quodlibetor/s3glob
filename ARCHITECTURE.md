@@ -4665,7 +4665,7 @@ dialog, and has a minute. So the attempt stops before the first request that cou
 | Invariant | Test | The fault it catches |
 | --- | --- | --- |
 | A click on Open is Enter in the box, and one on Stop is Esc | `the_button_is_the_keys_it_stands_for`: from each focus, with a text, an empty box and `s3://`; the state, focus, text, sign-in and line are compared with the key's | an Open that leaves the keys on the list; a Stop that moves them |
-| One gesture on the button does one thing | `a_click_on_the_button_waits_for_its_action_to_stand`: both actions, named while the other holds and has stood, and just before and at `DOUBLE_CLICK` after an Open, a Stop and a refusal; Esc acts at once, and so does a click on Stop on a screen that opened its argument | a double click that stops what it opened; one that opens what it stopped; a click for Stop that tries a refusal again |
+| One gesture on the button does one thing | `a_click_on_the_button_waits_for_its_action_to_stand`: both actions, named while the other holds and has stood, and before and after `DOUBLE_CLICK` has gone by since an Open, a Stop and a refusal, to the millisecond; Esc acts at once, and so does a click on Stop on a screen that opened its argument | a double click that stops what it opened; one that opens what it stopped; a click for Stop that tries a refusal again |
 | Enter never stops an attempt | `nothing_else_acts_while_it_connects`, from the button too | a held Enter that opens and stops by turns |
 | The button keeps its place and size as it changes, and is where a click finds it | `the_button_changes_only_its_word`, in each app; `a_click_is_on_what_is_drawn_there`, at its corners and one cell outside; `a_click_is_on_what_is_under_the_pointer_here`, a press on Open that is let go on Stop, once that has stood, included | a width that follows the word; one id for both |
 | The next screen has nothing under the button that starts something | `nothing_that_starts_lies_under_the_button`: its area doesn't meet Download's, with and without the limit control: the TUI at every width from 52 to 200, a window at 400, 800 and 1600 | a button moved to the right edge, over Download |
@@ -4703,10 +4703,8 @@ own, which has a home and an environment of the test's and nothing of the person
 Smallest first. Each builds, passes the gate, and brings the sections it makes false up to
 date.
 
-1. The button in the core and the TUI. `CLOSES_AFTER` becomes `DOUBLE_CLICK`, for both of its
-   uses.
-2. The button in the GUI, and the page that drops the rest of a double click.
-3. The start screen's cases in `app::agreement`, with that module (*What the GUI adds § Its
+1. The button in the GUI, and the page that drops the rest of a double click.
+2. The start screen's cases in `app::agreement`, with that module (*What the GUI adds § Its
    first commits*).
 
 Left out: filtering the list by what is typed, which can come later; a way back to the

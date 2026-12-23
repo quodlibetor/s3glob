@@ -9,7 +9,7 @@ use assert_fs::TempDir;
 
 use super::*;
 use crate::app::downloads::{DownloadEnd, DownloadOutcome, EntryDownload, SetOf};
-use crate::app::driver::{CLOSES_AFTER, Question, QuitBy, STOP_WAIT};
+use crate::app::driver::{DOUBLE_CLICK, Question, QuitBy, STOP_WAIT};
 use crate::app::scroll::Wheel;
 use crate::app::sheet::{
     About, Offer, PlannedSet, PreviewLine, Sheet, SheetOutcome, SheetSettings, StartRefusal, What,
@@ -432,7 +432,7 @@ async fn closing_the_window_asks_what_q_asks() {
                 Some(BY_CLOSING) => assert_eq!(h.feed(Input::Close), Flow::Continue),
             }
             assert_eq!(h.app().view().asked(), asked, "{name}");
-            tokio::time::advance(CLOSES_AFTER).await;
+            tokio::time::advance(DOUBLE_CLICK).await;
             let flow = h.feed(input);
             match want {
                 None => assert_eq!(flow, Flow::Quit, "{name}"),
@@ -514,8 +514,8 @@ async fn no_question_is_answered_by_the_act_that_asked_it() {
 
     // `q` is another act than closing, and so says yes at once.
     for (asks, closes_at) in [
-        (Input::Close, CLOSES_AFTER),
-        (press(q, Held::No), CLOSES_AFTER),
+        (Input::Close, DOUBLE_CLICK),
+        (press(q, Held::No), DOUBLE_CLICK),
     ] {
         let dir = TempDir::new().unwrap();
         let mut h = Harness::half_saved(dir.path()).await;

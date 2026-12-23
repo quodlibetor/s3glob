@@ -53,10 +53,11 @@ s3glob tui my-bucket
 ```
 
 `s3glob tui` alone opens on a box to type the bucket in, or the bucket and a glob, above
-the searches of earlier runs: click one, or go to it with the arrows and press Enter, to
-run it again. "Sign in with" (Tab, then ← and →) chooses the credentials: AWS's default
-ones, a profile of `~/.aws`, or none, for a public bucket. A search you pick brings back the
-sign-in it was run with.
+the searches of earlier runs. Press Enter or click Open to open what you typed; while it
+connects, Esc or the same button, which then says Stop, gives up. To run an earlier search
+again, click it, or go to it with the arrows and press Enter. "Sign in with" (Tab, then ← and →)
+chooses the credentials: AWS's default ones, a profile of `~/.aws`, or none, for a public
+bucket. A search you pick brings back the sign-in it was run with.
 
 ![s3glob tui in action](./static/s3glob-tui.gif)
 

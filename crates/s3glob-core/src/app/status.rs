@@ -27,8 +27,8 @@ mod start;
 
 pub(crate) use start::refusal_line;
 pub use start::{
-    SIGN_IN, START_BOX, lent_words, no_searches, search_words, searches_title, sign_in_words,
-    start_hints, start_message,
+    SIGN_IN, START_BOX, action_words, lent_words, no_searches, search_words, searches_title,
+    sign_in_words, start_hints, start_message,
 };
 
 /// How an app measures and draws text.

@@ -21,7 +21,7 @@ use gpui::{
     VisualContext as _, VisualTestContext, px, size,
 };
 use gpui_component::Root;
-use s3glob::app::driver::{CLOSES_AFTER, Config, Driver, Input};
+use s3glob::app::driver::{Config, DOUBLE_CLICK, Driver, Input};
 use s3glob::app::key::{Key, KeyCode, Modifiers};
 use s3glob::app::sheet::Field;
 use s3glob::app::start::StartViewport;
@@ -1137,7 +1137,7 @@ fn every_way_out_leaves_whole_files_and_the_log() {
                 assert_half_saved(dir.path());
                 if way == Way::CloseTwice {
                     // A real clock: the runtime has threads.
-                    std::thread::sleep(CLOSES_AFTER);
+                    std::thread::sleep(DOUBLE_CLICK);
                     close(cx);
                 } else {
                     write(cx, "y");

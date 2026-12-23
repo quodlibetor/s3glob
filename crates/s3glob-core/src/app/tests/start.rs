@@ -6,13 +6,14 @@ use std::time::Duration;
 use assert2::check;
 use clap::Parser as _;
 
-use super::super::driver::Held;
+use super::super::driver::{DOUBLE_CLICK, Held};
 use super::super::input::{KEY_CLASSES, KeyClass};
 use super::super::key::{Key, KeyCode, Modifiers};
 use super::super::line_edit::{Keymap, LineBox, TextAct};
 use super::super::scroll::{Move, Wheel};
 use super::super::start::{
-    Flow, Input, KeyOutcome, ListAt, Start, StartFocus, StartViewport, Target, Turn, handle_key,
+    Action, Flow, Input, KeyOutcome, ListAt, Start, StartFocus, StartViewport, Target, Turn,
+    handle_key,
 };
 use super::super::status::{self, Fit as _, Tone};
 use super::super::testing::*;
@@ -79,23 +80,26 @@ fn key_row(focus: StartFocus, class: KeyClass, list: ListAt) -> (StartFocus, Key
     };
     match (focus, class) {
         (_, K::CtrlC) => (focus, O::Quit),
-        (F::Box, K::Tab) | (F::List, K::BackTab) => (F::SignIn, O::Nothing),
+        (F::Box, K::Tab) | (F::Button, K::BackTab) => (F::SignIn, O::Nothing),
+        (F::SignIn, K::Tab) | (F::List, K::BackTab) => (F::Button, O::Nothing),
         (F::SignIn, K::BackTab) | (F::List, K::Tab) => (F::Box, O::Nothing),
-        (F::SignIn, K::Tab) => (if rows { F::List } else { F::Box }, O::Nothing),
-        (F::Box, K::BackTab) => (if rows { F::List } else { F::SignIn }, O::Nothing),
-        (F::Box | F::SignIn, K::Down | K::CtrlDown | K::ShiftDown) if rows => {
+        (F::Button, K::Tab) => (if rows { F::List } else { F::Box }, O::Nothing),
+        (F::Box, K::BackTab) => (if rows { F::List } else { F::Button }, O::Nothing),
+        (F::Box | F::Button | F::SignIn, K::Down | K::CtrlDown | K::ShiftDown) if rows => {
             (F::List, O::Move(Move::Home))
         }
-        (F::Box | F::SignIn, K::Enter) => (focus, O::Open),
-        (F::Box, K::Right | K::CtrlRight) => (F::SignIn, O::Nothing),
+        (F::Box | F::Button | F::SignIn, K::Enter) => (focus, O::Open),
+        (F::Box, K::Right | K::CtrlRight) => (F::Button, O::Nothing),
+        (F::Button, K::Left | K::LeftNotAtStart | K::CtrlLeft) => (F::Box, O::Nothing),
+        (F::Button, K::Right | K::RightNotAtEnd | K::CtrlRight) => (F::SignIn, O::Nothing),
         (
-            F::Box | F::SignIn,
+            F::Box | F::Button | F::SignIn,
             K::R | K::D | K::E | K::X | K::J | K::K | K::Space | K::Char | K::Digit | K::ShiftChar,
         )
         | (F::Box, K::Q | K::Backspace)
         | (F::List, K::R | K::D | K::X | K::Space | K::Char | K::Digit | K::ShiftChar) => edited,
-        (F::SignIn | F::List, K::Q) => (focus, O::Quit),
-        (F::SignIn | F::List, K::Esc) => (F::Box, O::Nothing),
+        (F::Button | F::SignIn | F::List, K::Q) => (focus, O::Quit),
+        (F::Button | F::SignIn | F::List, K::Esc) => (F::Box, O::Nothing),
         (F::SignIn, K::Left | K::LeftNotAtStart | K::CtrlLeft) => {
             (focus, O::Change(Turn::Previous))
         }
@@ -130,7 +134,7 @@ fn key_row(focus: StartFocus, class: KeyClass, list: ListAt) -> (StartFocus, Key
             | K::Unused,
         )
         | (
-            F::SignIn,
+            F::Button | F::SignIn,
             K::Down
             | K::CtrlDown
             | K::ShiftDown
@@ -164,7 +168,7 @@ fn key_row(focus: StartFocus, class: KeyClass, list: ListAt) -> (StartFocus, Key
 #[test]
 fn start_key_table_is_exhaustive() {
     use StartFocus as F;
-    for focus in [F::Box, F::SignIn, F::List] {
+    for focus in [F::Box, F::Button, F::SignIn, F::List] {
         for list in [
             ListAt::NoRows,
             ListAt::FirstRow,
@@ -217,19 +221,23 @@ fn seen(start: &Start) -> Seen {
 }
 
 /// While it connects, from each focus, nothing but Esc, `q`, Ctrl-C, closing
-/// and what the attempt says does anything: S1 to S18's right column.
+/// a click on Stop and what the attempt says does anything: the right column of
+/// § States.
 #[tokio::test(start_paused = true)]
 async fn nothing_else_acts_while_it_connects() {
     use StartFocus as F;
-    for from in [F::Box, F::SignIn, F::List] {
+    for from in [F::Box, F::Button, F::SignIn, F::List] {
         let connecting = async || {
             let (mut start, mut probe) = screen(Keymap::Terminal).await;
             match from {
                 F::Box => enter("b", &mut start),
-                F::SignIn => {
+                F::Button | F::SignIn => {
                     enter("b", &mut start);
                     press(&mut start, KeyClass::Esc);
                     press(&mut start, KeyClass::Tab);
+                    if from == F::Button {
+                        press(&mut start, KeyClass::Tab);
+                    }
                     press(&mut start, KeyClass::Enter);
                     let _ = probe.attempted();
                 }
@@ -272,6 +280,8 @@ async fn nothing_else_acts_while_it_connects() {
         let row = start.row_ref(1).unwrap();
         for input in [
             Input::Click(Target::Box),
+            Input::Click(Target::Button(Action::Open)),
+            Input::Click(Target::Button(Action::Stop)),
             Input::Click(Target::SignIn),
             Input::Click(Target::Change(Turn::Next)),
             Input::Click(Target::Row(row)),
@@ -295,6 +305,151 @@ async fn nothing_else_acts_while_it_connects() {
         check!(start.focus() == F::Box && !start.is_connecting());
         check!(says(&start)[0].starts_with("Could not open s3://"));
     }
+}
+
+/// Until a click on the button may count.
+async fn stand() {
+    tokio::time::advance(DOUBLE_CLICK).await;
+}
+
+fn click(start: &mut Start, action: Action) {
+    let flow = start.apply(Input::Click(Target::Button(action)));
+    check!(name(&flow) == "Continue");
+}
+
+/// A click on Open is Enter in the box, whatever has the keys, and one on Stop
+/// is Esc.
+#[tokio::test(start_paused = true)]
+async fn the_button_is_the_keys_it_stands_for() {
+    use StartFocus as F;
+    for text in ["team/*", "", "s3://"] {
+        let typed = async |to: &[KeyClass]| {
+            let (mut start, probe) = screen(Keymap::Linux).await;
+            for c in text.chars() {
+                let key = Key::new(KeyCode::Char(c), Modifiers::NONE);
+                let held = Held::No;
+                start.apply(Input::Key { key, held });
+            }
+            for &class in to {
+                press(&mut start, class);
+            }
+            (start, probe)
+        };
+        let (mut by_key, mut key_probe) = typed(&[]).await;
+        press(&mut by_key, KeyClass::Enter);
+        let wanted = key_probe.attempted().map(|attempt| attempt.wanted);
+        check!(wanted.is_some() == (text == "team/*"));
+        for (to, from) in [
+            (&[][..], F::Box),
+            (&[KeyClass::Tab, KeyClass::Tab], F::Button),
+            (&[KeyClass::Tab], F::SignIn),
+            (&[KeyClass::Down], F::List),
+        ] {
+            let (mut start, mut probe) = typed(to).await;
+            check!(start.focus() == from);
+            click(&mut start, Action::Open);
+            check!(seen(&start) == seen(&by_key), "{text:?} from {from:?}");
+            let attempt = probe.attempted().map(|attempt| attempt.wanted);
+            check!(attempt == wanted, "{text:?} from {from:?}");
+        }
+    }
+
+    // Each attempt is begun twice, and stopped by the one and the other.
+    for to in [
+        &[KeyClass::Enter][..],
+        &[KeyClass::Tab, KeyClass::Enter],
+        &[KeyClass::Tab, KeyClass::Tab, KeyClass::Enter],
+        &[KeyClass::Down, KeyClass::Enter],
+    ] {
+        let begun = async || {
+            let (mut start, mut probe) = screen(Keymap::Linux).await;
+            start.apply(Input::Text(TextAct::Replace {
+                range: 0..0,
+                text: "b".into(),
+            }));
+            for &class in to {
+                press(&mut start, class);
+            }
+            let attempt = probe.attempted().unwrap();
+            stand().await;
+            (start, attempt)
+        };
+        let ((mut by_key, _), (mut start, attempt)) = (begun().await, begun().await);
+        press(&mut by_key, KeyClass::Esc);
+        click(&mut start, Action::Stop);
+        check!(!start.is_connecting() && seen(&start) == seen(&by_key));
+        tokio::task::yield_now().await;
+        check!(attempt.is_over());
+    }
+}
+
+/// A click for the other action never counts, nor one that comes before the
+/// present action has stood; a key does at once.
+#[tokio::test(start_paused = true)]
+async fn a_click_on_the_button_waits_for_its_action_to_stand() {
+    use Action::{Open, Stop};
+    let almost = DOUBLE_CLICK - Duration::from_millis(1);
+    let (mut start, mut probe) = screen(Keymap::Terminal).await;
+    start.apply(Input::Text(TextAct::Replace {
+        range: 0..0,
+        text: "b".into(),
+    }));
+    // Nothing has changed it yet.
+    click(&mut start, Stop);
+    check!(!start.is_connecting() && probe.attempted().is_none());
+    click(&mut start, Open);
+    check!(start.is_connecting() && start.action() == Stop);
+    let attempt = probe.attempted().unwrap();
+
+    tokio::time::advance(almost).await;
+    start.apply(Input::Tick);
+    click(&mut start, Stop);
+    check!(start.is_connecting());
+    stand().await;
+    click(&mut start, Open);
+    check!(start.is_connecting() && probe.attempted().is_none() && !attempt.is_over());
+    click(&mut start, Stop);
+    check!(!start.is_connecting() && start.action() == Open);
+
+    // The second of a double click on Stop.
+    tokio::time::advance(almost).await;
+    click(&mut start, Open);
+    check!(probe.attempted().is_none());
+    stand().await;
+    click(&mut start, Stop);
+    check!(probe.attempted().is_none());
+    click(&mut start, Open);
+    let attempt = probe.attempted().unwrap();
+
+    // For Stop, as the refusal arrives. An app that has drawn it says Open.
+    stand().await;
+    attempt.refuse(0);
+    let answered = answer(&mut start).await;
+    start.apply(answered);
+    let refused = seen(&start);
+    for action in [Stop, Open] {
+        click(&mut start, action);
+        check!(probe.attempted().is_none() && seen(&start) == refused);
+    }
+    tokio::time::advance(almost).await;
+    click(&mut start, Open);
+    check!(probe.attempted().is_none());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    click(&mut start, Open);
+    check!(probe.attempted().is_some());
+
+    // The keys wait for nothing.
+    press(&mut start, KeyClass::Esc);
+    check!(!start.is_connecting());
+    press(&mut start, KeyClass::Enter);
+    check!(probe.attempted().is_some());
+    press(&mut start, KeyClass::Esc);
+    check!(!start.is_connecting());
+
+    // Nor does a click on a screen that opened its argument.
+    let (mut start, _probe) = start_given("b", Keymap::Linux, VIEWPORT);
+    click(&mut start, Stop);
+    check!(!start.is_connecting());
 }
 
 /// S3 to S6, S8, S9, S16 to S18, after a refusal.
@@ -672,6 +827,7 @@ async fn the_words_fit_80_columns_and_name_keys_that_act() {
         }
         match focus {
             StartFocus::Box => {}
+            StartFocus::Button => drop(press(&mut start, KeyClass::Right)),
             StartFocus::SignIn => drop(press(&mut start, KeyClass::Tab)),
             StartFocus::List => drop(press(&mut start, KeyClass::Down)),
         }
@@ -686,7 +842,7 @@ async fn the_words_fit_80_columns_and_name_keys_that_act() {
     }
     use StartFocus as F;
     let mut named = 0;
-    for focus in [F::Box, F::SignIn, F::List] {
+    for focus in [F::Box, F::Button, F::SignIn, F::List] {
         for list in [
             ListAt::NoRows,
             ListAt::FirstRow,
@@ -871,23 +1027,23 @@ async fn the_box_types_and_copies_while_it_has_the_keys() {
     let (mut start, mut probe) = screen(Keymap::Linux).await;
     let has = |start: &Start| {
         use StartFocus as F;
-        [F::Box, F::SignIn, F::List].map(|at| start.has_keys(at))
+        [F::Box, F::Button, F::SignIn, F::List].map(|at| start.has_keys(at))
     };
     enter("logs", &mut start);
     let select = || Input::Text(TextAct::Select { anchor: 0, head: 3 });
     // Connecting: nothing has the keys.
     start.apply(select());
-    check!(has(&start) == [false; 3]);
+    check!(has(&start) == [false; 4]);
     check!(!start.types_in_box(&letter) && start.copied() == None);
     probe.attempted().unwrap().refuse(0);
     let answered = answer(&mut start).await;
     start.apply(answered);
-    check!(has(&start) == [true, false, false]);
+    check!(has(&start) == [true, false, false, false]);
     check!(start.types_in_box(&letter) && start.copied() == None);
     check!(!start.types_in_box(&Key::new(KeyCode::Enter, Modifiers::NONE)));
     start.apply(select());
     check!(start.copied().as_deref() == Some("log"));
     start.apply(Input::Click(Target::SignIn));
-    check!(has(&start) == [false, true, false]);
+    check!(has(&start) == [false, false, true, false]);
     check!(!start.types_in_box(&letter) && start.copied() == None);
 }
