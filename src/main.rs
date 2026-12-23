@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use humansize::{FormatSizeOptions, SizeFormatter};
 use num_format::{Locale, ToFormattedString};
 use s3glob::app::line_edit::Keymap;
+use s3glob::app::start::StartConfig;
 use s3glob::columns::{MatchColumns, decimal_format, match_columns};
 use s3glob::connect::{connect, connect_bucket, new_retrier};
 use s3glob::glob_matcher::{
@@ -216,14 +217,14 @@ enum Command {
         ///
         /// Takes the forms `ls` and `dl` take. A glob is put in the
         /// pattern box and runs at once; a bare bucket opens with an
-        /// empty box.
+        /// empty box. Without one, type it or pick an earlier search.
         ///
         /// Example:
         ///     s3://my-bucket/my_prefix/2024-12-*/
         ///     my-bucket/my_prefix/2024-12-*/
         ///     my-bucket
         #[clap(verbatim_doc_comment)]
-        pattern: String,
+        pattern: Option<String>,
     },
 
     /// Explore a bucket in a window: `tui`, as a desktop app
@@ -470,20 +471,36 @@ fn split_for_listing(arg: &str) -> Result<(String, String)> {
     }
 }
 
-/// `s3glob tui`. The bucket is connected before the TUI opens, so a missing
-/// bucket or bad credentials are reported on the normal screen.
-async fn run_tui(opts: &Opts, pattern: &str, retrier: &mut Option<retry::Retrier>) -> Result<()> {
-    let arg = split_pattern(pattern)?;
+/// `s3glob tui`. A bucket that is given is connected before the TUI opens, so a
+/// missing bucket or bad credentials are reported on the normal screen.
+async fn run_tui(
+    opts: &Opts,
+    pattern: Option<&str>,
+    retrier: &mut Option<retry::Retrier>,
+) -> Result<()> {
+    let arg = pattern.map(split_pattern).transpose()?;
     let retrier = retrier.insert(new_retrier(&opts.global)?);
     #[expect(
         clippy::disallowed_methods,
         reason = "the program itself, whose log is the person's"
     )]
     let log = s3glob::query_log::path(&opts.global);
-    let connected = connect(opts.global.clone(), arg, log, retrier).await?;
     let clock: std::sync::Arc<dyn session::Clock> = std::sync::Arc::new(session::WallClock);
-    let config = connected.into_config(std::sync::Arc::clone(&clock), Keymap::Terminal);
-    tui::run(config, tui::ClipboardEnv::read(), clock).await
+    let opts = opts.global.clone();
+    let opens = match arg {
+        Some(arg) => {
+            let connected = connect(opts, arg, log, retrier).await?;
+            let clock = std::sync::Arc::clone(&clock);
+            tui::Opens::Bucket(connected.into_config(clock, Keymap::Terminal))
+        }
+        None => tui::Opens::Start(StartConfig {
+            opts,
+            retrier: retrier.clone(),
+            log,
+            keymap: Keymap::Terminal,
+        }),
+    };
+    tui::run(opens, tui::ClipboardEnv::read(), clock).await
 }
 
 /// `retrier` is filled in once options are validated, so `main` can report
@@ -509,7 +526,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
         Command::Daemon { socket, bucket } => {
             return run_daemon(&opts, socket, bucket, retrier).await;
         }
-        Command::Tui { pattern } => return run_tui(&opts, pattern, retrier).await,
+        Command::Tui { pattern } => return run_tui(&opts, pattern.as_deref(), retrier).await,
         Command::Gui { pattern: _ } => return gui::run(),
     };
     let (bucket, raw_pattern) = split_for_listing(pat)?;

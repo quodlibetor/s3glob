@@ -1082,7 +1082,8 @@ one place that sees a task panic: it catches the unwind and records on
 the run what the task lost (*A panicked task*, below).
 A task's call that can block goes to tokio's blocking pool through the
 same module's `run_blocking`, or `clean_up_blocking` for a destructor
-(*Downloads § No filesystem call runs on an async worker*).
+(*Downloads § No filesystem call runs on an async worker*). Such work that goes on
+until it is told to stop is a `StoppableWork`, whose end can be waited for.
 Clippy `disallowed-methods` rejects `tokio::spawn` everywhere else, and
 with it every other way to start a task or a thread (`spawn_blocking`,
 `spawn_local`, `JoinSet::spawn`, `Handle::spawn`, `std::thread::spawn`,
@@ -3997,9 +3998,8 @@ are the TUI's.
 ### The start screen
 
 What `s3glob tui`, `s3glob gui` and a double-clicked app show when they are given no
-bucket: a box to type one in, and the searches of earlier runs. The core's part is built,
-and neither app opens on it yet: `tui` requires its argument, and the GUI says that it was
-given none. *Its changes*, at the end, is what is left.
+bucket: a box to type one in, and the searches of earlier runs. The TUI opens on it; the GUI
+says that it was given none. *Its changes*, at the end, is what is left.
 
 **With an argument nothing changes**: the TUI connects on the normal screen and prints
 why it can't, and the GUI connects in its window. In a last step the GUI shows this
@@ -4042,8 +4042,8 @@ after a failure as well.
   leads back to it. So `RowRef` needs no driver's id. A row of the start screen is a
   `SavedRef`, another type, so neither screen takes the other's.
 - An app holds one or the other: the GUI's `shell::State` gains `Start`, and the TUI
-  runs a loop over `Start` and then today's loop, inside one `TerminalGuard`, with one
-  `Stops` and one `EventStream`. The terminal is entered once.
+  runs a loop over `Start` and then the `Driver`'s, inside one `TerminalGuard`, with one
+  `Stops`. The terminal is entered once, but for a helper program that it is lent to.
 - Changing the bucket later would need the way back: what becomes of marks, downloads
   and the query log's writer. This doesn't give it.
 
@@ -4098,9 +4098,10 @@ Choosing, just started:
 
 ```text
 ┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌ Sign in with ────────┐
-┃ ▏                                                    ┃│◂    AWS default    ▸ │
+┃▏                                                     ┃│◂     AWS default    ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────────────────┘
-┌ Recent searches · 5 ─────────────────────────────────────────────────────────┐
+┌ Recent searches · 6 ─────────────────────────────────────────────────────────┐
+│  slow/a/*                  2 matches · ran 1m ago · at http://127.0.0.1:19000│
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
 │  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
 │  logs/2025-12-*/api/**/error-*.json.gz              1204 matches · ran 5h ago│
@@ -4114,24 +4115,24 @@ Choosing, just started:
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
 ┌ s3glob ──────────────────────────────────────────────────────────────────────┐
 │                                                                              │
 │                                                                              │
-│ Enter: open what you type · ↓: recent · Tab: sign in · Ctrl-C quit           │
+│Enter: open what you type · ↓: recent · Tab: sign in · Ctrl-C quit            │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
 The same screen in its other states, without the empty rows.
 
-Choosing, with `logs` typed and then Down, Down:
+Choosing, with a profile chosen and then Down, Down:
 
 ```text
 ┌ Bucket, or bucket/glob ──────────────────────────────┐┌ Sign in with ────────┐
-│ logs                                                 ││◂    AWS default    ▸ │
+│nosuch/a                                              ││◂ company-…nistrator ▸│
 └──────────────────────────────────────────────────────┘└──────────────────────┘
-┏ Recent searches · 5 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┏ Recent searches · 6 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃  slow/a/*                  2 matches · ran 1m ago · at http://127.0.0.1:19000┃
 ┃  logs/2026-*/*.gz                                     42 matches · ran 3m ago┃
 ┃> noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials┃
 ┃  logs/2025-12-*/api/**/error-*.json.gz              1204 matches · ran 5h ago┃
@@ -4145,33 +4146,14 @@ Choosing, with `logs` typed and then Down, Down:
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-Connecting, from that search:
+Connecting, from the first of them:
 
 ```text
 ┌ Bucket, or bucket/glob ──────────────────────────────┐┌ Sign in with ────────┐
-│ noaa-goes16/ABI-L1b-RadC/2026/001/*                  ││  ◂ no credentials ▸  │
+│slow/a/*                                              ││◂     AWS default    ▸│
 └──────────────────────────────────────────────────────┘└──────────────────────┘
-┌ Recent searches · 5 ─────────────────────────────────────────────────────────┐
-│  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
-│> noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
-│  logs/2025-12-*/api/**/error-*.json.gz              1204 matches · ran 5h ago│
-│  team-data/exports/**     87 matches · incomplete · ran 1d ago · profile work│
-│  scratch/tmp/*                  3 matches · ran 2d ago · at http://minio:9000│
-└──────────────────────────────────────────────────────────────────────────────┘
-┌ s3glob ──────────────────────────────────────────────────────────────────────┐
-│ Connecting to s3://noaa-goes16… 4s                                           │
-│                                                                              │
-│ Esc: stop · q quit                                                           │
-└──────────────────────────────────────────────────────────────────────────────┘
-```
-
-Refused, with what was typed kept:
-
-```text
-┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌ Sign in with ────────┐
-┃ noaa-goes16/ABI-L1b-RadC/*▏                          ┃│◂    AWS default    ▸ │
-┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────────────────┘
-┌ Recent searches · 5 ─────────────────────────────────────────────────────────┐
+┌ Recent searches · 6 ─────────────────────────────────────────────────────────┐
+│> slow/a/*                  2 matches · ran 1m ago · at http://127.0.0.1:19000│
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
 │  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
 │  logs/2025-12-*/api/**/error-*.json.gz              1204 matches · ran 5h ago│
@@ -4179,9 +4161,30 @@ Refused, with what was typed kept:
 │  scratch/tmp/*                  3 matches · ran 2d ago · at http://minio:9000│
 └──────────────────────────────────────────────────────────────────────────────┘
 ┌ s3glob ──────────────────────────────────────────────────────────────────────┐
-│ No AWS credentials were found                                                │
-│ Choose a profile, or “no credentials” for a public bucket (Tab, then ←→)     │
-│ Enter: try again · ↓: recent · Tab: sign in · Ctrl-C quit                    │
+│Connecting to s3://slow… 3s                                                   │
+│                                                                              │
+│Esc: stop · q quit                                                            │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+Refused, with what was typed kept:
+
+```text
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌ Sign in with ────────┐
+┃nosuch/a▏                                             ┃│◂     AWS default    ▸│
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────────────────┘
+┌ Recent searches · 6 ─────────────────────────────────────────────────────────┐
+│  slow/a/*                  2 matches · ran 1m ago · at http://127.0.0.1:19000│
+│  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
+│  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
+│  logs/2025-12-*/api/**/error-*.json.gz              1204 matches · ran 5h ago│
+│  team-data/exports/**     87 matches · incomplete · ran 1d ago · profile work│
+│  scratch/tmp/*                  3 matches · ran 2d ago · at http://minio:9000│
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ s3glob ──────────────────────────────────────────────────────────────────────┐
+│There is no bucket named “nosuch”                                             │
+│Correct the name, then press Enter                                            │
+│Enter: open what you type · ↓: recent · Tab: sign in · Ctrl-C quit            │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -4189,12 +4192,12 @@ With `--no-history`, the box alone:
 
 ```text
 ┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌ Sign in with ────────┐
-┃ ▏                                                    ┃│◂    AWS default    ▸ │
+┃▏                                                     ┃│◂     AWS default    ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────────────────┘
 ┌ s3glob ──────────────────────────────────────────────────────────────────────┐
 │                                                                              │
 │                                                                              │
-│ Enter: open what you type · Tab: sign in · Ctrl-C quit                       │
+│Enter: open what you type · Tab: sign in · Ctrl-C quit                        │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -4227,11 +4230,12 @@ open         the bucket's own screen, in the same window
 ```
 
 The hint names what Enter does, and says "try again" only after a refusal that the same
-text can get past, once something outside s3glob has changed. While it connects from the box, it is "Esc: stop · Ctrl-C
-quit" in the TUI. A row is drawn selected only while the list has the keys, or had them
+text can get past, once something outside s3glob has changed. While it connects from the
+box, it is "Esc: stop · Ctrl-C quit" in the TUI. A row is drawn selected only while the list has the keys, or had them
 when Enter was pressed. The three lines at the foot keep their place when they are empty,
 so nothing moves. The seconds show from the third on, on the screen's one-second tick.
-The TUI drops the empty lines and then the list's rows on a terminal too low for them; a
+On a low terminal the TUI drops the empty lines, once the list is down to five rows, and
+then those; a
 glob is cut before the words beside it, until it has 20 columns. On the control the hint is
 "←→: change · Enter: open what you type · ↓: recent · Esc: back · q quit", and on a list
 whose selected row is off screen "↑↓ j k: move · Enter e: show selected row · Esc: back · q quit".
@@ -4488,7 +4492,23 @@ dialog, and has a minute. So the attempt stops before the first request that cou
   says "Connecting to s3://b: running the profile's credential_process, which may ask you
   for something. Ctrl-C quits." Esc is the helper's meanwhile. The terminal stays lent until the attempt
   is over: the SDK runs the helper within the first request, and doesn't say when it has
-  ended. Then the screen, or the bucket's own, takes the terminal again.
+  ended. Then the screen, or the bucket's own, takes the terminal again, and drops what
+  was typed and not read.
+- **The start screen reads the terminal through a reader of its own (`tui::reader`), whose
+  thread has ended before the terminal is lent. No `EventStream` exists until a bucket is
+  open.** An `EventStream`'s thread can't be waited for: it is woken once, a wake that any
+  other `event::poll` can take, and then it reads what is meant for the helper. The reader
+  is blocking work in a run of its own (`spawn::StoppableWork`): it looks for a key for
+  `LOOK_FOR` at a time, and ends when told. What it had read by then is dropped, as keys
+  are while it connects; and so is what lay unread in the terminal. A key typed in the
+  moment after that is the helper's.
+- **The wait for the reader is awaited**, so that a signal still ends the app. It is over
+  within `LOOK_FOR`, but for one case: crossterm, given the first half of a key, as Alt-O
+  is, blocks until there is another key. Then the wait lasts as long, with the screen as
+  it was.
+- **The open TUI's `EventStream` starts once the reader has ended**, and gets first what
+  the reader read and the screen didn't take, so no key is lost or changes its place.
+- An error of the reader's, a panic too, ends the app as a read error does.
 - **A helper that is given up still runs, and still reads.** Nothing stops its process, so
   the terminal can't be taken back: `Flow::Fail` ends the app with the reason, as with an
   argument.
@@ -4520,7 +4540,9 @@ dialog, and has a minute. So the attempt stops before the first request that cou
 | Every error the SDK gives has its reason | `each_refusal_has_its_reason`: an S3 that answers each code; `each_failure_to_ask_has_its_reason`: no credentials, helpers, a dead port, endpoints and names that the SDK refuses. The words hold no debug text, and no endpoint's password | the 404 for an unknown key read as no bucket; an ARN blamed on the endpoint |
 | It refuses nothing that the argument would have listed | `prop_a_denied_lead_is_the_end_of_it`: the engine over a store that denies the lead, for globs of every part; `what_the_argument_lists_opens` | a probe of the lead alone |
 | A refusal loses nothing typed | `a_refusal_keeps_the_text`, its undo and the sign-in included | a box made anew |
-| A helper runs only once it has the terminal | type: the attempt awaits `HelperGate`; `a_helper_waits_for_the_terminal` | keys split between two readers |
+| A helper runs only once it has the terminal, and has it alone | type: the attempt awaits `HelperGate`; `a_helper_waits_for_the_terminal`; `a_program_that_asks_has_the_terminal`, on a real one | what is typed after the program goes to the next screen |
+| The terminal has one reader, which has ended when `stop` returns; and it loses no key | type: `Reader::stop` gives back what wasn't taken; `a_reader_that_was_stopped_reads_no_more`, `a_reader_that_fails_says_so`, over a source of the test's | a stop that doesn't wait; a panic that leaves the screen deaf |
+| A click is on what is drawn in its cell, a list that the wheel turned too | `tui::start`'s `layout`, for drawing and the mouse; `a_click_is_on_what_is_drawn_there`, `the_wheel_turns_the_list_under_the_pointer` | a row opened by a press alone |
 | The words name only keys that act, and fit 80 columns | `the_words_fit_80_columns_and_name_keys_that_act`: each state's hints, and every refusal | a hint for a list with no row |
 
 The cases that turn on the environment or `~/.aws` run `checked` in a process of their
@@ -4531,14 +4553,11 @@ own, which has a home and an environment of the test's and nothing of the person
 Smallest first. Each builds, passes the gate, and brings the sections it makes false up to
 date.
 
-1. The TUI: `pattern` is optional, `tui::start` draws and loops. *TUI* and the README.
-   `tests/tui_pty.rs` gains no argument, a signal while it connects, a pick that opens, and
-   a helper that reads the terminal.
-2. The GUI, after its text box: `shell::State::Start`, over the loop, the `list::List`,
+1. The GUI, after its text box: `shell::State::Start`, over the loop, the `list::List`,
    the `text_box` and the key routing that `Screen` has. `NO_BUCKET` goes. The cases of
    `app::agreement` gain the start screen's, and `every_way_out_leaves_whole_files_and_the_log`
    its two states.
-3. The GUI: an argument that can't be connected to lands on the start screen, by a first
+2. The GUI: an argument that can't be connected to lands on the start screen, by a first
    text and a first refusal in `StartConfig`. `shell::State::Failed` goes.
 
 Left out: filtering the list by what is typed, which can come later; a way back to the
@@ -5442,8 +5461,10 @@ All but the fifth are in. Each adds to the core only what it calls.
 what matches, download the matched set.
 
 ```text
-s3glob tui <bucket>[/<glob>] [global flags]
+s3glob tui [<bucket>[/<glob>]] [global flags]
 ```
+
+Without an argument it opens on *The start screen*, where a bucket is typed or picked.
 
 The argument takes the forms `ls` and `dl` take (`bucket/glob`,
 `s3://bucket/glob`) and also a bare bucket (`bucket`, `bucket/`,
@@ -5455,7 +5476,7 @@ box's first text and is issued at once (row 38).
 The global flags set the queries' `GlobOptions` and `ErrorPolicy`, as
 they do for the daemon. The prefix limit is the one option that can
 change while the TUI runs, and only upwards (*The limit control*).
-`main` connects the bucket (so a missing bucket or bad credentials are
+`main` connects a bucket that is given (so a missing bucket or bad credentials are
 reported on the normal screen, before the TUI opens), builds one `Cache`
 over it with the wall clock, and awaits `tui::run` inside its
 `block_on`. The TUI owns one `Session` over that cache with
@@ -8895,7 +8916,7 @@ Windows it never yields.
 | a SIGINT or SIGTERM, after any stop signal | any time | the default action: the process ends at once, and nothing is restored |
 | a SIGHUP, after any stop signal | the TUI holds the terminal | nothing more |
 | SIGINT or SIGTERM, the first | `TerminalGuard::enter` runs | kept, and yielded once the loop starts |
-| SIGHUP | `TerminalGuard::enter` runs | the default action |
+| SIGHUP | `TerminalGuard::enter` runs, the first time or after the terminal was lent | the default action; one that came before the second is found first, and ends the TUI |
 | `END_WITHIN` (4 s) after the first stop signal | the process is still there | SIGALRM's default action: the process ends, and nothing more is restored or removed |
 | the terminal's input ended | the loop runs | `Stop::InputEnded`, within a second |
 | the first stop signal | the loop has ended, and `stop_downloads` waits | nothing: the process ends by itself within `STOP_WAIT` |
@@ -9484,6 +9505,11 @@ In `tui`, `tui` itself owning the terminal, the panic hook and the event loop:
 - `tui::screen`: `Screen`, the `Driver` with the terminal's size, the text
   selection and the clipboard's `Env`; its `Input`, a terminal event, a stop or
   the driver's own; and its `Flow`, the driver's with `Copy`.
+- `tui::start`: `StartScreen`, the core's `Start` with the terminal's size: its layout,
+  its drawing, which part of it a cell is, and `lent`, the wait while a program has the
+  terminal.
+- `tui::reader`: `Reader`, which reads the terminal for the start screen, and ends when it
+  is told to.
 - `tui::stop`: `Stop` and `Stops`: the core's stop signals and the ended input,
   which end the TUI.
 - `tui::render`: `layout`, the screen's geometry, `shown`, the panes'

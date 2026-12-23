@@ -52,6 +52,12 @@ s3glob tui "s3://my-bucket/a*/something/"
 s3glob tui my-bucket
 ```
 
+`s3glob tui` alone opens on a box to type the bucket in, or the bucket and a glob, above
+the searches of earlier runs: click one, or go to it with the arrows and press Enter, to
+run it again. "Sign in with" (Tab, then ← and →) chooses the credentials: AWS's default
+ones, a profile of `~/.aws`, or none, for a public bucket. A search you pick brings back the
+sign-in it was run with.
+
 ![s3glob tui in action](./static/s3glob-tui.gif)
 
 To download what matched, press Tab then Enter in the pattern box, `d` in the
@@ -74,8 +80,8 @@ results clears every mark. Downloading leaves them marked.
 The history starts with the queries you ran on the same bucket before, newest
 first, below the ones of this session. Enter puts one in the pattern box and `r`
 runs it, which asks S3 again: what a query found isn't stored. Each query that
-matched something is, with its bucket, endpoint, time and match count, and whether
-you gave `--no-sign-request`, but never a credential. A query you picked from a
+matched something is, with its bucket, endpoint, time and match count, and how you
+signed in, a profile's name included, but never a credential. A query you picked from a
 result holds that file's key. They are in
 `s3glob/queries.jsonl`, under `$XDG_STATE_HOME`, or else `~/.local/state` on Linux,
 `~/Library/Application Support` on macOS and `%LOCALAPPDATA%` on Windows. Delete
@@ -104,7 +110,9 @@ over SSH without X forwarding. If a copy doesn't arrive:
 s3glob finds your AWS credentials as the AWS CLI does: in the environment, in
 `~/.aws` (SSO included), or from the machine's role. If your profile has a
 `credential_process`, s3glob runs that program, which has a minute to answer, and
-never shows what it prints. `--no-sign-request` uses no credentials.
+never shows what it prints. It can ask you for something in the terminal, for which
+`s3glob tui` gives the terminal back until the bucket has opened. `--no-sign-request`
+uses no credentials.
 
 TLS certificates are verified using your OS's trust settings (via `rustls-platform-verifier`).
 To use the AWS SDK's built-in verifier instead, set `S3GLOB_PLATFORM_TLS=false`.

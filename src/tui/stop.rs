@@ -47,6 +47,7 @@ mod sources {
 
     use futures_util::stream::Stream;
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::termios::{QueueSelector, tcflush};
     use s3glob::stop::StopSignals;
     use signal_hook::{consts::SIGHUP, flag};
     use tokio::time::{Interval, MissedTickBehavior, interval};
@@ -75,7 +76,7 @@ mod sources {
         /// clock and the second signal of [`StopSignals`] end the process, and
         /// a closed terminal leaves nobody to send that second one.
         ///
-        /// Until [`Self::entered`], SIGHUP ends the process at once: when
+        /// Until [`Self::entered`], and from [`Self::entering`] on, SIGHUP ends the process at once: when
         /// the terminal closes under crossterm's keyboard query, the query
         /// never returns, so nothing would read the signal here.
         pub(crate) fn install() -> io::Result<Self> {
@@ -90,6 +91,18 @@ mod sources {
                 check,
                 entering,
             })
+        }
+
+        /// The TUI is about to take the terminal again. A SIGHUP that has come
+        /// already is still to be yielded.
+        pub(crate) fn entering(&self) {
+            self.entering.store(true, Ordering::SeqCst);
+        }
+
+        /// Drop what was typed and that nobody has read. An error is that the
+        /// terminal has closed, which this yields.
+        pub(crate) fn drop_unread(&self) {
+            let _ = tcflush(&self.input, QueueSelector::IFlush);
         }
 
         /// The TUI holds the terminal: from here SIGHUP is an item too.
@@ -151,8 +164,10 @@ mod sources {
     use std::io;
     use std::pin::Pin;
     use std::task::{Context, Poll};
+    use std::time::Duration;
 
     use futures_util::stream::Stream;
+    use ratatui::crossterm::event;
 
     use super::Stop;
 
@@ -162,6 +177,13 @@ mod sources {
     impl Stops {
         pub(crate) fn install() -> io::Result<Self> {
             Ok(Stops)
+        }
+
+        pub(crate) fn entering(&self) {}
+
+        /// An error is that there is no console, which reading it says.
+        pub(crate) fn drop_unread(&self) {
+            while event::poll(Duration::ZERO).unwrap_or(false) && event::read().is_ok() {}
         }
 
         pub(crate) fn entered(&self) {}

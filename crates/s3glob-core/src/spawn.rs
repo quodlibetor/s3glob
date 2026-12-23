@@ -19,7 +19,7 @@ use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::run_control::{Lost, RunToken};
+use crate::run_control::{ErrorPolicy, Lost, RunControl, RunToken};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -120,6 +120,39 @@ where
         // The token has fired or the runtime is shutting down: either way
         // this task is dropped, not polled again.
         Err(_) => std::future::pending().await,
+    }
+}
+
+/// Blocking work with a run of its own, that goes on until it is told to stop,
+/// and can then be waited for. Dropping this tells it to.
+pub struct StoppableWork(RunControl);
+
+impl StoppableWork {
+    /// Run `work` on the blocking pool. It asks what it is given whether it is
+    /// to stop. Must be called inside a tokio runtime.
+    pub fn start(work: impl FnOnce(&dyn Fn() -> bool) + Send + 'static) -> Self {
+        let run = RunControl::new(ErrorPolicy::KeepGoing);
+        let token = run.root_token().clone();
+        let _task = spawn_until_cancelled(run.root_token(), Lost::Query, async move {
+            let told = token.clone();
+            let work = move || work(&|| told.is_cancelled());
+            run_blocking(&token, Lost::Query, work).await;
+        });
+        run.seal();
+        StoppableWork(run)
+    }
+
+    /// Tell the work to stop, and wait until it has returned or panicked. It
+    /// was told even if this is dropped before that.
+    pub async fn stop(&self) {
+        self.0.cancel();
+        self.0.drained().await;
+    }
+}
+
+impl Drop for StoppableWork {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 

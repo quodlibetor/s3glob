@@ -16,7 +16,7 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -162,6 +162,31 @@ fn with_bucket(test: impl FnOnce(&str)) {
         let _last = Last(&last, address);
         test(&format!("http://{address}"));
     });
+}
+
+/// Where s3glob keeps its state at home in `home`.
+fn state_in(home: &Path) -> PathBuf {
+    home.join(if cfg!(target_os = "macos") {
+        "Library/Application Support/s3glob"
+    } else {
+        ".local/state/s3glob"
+    })
+}
+
+/// Have the query log of `home` hold `line`.
+fn write_log(home: &Path, line: &str) {
+    let state = state_in(home);
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("queries.jsonl"), format!("{line}\n")).unwrap();
+}
+
+/// Have the default profile of `home` run this shell script for credentials.
+fn write_helper(home: &Path, script: &str) {
+    let helper = home.join("helper");
+    std::fs::write(&helper, script).unwrap();
+    std::fs::create_dir(home.join(".aws")).unwrap();
+    let config = format!("[default]\ncredential_process = sh {}\n", helper.display());
+    std::fs::write(home.join(".aws/config"), config).unwrap();
 }
 
 /// The settings a shell would find changed.
@@ -456,6 +481,24 @@ fn a_terminal_that_closes_under_the_keyboard_query_ends_the_tui() {
     assert_eq!(status.signal(), Some(Signal::HUP.as_raw()), "{status:?}");
 }
 
+/// The same when the TUI takes the terminal again after a program had it.
+#[test]
+fn a_terminal_that_closes_under_the_second_keyboard_query_ends_the_tui() {
+    let home = TempDir::new().unwrap();
+    let script = r#"echo '{"Version": 1, "AccessKeyId": "A", "SecretAccessKey": "s"}'"#;
+    write_helper(home.path(), script);
+    with_bucket(|endpoint| {
+        let mut terminal = Pty::open();
+        let mut tui = Tui::at_home(&mut terminal, home.path(), endpoint, &[]);
+        tui.output.clear();
+        terminal.master.write_all(b"bucket/a*\r").unwrap();
+        tui.read_until(&mut terminal, KEYBOARD_QUERY);
+        drop(terminal);
+        let status = tui.end(None, DEADLINE);
+        assert_eq!(status.signal(), Some(Signal::HUP.as_raw()), "{status:?}");
+    });
+}
+
 /// Blocked as below, with nobody to send a second signal: the clock that
 /// the first one started ends it, and a repeat doesn't restart that.
 #[test]
@@ -497,12 +540,7 @@ fn a_second_signal_ends_a_tui_that_is_blocked() {
 #[test]
 fn a_killed_tui_leaves_its_history_to_the_next() {
     let home = TempDir::new().unwrap();
-    let state = if cfg!(target_os = "macos") {
-        "Library/Application Support/s3glob"
-    } else {
-        ".local/state/s3glob"
-    };
-    let state = home.path().join(state);
+    let state = state_in(home.path());
     let log = state.join("queries.jsonl");
     // What only a past entry says, a word of "ran just now": the terminal is
     // sent the words of a line apart.
@@ -546,27 +584,118 @@ fn a_killed_tui_leaves_its_history_to_the_next() {
     });
 }
 
+/// With no argument, a search of an earlier run opens from the start screen, in
+/// the terminal that was entered once.
+#[test]
+fn no_argument_opens_what_is_picked() {
+    let home = TempDir::new().unwrap();
+    with_bucket(|endpoint| {
+        let line = format!(
+            r#"{{"at":"2026-01-02T03:04:05Z","bucket":"bucket","endpoint":"{endpoint}","glob":"a*","matches":9,"end":"complete","sign_in":"usual"}}"#
+        );
+        write_log(home.path(), &line);
+        let mut terminal = Pty::open();
+        let mut tui = Tui::at_home(&mut terminal, home.path(), endpoint, &[]);
+        tui.read_until(&mut terminal, "bucket/a*");
+        terminal.master.write_all(b"\x1b[B\r").unwrap();
+        tui.read_until(&mut terminal, "a-key");
+        terminal.master.write_all(b"\x03").unwrap();
+        let status = tui.end(Some(&mut terminal), DEADLINE);
+        assert_eq!(status.code(), Some(0), "{:?}", tui.output);
+        let entered = tui.output.matches(CAPTURED).count();
+        assert_eq!(entered, 1, "{:?}", tui.output);
+    });
+}
+
+/// A signal ends an attempt on the start screen that nothing answers, and one
+/// that has given the terminal to a program, which is then not restored again.
+#[test]
+fn a_signal_ends_an_attempt_to_connect() {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", silent.local_addr().unwrap());
+    for helper in [None, Some("exec sleep 5\n")] {
+        let home = TempDir::new().unwrap();
+        if let Some(helper) = helper {
+            write_helper(home.path(), helper);
+        }
+        let mut terminal = Pty::open();
+        let mut tui = Tui::at_home(&mut terminal, home.path(), &endpoint, &[]);
+        terminal.master.write_all(b"bucket\r").unwrap();
+        tui.read_until(&mut terminal, "Connecting");
+        if helper.is_some() {
+            tui.read_until(&mut terminal, "Ctrl-C quits.");
+        }
+        tui.signal(Signal::TERM);
+        let status = tui.end(Some(&mut terminal), Duration::from_secs(3));
+        tui.assert_restored(status, "stopped by SIGTERM");
+    }
+}
+
+/// A program that asks for a code has the terminal to itself: what is typed
+/// reaches it whole, from its stdin and from the terminal, and what is typed
+/// after it reaches s3glob, which hears the person again when it failed too.
+#[test]
+fn a_program_that_asks_has_the_terminal() {
+    let home = TempDir::new().unwrap();
+    write_helper(
+        home.path(),
+        r#"[ -e "$HOME/ran" ] || { touch "$HOME/ran"; exit 3; }
+printf 'Code: ' > /dev/tty
+read one
+read two < /dev/tty
+echo "$one-$two" >> "$HOME/codes"
+echo '{"Version": 1, "AccessKeyId": "A", "SecretAccessKey": "s"}'
+"#,
+    );
+    with_bucket(|endpoint| {
+        let mut terminal = Pty::open();
+        let shell = settings(&tcgetattr(&terminal.slave).unwrap());
+        let mut tui = Tui::at_home(&mut terminal, home.path(), endpoint, &[]);
+        tui.output.clear();
+        terminal.master.write_all(b"bucket/a*\r").unwrap();
+        tui.read_until(&mut terminal, KEYBOARD_QUERY);
+        terminal.master.write_all(KEYBOARD_REPLY).unwrap();
+        tui.read_until(&mut terminal, "try again");
+        terminal.master.write_all(b"\r").unwrap();
+        tui.read_until(&mut terminal, "Code: ");
+        assert_eq!(settings(&tcgetattr(&terminal.slave).unwrap()), shell);
+        terminal.master.write_all(b"123").unwrap();
+        thread::sleep(Duration::from_millis(100));
+        // The last line is for nobody: it would go to the Download button.
+        terminal.master.write_all(b"456\n789\n\t\n").unwrap();
+        tui.output.clear();
+        tui.read_until(&mut terminal, KEYBOARD_QUERY);
+        terminal.master.write_all(KEYBOARD_REPLY).unwrap();
+        tui.read_until(&mut terminal, "a-key");
+        let codes = std::fs::read_to_string(home.path().join("codes")).unwrap();
+        assert_eq!(codes, "123456-789\n");
+        assert!(!tui.output.contains("type: new glob"), "{:?}", tui.output);
+        // The line that both screens end with is drawn on the second too.
+        let foot = format!("└{}┘", "─".repeat(78));
+        assert!(tui.output.contains(&foot), "{:?}", tui.output);
+        terminal.master.write_all(b"\x03").unwrap();
+        let status = tui.end(Some(&mut terminal), DEADLINE);
+        assert_eq!(status.code(), Some(0), "{:?}", tui.output);
+    });
+}
+
 /// The credentials are renewed at the first listing, by a program that hangs:
 /// each key replaces the query that waits for it.
 #[test]
 fn keys_typed_during_a_renewal_run_one_helper_and_quitting_does_not_wait() {
     let home = TempDir::new().unwrap();
-    let (runs, helper) = (home.path().join("runs"), home.path().join("helper"));
+    let runs = home.path().join("runs");
     let ran = || std::fs::read_to_string(&runs).map_or(0, |runs| runs.lines().count());
-    std::fs::write(
-        &helper,
-        format!(
+    write_helper(
+        home.path(),
+        &format!(
             r#"echo ran >> {0}
 [ $(wc -l < {0}) = 1 ] || exec sleep 5
 echo '{{"Version": 1, "AccessKeyId": "A", "SecretAccessKey": "s", "Expiration": "2020-01-01T00:00:00Z"}}'
 "#,
             runs.display()
         ),
-    )
-    .unwrap();
-    std::fs::create_dir(home.path().join(".aws")).unwrap();
-    let config = format!("[default]\ncredential_process = sh {}\n", helper.display());
-    std::fs::write(home.path().join(".aws/config"), config).unwrap();
+    );
     with_bucket(|endpoint| {
         let mut terminal = Pty::open();
         let mut tui = Tui::at_home(&mut terminal, home.path(), endpoint, &["bucket/a*"]);

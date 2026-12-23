@@ -393,7 +393,7 @@ fn draw_history(frame: &mut Frame, app: &App, text: TextSelection, now: ListedAt
 
 /// A control's frame: thick and coloured while it has focus, so focus is
 /// visible without colour too.
-fn control_block(focused: bool) -> Block<'static> {
+pub(super) fn control_block(focused: bool) -> Block<'static> {
     if focused {
         Block::bordered()
             .border_type(BorderType::Thick)
@@ -421,7 +421,7 @@ fn draw_limit(frame: &mut Frame, app: &App, limit: &LimitBox, area: Rect) {
 
 /// A text box in `block`, after the prefix of `bucket`, and the cursor
 /// while it is `focused`.
-fn draw_line_box(
+pub(super) fn draw_line_box(
     frame: &mut Frame,
     block: Block,
     bucket: Option<&str>,
@@ -603,7 +603,7 @@ fn field_line(app: &App, sheet: &Sheet, field: Field, width: usize) -> Line<'sta
 
 /// `text` in lines of at most `width` columns, broken at spaces. A ` · `
 /// stays with the words before it, and a word too long for a line is broken.
-fn wrapped(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrapped(text: &str, width: usize) -> Vec<String> {
     let marked: String = graphemes(text).into_iter().map(|g| g.symbol).collect();
     let mut lines = vec![String::new()];
     let glued = marked.replace(" · ", "\u{a0}· ");

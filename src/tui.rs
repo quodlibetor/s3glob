@@ -3,7 +3,8 @@
 //! ARCHITECTURE.md § *TUI* is the design. What is shown, what a key or a
 //! click does and the queries behind it are the shared core's, [`s3glob::app`].
 //! Here [`screen`] turns the terminal's events into the core's inputs, with
-//! [`keys`] for the keys; [`render`] draws its state ([`line_view`] decides
+//! [`keys`] for the keys; [`start`] does the same for the screen before there
+//! is a bucket, over a [`reader`] of its own; [`render`] draws its state ([`line_view`] decides
 //! what a text box shows); [`select`] holds the text selected with the mouse
 //! and [`clipboard`] sends it; [`stop`] says when a signal or the end of the
 //! input must end the TUI; this module owns the terminal and the event loop.
@@ -11,20 +12,23 @@
 mod clipboard;
 mod keys;
 mod line_view;
+mod reader;
 mod render;
 mod screen;
 mod select;
+mod start;
 mod stop;
 #[cfg(test)]
 mod tests;
 
-use std::io::{self, Write, stdout};
+use std::io::{self, Stdout, Write, stdout};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, ThreadId};
 
-use anyhow::Result;
-use futures_util::stream::Stream;
+use anyhow::{Result, anyhow};
+use futures_util::FutureExt as _;
+use futures_util::stream::{self, Stream, StreamExt as _};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::crossterm::event::{
@@ -40,44 +44,190 @@ use ratatui::crossterm::terminal::{
 };
 
 use s3glob::app::driver::Config;
+use s3glob::app::line_edit::Keymap;
+use s3glob::app::start::{Flow as StartFlow, StartConfig};
+use s3glob::connect::Connected;
+use s3glob::message_err;
 use tui_panel_select::ClipboardMode;
 
 pub(crate) use clipboard::Env as ClipboardEnv;
+use reader::Reader;
 use screen::{Flow, Screen};
+use start::StartScreen;
 use stop::{Stop, Stops};
 
 use crate::listing::PageSource;
 use crate::session::Clock;
+use s3glob::bucket::Bucket;
+
+/// What the TUI opens on.
+pub(crate) enum Opens {
+    Bucket(Config<Bucket>),
+    /// The screen to choose one on.
+    Start(StartConfig),
+}
 
 /// Run the TUI until the user quits, a signal stops it or its input ends;
 /// the last two are errors. The terminal is restored on return, on error
 /// and on a panic of this thread. Nothing here spawns: every
 /// future is polled by this loop; the queries' tasks are the session's, and
 /// the downloads' are `crate::download`'s.
-pub(crate) async fn run<S: PageSource>(
-    config: Config<S>,
+pub(crate) async fn run(
+    opens: Opens,
     clipboard: ClipboardEnv,
     clock: Arc<dyn Clock>,
 ) -> Result<()> {
     // Before the terminal is changed: a signal's default action would leave
     // it so.
-    let stops = Stops::install()?;
-    let guard = TerminalGuard::enter()?;
+    let mut stops = Stops::install()?;
+    let guard = TerminalGuard::new();
+    guard.enter()?;
     stops.entered();
-    let terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-    let size = terminal.size()?;
-    let screen = Screen::new(config, clipboard, size);
+    let mut held = HeldTerminal {
+        screen: Terminal::new(CrosstermBackend::new(stdout()))?,
+        guard: &guard,
+    };
+    let (config, typed) = match opens {
+        Opens::Bucket(config) => (config, Vec::new()),
+        Opens::Start(config) => {
+            let chosen = choose(&mut held, &mut stops, config, &*clock, &clipboard).await;
+            match chosen {
+                Ok(Some((connected, typed))) => {
+                    let clock = Arc::clone(&clock);
+                    (connected.into_config(clock, Keymap::Terminal), typed)
+                }
+                Ok(None) => return held.leave(Ok(())),
+                Err(e) => return held.leave(Err(e)),
+            }
+        }
+    };
+    let HeldTerminal {
+        screen: terminal,
+        guard,
+    } = held;
+    let events = stream::iter(typed).chain(EventStream::new());
+    let screen = Screen::new(config, clipboard, terminal.size()?);
     let restore = || guard.restore();
     run_on(
         terminal,
         restore,
         screen,
-        EventStream::new(),
+        events,
         stops,
         &*clock,
         clipboard::copy,
     )
     .await
+}
+
+/// The terminal while the TUI has it.
+struct HeldTerminal<'a> {
+    screen: Terminal<CrosstermBackend<Stdout>>,
+    guard: &'a TerminalGuard,
+}
+
+impl HeldTerminal<'_> {
+    /// Give it up for good, `ended` as the TUI has.
+    fn leave(self, ended: Result<()>) -> Result<()> {
+        let restored = give_back(self.screen, || self.guard.restore());
+        ended?;
+        restored?;
+        Ok(())
+    }
+}
+
+/// The bucket that answered, and what was typed that the start screen didn't
+/// take.
+type Chosen = (Box<Connected>, Vec<io::Result<Event>>);
+
+/// Show the start screen until a bucket answers, or `None` when the person
+/// quits.
+async fn choose(
+    held: &mut HeldTerminal<'_>,
+    stops: &mut Stops,
+    config: StartConfig,
+    clock: &dyn Clock,
+    clipboard: &ClipboardEnv,
+) -> Result<Option<Chosen>> {
+    let mut reader = Reader::start();
+    let mut screen = StartScreen::new(config, held.screen.size()?);
+    loop {
+        held.screen.draw(|frame| screen.draw(frame, clock.now()))?;
+        let input = screen.next_input(&mut reader, stops).await;
+        let mut flow = screen.apply(input)?;
+        if let StartFlow::LendTerminal = flow {
+            flow = lend(held, stops, &mut screen, &mut reader).await?;
+        }
+        match flow {
+            StartFlow::Continue | StartFlow::LendTerminal => {}
+            StartFlow::Copy(text) => clipboard::copy(&text, clipboard::mode(clipboard, &text)),
+            StartFlow::Quit => return Ok(None),
+            StartFlow::Open(connected) => {
+                let typed = stopped(&mut reader, stops).await?;
+                return Ok(Some((connected, typed)));
+            }
+            StartFlow::Fail(words) => return Err(anyhow!(words)),
+        }
+    }
+}
+
+/// Wait until `reader` has ended, or a stop comes.
+async fn stopped(reader: &mut Reader, stops: &mut Stops) -> io::Result<Vec<io::Result<Event>>> {
+    tokio::select! {
+        biased;
+        Some(stop) = stops.next() => Err(io::Error::other(stop)),
+        typed = reader.stop() => Ok(typed),
+    }
+}
+
+/// Give the terminal to the profile's `credential_process`, which may ask the
+/// person for something, until the attempt that runs it is over. Then take it
+/// again, but not from a program that still reads it, nor after a signal.
+async fn lend(
+    held: &mut HeldTerminal<'_>,
+    stops: &mut Stops,
+    screen: &mut StartScreen,
+    reader: &mut Reader,
+) -> Result<StartFlow> {
+    // What was typed until now would be dropped by the screen, and so is what
+    // had not been read.
+    let _typed = stopped(reader, stops).await?;
+    held.screen.show_cursor()?;
+    held.guard.restore()?;
+    stops.drop_unread();
+    message_err!("{}", screen.lent_words());
+    let flow = screen.lent(stops).await?;
+    if let StartFlow::Fail(_) = flow {
+        return Ok(flow);
+    }
+    // That was for a program that has ended.
+    stops.drop_unread();
+    // As at the start, but a SIGHUP may have come before this.
+    stops.entering();
+    if let Some(Some(stop)) = stops.next().now_or_never() {
+        return Err(io::Error::other(stop).into());
+    }
+    held.guard.enter()?;
+    stops.entered();
+    *reader = Reader::start();
+    // One that knows nothing of what it drew before: the alternate screen is
+    // blank. `Terminal::clear` would ask the terminal where its cursor is.
+    held.screen = Terminal::new(CrosstermBackend::new(stdout()))?;
+    let _shown = screen.resized(held.screen.size()?);
+    Ok(flow)
+}
+
+/// Show the cursor and restore the terminal. Dropping `terminal` would show the
+/// cursor too, but reports a failure with `eprintln!`, which panics when stderr
+/// is the terminal that closed.
+fn give_back<B: Backend>(
+    mut terminal: Terminal<B>,
+    restore: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if terminal.show_cursor().is_err() {
+        std::mem::forget(terminal);
+    }
+    restore()
 }
 
 /// Run the loop on `terminal`, then, however the loop ended, restore the
@@ -107,12 +257,7 @@ where
         copy,
     )
     .await;
-    // Dropping it would show the cursor too, but reports a failure with
-    // `eprintln!`, which panics when stderr is the terminal that closed.
-    if terminal.show_cursor().is_err() {
-        std::mem::forget(terminal);
-    }
-    let restored = restore();
+    let restored = give_back(terminal, restore);
     screen.stop_downloads().await;
     ended?;
     restored?;
@@ -158,7 +303,7 @@ const CAPTURE_BUTTONS: ratatui::crossterm::event::EnableMouseCapture =
 
 /// Raw mode, the alternate screen, the captured mouse and, where the
 /// terminal has it, the kitty keyboard protocol's disambiguation flag, held
-/// while the TUI runs.
+/// while the TUI runs, but for a program that it is lent to (`lend`).
 ///
 /// The panic hook restores the terminal before the panic message prints, so
 /// the message lands on the normal screen; dropping the guard restores it
@@ -180,16 +325,29 @@ struct Held {
 }
 
 impl TerminalGuard {
-    /// Must run before the `EventStream` exists: the keyboard protocol's
-    /// query reads its reply from the terminal's input.
-    fn enter() -> io::Result<Self> {
+    /// Watch for a panic; the terminal is as it was until [`Self::enter`].
+    fn new() -> Self {
         let held = Arc::new(Held {
-            active: AtomicBool::new(true),
+            active: AtomicBool::new(false),
             pushed: AtomicBool::new(false),
             captured: AtomicBool::new(false),
         });
         install_restore_hook(Arc::clone(&held), thread::current().id());
-        let guard = TerminalGuard { held };
+        TerminalGuard { held }
+    }
+
+    /// Take the terminal, again after a restore too. Must run while no
+    /// `EventStream` exists: the keyboard protocol's query reads its reply from
+    /// the terminal's input.
+    fn enter(&self) -> io::Result<()> {
+        let Held {
+            active,
+            pushed,
+            captured,
+        } = &*self.held;
+        pushed.store(false, Ordering::SeqCst);
+        captured.store(false, Ordering::SeqCst);
+        active.store(true, Ordering::SeqCst);
         // Held until the restore, so another thread's log line or panic
         // message can't draw over the TUI.
         crate::stderr_capture::begin();
@@ -203,16 +361,15 @@ impl TerminalGuard {
         if matches!(supports_keyboard_enhancement(), Ok(true)) {
             // Marked first, so a failed push is still popped: popping an
             // empty stack is harmless.
-            guard.held.pushed.store(true, Ordering::SeqCst);
+            pushed.store(true, Ordering::SeqCst);
             execute!(
                 stdout(),
                 PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
             )?;
         }
         // Marked first, as above.
-        guard.held.captured.store(true, Ordering::SeqCst);
-        execute!(stdout(), CAPTURE_BUTTONS)?;
-        Ok(guard)
+        captured.store(true, Ordering::SeqCst);
+        execute!(stdout(), CAPTURE_BUTTONS)
     }
 
     fn restore(&self) -> io::Result<()> {

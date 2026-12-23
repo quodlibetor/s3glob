@@ -1,0 +1,412 @@
+//! The start screen in cells: `s3glob tui` with no bucket (ARCHITECTURE.md §
+//! The start screen). What is on it and what each key and click does is the
+//! core's, [`Start`]. Here are where its parts are drawn, and which of them a
+//! cell belongs to.
+
+use std::io;
+
+use futures_util::stream::{Stream, StreamExt as _};
+use ratatui::Frame;
+use ratatui::crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Constraint, Layout, Position, Rect, Size};
+use ratatui::style::Stylize as _;
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Paragraph};
+
+use super::keys;
+use super::line_view::{Columns, columns};
+use super::render::{control_block, draw_line_box, inside, wrapped};
+use super::stop::Stop;
+use crate::session::ListedAt;
+use s3glob::app::driver::Held;
+use s3glob::app::scroll::Wheel;
+use s3glob::app::start::{
+    self, Flow, SavedRef, Start, StartConfig, StartFocus, StartViewport, Target, Turn,
+};
+use s3glob::app::status;
+
+const BOX_HEIGHT: u16 = 3;
+/// The sign-in control: this, or as many tenths of a wide screen, for the long
+/// names that profiles have.
+const SIGN_IN_WIDTH: u16 = 24;
+const SIGN_IN_TENTHS: u16 = 3;
+const SIGN_IN_WIDEST: u16 = 44;
+/// The control's arrow and the space beside it.
+const ARROW_WIDTH: u16 = 2;
+/// The foot: a border, the lines of a message, the key hints, a border.
+const MESSAGE_LINES: u16 = 2;
+/// A list with its border: with the rows that it has before the foot has empty
+/// lines, and with one.
+const LOW_LIST: u16 = 7;
+const LEAST_LIST: u16 = 3;
+/// What marks the selected row, without colour too.
+const SELECTED: &str = "> ";
+const WHEEL_ROWS: usize = 3;
+
+/// One thing the loop woke for.
+pub(super) enum Input {
+    Stop(Stop),
+    Terminal(Event),
+    TerminalEnded,
+    TerminalError(io::Error),
+    Start(start::Input),
+}
+
+/// Where each part is drawn.
+#[derive(Debug, Clone, Copy)]
+struct Areas {
+    text: Rect,
+    sign_in: Rect,
+    /// Empty without a list, or without room for one.
+    list: Rect,
+    foot: Rect,
+}
+
+/// The screen's geometry, for a list or none and a message of so many lines:
+/// the one decider, for drawing, the list's height and the mouse. On a low
+/// screen the foot's empty lines go before the list's last rows.
+fn layout(area: Rect, has_list: bool, message: u16) -> Areas {
+    let below = area.height.saturating_sub(BOX_HEIGHT);
+    let least = if has_list { LOW_LIST } else { 0 };
+    let spare = below.saturating_sub(least + message + 3);
+    let foot = message + 3 + spare.min(MESSAGE_LINES.saturating_sub(message));
+    let list = if has_list {
+        below.saturating_sub(foot)
+    } else {
+        0
+    };
+    let [top, list, foot, _] = Layout::vertical([
+        Constraint::Length(BOX_HEIGHT),
+        // A border alone says nothing.
+        Constraint::Length(if list < LEAST_LIST { 0 } else { list }),
+        Constraint::Length(foot),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
+    let sign_in = (area.width / 10 * SIGN_IN_TENTHS).clamp(SIGN_IN_WIDTH, SIGN_IN_WIDEST);
+    let [text, sign_in] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(sign_in)]).areas(top);
+    Areas {
+        text,
+        sign_in,
+        list,
+        foot,
+    }
+}
+
+/// The core's screen, with what only the terminal knows of it.
+pub(super) struct StartScreen {
+    start: Start,
+    size: Size,
+    /// The row that the left button went down on.
+    pressed: Option<SavedRef>,
+}
+
+impl StartScreen {
+    /// Must be called inside a tokio runtime. `size` is the terminal's.
+    pub(super) fn new(config: StartConfig, size: Size) -> Self {
+        Self::over(Start::new(config, StartViewport::default()), size)
+    }
+
+    pub(super) fn over(start: Start, size: Size) -> Self {
+        let mut screen = StartScreen {
+            start,
+            size,
+            pressed: None,
+        };
+        let _shown = screen.resized(size);
+        screen
+    }
+
+    #[cfg(test)]
+    pub(super) fn state(&self) -> &Start {
+        &self.start
+    }
+
+    /// The terminal has this size now.
+    pub(super) fn resized(&mut self, size: Size) -> Flow {
+        self.size = size;
+        let viewport = self.viewport();
+        self.start.apply(start::Input::Viewport(viewport))
+    }
+
+    fn viewport(&self) -> StartViewport {
+        StartViewport {
+            rows: usize::from(inside(self.areas().list).height),
+            count_line: true,
+        }
+    }
+
+    fn areas(&self) -> Areas {
+        self.areas_in(Rect::from((Position::ORIGIN, self.size)))
+    }
+
+    fn areas_in(&self, area: Rect) -> Areas {
+        let message = self.message(area).len();
+        let message = u16::try_from(message).unwrap_or(MESSAGE_LINES);
+        layout(area, self.start.has_list(), message)
+    }
+
+    fn message(&self, area: Rect) -> Vec<String> {
+        let width = usize::from(inside(area).width);
+        status::start_message(&self.start, &Columns, width)
+            .into_iter()
+            .map(|said| said.words)
+            .collect()
+    }
+
+    /// Wait for the next input, in the order of `Screen::next_input`, and for
+    /// its reasons.
+    pub(super) async fn next_input<E, T>(&mut self, events: &mut E, stops: &mut T) -> Input
+    where
+        E: Stream<Item = io::Result<Event>> + Unpin,
+        T: Stream<Item = Stop> + Unpin,
+    {
+        tokio::select! {
+            biased;
+            Some(stop) = stops.next() => Input::Stop(stop),
+            event = events.next() => match event {
+                Some(Ok(event)) => Input::Terminal(event),
+                Some(Err(e)) => Input::TerminalError(e),
+                None => Input::TerminalEnded,
+            },
+            input = self.start.next_input() => Input::Start(input),
+        }
+    }
+
+    pub(super) fn apply(&mut self, input: Input) -> io::Result<Flow> {
+        let flow = match input {
+            Input::Stop(stop) => return Err(io::Error::other(stop)),
+            Input::TerminalEnded => Flow::Quit,
+            Input::TerminalError(e) => return Err(e),
+            Input::Terminal(event) => self.on_event(&event),
+            Input::Start(input) => self.start.apply(input),
+        };
+        // A message may take rows from the list of a low screen.
+        if matches!(flow, Flow::Continue) {
+            return Ok(self.resized(self.size));
+        }
+        Ok(flow)
+    }
+
+    /// While the terminal is lent: let the program run that needs it, and wait
+    /// until the attempt that runs it is over. A signal ends that, and Ctrl-C is
+    /// one here. The terminal is neither read nor drawn on.
+    pub(super) async fn lent<T>(&mut self, stops: &mut T) -> io::Result<Flow>
+    where
+        T: Stream<Item = Stop> + Unpin,
+    {
+        let mut flow = self.start.apply(start::Input::TerminalLent);
+        while matches!(flow, Flow::Continue) && self.start.is_connecting() {
+            let input = tokio::select! {
+                biased;
+                Some(stop) = stops.next() => return Err(io::Error::other(stop)),
+                input = self.start.next_input() => input,
+            };
+            flow = self.start.apply(input);
+        }
+        Ok(flow)
+    }
+
+    pub(super) fn lent_words(&self) -> String {
+        status::lent_words(&self.start)
+    }
+
+    fn on_event(&mut self, event: &Event) -> Flow {
+        let input = match event {
+            Event::Key(event) => match keys::key(event) {
+                Some(key) => {
+                    self.pressed = None;
+                    start::Input::Key {
+                        key,
+                        held: Held::No,
+                    }
+                }
+                None => start::Input::Other,
+            },
+            &Event::Resize(width, height) => return self.resized(Size { width, height }),
+            Event::Mouse(event) => self.on_mouse(event),
+            Event::FocusGained | Event::FocusLost | Event::Paste(_) => start::Input::Other,
+        };
+        self.start.apply(input)
+    }
+
+    /// What an event of the mouse is. A row is clicked by a press and a release
+    /// on it, and the rest by the press.
+    fn on_mouse(&mut self, event: &MouseEvent) -> start::Input {
+        let MouseEvent {
+            kind,
+            column,
+            row,
+            // A terminal that keeps Shift for itself sends no event.
+            modifiers: _,
+        } = *event;
+        let at = Position::new(column, row);
+        let click =
+            |target: Option<Target>| target.map_or(start::Input::Other, start::Input::Click);
+        match kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.pressed = self.row_at(at);
+                click(self.control_at(at))
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let released = self.row_at(at);
+                let clicked = self.pressed.take().filter(|row| Some(*row) == released);
+                click(clicked.map(Target::Row))
+            }
+            MouseEventKind::ScrollUp if self.areas().list.contains(at) => {
+                start::Input::Wheel(Wheel::Up(WHEEL_ROWS))
+            }
+            MouseEventKind::ScrollDown if self.areas().list.contains(at) => {
+                start::Input::Wheel(Wheel::Down(WHEEL_ROWS))
+            }
+            MouseEventKind::Down(MouseButton::Right | MouseButton::Middle)
+            | MouseEventKind::Drag(_)
+            | MouseEventKind::Up(MouseButton::Right | MouseButton::Middle)
+            | MouseEventKind::Moved
+            | MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => start::Input::Other,
+        }
+    }
+
+    /// The box, the control or one of its arrows.
+    fn control_at(&self, at: Position) -> Option<Target> {
+        let Areas {
+            text,
+            sign_in,
+            list: _,
+            foot: _,
+        } = self.areas();
+        if text.contains(at) {
+            return Some(Target::Box);
+        }
+        if !sign_in.contains(at) {
+            return None;
+        }
+        let inner = inside(sign_in);
+        Some(if !inner.contains(at) {
+            Target::SignIn
+        } else if at.x < inner.x + ARROW_WIDTH {
+            Target::Change(Turn::Previous)
+        } else if at.x + ARROW_WIDTH >= inner.right() {
+            Target::Change(Turn::Next)
+        } else {
+            Target::SignIn
+        })
+    }
+
+    fn row_at(&self, at: Position) -> Option<SavedRef> {
+        let inner = inside(self.areas().list);
+        if !inner.contains(at) {
+            return None;
+        }
+        let window = self
+            .start
+            .scroll()
+            .window(self.start.rows(), inner.height.into());
+        let line = usize::from(at.y - inner.y);
+        let index = window.items().nth(line)?;
+        self.start.row_ref(index)
+    }
+
+    pub(super) fn draw(&self, frame: &mut Frame, now: ListedAt) {
+        let Areas {
+            text,
+            sign_in,
+            list,
+            foot,
+        } = self.areas_in(frame.area());
+        let has_keys = |focus| !self.start.is_connecting() && self.start.focus() == focus;
+        let typing = has_keys(StartFocus::Box);
+        let block = control_block(typing).title(format!(" {} ", status::START_BOX));
+        draw_line_box(frame, block, None, self.start.text(), typing, text);
+        self.draw_sign_in(frame, has_keys(StartFocus::SignIn), sign_in);
+        if !list.is_empty() {
+            self.draw_list(frame, has_keys(StartFocus::List), now, list);
+        }
+        self.draw_foot(frame, foot);
+    }
+
+    fn draw_sign_in(&self, frame: &mut Frame, focused: bool, area: Rect) {
+        let block = control_block(focused).title(format!(" {} ", status::SIGN_IN));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let [left, name, right] = Layout::horizontal([
+            Constraint::Length(ARROW_WIDTH),
+            Constraint::Fill(1),
+            Constraint::Length(ARROW_WIDTH),
+        ])
+        .areas(inner);
+        let words = status::sign_in_words(&self.start, &Columns, name.width.into());
+        frame.render_widget(Paragraph::new(words).centered(), name);
+        if self.start.sign_in_changes() {
+            frame.render_widget(Paragraph::new("◂ "), left);
+            frame.render_widget(Paragraph::new(" ▸"), right);
+        }
+    }
+
+    /// The searches, each on a line with what is said of it at the right; the
+    /// rows below the window are counted on the last line.
+    fn draw_list(&self, frame: &mut Frame, focused: bool, now: ListedAt, area: Rect) {
+        let title = status::searches_title(&self.start).unwrap_or_default();
+        let block = control_block(focused).title(format!(" {title} "));
+        let inner = block.inner(area);
+        let width = usize::from(inner.width);
+        if let Some(words) = status::no_searches(&self.start) {
+            let lines: Vec<Line> = wrapped(words, width)
+                .into_iter()
+                .map(|line| Line::from(line).dark_gray())
+                .collect();
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+            return;
+        }
+        let scroll = self.start.scroll();
+        let window = scroll.window(self.start.rows(), inner.height.into());
+        let marked = self.start.focus() == StartFocus::List;
+        let room = width.saturating_sub(columns(SELECTED));
+        let mut lines: Vec<Line> = window
+            .items()
+            .filter_map(|index| {
+                let (search, words) =
+                    status::search_words(&self.start, index, now, &Columns, room)?;
+                let gap = room.saturating_sub(columns(&search) + columns(&words));
+                let selected = marked && index == scroll.selected();
+                let mark = if selected { SELECTED } else { "  " };
+                let line = Line::from(vec![
+                    mark.into(),
+                    search.into(),
+                    " ".repeat(gap).into(),
+                    words.dark_gray(),
+                ]);
+                Some(if selected { line.reversed() } else { line })
+            })
+            .collect();
+        if window.more > 0 {
+            lines.push(Line::from(format!("… and {} older", window.more)).dark_gray());
+        }
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+    }
+
+    /// The message, and the keys on the last line.
+    fn draw_foot(&self, frame: &mut Frame, area: Rect) {
+        let block = Block::bordered().title(" s3glob ");
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let [message, hints] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
+        let lines: Vec<Line> = self
+            .message(frame.area())
+            .into_iter()
+            .map(Line::from)
+            .collect();
+        frame.render_widget(Paragraph::new(lines), message);
+        let hint = status::start_hints(&self.start)
+            .iter()
+            .map(|hint| hint.words)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        frame.render_widget(Paragraph::new(hint.dark_gray()), hints);
+    }
+}

@@ -9,6 +9,7 @@
 mod download;
 mod marks;
 mod mouse;
+mod start;
 mod wheel;
 
 use std::io;

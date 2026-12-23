@@ -92,7 +92,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 bytes.workspace = true
-rustix = { version = "1", features = ["event", "fs", "process"] }
+rustix = { version = "1", features = ["event", "fs", "process", "termios"] }
 signal-hook.workspace = true
 
 [dev-dependencies]
