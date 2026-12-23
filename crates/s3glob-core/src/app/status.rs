@@ -27,7 +27,7 @@ mod start;
 
 pub(crate) use start::refusal_line;
 pub use start::{
-    OPTIONS, SIGN_IN, START_BOX, action_words, field_choices, field_empty, field_label,
+    OPTIONS, SIGN_IN, START_BOX, action_words, field_choices, field_empty, field_label, field_name,
     field_words, lent_words, no_searches, options_words, remedy_line, search_words, searches_title,
     sign_in_words, start_hints, start_message,
 };

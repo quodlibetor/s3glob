@@ -601,6 +601,7 @@ impl<A: Shows> Room<'_, A> {
                 for (text_box, text) in [
                     (StartBox::Endpoint, "http://minio:9000"),
                     (StartBox::Region, "garage"),
+                    (StartBox::Delimiter, "|"),
                 ] {
                     let act = TextAct::Replace {
                         range: 0..99,
@@ -610,8 +611,9 @@ impl<A: Shows> Room<'_, A> {
                     press_start(&mut start, plain(KeyCode::Left));
                     press_start(&mut start, plain(KeyCode::Left));
                 }
-                let field = start::Field::BucketIn;
-                start.apply(start::Input::Click(Target::Turn(field, Turn::Previous)));
+                for field in [start::Field::BucketIn, start::Field::CrossDelim] {
+                    start.apply(start::Input::Click(Target::Turn(field, Turn::Previous)));
+                }
                 if state == State::OptionsChanged {
                     start.apply(start::Input::Click(Target::Options));
                 }
@@ -774,18 +776,13 @@ fn facts_of(app: &App, now: ListedAt, says: &[Says]) -> Facts {
 
 fn start_facts(start: &Start, says: &[Says]) -> Facts {
     let keys = StartFocus::ALL.into_iter().filter(|at| start.has_keys(*at));
-    let boxes = [
-        (StartBox::Bucket, StartFocus::Box),
-        (
-            StartBox::Endpoint,
-            StartFocus::Field(start::Field::Endpoint),
-        ),
-        (StartBox::Region, StartFocus::Field(start::Field::Region)),
-    ];
     let shown = start.shows_fields();
-    let boxes = boxes
-        .into_iter()
-        .filter(|(text_box, _)| shown || *text_box == StartBox::Bucket);
+    let fields = start::Field::ALL.into_iter().filter(|_| shown);
+    let boxes = fields.clone().filter_map(|field| {
+        let text_box = field.text_box()?;
+        Some((text_box, StartFocus::Field(field)))
+    });
+    let boxes = std::iter::once((StartBox::Bucket, StartFocus::Box)).chain(boxes);
     let texts = boxes.map(|(text_box, at)| {
         let has_keys = start.box_with_keys() == Some(text_box);
         (At::Start(at), text_of(start.text_of(text_box), has_keys))
@@ -808,8 +805,7 @@ fn start_facts(start: &Start, says: &[Says]) -> Facts {
             options_value(&options, shown),
         ),
     ];
-    if shown {
-        let field = start::Field::BucketIn;
+    for field in fields.filter(|field| field.text_box().is_none()) {
         let words = value(status::field_words(start, field), true);
         values.push((At::Start(StartFocus::Field(field)), words));
     }

@@ -6,7 +6,7 @@ use crate::app::input::{Hint, KeyClass as K};
 use crate::app::start::{Action, Addressing, Field, ListAt, Message, Searches, Start, StartFocus};
 use crate::connect::{Access, BadEndpoint, Refusal, Remedy};
 use crate::session::ListedAt;
-use crate::settings::{Endpoint, PLAIN_DELIMITER, PLAIN_REGION, Settings};
+use crate::settings::{Endpoint, PLAIN_DELIMITER, PLAIN_DELIMITER_TEXT, PLAIN_REGION, Settings};
 
 /// What the box is for: its title, or its words while it is empty.
 pub const START_BOX: &str = "Bucket, or bucket/glob";
@@ -26,7 +26,7 @@ pub const OPTIONS: &str = "Options";
 
 /// What that line says of them while nothing is changed, so that somebody who
 /// needs one finds it.
-const OPTIONS_ARE: &str = "endpoint, region";
+const OPTIONS_ARE: &str = "endpoint, region, delimiter";
 
 /// Whether the bucket's name is what can't be reached is a question that a
 /// detail never pushes off the line.
@@ -65,7 +65,8 @@ pub fn options_words(start: &Start, fit: &dyn Fit, width: usize) -> (String, boo
     if start.shows_fields() {
         return (String::new(), false);
     }
-    match settings_words(&start.fields().said(), fit, width) {
+    let (said, bad_delimiter) = start.fields().said();
+    match settings_words(&said, bad_delimiter, fit, width) {
         Some(words) => (words, true),
         None => (first_line(OPTIONS_ARE, fit, width), false),
     }
@@ -73,8 +74,13 @@ pub fn options_words(start: &Start, fit: &dyn Fit, width: usize) -> (String, boo
 
 /// Each setting that isn't what it is by itself, in `width`, or `None`. An
 /// endpoint is as a `Place` has it, and is cut first; what still has no room is
-/// counted.
-fn settings_words(settings: &Settings, fit: &dyn Fit, width: usize) -> Option<String> {
+/// counted. A `bad_delimiter` is one that is typed and can't be used.
+fn settings_words(
+    settings: &Settings,
+    bad_delimiter: Option<&str>,
+    fit: &dyn Fit,
+    width: usize,
+) -> Option<String> {
     let Settings {
         endpoint,
         path_style,
@@ -87,13 +93,17 @@ fn settings_words(settings: &Settings, fit: &dyn Fit, width: usize) -> Option<St
         Endpoint::Aws => Some("AWS".to_owned()),
         Endpoint::Typed(url) => Some(url.origin().unwrap_or_else(|| "(no address)".to_owned())),
     };
+    let delimiter = match bad_delimiter {
+        Some(text) => Some(text.to_owned()),
+        None => (*delimiter != PLAIN_DELIMITER).then(|| delimiter.to_string()),
+    };
     let others = [
         (region != PLAIN_REGION).then(|| format!("region {region}")),
         (*path_style != endpoint.takes_path()).then(|| {
             let place = if *path_style { "path" } else { "host name" };
             format!("bucket in the {place}")
         }),
-        (*delimiter != PLAIN_DELIMITER).then(|| format!("delimiter “{delimiter}”")),
+        delimiter.map(|delimiter| format!("delimiter “{delimiter}”")),
         (!cross_delim).then(|| "? and [!a] don't match the delimiter".to_owned()),
     ];
     let others: Vec<String> = others.into_iter().flatten().collect();
@@ -130,6 +140,17 @@ pub const fn field_label(field: Field) -> &'static str {
         Field::Endpoint => "Endpoint",
         Field::Region => "Region",
         Field::BucketIn => "Bucket in",
+        Field::Delimiter => "Delimiter",
+        Field::CrossDelim => "? and [!a]",
+    }
+}
+
+/// The name of a field for a person who only hears it: its words follow, and
+/// the delimiter isn't before them.
+pub const fn field_name(field: Field) -> &'static str {
+    match field {
+        Field::Endpoint | Field::Region | Field::BucketIn | Field::Delimiter => field_label(field),
+        Field::CrossDelim => "? and [!a] match the delimiter",
     }
 }
 
@@ -138,7 +159,8 @@ pub const fn field_empty(field: Field) -> &'static str {
     match field {
         Field::Endpoint => "AWS, unless set elsewhere",
         Field::Region => PLAIN_REGION,
-        Field::BucketIn => "",
+        Field::Delimiter => PLAIN_DELIMITER_TEXT,
+        Field::BucketIn | Field::CrossDelim => "",
     }
 }
 
@@ -146,13 +168,16 @@ const AUTO_PATH: &str = "auto (path)";
 const AUTO_HOST: &str = "auto (host name)";
 const PATH: &str = "path";
 const HOST: &str = "host name";
+const MATCH: &str = "match it";
+const DONT_MATCH: &str = "don't match it";
 
 /// Everything that [`field_words`] can say of a field, so that it can have room
 /// for the longest and nothing moves.
 pub const fn field_choices(field: Field) -> &'static [&'static str] {
     match field {
-        Field::Endpoint | Field::Region => &[],
+        Field::Endpoint | Field::Region | Field::Delimiter => &[],
         Field::BucketIn => &[AUTO_PATH, AUTO_HOST, PATH, HOST],
+        Field::CrossDelim => &[MATCH, DONT_MATCH],
     }
 }
 
@@ -160,9 +185,11 @@ pub const fn field_choices(field: Field) -> &'static [&'static str] {
 pub fn field_words(start: &Start, field: Field) -> &'static str {
     let fields = start.fields();
     match field {
-        Field::Endpoint | Field::Region => "",
+        Field::Endpoint | Field::Region | Field::Delimiter => "",
+        Field::CrossDelim if fields.cross_delim() => MATCH,
+        Field::CrossDelim => DONT_MATCH,
         Field::BucketIn => match fields.addressing() {
-            Addressing::Auto if fields.said().path_style => AUTO_PATH,
+            Addressing::Auto if fields.path_style() => AUTO_PATH,
             Addressing::Auto => AUTO_HOST,
             Addressing::Path => PATH,
             Addressing::Host => HOST,
@@ -300,6 +327,7 @@ pub fn remedy_line(start: &Start) -> Option<usize> {
             | Refusal::WrongRegion
             | Refusal::BadEndpoint(_)
             | Refusal::BadRegion { region: _ }
+            | Refusal::BadDelimiter
             | Refusal::BadName {
                 bucket: _,
                 detail: _,
@@ -478,6 +506,10 @@ fn refusal_words(
             format!("“{region}” is not a region"),
             "Correct it in Options (Tab): us-east-1, eu-west-2".to_owned(),
         ),
+        Refusal::BadDelimiter => two(
+            "The delimiter is one character".to_owned(),
+            "Correct it in Options (Tab). Most buckets use /".to_owned(),
+        ),
         Refusal::BadName { bucket, detail } => two(
             format!("“{bucket}” is not a bucket s3glob can open"),
             detail.clone(),
@@ -528,6 +560,7 @@ fn again_can_help(refusal: &Refusal) -> bool {
         | Refusal::WrongRegion
         | Refusal::BadEndpoint(_)
         | Refusal::BadRegion { .. }
+        | Refusal::BadDelimiter
         | Refusal::OtherEndpoint { .. } => false,
         Refusal::NotAllowed { .. }
         | Refusal::NoCredentials { .. }
@@ -585,6 +618,7 @@ pub fn start_hints(start: &Start) -> Vec<Hint> {
                 Some(Remedy::Endpoint) => "Tab: endpoint",
                 Some(Remedy::Region) => "Tab: region",
                 Some(Remedy::BucketIn) => "Tab: bucket in",
+                Some(Remedy::Delimiter) => "Tab: delimiter",
                 Some(Remedy::UsePlace(place)) => match place.endpoint() {
                     Some(_) => "Tab: use that endpoint",
                     None => "Tab: use AWS",

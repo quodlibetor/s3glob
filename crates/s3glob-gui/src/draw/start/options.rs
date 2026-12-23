@@ -28,6 +28,8 @@ const ARROW_WIDTH: Pixels = px(24.);
 const AROUND_TEXT: Pixels = px(20.);
 const REGION_CHARS: usize = 15;
 const LEAST_ENDPOINT_CHARS: usize = 20;
+/// Room for the widest character.
+const DELIMITER_CHARS: usize = 2;
 
 /// The line, and the fields while they are shown.
 pub fn options(start: &Start, look: &Look) -> Div {
@@ -80,7 +82,8 @@ fn width(field: Field, whole: usize, look: &Look) -> usize {
                 pixels(NAME_WIDTH) + start::least_endpoint(whole, least)
             }
             Field::Region => text_width(REGION_CHARS, look),
-            Field::BucketIn => choice_width(field, look),
+            Field::Delimiter => text_width(DELIMITER_CHARS, look),
+            Field::BucketIn | Field::CrossDelim => choice_width(field, look),
         }
 }
 
@@ -194,7 +197,29 @@ fn drawn_field(start: &Start, field: Field, look: &Look) -> Div {
             row.min_w_0()
                 .children(text.map(|text| text.flex_shrink(1.).w(width)))
         }
-        Field::BucketIn => row.min_w_0().child(choices(start, field, look)),
+        Field::Delimiter => {
+            let text = text(start, field, "delimiter", look);
+            let width = wide(text_width(DELIMITER_CHARS, look));
+            row.flex_none().children(text.map(|text| text.w(width)))
+        }
+        Field::BucketIn => {
+            let ids = [
+                "bucket-in",
+                "bucket-in-previous",
+                "bucket-in-words",
+                "bucket-in-next",
+            ];
+            row.min_w_0().child(choices(start, field, ids, look))
+        }
+        Field::CrossDelim => {
+            let ids = [
+                "cross-delim",
+                "cross-delim-previous",
+                "cross-delim-words",
+                "cross-delim-next",
+            ];
+            row.min_w_0().child(choices(start, field, ids, look))
+        }
     }
 }
 
@@ -214,33 +239,36 @@ fn text(start: &Start, field: Field, id: &'static str, look: &Look) -> Option<St
     Some(frame.h_full().child(text))
 }
 
-/// The current choice between the arrows that change it.
-fn choices(start: &Start, field: Field, look: &Look) -> Stateful<Div> {
+/// The current choice between the arrows that change it. The names are of the
+/// whole, the arrow back, the choice and the arrow on.
+fn choices(
+    start: &Start,
+    field: Field,
+    [id, previous, chosen, next]: [&'static str; 4],
+    look: &Look,
+) -> Stateful<Div> {
     let focused = start.has_keys(StartFocus::Field(field));
-    let id = "bucket-in";
     let turn = |id, turn| {
         let arrow = arrow(id, turn, ARROW_WIDTH, Target::Turn(field, turn), look);
         arrow.text_color(look.paint.colors.accent)
     };
-    let words = look
-        .paint
-        .line("bucket-in-words", status::field_words(start, field));
+    let words = look.paint.line(chosen, status::field_words(start, field));
     let control = unframed(id, Role::Group, focused, look);
     look.clicked(control, Target::Field(field))
-        .aria_label(status::field_label(field))
+        .aria_label(status::field_name(field))
         .flex()
         .flex_shrink(1.)
         .items_center()
         .w(wide(choice_width(field, look)))
         .h_full()
         .overflow_hidden()
-        .child(turn("bucket-in-previous", Turn::Previous))
+        .child(turn(previous, Turn::Previous))
         .child(
             words
-                .debug_selector(|| "bucket-in-words".to_owned())
+                .debug_selector(|| chosen.to_owned())
                 .flex_1()
                 .text_center()
                 .text_size(WORDS_SIZE),
         )
-        .child(turn("bucket-in-next", Turn::Next))
+        .child(turn(next, Turn::Next))
 }

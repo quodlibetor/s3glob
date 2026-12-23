@@ -341,6 +341,7 @@ impl Gui {
             ("bucket", BUCKET, StartBox::Bucket),
             ("endpoint", ENDPOINT, StartBox::Endpoint),
             ("region", REGION, StartBox::Region),
+            ("delimiter", DELIMITER, StartBox::Delimiter),
         ];
         let boxes = boxes.map(|(name, at, id)| {
             (
@@ -362,6 +363,8 @@ impl Gui {
             ("endpoint", ENDPOINT),
             ("region", REGION),
             ("bucket-in", BUCKET_IN),
+            ("delimiter", DELIMITER),
+            ("cross-delim", CROSS_DELIM),
             ("searches", list),
         ]);
         let actions = ["open", "stop"].into_iter().filter_map(|id| {
@@ -381,13 +384,16 @@ impl Gui {
             OPTIONS,
             options_value(words.trim_start_matches(": "), shown),
         ));
-        if frame.bounds("bucket-in").is_some() {
-            let words = frame.labels_in("bucket-in");
+        for (id, at) in [("bucket-in", BUCKET_IN), ("cross-delim", CROSS_DELIM)] {
+            if frame.bounds(id).is_none() {
+                continue;
+            }
+            let words = frame.labels_in(id);
             let [previous, words, next] = &words[..] else {
                 panic!("{words:?}");
             };
             assert_eq!([previous, next], ["(Previous)", "(Next)"]);
-            values.push((BUCKET_IN, value(words, true)));
+            values.push((at, value(words, true)));
         }
         let texts = boxes.iter();
         let texts = texts.filter_map(|(name, at, it)| Some((*at, frame.text(name, it)?)));
@@ -536,6 +542,8 @@ const OPTIONS: At = At::Start(StartFocus::Options);
 const ENDPOINT: At = At::Start(StartFocus::Field(Setting::Endpoint));
 const REGION: At = At::Start(StartFocus::Field(Setting::Region));
 const BUCKET_IN: At = At::Start(StartFocus::Field(Setting::BucketIn));
+const DELIMITER: At = At::Start(StartFocus::Field(Setting::Delimiter));
+const CROSS_DELIM: At = At::Start(StartFocus::Field(Setting::CrossDelim));
 
 const EVERYWHERE: &[At] = &[
     PATTERN,
@@ -554,6 +562,8 @@ const EVERYWHERE: &[At] = &[
     ENDPOINT,
     REGION,
     BUCKET_IN,
+    DELIMITER,
+    CROSS_DELIM,
     At::Start(StartFocus::List),
 ];
 
@@ -600,14 +610,20 @@ const DIFFERS: &[Differs] = &[
     },
     Differs {
         row: IN_A_BOX,
-        at: &[ENDPOINT, REGION],
+        at: &[ENDPOINT, REGION, DELIMITER],
         classes: &[K::ShiftUp],
         does: Does::ByItsKeymap,
     },
     Differs {
         row: LEAVES,
         at: &[ENDPOINT, REGION],
-        classes: &[K::CtrlRight, K::CtrlDown, K::ShiftDown],
+        classes: &[K::CtrlRight],
+        does: Does::ByItsKeymap,
+    },
+    Differs {
+        row: LEAVES,
+        at: &[ENDPOINT, REGION, DELIMITER],
+        classes: &[K::CtrlDown, K::ShiftDown],
         does: Does::ByItsKeymap,
     },
     Differs {
@@ -628,7 +644,7 @@ const DIFFERS: &[Differs] = &[
 const ON_WINDOWS_AND_LINUX: &[Differs] = &[
     Differs {
         row: IN_A_BOX,
-        at: &[TO],
+        at: &[TO, DELIMITER],
         classes: &[K::CtrlChar],
         does: Does::Cuts,
     },
@@ -662,6 +678,7 @@ const ON_A_MAC: &[Differs] = &[
             BUCKET,
             ENDPOINT,
             REGION,
+            DELIMITER,
         ],
         classes: &[K::SuperChar],
         does: Does::Closes,
@@ -671,7 +688,7 @@ const ON_A_MAC: &[Differs] = &[
 const SAYS: &[Says] = &[
     Says {
         row: CTRL_C,
-        at: &[PATTERN, BUCKET, ENDPOINT, REGION],
+        at: &[PATTERN, BUCKET, ENDPOINT, REGION, DELIMITER],
         terminal: "Ctrl-C quit",
         unless_helped: false,
         app: "",
@@ -685,7 +702,7 @@ const SAYS: &[Says] = &[
     },
     Says {
         row: START_SAYS,
-        at: &[BUCKET_IN],
+        at: &[BUCKET_IN, CROSS_DELIM],
         terminal: "Esc: back",
         unless_helped: false,
         app: "Esc: back · q quit",

@@ -96,7 +96,7 @@ fn key_row(
         ListAt::NoRows | ListAt::FirstRow | ListAt::Below => (F::List, does),
     };
     let last = |shown| match shown {
-        true => F::Field(Field::BucketIn),
+        true => F::Field(Field::CrossDelim),
         false => F::Options,
     };
     match (focus, class) {
@@ -117,7 +117,9 @@ fn key_row(
             let (before, after) = match field {
                 Field::Endpoint => (F::Options, F::Field(Field::Region)),
                 Field::Region => (F::Field(Field::Endpoint), F::Field(Field::BucketIn)),
-                Field::BucketIn => (F::Field(Field::Region), F::Button),
+                Field::BucketIn => (F::Field(Field::Region), F::Field(Field::Delimiter)),
+                Field::Delimiter => (F::Field(Field::BucketIn), F::Field(Field::CrossDelim)),
+                Field::CrossDelim => (F::Field(Field::Delimiter), F::Button),
             };
             match (field.text_box(), class) {
                 (_, K::Tab) => (after, O::Nothing),
@@ -259,10 +261,10 @@ fn beside_box(focus: StartFocus, class: KeyClass, rows: bool) -> (StartFocus, Ke
 
 /// Fields that hold "ab" in each text, with the cursor `at`.
 fn fields_at(at: usize) -> Fields {
-    let mut fields = Fields::of(&opts(&["--region="]));
-    for field in [Field::Endpoint, Field::Region] {
+    let mut fields = Fields::of(&opts(&[]));
+    for field in [Field::Endpoint, Field::Region, Field::Delimiter] {
         let text = "ab".to_owned();
-        fields.act(field, TextAct::Replace { range: 0..0, text });
+        fields.act(field, TextAct::Replace { range: 0..99, text });
         fields.act(
             field,
             TextAct::Select {
@@ -286,9 +288,11 @@ fn start_key_table_is_exhaustive() {
         F::Field(Field::Endpoint) => 4,
         F::Field(Field::Region) => 5,
         F::Field(Field::BucketIn) => 6,
-        F::List => 7,
+        F::Field(Field::Delimiter) => 7,
+        F::Field(Field::CrossDelim) => 8,
+        F::List => 9,
     };
-    check!(F::ALL.map(index) == [0, 1, 2, 3, 4, 5, 6, 7]);
+    check!(F::ALL.map(index) == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
     let lists = [
         ListAt::NoRows,
         ListAt::FirstRow,
@@ -345,7 +349,8 @@ struct Seen {
     says: Vec<String>,
     shown: bool,
     settings: Settings,
-    bucket_in: &'static str,
+    choices: [&'static str; 2],
+    delimiter: String,
 }
 
 fn seen(start: &Start) -> Seen {
@@ -356,8 +361,10 @@ fn seen(start: &Start) -> Seen {
         connecting: start.is_connecting(),
         says: says(start),
         shown: start.shows_fields(),
-        settings: start.fields().said(),
-        bucket_in: status::field_words(start, Field::BucketIn),
+        settings: start.fields().said().0,
+        choices: [Field::BucketIn, Field::CrossDelim]
+            .map(|field| status::field_words(start, field)),
+        delimiter: start.text_of(StartBox::Delimiter).value().to_owned(),
     }
 }
 
@@ -369,7 +376,7 @@ async fn nothing_else_acts_while_it_connects() {
     use StartFocus as F;
     // No key opens a bucket from the line of the options.
     for from in F::ALL.into_iter().filter(|from| *from != F::Options) {
-        let types = matches!(from, F::Box | F::Field(Field::Endpoint | Field::Region));
+        let types = from == F::Box || matches!(from, F::Field(field) if field.text_box().is_some());
         let connecting = async || {
             let (mut start, mut probe) = screen(Keymap::Terminal).await;
             match from {
@@ -687,7 +694,7 @@ async fn the_box_takes_what_the_argument_takes() {
         let want = split_pattern(text).ok().map(|arg| Wanted {
             arg,
             access: Access::Usual,
-            settings: start.fields().said(),
+            settings: start.fields().said().0,
             was_at: None,
         });
         check!(got == want, "{text:?}");
@@ -1079,6 +1086,7 @@ async fn the_words_fit_80_columns_and_name_keys_that_act() {
                 | Refusal::WrongRegion
                 | Refusal::BadEndpoint(_)
                 | Refusal::BadRegion { .. }
+                | Refusal::BadDelimiter
                 | Refusal::OtherEndpoint { .. }
         );
         check!((hint == "Enter: open what you type") == anew, "{refusal:?}");

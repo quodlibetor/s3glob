@@ -82,6 +82,7 @@ impl StartScreen {
                 bucket: page::text_box(StartBox::Bucket, cx),
                 endpoint: page::text_box(StartBox::Endpoint, cx),
                 region: page::text_box(StartBox::Region, cx),
+                delimiter: page::text_box(StartBox::Delimiter, cx),
             },
             wires: Wires::new(Feed::Loop, window, cx),
         }
@@ -146,7 +147,12 @@ impl StartScreen {
 
 impl Page for StartScreen {
     type Box = StartBox;
-    const BOXES: &'static [StartBox] = &[StartBox::Bucket, StartBox::Endpoint, StartBox::Region];
+    const BOXES: &'static [StartBox] = &[
+        StartBox::Bucket,
+        StartBox::Endpoint,
+        StartBox::Region,
+        StartBox::Delimiter,
+    ];
 
     fn wires(&self) -> &Wires {
         &self.wires
@@ -168,7 +174,9 @@ impl Page for StartScreen {
     fn line(&self, id: StartBox) -> Option<&LineBox> {
         let shown = match id {
             StartBox::Bucket => true,
-            StartBox::Endpoint | StartBox::Region => self.start.shows_fields(),
+            StartBox::Endpoint | StartBox::Region | StartBox::Delimiter => {
+                self.start.shows_fields()
+            }
         };
         shown.then(|| self.start.text_of(id))
     }
@@ -217,6 +225,7 @@ impl Page for StartScreen {
                 StartBox::Bucket => Target::Box,
                 StartBox::Endpoint => Target::Field(Field::Endpoint),
                 StartBox::Region => Target::Field(Field::Region),
+                StartBox::Delimiter => Target::Field(Field::Delimiter),
             }),
             BoxAct::Text(act) => Input::Text(id, act),
         };

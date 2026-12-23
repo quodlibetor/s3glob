@@ -6,8 +6,9 @@ use assert2::check;
 use aws_sdk_s3::presigning::PresigningConfig;
 
 use super::*;
-use crate::app::driver::Held;
+use crate::app::driver::{Driver, Held, Phase, Viewport};
 use crate::app::input::KeyClass;
+use crate::app::key::{Key, KeyCode, Modifiers};
 use crate::app::line_edit::TextAct;
 use crate::app::start::{
     Field, Flow, Input, Start, StartBox, StartConfig, StartViewport, Target, Turn,
@@ -185,7 +186,8 @@ const STEPS: &str = "TEST_STEPS";
 const FLAGS: &str = "TEST_FLAGS";
 
 /// A whole start screen, over the log and the `~/.aws` of its home, that does
-/// each step and waits for what it began. It says the last message.
+/// each step and waits for what it began. It says the last message, or that a
+/// bucket opened and what the glob matched there.
 #[tokio::test]
 async fn screen_of_a_child() {
     let (Ok(steps), Ok(flags)) = (std::env::var(STEPS), std::env::var(FLAGS)) else {
@@ -215,7 +217,7 @@ async fn screen_of_a_child() {
             held: Held::No,
         })
     };
-    let mut opened = false;
+    let mut opened = None;
     for step in steps.split(", ") {
         let (act, of) = step.split_once(' ').unwrap_or((step, ""));
         match act {
@@ -256,6 +258,11 @@ async fn screen_of_a_child() {
                 start.apply(Input::Click(Target::Change(Turn::Next)));
                 start.apply(Input::Click(Target::Box));
             }
+            "key" => {
+                let key = Key::new(KeyCode::Char(of.parse().unwrap()), Modifiers::NONE);
+                let held = Held::No;
+                start.apply(Input::Key { key, held });
+            }
             "bucket-in" => {
                 start.apply(Input::Click(Target::Turn(Field::BucketIn, Turn::Next)));
             }
@@ -263,19 +270,33 @@ async fn screen_of_a_child() {
             "undo" => drop(start.apply(Input::Text(StartBox::Endpoint, TextAct::Undo))),
             _ => unreachable!("{step}"),
         }
-        while start.is_connecting() && !opened {
+        while start.is_connecting() && opened.is_none() {
             let input = start.next_input().await;
-            opened = matches!(start.apply(input), Flow::Open(_));
+            if let Flow::Open(connected) = start.apply(input) {
+                opened = Some(connected);
+            }
         }
     }
     let lines = status::start_message(&start, &Chars(1), 200);
     let lines: Vec<String> = lines.into_iter().map(|said| said.words).collect();
-    let text = if opened {
-        "opened".to_owned()
-    } else {
-        lines.join("\n")
+    let text = match opened {
+        Some(connected) => format!("opened{}", matches(*connected).await),
+        None => lines.join("\n"),
     };
     std::fs::write(said, text).unwrap();
+}
+
+/// The results of the search that the bucket opens with.
+async fn matches(connected: Connected) -> String {
+    let config = connected.into_config(Arc::new(WallClock), Keymap::Linux);
+    let mut driver = Driver::new(config, Viewport::default());
+    while matches!(driver.app().view().phase(), Phase::Running(_)) {
+        let input = driver.next_input().await;
+        driver.apply(input);
+    }
+    let view = driver.app().view();
+    let rows = (0..view.results_len()).filter_map(|index| view.results_row(index));
+    rows.map(|row| format!(" {}", row.key())).collect()
 }
 
 impl Home {
@@ -389,4 +410,44 @@ async fn nothing_on_the_screen_signs() {
         .await;
     check!(signed_with(&store) == vec![None; 10], "{said}");
     check!(signed_with(&typed) == vec![None; 2], "{said}");
+}
+
+/// A listing of the keys `a/x` and `a|x`, by the delimiter that it asks for.
+fn lists_two(request: &str) -> (u16, &'static str, String) {
+    let file = |key: &str| {
+        let time = "2026-01-01T00:00:00Z";
+        format!(
+            "<Contents><Key>{key}</Key><Size>1</Size><LastModified>{time}</LastModified></Contents>"
+        )
+    };
+    let prefix = |key: &str| format!("<CommonPrefixes><Prefix>{key}</Prefix></CommonPrefixes>");
+    let listed = if request.contains("delimiter=%2F") {
+        prefix("a/") + &file("a|x")
+    } else if request.contains("delimiter=%7C") {
+        file("a/x") + &prefix("a|")
+    } else {
+        file("a/x") + &file("a|x")
+    };
+    let answer = format!("<ListBucketResult><KeyCount>2</KeyCount>{listed}</ListBucketResult>");
+    (200, "", answer)
+}
+
+/// The one that was typed decides what a glob matches in the bucket.
+#[tokio::test]
+async fn a_typed_delimiter_decides_what_a_glob_matches() {
+    let store = Store::new(lists_two).await;
+    let url = store.url();
+    let mut env = KEYS.to_vec();
+    env.push(("AWS_ENDPOINT_URL", &url));
+    let home = Home::new("", &env);
+    for (steps, matched) in [
+        ("type bkt/a*x, enter", "opened a|x"),
+        (
+            "type bkt/a*x, options, tab, tab, tab, tab, key |, enter",
+            "opened a/x",
+        ),
+    ] {
+        let said = store.while_it(home.screen("", steps)).await;
+        check!(said == matched, "{steps}");
+    }
 }

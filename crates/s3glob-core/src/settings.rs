@@ -12,7 +12,12 @@ use crate::query_log::Place;
 /// The region that is asked when nobody has said one.
 pub(crate) const PLAIN_REGION: &str = "us-east-1";
 /// The delimiter of nearly every bucket.
-pub(crate) const PLAIN_DELIMITER: char = '/';
+pub(crate) const PLAIN_DELIMITER: char = match PLAIN_DELIMITER_TEXT.as_bytes() {
+    [one] => *one as char,
+    _ => panic!("the delimiter is one ASCII character"),
+};
+/// [`PLAIN_DELIMITER`], for what draws it.
+pub(crate) const PLAIN_DELIMITER_TEXT: &str = "/";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Settings {

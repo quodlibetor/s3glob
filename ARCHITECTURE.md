@@ -4828,7 +4828,9 @@ isn't told the rows, and no key means "the field below".
   one with choices, as with the sign-in control. A field that is left keeps its cursor. Which
   modifiers an arrow may have as it leaves is `leaves_box`'s, as for the box.
 - **Delimiter has its text selected when a key brings the keys to it**, so that the character
-  typed takes its place. An arrow first drops the selection, as in every box.
+  typed takes its place. So do a remedy, and an attempt that ends there. An arrow first drops
+  the selection, as in every box, and it goes with the keys. It is the one that a terminal's
+  box shows, reversed.
 - Down in the box still goes to the list, past the fields.
 - **A field that takes text is a `LineBox`** with everything that a text box has: the keymap,
   selection, undo, the clipboard, paste, the mouse and the input method. `types_in_box` and
@@ -4977,9 +4979,11 @@ puts it back to be changed.
 | No refusal asks for a restart, and each control that one names has the keys after Tab | `each_remedy_is_where_tab_goes`, for every `Refusal` and both values of `sign_in_changes` |
 | Every field is reached, Tab and Shift-Tab undo each other, and no hidden field has the keys | `every_field_is_reached`: a walk from each focus, by Tab and by the arrows, closed and open, with and without rows |
 | No key depends on where a row breaks | type: `handle_key` has no rows and no width; `app::agreement`, whose TUI and window break them differently |
-| No field is split, lost or out of order, and there are no more rows than putting each where it first fits gives | `prop_the_fields_flow`: `start::flow` over any widths; `two_rows_at_80_columns`: the table's columns, each side of each bound, and a window of 1100 and of 800 pixels |
+| No field is split, lost or out of order, and there are no more rows than putting each where it first fits gives | `prop_the_fields_flow`: `start::flow` over any widths; the table's columns are in the test of the clicks, below, with a window of 1100 and of 800 pixels |
 | Nothing moves as a value changes | `a_choice_changes_only_its_word`, in each app |
-| What is drawn is what is clicked, wherever the rows break | `a_click_is_on_what_is_drawn_there`, open, at 200, 80, 60 and 45 columns; in a window at 800 pixels |
+| What is drawn is what is clicked, wherever the rows break | `a_click_on_the_options_is_on_what_is_drawn_there`: in a terminal at each side of each bound of the table, in a window at four widths |
+| A click on a refusal's words does what Tab does | `a_click_on_a_refusal_goes_to_what_helps`, in each app |
+| The delimiter that is typed is the one that counts | `a_typed_delimiter_decides_what_a_glob_matches`, from the field to the results of a `Driver`; `a_key_to_the_delimiter_selects_it` |
 
 #### Connecting, and why it fails
 
@@ -5191,24 +5195,17 @@ own, which has a home and an environment of the test's and nothing of the person
 
 #### Its changes
 
-**To come: the rest of *The options***. The store's three fields are in, with what
+**To come: the rest of *The options***. The line and its five fields are in, with what
 *Connecting, and why it fails* has for them, and with cases in `app::agreement` (*What the GUI
-adds § What shows that the apps agree*). Until the first part below the delimiter and what `?`
-matches are the flags', the closed line names "endpoint, region", and says the other two if they
-aren't plain. A row brings back its text, its sign-in and, once agreed to, its endpoint; the
-region and where the bucket goes stay as the person last set them. Three parts, each of which can
-land alone, bring their states and fields to `app::agreement` (its values, which field has the
-keys, the hints and the order; not the rows, which each app's widths decide), and run the tests
-that their invariants name:
+adds § What shows that the apps agree*). Until the parts below, an open bucket doesn't show what
+was set, and a row says nothing of it: it brings back its text, its sign-in and, once agreed to,
+its endpoint, and the other fields stay as the person last set them. Two parts, each of which
+can land alone, bring their states to `app::agreement`, and run the tests that their invariants
+name:
 
-1. **The matches.** Delimiter and ? and [!a], and `every_option_has_a_control_or_a_reason`,
-   which holds only from here. Through a `Driver`: a
-   delimiter that was typed decides what a glob matches. *If nothing follows*: every option
-   that needs a control has one, and the start screen shows and can undo each. A row still says
-   nothing of them, and an open bucket doesn't show them.
-2. **The open bucket's words**, after its name. *If nothing follows*: a setting is shown wherever
+1. **The open bucket's words**, after its name. *If nothing follows*: a setting is shown wherever
    it is in force. A row is run with what the fields say.
-3. **The row.** The four fields of a log line, and what a picked row brings back. It comes last,
+2. **The row.** The four fields of a log line, and what a picked row brings back. It comes last,
    since what a row sets needs a control that undoes it and words that show it.
 
 Left out: filtering the list by what is typed, which can come later; a way back to the
@@ -6685,7 +6682,7 @@ platform's own:
 a terminal with a real Meta key.
 
 Modifiers match exactly, so Shift with an arrow or Home does nothing (a
-terminal's box shows no selection). In the pattern box `handle_key`'s own rows come first: Tab,
+terminal's box shows none but the start screen's delimiter). In the pattern box `handle_key`'s own rows come first: Tab,
 Shift-Tab, Enter, Down, Ctrl-C, and Right at the end of the text keep
 their table meaning, and `C-f` at the end of the text does nothing (only
 the arrow crosses to the button). `C-d` deletes, as in readline

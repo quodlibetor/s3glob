@@ -272,6 +272,7 @@ pub(crate) fn refusals_to_open() -> Vec<Refusal> {
         Refusal::BadRegion {
             region: "us east".to_owned(),
         },
+        Refusal::BadDelimiter,
         Refusal::BadName {
             bucket: "arn:aws:s3:::my-bucket".to_owned(),
             detail: "Invalid ARN: Unrecognized format: arn:aws:s3:::my-bucket (type: my-bucket)"
@@ -291,7 +292,7 @@ pub(crate) fn refusals_to_open() -> Vec<Refusal> {
         },
     ];
     let kinds: std::collections::BTreeSet<usize> = all.iter().map(index_of).collect();
-    assert!(kinds.into_iter().eq(0..15));
+    assert!(kinds.into_iter().eq(0..16));
     all
 }
 
@@ -320,6 +321,7 @@ fn index_of(refusal: &Refusal) -> usize {
         Refusal::WrongRegion => 9,
         Refusal::BadEndpoint(BadEndpoint::Typed | BadEndpoint::Set | BadEndpoint::Fips) => 10,
         Refusal::BadRegion { region: _ } => 14,
+        Refusal::BadDelimiter => 15,
         Refusal::BadName {
             bucket: _,
             detail: _,

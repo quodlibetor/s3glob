@@ -18,6 +18,8 @@ const GAP: usize = 2;
 /// Brackets around so many characters.
 const REGION_BOX: usize = 15 + 2;
 const LEAST_ENDPOINT_BOX: usize = 20 + 2;
+/// Its character, and the cursor after it.
+const DELIMITER_BOX: usize = 2 + 2;
 
 /// Where the options are drawn, in as many rows as they were given.
 #[derive(Debug, Clone, Default)]
@@ -47,7 +49,8 @@ fn width(field: Field, whole: usize) -> usize {
         + match field {
             Field::Endpoint => name_width() + start::least_endpoint(whole, LEAST_ENDPOINT_BOX),
             Field::Region => REGION_BOX,
-            Field::BucketIn => 2 * usize::from(ARROW_WIDTH) + widest,
+            Field::Delimiter => DELIMITER_BOX,
+            Field::BucketIn | Field::CrossDelim => 2 * usize::from(ARROW_WIDTH) + widest,
         }
 }
 
@@ -195,7 +198,7 @@ fn parts(field: Field, area: Rect) -> [Rect; 4] {
 }
 
 /// The text of a field, or `empty` while it has none, and the cursor while it
-/// has the keys.
+/// has the keys. No key of a terminal selects a part of one.
 fn draw_text(
     frame: &mut Frame,
     text: &LineBox,
@@ -208,7 +211,11 @@ fn draw_text(
         frame.render_widget(Paragraph::new(empty.dark_gray()), area);
     } else {
         let view = LineView::new(None, text.value(), text.cursor(), area.width.into());
-        frame.render_widget(Paragraph::new(view.line()).style(style), area);
+        let line = match text.selected_text() {
+            Some(_) => view.line().reversed(),
+            None => view.line(),
+        };
+        frame.render_widget(Paragraph::new(line).style(style), area);
     }
     if has_keys && !area.is_empty() {
         let view = LineView::new(None, text.value(), text.cursor(), area.width.into());

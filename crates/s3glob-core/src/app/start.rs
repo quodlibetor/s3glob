@@ -239,6 +239,8 @@ impl StartFocus {
         StartFocus::Field(Field::Endpoint),
         StartFocus::Field(Field::Region),
         StartFocus::Field(Field::BucketIn),
+        StartFocus::Field(Field::Delimiter),
+        StartFocus::Field(Field::CrossDelim),
         StartFocus::List,
     ];
 
@@ -275,6 +277,7 @@ impl StartBox {
             StartBox::Bucket => StartFocus::Box,
             StartBox::Endpoint => StartFocus::Field(Field::Endpoint),
             StartBox::Region => StartFocus::Field(Field::Region),
+            StartBox::Delimiter => StartFocus::Field(Field::Delimiter),
         }
     }
 }
@@ -646,6 +649,7 @@ impl Start {
             StartBox::Bucket => &self.text,
             StartBox::Endpoint => self.fields.endpoint(),
             StartBox::Region => self.fields.region(),
+            StartBox::Delimiter => self.fields.delimiter(),
         }
     }
 
@@ -878,8 +882,13 @@ impl Start {
     /// Apply `input`: S1 to S23 of ARCHITECTURE.md § The start screen §
     /// States. Must be called inside a tokio runtime.
     pub fn apply(&mut self, input: Input) -> Flow {
-        let before = self.action();
+        let (before, focus) = (self.action(), self.focus);
+        let in_text = matches!(input, Input::Click(Target::Field(_)) | Input::Text(_, _));
         let flow = self.apply_input(input);
+        if (self.action(), self.focus) != (before, focus) {
+            let has_keys = self.has_keys(StartFocus::Field(Field::Delimiter));
+            self.fields.select_delimiter(has_keys && !in_text);
+        }
         if self.action() != before {
             self.acts_since = Some(Instant::now());
         }
@@ -902,6 +911,7 @@ impl Start {
                         StartBox::Bucket => self.text.act(act),
                         StartBox::Endpoint => self.fields.act(Field::Endpoint, act),
                         StartBox::Region => self.fields.act(Field::Region, act),
+                        StartBox::Delimiter => self.fields.act(Field::Delimiter, act),
                     };
                     return self.on_outcome(edited(applied));
                 }
@@ -1046,6 +1056,7 @@ impl Start {
             connect::Remedy::Endpoint => Field::Endpoint,
             connect::Remedy::Region => Field::Region,
             connect::Remedy::BucketIn => Field::BucketIn,
+            connect::Remedy::Delimiter => Field::Delimiter,
             connect::Remedy::UsePlace(place) => {
                 self.fields.offer(&place);
                 self.state = State::Choosing(None);

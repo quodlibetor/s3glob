@@ -56,6 +56,8 @@ pub(crate) enum Refusal {
     BadRegion {
         region: String,
     },
+    /// It has more than one character.
+    BadDelimiter,
     /// The SDK can't make a request for it, whatever store there is.
     BadName {
         bucket: String,
@@ -91,6 +93,7 @@ pub(crate) enum Remedy {
     Endpoint,
     Region,
     BucketIn,
+    Delimiter,
     /// The endpoint, with this place's put in it.
     UsePlace(Place),
 }
@@ -187,6 +190,7 @@ impl Refusal {
             } => bucket_in_host.then_some(Remedy::BucketIn),
             Refusal::WrongRegion | Refusal::BadRegion { region: _ } => Some(Remedy::Region),
             Refusal::BadEndpoint(_) => Some(Remedy::Endpoint),
+            Refusal::BadDelimiter => Some(Remedy::Delimiter),
             Refusal::OtherEndpoint { was, now: _ } => Some(Remedy::UsePlace(was.clone())),
             Refusal::NothingNamed
             | Refusal::NoSuchBucket { bucket: _ }

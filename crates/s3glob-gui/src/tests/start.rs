@@ -262,7 +262,7 @@ async fn the_start_screen_is_drawn() {
             "(Previous)",
             "AWS default",
             "(Next)",
-            "(Options: endpoint, region)",
+            "(Options: endpoint, region, delimiter)",
             "Recent searches · 5",
             "logs/2026-*/*.gz  42 matches · ran 1h ago",
             &format!("{GOES}  24 matches · ran 2h ago · no credentials"),
@@ -381,7 +381,7 @@ async fn a_list_with_no_rows_says_why_and_none_is_not_there() {
             "[]",
             "(Open)",
             "no credentials",
-            "(Options: endpoint, region)",
+            "(Options: endpoint, region, delimiter)",
             "Enter: open what you type · Tab: sign in"
         ]
     );

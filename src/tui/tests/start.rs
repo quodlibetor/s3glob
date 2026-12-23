@@ -270,7 +270,7 @@ async fn the_start_screen_is_drawn() {
 ┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
 ┃…adC/2026/001/*/OR_ABI-L1b-RadC-M6C01_G16*.nc ┃│ Open ││◂   no credentials   ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
-  ▸ Options  endpoint, region                                                   
+  ▸ Options  endpoint, region, delimiter                                        
 ┌ Recent searches · 5 ─────────────────────────────────────────────────────────┐
 │  logs/2026-*/*.gz                                     42 matches · ran 1h ago│
 │  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
@@ -363,14 +363,14 @@ async fn two_rows_at_80_columns() {
         rows.map(|line| line.trim_end().to_owned())
             .collect::<Vec<_>>()
     };
-    assert_eq!(rows(&screen), [" >▸ Options  endpoint, region"]);
+    assert_eq!(rows(&screen), [" >▸ Options  endpoint, region, delimiter"]);
     press(&mut screen, KeyCode::Right);
     press(&mut screen, KeyCode::Right);
     assert_eq!(
         rows(&screen),
         [
             "  ▾ Options >Endpoint [AWS, unless set elsewhere     ]  Region [us-east-1      ]",
-            "  Bucket in ◂ auto (host name) ▸",
+            "  Bucket in ◂ auto (host name) ▸  Delimiter [/ ]  ? and [!a] ◂    match it    ▸",
         ]
     );
     for c in "http://minio:9000".chars() {
@@ -380,7 +380,7 @@ async fn two_rows_at_80_columns() {
         rows(&screen),
         [
             "  ▾ Options >Endpoint [http://minio:9000             ]  Region [us-east-1      ]",
-            "  Bucket in ◂    auto (path)   ▸",
+            "  Bucket in ◂    auto (path)   ▸  Delimiter [/ ]  ? and [!a] ◂    match it    ▸",
         ]
     );
     let (x, y) = place(&drawn(&screen, size), "Options");
@@ -427,7 +427,16 @@ async fn a_choice_changes_only_its_word() {
 /// rows, and the list under them is still clicked where it is drawn.
 #[tokio::test(start_paused = true)]
 async fn a_click_on_the_options_is_on_what_is_drawn_there() {
-    for (width, rows) in [(200, 1), (80, 2), (60, 2), (45, 3)] {
+    for (width, rows) in [
+        (181, 1),
+        (180, 2),
+        (79, 2),
+        (78, 3),
+        (58, 3),
+        (57, 4),
+        (47, 4),
+        (46, 5),
+    ] {
         let size = Size::new(width, 24);
         let (mut screen, mut probe) = screen(width, 24).await;
         let (x, y) = place(&drawn(&screen, size), "▸ Options");
@@ -447,6 +456,8 @@ async fn a_click_on_the_options_is_on_what_is_drawn_there() {
             (Field::Endpoint, ']'),
             (Field::Region, ']'),
             (Field::BucketIn, '▸'),
+            (Field::Delimiter, ']'),
+            (Field::CrossDelim, '▸'),
         ] {
             let (x, y) = place(&lines, status::field_label(field));
             let row = lines[usize::from(y)].chars().skip(x.into());

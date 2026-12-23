@@ -225,7 +225,7 @@ impl Sheet {
     pub(super) fn open(settings: &SheetSettings, offer: Offer, keymap: Keymap) -> Self {
         let Offer { about, first } = offer;
         let SheetSettings { to, paths, flatten } = settings;
-        // A terminal's box shows no selection.
+        // A terminal's sheet draws no selection.
         let (text, untouched) = match keymap {
             Keymap::Terminal => (LineBox::new(to.clone()), true),
             Keymap::Mac | Keymap::Windows | Keymap::Linux => (LineBox::selected(to.clone()), false),

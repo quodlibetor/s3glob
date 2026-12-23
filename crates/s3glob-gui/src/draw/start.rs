@@ -116,6 +116,7 @@ pub struct TextBoxes {
     pub bucket: Entity<TextBox>,
     pub endpoint: Entity<TextBox>,
     pub region: Entity<TextBox>,
+    pub delimiter: Entity<TextBox>,
 }
 
 impl TextBoxes {
@@ -124,6 +125,7 @@ impl TextBoxes {
             StartBox::Bucket => &self.bucket,
             StartBox::Endpoint => &self.endpoint,
             StartBox::Region => &self.region,
+            StartBox::Delimiter => &self.delimiter,
         }
     }
 }

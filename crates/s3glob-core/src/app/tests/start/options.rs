@@ -10,6 +10,8 @@ use crate::app::start::Remedy;
 const ENDPOINT: StartFocus = StartFocus::Field(Field::Endpoint);
 const REGION: StartFocus = StartFocus::Field(Field::Region);
 const BUCKET_IN: StartFocus = StartFocus::Field(Field::BucketIn);
+const DELIMITER: StartFocus = StartFocus::Field(Field::Delimiter);
+const CROSS_DELIM: StartFocus = StartFocus::Field(Field::CrossDelim);
 
 /// A screen of an app started with these flags, with the rows of [`LOG`].
 async fn with_flags(flags: &[&str]) -> (Start, StartProbe) {
@@ -63,6 +65,7 @@ async fn each_remedy_is_where_tab_goes() {
             Refusal::OtherEndpoint { .. } => (ENDPOINT, "Tab: use AWS"),
             Refusal::BadEndpoint(_) => (ENDPOINT, "Tab: endpoint"),
             Refusal::WrongRegion | Refusal::BadRegion { .. } => (REGION, "Tab: region"),
+            Refusal::BadDelimiter => (DELIMITER, "Tab: delimiter"),
             Refusal::Unreachable {
                 bucket_in_host: true,
                 ..
@@ -221,7 +224,7 @@ async fn the_fields_say_what_is_opened_with() {
     let (mut start, mut probe) = screen(Keymap::Linux).await;
     enter("b", &mut start);
     let plain = probe.attempted().unwrap().wanted.settings;
-    check!(plain == Fields::of(&opts(&[])).said());
+    check!(plain == Fields::of(&opts(&[])).said().0);
     press(&mut start, KeyClass::Esc);
     let words = |start: &Start| status::field_words(start, Field::BucketIn);
     // By itself it follows the endpoint, whatever is typed later.
@@ -259,6 +262,27 @@ async fn the_fields_say_what_is_opened_with() {
     let all = status::field_choices(Field::BucketIn);
     check!(all.contains(&words(&start)));
 
+    // A delimiter of two characters sends nothing either.
+    for (text, delimiter) in [("|", '|'), (" ", ' '), ("", '/'), ("ø", 'ø')] {
+        fill(&mut start, StartBox::Delimiter, text);
+        check!(opened(&mut start, &mut probe).delimiter == delimiter);
+    }
+    fill(&mut start, StartBox::Delimiter, "||");
+    press(&mut start, KeyClass::Enter);
+    check!(probe.attempted().is_none() && start.focus() == StartFocus::Box);
+    check!(says(&start)[0] == "The delimiter is one character");
+    start.apply(Input::Click(Target::Options));
+    let (line, changed) = status::options_words(&start, &Chars(1), 78);
+    check!(changed && line.contains("delimiter “||”"), "{line}");
+    fill(&mut start, StartBox::Delimiter, "/");
+    let cross = |start: &Start| status::field_words(start, Field::CrossDelim);
+    for (said, cross_delim) in [("don't match it", false), ("match it", true)] {
+        start.apply(Input::Click(Target::Turn(Field::CrossDelim, Turn::Next)));
+        check!(cross(&start) == said && start.focus() == CROSS_DELIM);
+        check!(opened(&mut start, &mut probe).cross_delim == cross_delim);
+        check!(status::field_choices(Field::CrossDelim).contains(&said));
+    }
+
     // One that is no address sends nothing, and says so where it is.
     for text in ["minio:9000", "http://me:hunter2@minio", "http://minio/?a=b"] {
         fill(&mut start, StartBox::Endpoint, text);
@@ -280,13 +304,106 @@ async fn the_fields_say_what_is_opened_with() {
     }
 }
 
+/// A key that brings the keys to the delimiter selects it, so that the character
+/// typed takes its place, and an arrow first drops that. A press in it doesn't.
+#[tokio::test(start_paused = true)]
+async fn a_key_to_the_delimiter_selects_it() {
+    for keymap in [
+        Keymap::Terminal,
+        Keymap::Mac,
+        Keymap::Windows,
+        Keymap::Linux,
+    ] {
+        let (mut start, mut probe) = screen(keymap).await;
+        start.apply(Input::Click(Target::Options));
+        let selected = |start: &Start| start.text_of(StartBox::Delimiter).selected_text();
+        for (from, key) in [
+            (Field::BucketIn, KeyClass::Tab),
+            (Field::CrossDelim, KeyClass::BackTab),
+        ] {
+            start.apply(Input::Click(Target::Field(from)));
+            press(&mut start, key);
+            check!(selected(&start).as_deref() == Some("/"), "{keymap:?}");
+            press(&mut start, KeyClass::Right);
+            check!(selected(&start).is_none() && start.focus() == DELIMITER);
+            press(&mut start, KeyClass::Right);
+            check!(start.focus() == CROSS_DELIM);
+        }
+        press(&mut start, KeyClass::BackTab);
+        press(&mut start, KeyClass::Char);
+        let typed = start.text_of(StartBox::Delimiter).value().to_owned();
+        check!(typed.chars().count() == 1 && typed != "/", "{keymap:?}");
+        start.apply(Input::Click(Target::Box));
+        start.apply(Input::Click(Target::Field(Field::Delimiter)));
+        check!(selected(&start).is_none());
+        press(&mut start, KeyClass::Tab);
+        press(&mut start, KeyClass::BackTab);
+        start.apply(Input::Click(Target::Box));
+        check!(selected(&start).is_none(), "{keymap:?}");
+
+        // So does the one that follows a refusal.
+        fill(&mut start, StartBox::Delimiter, "ab");
+        start.apply(Input::Click(Target::Box));
+        enter("b", &mut start);
+        check!(probe.attempted().is_none());
+        press(&mut start, KeyClass::Tab);
+        check!(selected(&start).as_deref() == Some("ab"), "{keymap:?}");
+    }
+}
+
+/// Each argument of the apps' is in ARCHITECTURE.md § The options with its
+/// control or why it has none, and each that is there is one. An argument and
+/// its opposite are one option.
+#[test]
+fn every_option_has_a_control_or_a_reason() {
+    use clap::CommandFactory as _;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ARCHITECTURE.md");
+    let text = std::fs::read_to_string(path).unwrap();
+    let (_, table) = text.split_once("| Option or variable |").unwrap();
+    let rows = table.lines().skip(2);
+    let (mut listed, mut controls) = (Vec::new(), Vec::new());
+    for row in rows.take_while(|line| line.starts_with('|')) {
+        let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+        let [_, names, control, why, _] = cells[..] else {
+            panic!("{row}");
+        };
+        check!(!control.is_empty() && !why.is_empty(), "{names}");
+        controls.push(control);
+        listed.extend(names.split('`').skip(1).step_by(2));
+    }
+    for field in Field::ALL {
+        let label = status::field_label(field);
+        check!(controls.contains(&label), "{label}");
+    }
+    let option = |flag: &str| flag.replacen("--no-", "--", 1);
+    let mut known = Vec::new();
+    for argument in GuiOpts::command().get_arguments() {
+        let long = argument.get_long().map(|long| option(&format!("--{long}")));
+        let short = argument.get_short().map(|short| format!("-{short}"));
+        let names: Vec<String> = match argument.get_env() {
+            // It is there for the variable alone.
+            Some(name) => vec![name.to_str().unwrap().to_owned()],
+            None => long.into_iter().chain(short).collect(),
+        };
+        // The box, and what `s3glob gui` alone says.
+        let is_none = argument.get_id() == "pattern"
+            || argument.get_long() == Some(crate::options::STARTED_BY_S3GLOB);
+        let is_listed = listed.iter().any(|flag| names.contains(&option(flag)));
+        check!(is_listed != is_none, "{names:?}");
+        known.extend(names);
+    }
+    for flag in listed.into_iter().filter(|name| name.starts_with('-')) {
+        check!(known.contains(&option(flag)), "{flag}");
+    }
+}
+
 /// Each setting that isn't plain is said, alone and with the others, and what
 /// has no room is counted.
 #[tokio::test(start_paused = true)]
 async fn a_changed_setting_shows() {
     let line = |start: &Start, width| status::options_words(start, &Chars(1), width);
     let (mut start, _probe) = screen(Keymap::Linux).await;
-    check!(line(&start, 78) == ("endpoint, region".to_owned(), false));
+    check!(line(&start, 78) == ("endpoint, region, delimiter".to_owned(), false));
     start.apply(Input::Click(Target::Options));
     check!(line(&start, 78) == (String::new(), false));
     for (flags, endpoint, region, says) in [

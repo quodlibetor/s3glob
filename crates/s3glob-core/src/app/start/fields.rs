@@ -9,7 +9,7 @@ use super::Turn;
 use crate::connect::{Access, BadEndpoint, Refusal};
 use crate::options::GlobalOpts;
 use crate::query_log::Place;
-use crate::settings::{Endpoint, PLAIN_REGION, Settings, TypedUrl};
+use crate::settings::{Endpoint, PLAIN_DELIMITER, PLAIN_REGION, Settings, TypedUrl};
 
 /// What stands for AWS itself in the endpoint's field, in either case.
 const AWS: &str = "AWS";
@@ -21,18 +21,28 @@ pub enum Field {
     Region,
     /// Where the bucket goes: in the host name or in the path.
     BucketIn,
+    Delimiter,
+    /// Whether `?` and `[!a]` match the delimiter.
+    CrossDelim,
 }
 
 impl Field {
     /// In their order.
-    pub const ALL: [Field; 3] = [Field::Endpoint, Field::Region, Field::BucketIn];
+    pub const ALL: [Field; 5] = [
+        Field::Endpoint,
+        Field::Region,
+        Field::BucketIn,
+        Field::Delimiter,
+        Field::CrossDelim,
+    ];
 
     /// The box of one that takes text. The others have choices.
     pub fn text_box(self) -> Option<StartBox> {
         match self {
             Field::Endpoint => Some(StartBox::Endpoint),
             Field::Region => Some(StartBox::Region),
-            Field::BucketIn => None,
+            Field::Delimiter => Some(StartBox::Delimiter),
+            Field::BucketIn | Field::CrossDelim => None,
         }
     }
 }
@@ -44,6 +54,7 @@ pub enum StartBox {
     Bucket,
     Endpoint,
     Region,
+    Delimiter,
 }
 
 /// Where the bucket is to go.
@@ -88,7 +99,7 @@ pub(crate) struct Fields {
     offers: Vec<Offer>,
     region: LineBox,
     addressing: Addressing,
-    delimiter: char,
+    delimiter: LineBox,
     cross_delim: bool,
     /// Where the row that was picked last was, until the person has said that
     /// another store is meant, or agreed to this one.
@@ -107,7 +118,7 @@ impl Fields {
             } else {
                 Addressing::Auto
             },
-            delimiter: opts.delimiter,
+            delimiter: LineBox::new(opts.delimiter.to_string()),
             cross_delim: opts.cross_delim(),
             expects: None,
         }
@@ -121,17 +132,35 @@ impl Fields {
         &self.region
     }
 
+    pub(crate) fn delimiter(&self) -> &LineBox {
+        &self.delimiter
+    }
+
     /// The text of `field`, if it takes any.
     pub(crate) fn text(&self, field: Field) -> Option<&LineBox> {
         match field {
             Field::Endpoint => Some(&self.endpoint),
             Field::Region => Some(&self.region),
-            Field::BucketIn => None,
+            Field::Delimiter => Some(&self.delimiter),
+            Field::BucketIn | Field::CrossDelim => None,
         }
     }
 
     pub(crate) fn addressing(&self) -> Addressing {
         self.addressing
+    }
+
+    pub(crate) fn cross_delim(&self) -> bool {
+        self.cross_delim
+    }
+
+    /// Whether the bucket goes in the path.
+    pub(crate) fn path_style(&self) -> bool {
+        match self.addressing {
+            Addressing::Auto => self.said_endpoint().takes_path(),
+            Addressing::Path => true,
+            Addressing::Host => false,
+        }
     }
 
     fn endpoint_text(&self) -> &str {
@@ -165,30 +194,35 @@ impl Fields {
     }
 
     /// What the fields say, whether or not a store can be asked by it: for the
-    /// words, which show no more of an endpoint than its place.
-    pub(crate) fn said(&self) -> Settings {
-        let endpoint = self.said_endpoint();
+    /// words, which show no more of an endpoint than its place. Beside it, what
+    /// is typed for a delimiter and is none.
+    pub(crate) fn said(&self) -> (Settings, Option<&str>) {
         let region = match self.region.value().trim() {
             "" => PLAIN_REGION,
             region => region,
         };
-        Settings {
-            path_style: match self.addressing {
-                Addressing::Auto => endpoint.takes_path(),
-                Addressing::Path => true,
-                Addressing::Host => false,
-            },
-            endpoint,
+        // Its spaces count: one can be the delimiter.
+        let text = self.delimiter.value();
+        let mut chars = text.chars();
+        let (delimiter, bad) = match (chars.next(), chars.next()) {
+            (None, _) => (PLAIN_DELIMITER, None),
+            (Some(delimiter), None) => (delimiter, None),
+            (Some(_), Some(_)) => (PLAIN_DELIMITER, Some(text)),
+        };
+        let settings = Settings {
+            path_style: self.path_style(),
+            endpoint: self.said_endpoint(),
             region: region.to_owned(),
-            delimiter: self.delimiter,
+            delimiter,
             cross_delim: self.cross_delim,
-        }
+        };
+        (settings, bad)
     }
 
     /// The settings to open a bucket with, or why there are none: the one
     /// decider. What it takes the SDK to know is `connect::checked`'s.
     pub(crate) fn read(&self) -> Result<Settings, Refusal> {
-        let said = self.said();
+        let (said, bad_delimiter) = self.said();
         let endpoint = match said.endpoint {
             Endpoint::Typed(url) => {
                 let usable = url.usable();
@@ -196,6 +230,9 @@ impl Fields {
             }
             other @ (Endpoint::AsSet | Endpoint::Aws) => other,
         };
+        if bad_delimiter.is_some() {
+            return Err(Refusal::BadDelimiter);
+        }
         Ok(Settings { endpoint, ..said })
     }
 
@@ -252,7 +289,8 @@ impl Fields {
                 applied
             }
             Field::Region => edit(&mut self.region),
-            Field::BucketIn => Applied::Unbound,
+            Field::Delimiter => edit(&mut self.delimiter),
+            Field::BucketIn | Field::CrossDelim => Applied::Unbound,
         }
     }
 
@@ -268,12 +306,27 @@ impl Fields {
     /// Whether it did.
     pub(crate) fn turn(&mut self, field: Field, turn: Turn) -> bool {
         match field {
-            Field::Endpoint | Field::Region => false,
+            Field::Endpoint | Field::Region | Field::Delimiter => false,
             Field::BucketIn => {
                 self.addressing = turn.of(&Addressing::ALL, &self.addressing);
                 true
             }
+            Field::CrossDelim => {
+                self.cross_delim = turn.of(&[true, false], &self.cross_delim);
+                true
+            }
         }
+    }
+
+    /// The keys came to the delimiter or left it. It is `selected` if they came
+    /// other than by a press in its text, so that the character typed takes its
+    /// place.
+    pub(crate) fn select_delimiter(&mut self, selected: bool) {
+        let (anchor, head) = match (selected, self.delimiter.cursor()) {
+            (true, _) => (0, usize::MAX),
+            (false, cursor) => (cursor, cursor),
+        };
+        self.delimiter.act(TextAct::Select { anchor, head });
     }
 }
 
