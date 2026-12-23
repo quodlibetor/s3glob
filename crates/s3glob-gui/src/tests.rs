@@ -29,7 +29,7 @@ use s3glob::app::testing::{
     self, Drive, Fixture, PARK_AT, Step, files, glob_options, input_name, park_late_p,
 };
 use s3glob::cache::Cache;
-use s3glob::connect::Connected;
+use s3glob::connect::{Connected, new_retrier};
 use s3glob::download::fake::{Disk, DiskFault, FakeS3, names};
 use s3glob::listing::PageSource;
 use s3glob::listing::fake::FakeKeyspace;
@@ -45,11 +45,14 @@ use crate::keys::keymap;
 use crate::keys::tests::stroke_of;
 use crate::page::Feed;
 use crate::screen::Screen;
-use crate::shell::{Close, Exit, Hide, Host, Minimize, Quit, Shell};
+use crate::shell::{Asked, Close, Exit, Hide, Host, Minimize, Quit, Shell};
 
 mod menu;
 mod model;
 mod mouse;
+mod start;
+#[cfg(unix)]
+mod terminal;
 mod text;
 
 // ---------------------------------------------------------------------
@@ -352,35 +355,20 @@ fn a_window_that_cannot_connect_says_why(cx: &mut TestAppContext) {
     let runtime = Runtime::new().unwrap();
     let (host, _exits) = host(runtime.handle().clone());
     cx.update(gpui_component::init);
-    let cases: [(&[&str], &[&str]); 3] = [
-        (
-            &[],
-            &["Error: no bucket given: start it as `s3glob gui <bucket>[/<glob>]`"],
-        ),
-        (
-            &["/x"],
-            &[
-                "Error: pattern must have a <bucket>/<pattern> format, with an optional s3:// prefix",
-            ],
-        ),
-        (
-            &["b", "--max-backoff=-1"],
-            &[
-                "Error: invalid --max-backoff -1: cannot convert float seconds to Duration: value is negative",
-            ],
-        ),
-    ];
-    for (args, want) in cases {
-        let args = ["s3glob-gui"].iter().chain(args);
-        let GuiOpts { pattern, global } = GuiOpts::parse_from(args);
-        let host = host.clone();
-        let (_root, cx) = cx.add_window_view(|window, cx| {
-            let shell = cx.new(|cx| Shell::new(pattern, global, None, pending(), host, window, cx));
-            Root::new(shell, window, cx)
-        });
-        read_aloud(cx);
-        assert_eq!(Seen::of(cx).lines(), want);
-    }
+    let GuiOpts { pattern, global } = GuiOpts::parse_from(["s3glob-gui", "/x"]);
+    let asked = Asked {
+        pattern,
+        retrier: new_retrier(&global).unwrap(),
+        opts: global,
+    };
+    let (_root, cx) = cx.add_window_view(|window, cx| {
+        let shell = cx.new(|cx| Shell::new(asked, None, pending(), host, window, cx));
+        Root::new(shell, window, cx)
+    });
+    read_aloud(cx);
+    let want =
+        "Error: pattern must have a <bucket>/<pattern> format, with an optional s3:// prefix";
+    assert_eq!(Seen::of(cx).lines(), [want]);
 }
 
 // ---------------------------------------------------------------------

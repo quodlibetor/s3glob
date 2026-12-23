@@ -3,6 +3,7 @@
 //! clipboard's commands and closing (ARCHITECTURE.md § *In the GUI*). What an
 //! input does is a [`Page`]'s own, which asks its part of the core.
 
+use std::cell::Cell;
 use std::future::poll_fn;
 use std::rc::Rc;
 use std::task::{Context as TaskContext, Poll};
@@ -95,6 +96,8 @@ pub fn content(line: &LineBox, has_keys: bool, types: bool) -> Content {
 pub struct Wires {
     /// Has the keys, so a screen reader follows the core's focus inside it.
     pub focus: FocusHandle,
+    /// Whether a key has been pressed since the page became what it is.
+    pressed: Cell<bool>,
     /// Feeds the core's own inputs. `None` in a test that does so itself.
     _loop: Option<Task<()>>,
     _keys: Subscription,
@@ -140,6 +143,7 @@ impl Wires {
         });
         Wires {
             focus,
+            pressed: Cell::new(false),
             _loop: match feed {
                 Feed::Loop => Some(run(window, cx)),
                 #[cfg(test)]
@@ -148,6 +152,12 @@ impl Wires {
             _keys: keys,
             _activation: activation,
         }
+    }
+
+    /// The page is another one to the person from here on: a key that is held
+    /// was pressed for the one before, and its repeats do nothing.
+    pub fn forget_keys(&self) {
+        self.pressed.set(false);
     }
 }
 
@@ -371,7 +381,9 @@ fn route<P: Page>(
         route @ (Route::Close(_) | Route::Menu | Route::System) => route,
         // The platform would type it, and its text says of no key that it is
         // held.
-        _ if held == Held::Yes && page.drops_repeats() => Route::Nothing,
+        _ if held == Held::Yes && (page.drops_repeats() || !page.wires().pressed.get()) => {
+            Route::Nothing
+        }
         route @ (Route::Clip(_)
         | Route::Palette
         | Route::OpenMenu
@@ -436,7 +448,12 @@ fn on_key_down<P: Page>(
     let held = if *is_held { Held::Yes } else { Held::No };
     let os = cx.platform_info().os;
     // An error is that the page is gone.
-    let Ok(route) = this.read_with(cx, |this, cx| route(this, stroke, held, os, cx)) else {
+    let Ok(route) = this.read_with(cx, |this, cx| {
+        if held == Held::No {
+            this.wires().pressed.set(true);
+        }
+        route(this, stroke, held, os, cx)
+    }) else {
         return;
     };
     match route {

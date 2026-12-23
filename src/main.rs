@@ -234,7 +234,8 @@ enum Command {
     Gui {
         /// Bucket, or bucket and glob, to start from
         ///
-        /// Takes the forms that `tui` takes.
+        /// Takes the forms that `tui` takes. Without one, type it or pick an
+        /// earlier search.
         pattern: Option<String>,
     },
 }

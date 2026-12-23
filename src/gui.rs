@@ -38,7 +38,9 @@ fn start(command: &mut Program) -> std::io::Error {
 
 #[cfg(not(unix))]
 fn start(command: &mut Program) -> std::io::Error {
-    match command.status() {
+    // What the window starts has nothing to read here, as `terminal::leave` has
+    // it for the others.
+    match command.stdin(std::process::Stdio::null()).status() {
         // No code: it was ended from outside.
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
         Err(error) => error,

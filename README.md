@@ -111,7 +111,8 @@ s3glob finds your AWS credentials as the AWS CLI does: in the environment, in
 `~/.aws` (SSO included), or from the machine's role. If your profile has a
 `credential_process`, s3glob runs that program, which has a minute to answer, and
 never shows what it prints. It can ask you for something in the terminal, for which
-`s3glob tui` gives the terminal back until the bucket has opened. `--no-sign-request`
+`s3glob tui` gives the terminal back until the bucket has opened. A window has no
+terminal to give: there it can ask by a dialog or in a browser. `--no-sign-request`
 uses no credentials.
 
 TLS certificates are verified using your OS's trust settings (via `rustls-platform-verifier`).
@@ -140,7 +141,9 @@ brew install quodlibetor/tap/s3glob
 #### The desktop app
 
 `s3glob gui my-bucket` shows what `s3glob tui` shows, in a window, and takes
-the same keys, clicks and wheel. It runs a second program, `s3glob-gui`, that no
+the same keys, clicks and wheel. Without a bucket, as when you open the app by a
+click, it lets you type one, choose the credentials to use, and open a recent search
+with one click. It runs a second program, `s3glob-gui`, that no
 package holds yet, so build it yourself and put it beside `s3glob` or on your
 PATH:
 

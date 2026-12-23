@@ -1,5 +1,6 @@
-//! The window: it connects to the bucket off the main thread, shows what the
-//! command line would print when it can't, and then holds the [`Screen`].
+//! The window. With no bucket it holds the [`StartScreen`]. Given one, it
+//! connects to it off the main thread, and shows what the command line would
+//! print when it can't. Once a bucket is open it holds the [`Screen`].
 
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -12,10 +13,12 @@ use gpui::{
     ParentElement as _, Render, Styled as _, Subscription, Task, Window, actions, div, px,
 };
 use gpui_component::{ActiveTheme as _, Theme};
+use s3glob::app::start::{Start, StartConfig, StartViewport};
 use s3glob::bucket::Bucket;
-use s3glob::connect::{self, Connected, new_retrier};
+use s3glob::connect::{self, Connected};
 use s3glob::messaging::error_lines;
 use s3glob::options::{GlobalOpts, split_pattern};
+use s3glob::retry::Retrier;
 use s3glob::session::{Clock, WallClock};
 use s3glob::stop::StopSignal;
 use tokio::runtime::Handle;
@@ -24,9 +27,15 @@ use crate::draw::text;
 use crate::keys::keymap;
 use crate::page::{self, Feed};
 use crate::screen::Screen;
+use crate::start::StartScreen;
 
-/// What a window started with no bucket says.
-const NO_BUCKET: &str = "Error: no bucket given: start it as `s3glob gui <bucket>[/<glob>]`";
+/// What the command line asks for.
+pub struct Asked {
+    pub pattern: Option<String>,
+    pub opts: GlobalOpts,
+    /// By the options.
+    pub retrier: Retrier,
+}
 
 /// Why the app ends, which its process's status says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,15 +103,12 @@ fn open(connected: Connected, host: Host, window: &mut Window, cx: &mut Context<
 /// Connect to the bucket that `pattern` names, or say why not, in the lines
 /// the command line prints.
 async fn connect(
-    pattern: Option<String>,
+    pattern: String,
     opts: GlobalOpts,
+    retrier: Retrier,
     log: Option<PathBuf>,
 ) -> Result<Connected, Vec<String>> {
-    let Some(pattern) = pattern else {
-        return Err(vec![NO_BUCKET.to_owned()]);
-    };
     let arg = split_pattern(&pattern).map_err(|err| error_lines(&err))?;
-    let retrier = new_retrier(&opts).map_err(|err| error_lines(&err))?;
     let connected = connect::connect(opts, arg, log, &retrier).await;
     connected.map_err(|err| {
         // Throttling explains a slow or failed connection.
@@ -112,6 +118,7 @@ async fn connect(
 }
 
 enum State {
+    Start(Entity<StartScreen>),
     Connecting(String),
     /// The lines that say why there is nothing to show.
     Failed(Vec<String>),
@@ -121,7 +128,8 @@ enum State {
 pub struct Shell {
     state: State,
     host: Host,
-    _connecting: Task<()>,
+    /// To the bucket that it was given, if it was.
+    _connecting: Option<Task<()>>,
     /// Waits for a stop signal.
     _stopping: Task<()>,
     _subscriptions: [Subscription; 1],
@@ -141,21 +149,67 @@ actions!(
 
 impl Shell {
     pub fn new(
-        pattern: Option<String>,
-        opts: GlobalOpts,
+        asked: Asked,
         log: Option<PathBuf>,
         stopped: impl Future<Output = StopSignal> + 'static,
         host: Host,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let to = pattern.clone().unwrap_or_default();
-        let connected = connect(pattern, opts, log);
-        Self::over(&to, connected, stopped, host, window, cx)
+        let Asked {
+            pattern,
+            opts,
+            retrier,
+        } = asked;
+        if let Some(pattern) = pattern {
+            let to = pattern.clone();
+            let connected = connect(pattern, opts, retrier, log);
+            return Self::over(&to, connected, stopped, host, window, cx);
+        }
+        let start = {
+            let _entered = host.runtime.enter();
+            let config = StartConfig {
+                opts,
+                retrier,
+                log,
+                keymap: keymap(cx.platform_info().os),
+            };
+            Start::new(config, StartViewport::default())
+        };
+        Self::choosing(start, Arc::new(WallClock), stopped, host, window, cx)
+    }
+
+    /// The window on the start screen, and after.
+    pub(crate) fn choosing(
+        start: Start,
+        clock: Arc<dyn Clock>,
+        stopped: impl Future<Output = StopSignal> + 'static,
+        host: Host,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (this, of_screen) = (cx.weak_entity(), host.clone());
+        let open = move |connected, window: &mut Window, cx: &mut App| {
+            let (this, host) = (this.clone(), of_screen.clone());
+            // Afterwards: the start screen is being updated, and goes with it.
+            window.defer(cx, move |window, cx| {
+                // An error is that the window has closed.
+                let _ = this.update(cx, |this, cx| {
+                    this.state = open(connected, host, window, cx);
+                    cx.notify();
+                });
+            });
+        };
+        let of_screen = host.clone();
+        Self::holding(stopped, host, window, cx, |window, cx| {
+            let start =
+                cx.new(|cx| StartScreen::new(start, clock, of_screen, Box::new(open), window, cx));
+            (State::Start(start), None)
+        })
     }
 
     /// The window while `connected`, the bucket that `to` names, is awaited,
-    /// and after. Once `stopped` is ready the app ends without a question.
+    /// and after.
     pub(crate) fn over(
         to: &str,
         connected: impl Future<Output = Result<Connected, Vec<String>>> + Send + 'static,
@@ -178,11 +232,26 @@ impl Shell {
                 cx.notify();
             });
         });
+        let to = format!("Connecting to {to}…");
+        Self::holding(stopped, host, window, cx, |_, _| {
+            (State::Connecting(to), Some(connecting))
+        })
+    }
+
+    /// The window with what `first` makes in it. Once `stopped` is ready the app
+    /// ends without a question.
+    fn holding(
+        stopped: impl Future<Output = StopSignal> + 'static,
+        host: Host,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        first: impl FnOnce(&mut Window, &mut Context<Self>) -> (State, Option<Task<()>>),
+    ) -> Self {
         let stopping = cx.spawn_in(window, async move |this, cx| {
             let signal = stopped.await;
             // An error is that the window has closed, and the app is ending.
             let _ = this.update_in(cx, |this, window, cx| match &this.state {
-                State::Connecting(_) | State::Failed(_) => {
+                State::Start(_) | State::Connecting(_) | State::Failed(_) => {
                     this.host.exit(Exit::Stopped(signal), cx);
                 }
                 State::Open(screen) => {
@@ -192,7 +261,7 @@ impl Shell {
                 }
             });
         });
-        // The screen's own takes its place.
+        // A screen's own takes its place.
         let at_close = host.clone();
         window.on_window_should_close(cx, move |_, cx| {
             at_close.exit(Exit::Quit, cx);
@@ -201,8 +270,9 @@ impl Shell {
         if cx.platform_info().is_mac() {
             Self::add_menu(window, cx);
         }
+        let (state, connecting) = first(window, cx);
         Shell {
-            state: State::Connecting(format!("Connecting to {to}…")),
+            state,
             host,
             _connecting: connecting,
             _stopping: stopping,
@@ -259,6 +329,7 @@ impl Shell {
     /// Close the window, as its button does.
     fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
         match &self.state {
+            State::Start(screen) => page::close(&screen.downgrade(), window, cx),
             State::Connecting(_) | State::Failed(_) => self.host.exit(Exit::Quit, cx),
             State::Open(screen) => page::close(&screen.downgrade(), window, cx),
         }
@@ -284,6 +355,7 @@ impl Render for Shell {
             State::Connecting(words) => page
                 .text_color(theme.muted_foreground)
                 .child(text("connecting", words)),
+            State::Start(screen) => div().size_full().child(screen.clone()),
             State::Open(screen) => div().size_full().child(screen.clone()),
             State::Failed(lines) => {
                 page.child(div().flex().flex_col().gap_1().max_w(px(720.)).children(
@@ -296,6 +368,17 @@ impl Render for Shell {
                     }),
                 ))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+impl Shell {
+    /// The start screen, while the window is on it.
+    pub(crate) fn start_screen(&self) -> Option<Entity<StartScreen>> {
+        match &self.state {
+            State::Start(screen) => Some(screen.clone()),
+            State::Connecting(_) | State::Failed(_) | State::Open(_) => None,
         }
     }
 }

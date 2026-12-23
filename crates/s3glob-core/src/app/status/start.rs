@@ -17,11 +17,11 @@ const HOW_TO_CHOOSE: &str = "(Tab, then ←→)";
 /// How long an attempt takes before its seconds are shown.
 const SECONDS_FROM: u64 = 3;
 
-/// The least of a row that its search has.
+/// The least of a row that its search has, in characters.
 const LEAST_FOR_SEARCH: usize = 20;
 
 /// The least of a profile's name in a row, before the row's words are cut at
-/// their end.
+/// their end, in characters.
 const LEAST_FOR_PROFILE: usize = 9;
 
 /// The present choice of the sign-in control, in `width`. The usual credentials
@@ -55,11 +55,13 @@ pub fn no_searches(start: &Start) -> Option<&'static str> {
 }
 
 /// The search of the row at `index`, and what is said of it, which together and
-/// with a gap are at most `width`. The search is cut first.
+/// with a gap are at most `width`. The search is cut first. An app whose two are
+/// in different fonts measures them by `searches` and `fit`.
 pub fn search_words(
     start: &Start,
     index: usize,
     now: ListedAt,
+    searches: &dyn Fit,
     fit: &dyn Fit,
     width: usize,
 ) -> Option<(String, String)> {
@@ -84,17 +86,19 @@ pub fn search_words(
         Some(endpoint) => format!(" · at {endpoint}"),
         None => String::new(),
     };
-    let gap = fit.width("  ");
-    let room = width.saturating_sub(LEAST_FOR_SEARCH + gap);
+    let gap = searches.width("  ");
+    let characters = |fit: &dyn Fit, count: usize| fit.width(&"0".repeat(count));
+    let room = width.saturating_sub(characters(searches, LEAST_FOR_SEARCH) + gap);
     let others = fit.width(&before) + fit.width(&after);
     let profile = middle_cut(
         profile,
         fit,
-        room.saturating_sub(others).max(LEAST_FOR_PROFILE),
+        room.saturating_sub(others)
+            .max(characters(fit, LEAST_FOR_PROFILE)),
     );
     let words = first_line(&format!("{before}{profile}{after}"), fit, room);
     let left = width.saturating_sub(fit.width(&words) + gap);
-    Some((first_line(&row.text(), fit, left), words))
+    Some((first_line(&row.text(), searches, left), words))
 }
 
 /// What the message lines say, at most two.
@@ -118,8 +122,11 @@ pub fn start_message(start: &Start, fit: &dyn Fit, width: usize) -> Vec<Said> {
             let to = first_line(&format!("Connecting to s3://{bucket}"), fit, left);
             let mut said = vec![Said::plain(format!("{to}{HIDDEN}{time}"))];
             if waits && helper {
-                let words =
-                    "Waiting for the profile's credential_process, which may ask you for something";
+                let words = if start.has_terminal() {
+                    "Waiting for the profile's credential_process, which may ask you for something"
+                } else {
+                    "Waiting for the profile's credential_process, which may open a window or a browser page"
+                };
                 said.push(Said::plain(cut(words)));
             }
             said
@@ -297,6 +304,8 @@ pub fn start_hints(start: &Start) -> &'static [Hint] {
     const OPEN: Hint = Hint::acts(&[K::Enter], "Enter: open what you type");
     const AGAIN: Hint = Hint::acts(&[K::Enter], "Enter: try again");
     const RECENT: Hint = Hint::acts(&[K::Down], "↓: recent");
+    // With the other hints it has no room in 80 columns.
+    const RECENT_IN_A_WINDOW: Hint = Hint::acts(&[K::Down], "↓: recent · click: open one");
     const SIGN_IN: Hint = Hint::acts(&[K::Tab], "Tab: sign in");
     const CHANGE: Hint = Hint::acts(&[K::Left, K::Right], "←→: change");
     const MOVES: Hint = Hint::acts(&[K::Up, K::Down, K::J, K::K], "↑↓ j k: move");
@@ -315,6 +324,12 @@ pub fn start_hints(start: &Start) -> &'static [Hint] {
     match (focus, list, again) {
         (StartFocus::Box, ListAt::NoRows, false) => const { &[OPEN, SIGN_IN, CTRL_C] },
         (StartFocus::Box, ListAt::NoRows, true) => const { &[AGAIN, SIGN_IN, CTRL_C] },
+        (StartFocus::Box, _, false) if !start.has_terminal() => {
+            const { &[OPEN, RECENT_IN_A_WINDOW, SIGN_IN, CTRL_C] }
+        }
+        (StartFocus::Box, _, true) if !start.has_terminal() => {
+            const { &[AGAIN, RECENT_IN_A_WINDOW, SIGN_IN, CTRL_C] }
+        }
         (StartFocus::Box, _, false) => const { &[OPEN, RECENT, SIGN_IN, CTRL_C] },
         (StartFocus::Box, _, true) => const { &[AGAIN, RECENT, SIGN_IN, CTRL_C] },
         (StartFocus::SignIn, ListAt::NoRows, _) if !start.sign_in_changes() => {

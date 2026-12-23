@@ -318,7 +318,7 @@ impl StartScreen {
             list,
             foot,
         } = self.areas_in(frame.area());
-        let has_keys = |focus| !self.start.is_connecting() && self.start.focus() == focus;
+        let has_keys = |focus| self.start.has_keys(focus);
         let typing = has_keys(StartFocus::Box);
         let block = control_block(typing).title(format!(" {} ", status::START_BOX));
         draw_line_box(frame, block, None, self.start.text(), typing, text);
@@ -370,7 +370,7 @@ impl StartScreen {
             .items()
             .filter_map(|index| {
                 let (search, words) =
-                    status::search_words(&self.start, index, now, &Columns, room)?;
+                    status::search_words(&self.start, index, now, &Columns, &Columns, room)?;
                 let gap = room.saturating_sub(columns(&search) + columns(&words));
                 let selected = marked && index == scroll.selected();
                 let mark = if selected { SELECTED } else { "  " };

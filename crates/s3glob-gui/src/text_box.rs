@@ -88,6 +88,8 @@ pub struct Style {
     /// Under what is selected, in the box that has the keys and in another.
     pub selected: Hsla,
     pub left_selected: Hsla,
+    /// What an empty box says that it is for, and in which colour.
+    pub empty: Option<(&'static str, Hsla)>,
     /// Of the frame, on the left and the right.
     pub padding: Pixels,
     /// The mouse reaches it over what covers the window.
@@ -638,6 +640,8 @@ impl TextBox {
         let room = (bounds.size.width - CARET).max(px(0.));
         let most = (line.width - room).max(px(0.));
         self.scroll = self.scroll.min(caret).max(caret - room).min(most);
+        let words = style.empty.filter(|_| view.text.is_empty());
+        let words = words.map(|(words, color)| measure.shape(drawn(words), color));
         let selected = ordered(view.anchor, view.head);
         let selected = line.x_for_index(byte(selected.start))..line.x_for_index(byte(selected.end));
         self.laid = Some(Laid {
@@ -647,7 +651,7 @@ impl TextBox {
             focus,
         });
         Some(Painted {
-            line,
+            line: words.unwrap_or(line),
             scroll: self.scroll,
             selected,
             ground: if has_keys {

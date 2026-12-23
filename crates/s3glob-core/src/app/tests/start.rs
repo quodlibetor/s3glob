@@ -559,7 +559,7 @@ async fn a_profiles_name_is_cut_in_its_middle() {
     check!(status::sign_in_words(&start, &Chars(1), 21) == names[1]);
     let row = |index, width| {
         let now: ListedAt = at(START_NOW);
-        status::search_words(&start, index, now, &Chars(1), width)
+        status::search_words(&start, index, now, &Chars(1), &Chars(1), width)
             .unwrap()
             .1
     };
@@ -754,12 +754,52 @@ async fn the_words_fit_80_columns_and_name_keys_that_act() {
     }
 }
 
+/// A window has room to say what a click does, and its helper has no terminal to
+/// ask in.
+#[tokio::test(start_paused = true)]
+async fn a_window_says_what_a_terminal_cannot() {
+    let line = |start: &Start| {
+        let words = status::start_hints(start).iter().map(|hint| hint.words);
+        words.collect::<Vec<_>>().join(" · ")
+    };
+    for (keymap, hint, asks) in [
+        (Keymap::Terminal, "↓: recent · Tab", "ask you for something"),
+        (
+            Keymap::Linux,
+            "↓: recent · click: open one · Tab",
+            "open a window or a browser page",
+        ),
+    ] {
+        let (mut start, mut probe) = screen(keymap).await;
+        check!(line(&start).contains(hint), "{keymap:?}");
+        enter("ab", &mut start);
+        let _helper = probe.attempted().unwrap().at_helper();
+        let says = |start: &Start| status::start_message(start, &Chars(1), 100);
+        while says(&start).len() < 2 {
+            let input = start.next_input().await;
+            if let Flow::LendTerminal = start.apply(input) {
+                start.apply(Input::TerminalLent);
+            }
+        }
+        check!(says(&start)[1].words.ends_with(asks), "{keymap:?}");
+        press(&mut start, KeyClass::Esc);
+        // Refused, with what may help another time.
+        enter("ab", &mut start);
+        probe.attempted().unwrap().refuse(0);
+        let answered = answer(&mut start).await;
+        start.apply(answered);
+        check!(line(&start).contains(hint), "{keymap:?}");
+    }
+}
+
 /// A row is cut in its search, and its words only when they leave no room.
 #[tokio::test(start_paused = true)]
 async fn a_row_is_cut_in_its_search_first() {
     let (start, _probe) = screen(Keymap::Terminal).await;
     let now: ListedAt = at(START_NOW);
-    let row = |index, width| status::search_words(&start, index, now, &Chars(1), width).unwrap();
+    let row = |index, width| {
+        status::search_words(&start, index, now, &Chars(1), &Chars(1), width).unwrap()
+    };
     check!(row(0, 76) == ("logs/2026-*/*.gz".into(), "42 matches · ran 1h ago".into()));
     let (search, words) = row(1, 76);
     check!(search == "noaa-goes16/ABI-L1b-RadC/2026/001…");
@@ -769,7 +809,13 @@ async fn a_row_is_cut_in_its_search_first() {
     check!(row(4, 100).1 == "3 matches · ran 2d ago · at http://minio:9000");
     let (search, words) = row(3, 40);
     check!((search.chars().count(), words.chars().count()) == (20, 18));
-    check!(status::search_words(&start, 5, now, &Chars(1), 76) == None);
+    // As much of each in an app whose characters are wider, by either measure.
+    let wide = |searches, fit, width| {
+        status::search_words(&start, 3, now, &Chars(searches), &Chars(fit), width).unwrap()
+    };
+    check!(wide(8, 8, 320) == (search.clone(), words.clone()));
+    check!(wide(8, 6, 22 * 8 + 18 * 6) == (search, words));
+    check!(status::search_words(&start, 5, now, &Chars(1), &Chars(1), 76) == None);
 }
 
 /// The list says nothing until it was read, and with no history there is none.
@@ -791,4 +837,32 @@ async fn the_list_says_what_it_is() {
     check!(status::no_searches(&start) == None);
     let (start, _probe) = crate::app::testing::start(false, false, Keymap::Mac, VIEWPORT);
     check!(title(&start) == None && !start.has_list());
+}
+
+/// The box has the keys, types and copies only while it takes them.
+#[tokio::test(start_paused = true)]
+async fn the_box_types_and_copies_while_it_has_the_keys() {
+    let letter = Key::new(KeyCode::Char('a'), Modifiers::NONE);
+    let (mut start, mut probe) = screen(Keymap::Linux).await;
+    let has = |start: &Start| {
+        use StartFocus as F;
+        [F::Box, F::SignIn, F::List].map(|at| start.has_keys(at))
+    };
+    enter("logs", &mut start);
+    let select = || Input::Text(TextAct::Select { anchor: 0, head: 3 });
+    // Connecting: nothing has the keys.
+    start.apply(select());
+    check!(has(&start) == [false; 3]);
+    check!(!start.types_in_box(&letter) && start.copied() == None);
+    probe.attempted().unwrap().refuse(0);
+    let answered = answer(&mut start).await;
+    start.apply(answered);
+    check!(has(&start) == [true, false, false]);
+    check!(start.types_in_box(&letter) && start.copied() == None);
+    check!(!start.types_in_box(&Key::new(KeyCode::Enter, Modifiers::NONE)));
+    start.apply(select());
+    check!(start.copied().as_deref() == Some("log"));
+    start.apply(Input::Click(Target::SignIn));
+    check!(has(&start) == [false, true, false]);
+    check!(!start.types_in_box(&letter) && start.copied() == None);
 }

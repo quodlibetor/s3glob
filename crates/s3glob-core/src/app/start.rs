@@ -20,7 +20,7 @@ use tokio::time::{Instant, Interval, MissedTickBehavior};
 use super::driver::Held;
 use super::input::{at_end, leaves_box, selection_move};
 use super::key::{Key, KeyCode, Modifiers};
-use super::line_edit::{Applied, Keymap, LineBox, TextAct};
+use super::line_edit::{Applied, Edit, Keymap, LineBox, TextAct, request};
 use super::scroll::{Height, Move, Scroll, Wheel};
 use crate::connect::{self, Access, Connected, Refusal, Wanted};
 use crate::options::{GlobalOpts, split_pattern};
@@ -490,6 +490,26 @@ impl Start {
         self.focus
     }
 
+    /// Whether `at` has the keys: nothing has while a bucket is being opened.
+    pub fn has_keys(&self, at: StartFocus) -> bool {
+        !self.is_connecting() && self.focus == at
+    }
+
+    /// Whether `key` types its character into the box, so that an app may let its
+    /// platform compose it: the one decider.
+    pub fn types_in_box(&self, key: &Key) -> bool {
+        let types = matches!(request(key, self.keymap), Some(Edit::Insert(_)));
+        types && self.has_keys(StartFocus::Box)
+    }
+
+    /// What Copy puts on the clipboard: the one decider.
+    pub fn copied(&self) -> Option<String> {
+        if !self.has_keys(StartFocus::Box) {
+            return None;
+        }
+        self.text.selected_text()
+    }
+
     pub(crate) fn access(&self) -> &Access {
         &self.access
     }
@@ -498,6 +518,11 @@ impl Start {
     /// then.
     pub fn is_connecting(&self) -> bool {
         matches!(self.state, State::Connecting(_))
+    }
+
+    /// Whether the app is in a terminal, which a helper can ask in.
+    pub(crate) fn has_terminal(&self) -> bool {
+        self.keymap == Keymap::Terminal
     }
 
     /// Whether earlier searches are kept, and so whether there is a list.
@@ -851,7 +876,7 @@ impl Start {
             }
             stage @ (HelperStage::Asked { .. } | HelperStage::Runs) => connecting.helper = stage,
         }
-        if self.keymap == Keymap::Terminal {
+        if self.has_terminal() {
             return Flow::LendTerminal;
         }
         self.open_gate();
@@ -877,7 +902,7 @@ impl Start {
         match answered {
             Ok(connected) => Flow::Open(Box::new(connected)),
             Err(refusal) => {
-                if self.keymap == Keymap::Terminal && refusal.helper_still_runs() {
+                if self.has_terminal() && refusal.helper_still_runs() {
                     return Flow::Fail(super::status::refusal_line(
                         &refusal,
                         self.sign_in_changes(),

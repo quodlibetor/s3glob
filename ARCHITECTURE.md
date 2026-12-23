@@ -96,7 +96,8 @@ if they have no expiry, after 15 minutes.
 
 **The helper has s3glob's stdin**, as the SDK starts it. Before the TUI opens that lets it
 ask in the terminal, and the start screen gives the terminal back while one runs (*The
-start screen § Connecting, and why it fails*). A renewal in the open TUI that reads its stdin or the terminal takes
+start screen § Connecting, and why it fails*). The GUI's stdin is empty, and it has no terminal
+(there, too). A renewal in the open TUI that reads its stdin or the terminal takes
 keys that the person types to s3glob, and what it writes to the terminal draws over the
 screen. One that opens a browser, or only fetches, does neither.
 
@@ -3998,8 +3999,8 @@ are the TUI's.
 ### The start screen
 
 What `s3glob tui`, `s3glob gui` and a double-clicked app show when they are given no
-bucket: a box to type one in, and the searches of earlier runs. The TUI opens on it; the GUI
-says that it was given none. *Its changes*, at the end, is what is left.
+bucket: a box to type one in, and the searches of earlier runs. *Its changes*, at the end, is
+what is left.
 
 **With an argument nothing changes**: the TUI connects on the normal screen and prints
 why it can't, and the GUI connects in its window. In a last step the GUI shows this
@@ -4041,7 +4042,7 @@ after a failure as well.
 - **An app has one `Driver`, ever.** The screen ends when it hands over, and nothing
   leads back to it. So `RowRef` needs no driver's id. A row of the start screen is a
   `SavedRef`, another type, so neither screen takes the other's.
-- An app holds one or the other: the GUI's `shell::State` gains `Start`, and the TUI
+- An app holds one or the other: the GUI by its `shell::State`, and the TUI
   runs a loop over `Start` and then the `Driver`'s, inside one `TerminalGuard`, with one
   `Stops`. The terminal is entered once, but for a helper program that it is lent to.
 - Changing the bucket later would need the way back: what becomes of marks, downloads
@@ -4085,6 +4086,11 @@ refused, or **Connecting**. Once a bucket is open the screen is gone.
 - **A held Enter starts one attempt.** `Held::Yes` does nothing for Enter here, or a
   refusal would be tried again at the keyboard's repeat rate. In a terminal, which
   mostly can't tell, that does happen, and stops with the key.
+- **A key that is held when the window's screen becomes another does nothing there**
+  (`page::route`, by `Wires::pressed`): its repeats act once a key has been pressed on what is shown, be that the
+  screen after a refusal or an open bucket. Enter would run that bucket's search again at the
+  keyboard's repeat rate, and a letter would clear the refusal unread. A terminal can't tell, and nor can gpui under
+  X11, where they act.
 - Keys typed while it connects are dropped, and not kept for the next screen, where
   they would be commands. **`q` is dropped too when Enter was pressed in the box**: a
   terminal pastes as keys, and `logs`, a line end and `my-queue` would connect and quit.
@@ -4204,11 +4210,13 @@ With `--no-history`, the box alone:
 In a window, in the system's fonts and the theme's colours, with the box and the control
 at the sizes of the pattern box and the Download button:
 
+The frame of the list has its title in it, as every pane of a window has.
+
 ```text
 ╭───────────────────────────────────── s3glob ─────────────────────────── – □ ✕ ─╮
-│ ╔══════════════════════════════════════════════════╗ ╭───────────────────────╮ │
-│ ║ bucket, or bucket/glob                           ║ │ ‹    AWS default    › │ │   choosing: the words
-│ ╚══════════════════════════════════════════════════╝ ╰───────────────────────╯ │   in the box are dim
+│ ╔═════════════════════════════════════════╗ ╭────────────────────────────────╮ │
+│ ║ bucket, or bucket/glob                  ║ │ Sign in with ‹  AWS default  › │ │   choosing: the words
+│ ╚═════════════════════════════════════════╝ ╰────────────────────────────────╯ │   in the box are dim
 │ Recent searches · 5                                                            │
 │ ╭────────────────────────────────────────────────────────────────────────────╮ │
 │ │ logs/2026-*/*.gz                                  42 matches · ran 3m ago  ▐ │
@@ -4216,7 +4224,7 @@ at the sizes of the pattern box and the Download button:
 │ │ team-data/exports/**     87 matches · incomplete · ran 1d ago · profile work │
 │ │                                                                            │ │
 │ ╰────────────────────────────────────────────────────────────────────────────╯ │
-│ Enter: open what you type · ↓: recent · Tab: sign in                           │
+│ Enter: open what you type · ↓: recent · click: open one · Tab: sign in         │
 ╰────────────────────────────────────────────────────────────────────────────────╯
 
 connecting   the box and the control are dim, and take no keys
@@ -4224,7 +4232,7 @@ connecting   the box and the control are dim, and take no keys
              Esc: stop · q quit                    from the box, only Esc: stop
 refused      No AWS credentials were found                              in the alert colour
              Choose a profile, or “no credentials” for a public bucket (Tab, then ←→)
-             Enter: try again · ↓: recent · Tab: sign in
+             Enter: try again · ↓: recent · click: open one · Tab: sign in
 no history   the box, the control and the lines at the foot, with nothing between
 open         the bucket's own screen, in the same window
 ```
@@ -4239,6 +4247,22 @@ then those; a
 glob is cut before the words beside it, until it has 20 columns. On the control the hint is
 "←→: change · Enter: open what you type · ↓: recent · Esc: back · q quit", and on a list
 whose selected row is off screen "↑↓ j k: move · Enter e: show selected row · Esc: back · q quit".
+
+**Two things are said otherwise in a window**, by `Start::has_terminal`. The box's hints add
+"click: open one" after "↓: recent"; in the TUI the line would be 83 columns long. And a
+helper is one "which may open a window or a browser page", since it can ask nowhere else.
+
+**In the control the label stands before the name**, as the TUI has it in the title. It keeps its
+width, and the name is cut.
+
+**In a window a row and an arrow of the control are outlined while the mouse is on them**,
+since a click on them does something at once. That is no selection: the mouse and the wheel move
+none, here as everywhere. While a bucket is being opened nothing is outlined, and a cover over
+the box and the control keeps the box's menu shut. The wheel still scrolls.
+
+`status::search_words` cuts a row by two measures, since a window has the search in its fixed
+font and the words beside it in the proportional one. 20 characters, and not 20 of whatever
+the app counts in, are the search's.
 
 #### The box
 
@@ -4265,6 +4289,7 @@ or none under `--no-history`, is passed over, and the hint doesn't name it.
 | Key | Focus | Does |
 | --- | --- | --- |
 | Down, or Right at the end of the text | box | goes to the list, on its first row, and with no rows does nothing; goes to the control. With modifiers as in the pattern box |
+| Copy, and a key that types its character | box | `Start::copied` and `Start::types_in_box`, the deciders that `App` has for the screen after it: what is selected, and whether the platform may compose. While it connects, neither |
 | Left, Right | control | the previous or next choice, wrapping, as the sheet's fields do |
 | Down | control | goes to the list, as from the box |
 | Up, `k`, Down, `j`, PageUp, PageDown, Home, End | list | move, by `Scroll`. Up on the first row goes to the box |
@@ -4485,7 +4510,19 @@ dialog, and has a minute. So the attempt stops before the first request that cou
 (S19), and only when the credentials come from a profile that has one:
 
 - **In a window** it goes on at once. From the third second the second line says "Waiting
-  for the profile's credential_process, which may ask you for something".
+  for the profile's credential_process, which may open a window or a browser page". The window stays as
+  usable as while anything connects: Esc stops the attempt, and closing ends the app at once,
+  with the helper left to end by itself.
+- **A helper of a window finds no terminal**, since there is none that could be lent: the shell
+  that started the window reads it again, or waits for the window. So before anything else
+  `s3glob-gui` leaves it (`terminal::leave`): its input becomes `/dev/null`, and it gives up
+  its controlling terminal (`TIOCNOTTY`). What it starts inherits both. A helper that reads its
+  input gets its end at once, and one that opens `/dev/tty` an error, where it would else take
+  the shell's keys, or, in a background job, be stopped until its minute is over. The app stays
+  in the shell's job: Ctrl-C there and a closed terminal end it as before. A process that leads
+  its session, as in `xterm -e s3glob-gui`, keeps the terminal, which no shell reads.
+  On Windows `s3glob gui` gives the window an empty input. `s3glob-gui` itself has no console
+  there, so a helper gets one of its own.
 - **In a terminal the helper reads the keys that s3glob reads**, and what it writes draws
   over the screen. So `Flow::LendTerminal` asks the app to put the terminal back as it was
   and to stop reading it, and `Input::TerminalLent` lets the helper run. The normal screen
@@ -4519,6 +4556,9 @@ dialog, and has a minute. So the attempt stops before the first request that cou
 | --- | --- |
 | Whether an app starts here | each program: its argument is absent |
 | What a key or a click does | `start::handle_key`, `Start::apply` |
+| What has the keys, what they type, what Copy takes | `Start::has_keys`, `types_in_box`, `copied` |
+| How many rows a window's list has room for | `draw::start::Room::rows` |
+| Where a keystroke goes in a window | `page::route`, as on the screen after it |
 | What a text names | `options::split_pattern` |
 | Which rows there are, and their order | `query_log::saved`, over the function `newest` is over |
 | Which credentials are used | `connect::Access`, and `--no-sign-request` over it |
@@ -4543,6 +4583,10 @@ dialog, and has a minute. So the attempt stops before the first request that cou
 | A helper runs only once it has the terminal, and has it alone | type: the attempt awaits `HelperGate`; `a_helper_waits_for_the_terminal`; `a_program_that_asks_has_the_terminal`, on a real one | what is typed after the program goes to the next screen |
 | The terminal has one reader, which has ended when `stop` returns; and it loses no key | type: `Reader::stop` gives back what wasn't taken; `a_reader_that_was_stopped_reads_no_more`, `a_reader_that_fails_says_so`, over a source of the test's | a stop that doesn't wait; a panic that leaves the screen deaf |
 | A click is on what is drawn in its cell, a list that the wheel turned too | `tui::start`'s `layout`, for drawing and the mouse; `a_click_is_on_what_is_drawn_there`, `the_wheel_turns_the_list_under_the_pointer` | a row opened by a press alone |
+| In a window, what is typed, composed, pasted and clicked is the core's, and nothing reaches the box while it connects | `the_box_is_the_apps_text_box`, `what_is_composed_is_what_opens`, `nothing_reaches_the_box_while_a_bucket_is_being_opened`, `a_click_is_on_what_is_under_the_pointer_here` | a box whose `Content` types while it connects; a composition that a click drops |
+| A held key acts only on the screen that it was pressed on, but under X11, where gpui can't tell a repeat | `a_held_key_stays_with_the_screen_it_was_pressed_on` | an Enter that runs the open bucket's search again and again |
+| Every way out of a window's start screen is at once, whatever it waits for | `every_way_out_of_the_start_screen_is_at_once` | a close that waits for a helper |
+| A window's helper has neither the shell's input nor its terminal, and the app stays in the shell's job | `a_program_that_asks_finds_no_terminal_and_the_shell_keeps_the_app`, on a real one | a helper that waits for a key of the shell's; a `setsid`, which Ctrl-C would no longer reach |
 | The words name only keys that act, and fit 80 columns | `the_words_fit_80_columns_and_name_keys_that_act`: each state's hints, and every refusal | a hint for a list with no row |
 
 The cases that turn on the environment or `~/.aws` run `checked` in a process of their
@@ -4553,12 +4597,10 @@ own, which has a home and an environment of the test's and nothing of the person
 Smallest first. Each builds, passes the gate, and brings the sections it makes false up to
 date.
 
-1. The GUI, after its text box: `shell::State::Start`, over the loop, the `list::List`,
-   the `text_box` and the key routing that `Screen` has. `NO_BUCKET` goes. The cases of
-   `app::agreement` gain the start screen's, and `every_way_out_leaves_whole_files_and_the_log`
-   its two states.
-2. The GUI: an argument that can't be connected to lands on the start screen, by a first
+1. The GUI: an argument that can't be connected to lands on the start screen, by a first
    text and a first refusal in `StartConfig`. `shell::State::Failed` goes.
+2. The start screen's cases in `app::agreement`, with that module (*What the GUI adds § Its
+   first commits*).
 
 Left out: filtering the list by what is typed, which can come later; a way back to the
 start screen; a control for the region or the endpoint; `--profile`; removing a row; `aws
@@ -4620,7 +4662,7 @@ login`'s sessions, whose feature adds crates.
 | When the core hears where a GUI list is | `list::List`, which `list::Panes` calls in order |
 | How high a GUI list's items are | `draw::item_height` |
 | Whether the app may end now or must ask first, and whether closing again is an answer yet | `Driver::quit_or_ask`, for `q` and `Close` |
-| Whether a held key's repeat does anything | `Driver::apply`, for what `Held` says |
+| Whether a held key's repeat does anything | `Driver::apply`, for what `Held` says; before it, in a window, `page::route`, with `Wires::pressed`: one that was pressed for another screen is dropped |
 | Whether hints are shown | `status::current_hints` |
 | Which key answers that question, and how | `input::answers` |
 | What a stop signal does to the process | `stop::StopSignals`, for both apps |
@@ -4659,10 +4701,14 @@ login`'s sessions, whose feature adds crates.
 
 ### In the GUI
 
-The window connects first, off the main thread, and says that it does. A failure
-is shown in the window, in the lines the command line prints for it
-(`messaging::error_lines`). Once connected it holds a `Screen`: the `Driver`, the
-loop, the two lists, and the room each pane had in the last frame.
+With no bucket the window holds a `StartScreen`: the core's `Start`, its list and its box
+(*The start screen*). Given one, it connects first, off the main thread, and says that it does. A
+failure is shown in the window, in the lines the command line prints for it
+(`messaging::error_lines`). Once a bucket is open the same window holds a `Screen`: the `Driver`,
+the two lists, and the room each pane had in the last frame.
+
+**What both do alike is `page`'s**: the loop, where a keystroke goes, what a press ends, the
+clipboard's commands and closing. A `Page` says what its part of the core answers.
 
 **It shows what the TUI shows, arranged the same, in the core's words.** Words are in
 the system's proportional font, and keys, globs and paths in its fixed one. The
@@ -4698,7 +4744,8 @@ For the others:
 - Ctrl-C never quits (*The clipboard*), and its hint, "Ctrl-C quit", is left out
   (`Hint::is_ctrl_c`).
 - A held key's repeats act as presses, but do nothing while a question is up, nor
-  after the press that answered it (*Focus, `d`, `x` and `q`*).
+  after the press that answered it (*Focus, `d`, `x` and `q`*). Those of a key that was
+  pressed for another screen do nothing either (`page::route`, by `Wires::pressed`).
 
 **The loop** is a task on gpui's main thread. It polls and applies for at most
 4 ms, asks for a frame, and yields by waking itself. Keys call `apply` from their
@@ -4758,12 +4805,13 @@ and `drew` after it.
 **Ending.** To end is `Screen::end`: the downloads stop, keys and clicks are
 ignored, the window stays, and once `stop_downloads`' future is ready the app
 quits. That is within `STOP_WAIT`, with the unfinished files removed and the query
-log's last line written. Before there is a `Screen` there is nothing to stop.
+log's last line written. Before there is a `Screen` there is nothing to stop, and the app quits
+at once, a `credential_process` that runs or not.
 
-| Way out | Connecting, or failed | No download runs | One runs, and neither has asked | One runs, and `q` or closing has asked | Already ending |
+| Way out | The start screen, connecting, or failed | No download runs | One runs, and neither has asked | One runs, and `q` or closing has asked | Already ending |
 | --- | --- | --- | --- | --- | --- |
 | Closing: the window's button, Alt-F4, a Mac's Cmd-W and Cmd-Q | quits, 0 | ends, 0 | asks | ends, 0 | nothing more |
-| `q`, where it is a command | no key does anything | ends, 0 | asks | ends, 0 | nothing more |
+| `q`, where it is a command | on the start screen quits, 0; elsewhere no key does anything | ends, 0 | asks | ends, 0 | nothing more |
 | `y` | — | as ever | as ever | if closing asked: ends, 0. If `q` did: as ever | nothing more |
 | `n`, Esc | — | as ever | as ever | withdraws the question, and does nothing else | nothing more |
 | The first SIGINT, SIGTERM or SIGHUP | exits 1 | ends, 1 | ends, 1 | ends, 1 | nothing more; the status is that of what ended it |
@@ -4849,8 +4897,9 @@ TextBox::open_menu(&mut self, &mut Window, &mut Context<TextBox>)   for the menu
 
 Content = { text, anchor, head, has_keys, types, can_undo, can_redo }
                                                      in, read at each use, never stored
-Style   = { font, size, colours, the frame's padding, above }
-                                                     in; `above`: the mouse reaches it over a cover
+Style   = { font, size, colours, the frame's padding, above, empty }
+                                                     in; `above`: the mouse reaches it over a cover;
+                                                     `empty`: the dim words of an empty box
 Wants   = Every | Typing | Composing | Nothing       its menu is open | as usual | the same, and
                                                      it composes | after `settle`
 Out     = Press                                      it was pressed, so it wants the keys
@@ -5429,6 +5478,8 @@ is no difference: in both it leaves the selection.
 | `C-k` in a text box | fills the kill buffer | also copies what it took |
 | Closing the window | no such thing; the terminal's end stops downloads | asks while a download runs, as `q` does |
 | A held key while a question is up | answers it: most terminals send a repeat as a press, and one that tells them apart has its repeats dropped | does nothing. gpui can't tell a repeat under X11, so there it answers too |
+| A key held as the start screen becomes another | acts there, since a repeat is a press | does nothing until a key is pressed, but under X11 it acts, for the same reason |
+| A row of the start screen under the mouse | nothing shows it | outlined |
 | Selecting result text with the mouse | drag, copied on release | none at first; the copy key copies the selected row's key |
 | A click in a text box | focuses it | also puts the cursor there; dragging, double and triple click select |
 | Pasting | arrives as keys, line ends included | goes whole into the text box with the keys, line ends dropped, and is no Enter or Tab; with the keys elsewhere it does nothing |
@@ -9522,18 +9573,20 @@ In `tui`, `tui` itself owning the terminal, the panic hook and the event loop:
 
 In `s3glob-gui`, whose `main` starts the runtime and gpui:
 
-- `shell`: `Shell`, the window, which connects and then holds a `Screen` or says
-  why not, takes the stop signal, and a Mac's menus; `Host`, the runtime and how the
+- `shell`: `Shell`, the window, which holds a `StartScreen`, or connects, and then holds a
+  `Screen` or says why not, takes the stop signal, and a Mac's menus; `Host`, the runtime and how the
   process ends, for an `Exit`; and `Entered`, a future polled with tokio's runtime entered.
 - `page`: what every screen of the window does alike: `Page`, the trait that one implements,
   its loop, the keys and `route`, `settle`, the clipboard's commands and `close`.
 - `screen`: `Screen`, the page of an open bucket: the `Driver`, the clicks, the ending
   and the `Room` of each `Part` as last drawn.
+- `start`: `StartScreen`, the page over `Start`, and handing over the bucket that opened.
+- `terminal`: `leave`, by which what the app starts has no terminal.
 - `list`: `List`, a list in pixels, which it keeps in step with the core; `Scrolls`, what
   the core has of one; `Panes`, the two of an open bucket; and `Shape`, the rules for them.
 - `draw`: draws an `App`, and tells the room and what a click is on; `items_in`,
   `item_height`, `Columns` and `Colors`.
-  It reads state only.
+  It reads state only. `draw::start` does the same for a `Start`, with its own `Room`.
 - `text_box`: `TextBox`, where a person types, points and composes, behind the
   interface in *The text box*. All of gpui's text input is in it.
 - `clipboard`: `write` and `read`, the one way to the clipboard.

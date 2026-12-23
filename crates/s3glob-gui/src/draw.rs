@@ -42,6 +42,8 @@ use s3glob::app::status::{self, LimitWords, Said, StatusWords, Tone};
 use s3glob::columns::{decimal_format, match_columns, object_columns};
 use s3glob::session::ListedAt;
 
+pub mod start;
+
 use crate::fit::{Measure, drawn};
 use crate::screen::{Part, Room, TextBoxes};
 use crate::text_box::{Style, TextBox};
@@ -105,6 +107,10 @@ pub fn item_height(pane: Pane, scale: f32) -> Pixels {
         Pane::Results => RESULT_HEIGHT,
         Pane::History => ENTRY_HEIGHT,
     };
+    item_height_of(height, scale)
+}
+
+fn item_height_of(height: Pixels, scale: f32) -> Pixels {
     (height * scale).round() / scale
 }
 
@@ -235,14 +241,14 @@ impl Paint {
 
     /// The measure of small words.
     fn small(&self) -> Measure {
-        self.small_in(&self.words)
+        self.measure_of(&self.words, SMALL_SIZE)
     }
 
-    fn small_in(&self, family: &SharedString) -> Measure {
+    fn measure_of(&self, family: &SharedString, size: Pixels) -> Measure {
         Measure {
             text_system: self.text_system.clone(),
             font: font(family.clone()),
-            size: SMALL_SIZE,
+            size,
         }
     }
 
@@ -269,11 +275,8 @@ impl Paint {
     /// How a text box looks inside its frame.
     fn box_style(&self) -> Style {
         Style {
-            measure: Measure {
-                text_system: self.text_system.clone(),
-                font: font(self.keys.clone()),
-                size: KEY_SIZE,
-            },
+            measure: self.measure_of(&self.keys, KEY_SIZE),
+            empty: None,
             text: self.colors.text,
             caret: self.colors.accent,
             selected: self.colors.selected,
@@ -873,7 +876,7 @@ fn directory(sheet: &Sheet, look: &Look) -> Option<Div> {
     let around = (before + f32::from(INSET)).ceil() as usize;
     let lines = status::last_lines(
         &directory.to_string_lossy(),
-        &look.paint.small_in(&look.paint.keys),
+        &look.paint.measure_of(&look.paint.keys, SMALL_SIZE),
         look.width(Part::Results).saturating_sub(around),
         status::DIRECTORY_LINES,
     );

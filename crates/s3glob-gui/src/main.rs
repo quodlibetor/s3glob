@@ -1,10 +1,11 @@
 //! The program that `s3glob gui` starts: a window on one bucket, over the app
 //! core that the TUI runs on too (ARCHITECTURE.md § *The shared app core*).
 //!
-//! [`shell`] is the window: it connects, or says why it can't. [`screen`] is
-//! what it holds then: the core's driver, its loop and the keys, which
-//! [`keys`] translates. [`draw`] draws the core's state, and [`fit`] measures
-//! text for it. [`text_box`] is where a person types, points and composes, and
+//! [`shell`] is the window. It holds [`start`], where a bucket is chosen, or
+//! connects to the one it was given, and then holds [`screen`], that bucket.
+//! [`page`] is what the two do alike: the loop, and the keys, which [`keys`]
+//! translates. [`draw`] draws the core's state, and [`fit`] measures text for
+//! it. [`text_box`] is where a person types, points and composes, and
 //! [`clipboard`] the one way to the system's.
 
 // Started by a click, it opens no console.
@@ -20,6 +21,9 @@ mod list;
 mod page;
 mod screen;
 mod shell;
+mod start;
+#[cfg(unix)]
+mod terminal;
 #[cfg(test)]
 mod tests;
 mod text_box;
@@ -32,6 +36,7 @@ use std::rc::Rc;
 use clap::Parser as _;
 use gpui::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
 use gpui_component::{Root, Theme};
+use s3glob::connect::new_retrier;
 use s3glob::logging::setup_logging;
 use s3glob::messaging::{MESSAGE_LEVEL, error_lines};
 use s3glob::options::{GlobalOpts, GuiOpts};
@@ -39,12 +44,17 @@ use s3glob::stop::StopSignals;
 use s3glob::{message_err, progress};
 use tokio::runtime::Runtime;
 
-use shell::{Exit, Host, Shell};
+use shell::{Asked, Exit, Host, Shell};
 
 fn main() -> ExitCode {
     let GuiOpts { pattern, global } = GuiOpts::parse();
     setup_logging(global.log_directive());
     let _ = MESSAGE_LEVEL.set(global.message_level());
+    #[cfg(unix)]
+    if let Err(err) = terminal::leave() {
+        // The window is of use without.
+        tracing::debug!("the terminal could not be left: {err}");
+    }
     // The window shows a download's progress, so no bar may draw on stderr.
     progress::init_hidden();
     match run(pattern, global) {
@@ -90,6 +100,8 @@ fn run(pattern: Option<String>, global: GlobalOpts) -> anyhow::Result<()> {
         reason = "the program itself, whose log is the person's"
     )]
     let log = s3glob::query_log::path(&global);
+    // An option that can't be used ends the program as one that can't be read.
+    let retrier = new_retrier(&global)?;
     let quits = Rc::new(Cell::new(false));
     let quit = Rc::clone(&quits);
     let host = Host::new(runtime.handle().clone(), move |exit, cx| match exit {
@@ -99,6 +111,11 @@ fn run(pattern: Option<String>, global: GlobalOpts) -> anyhow::Result<()> {
         }
         Exit::Stopped(signal) => fail(&signal.into()),
     });
+    let asked = Asked {
+        pattern,
+        opts: global,
+        retrier,
+    };
     gpui_platform::application().run(move |cx| {
         gpui_component::init(cx);
         let size = size(px(1100.), px(700.));
@@ -114,7 +131,7 @@ fn run(pattern: Option<String>, global: GlobalOpts) -> anyhow::Result<()> {
         };
         let window = cx.open_window(options, |window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
-            let shell = cx.new(|cx| Shell::new(pattern, global, log, stopped, host, window, cx));
+            let shell = cx.new(|cx| Shell::new(asked, log, stopped, host, window, cx));
             cx.new(|cx| Root::new(shell, window, cx))
         });
         cx.spawn(async move |cx| match window.await {

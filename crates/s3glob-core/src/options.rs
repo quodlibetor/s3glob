@@ -378,7 +378,7 @@ pub struct GuiOpts {
     /// Bucket, or bucket and glob, to start from
     ///
     /// A glob is put in the pattern box and runs at once; a bare bucket opens
-    /// with an empty box.
+    /// with an empty box. Without one, type it or pick an earlier search.
     ///
     /// Example:
     ///     s3://my-bucket/my_prefix/2024-12-*/
