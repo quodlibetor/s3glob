@@ -712,7 +712,8 @@ async fn the_keys_on_windows_do_what_the_core_has_for_them() {
 #[test]
 fn the_lists_are_the_table() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ARCHITECTURE.md");
-    let text = std::fs::read_to_string(path).unwrap();
+    // Git checks it out with CRLF on Windows.
+    let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
     let (_, table) = text.split_once("#### What differs in the GUI\n").unwrap();
     let rows = table.lines().skip_while(|line| !line.starts_with('|'));
     let rows = rows.take_while(|line| line.starts_with('|')).skip(2);

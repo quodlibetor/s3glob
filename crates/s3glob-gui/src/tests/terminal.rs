@@ -91,12 +91,19 @@ fn a_program_that_asks_finds_no_terminal_and_the_shell_keeps_the_app() {
             Ok(())
         });
     }
-    let mut shell = shell.spawn().unwrap();
+    let mut child = shell.spawn().unwrap();
+    // It holds the terminal open too, whose end the last read waits for.
+    drop(shell);
     // For the shell, and nobody else to read.
     master.write_all(b"secret\nsecret\n").unwrap();
     let heard = wait_for("\n", &said);
     assert_eq!(heard, "its input has ended\nit has no terminal\n");
     master.write_all(b"\x03").unwrap();
     wait_for("ended with 130", &said);
-    shell.wait().unwrap();
+    // Read as a terminal reads: on macOS the shell's exit waits until what was
+    // written there has been. The end is an error on Linux.
+    std::thread::scope(|scope| {
+        scope.spawn(|| std::io::copy(&mut &master, &mut std::io::sink()));
+        child.wait().unwrap();
+    });
 }
