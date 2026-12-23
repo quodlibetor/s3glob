@@ -39,14 +39,13 @@ use ratatui::crossterm::terminal::{
     supports_keyboard_enhancement,
 };
 
+use s3glob::app::driver::Config;
 use tui_panel_select::ClipboardMode;
 
 pub(crate) use clipboard::Env as ClipboardEnv;
-pub(crate) use s3glob::app::driver::Config;
 use screen::{Flow, Screen};
 use stop::{Stop, Stops};
 
-use crate::cache::Cache;
 use crate::listing::PageSource;
 use crate::session::Clock;
 
@@ -56,8 +55,7 @@ use crate::session::Clock;
 /// future is polled by this loop; the queries' tasks are the session's, and
 /// the downloads' are `crate::download`'s.
 pub(crate) async fn run<S: PageSource>(
-    cache: Arc<Cache<S>>,
-    config: Config,
+    config: Config<S>,
     clipboard: ClipboardEnv,
     clock: Arc<dyn Clock>,
 ) -> Result<()> {
@@ -68,7 +66,7 @@ pub(crate) async fn run<S: PageSource>(
     stops.entered();
     let terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     let size = terminal.size()?;
-    let screen = Screen::new(cache, config, clipboard, size);
+    let screen = Screen::new(config, clipboard, size);
     let restore = || guard.restore();
     run_on(
         terminal,

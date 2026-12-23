@@ -37,7 +37,6 @@ use crate::download::CommonDir;
 use crate::glob_matcher::{GlobOptions, LiteralLead, PrefixResult, pattern_for_match};
 use crate::listing::PageSource;
 use crate::object::S3Object;
-use crate::options::GlobalOpts;
 use crate::query_log::{self, Place, QueryLog};
 use crate::run_control::{ErrorPolicy, Lost, RunControl};
 use crate::session::history::{EntryId, Past};
@@ -974,40 +973,29 @@ impl QueryView {
     }
 }
 
-/// What the app's queries are run with.
-pub struct Config {
+/// What a [`Driver`] starts from. An app gets one from `connect::Connected`, and
+/// can't make or change one, so its listings, its downloads and its glob are of
+/// one bucket.
+pub struct Config<S> {
+    /// What queries list.
+    pub(crate) cache: Arc<Cache<S>>,
     /// The bucket's name.
-    pub bucket: String,
+    pub(crate) bucket: String,
     /// What downloads come from: the bucket that the cache lists.
-    pub objects: Bucket,
-    pub max_parallelism: usize,
+    pub(crate) objects: Bucket,
+    pub(crate) max_parallelism: usize,
     /// The pattern box's first text, issued at once when non-empty.
-    pub glob: String,
-    pub glob_options: GlobOptions,
-    pub error_policy: ErrorPolicy,
+    pub(crate) glob: String,
+    pub(crate) glob_options: GlobOptions,
+    pub(crate) error_policy: ErrorPolicy,
     /// The query log, `query_log::path`; `None` keeps no history across runs.
-    pub log: Option<PathBuf>,
+    pub(crate) log: Option<PathBuf>,
 }
 
-impl Config {
-    /// What the global options say, for `objects`, the bucket named `bucket`.
-    /// `log` is the program's to give, so that no test reaches the person's.
-    pub fn new(
-        opts: &GlobalOpts,
-        bucket: String,
-        objects: Bucket,
-        glob: String,
-        log: Option<PathBuf>,
-    ) -> Self {
-        Config {
-            bucket,
-            objects,
-            max_parallelism: opts.max_parallelism,
-            glob,
-            glob_options: opts.glob_options(),
-            error_policy: opts.error_policy(),
-            log,
-        }
+impl<S> Config<S> {
+    /// The bucket's name.
+    pub fn bucket(&self) -> &str {
+        &self.bucket
     }
 }
 
@@ -1154,8 +1142,9 @@ pub struct Driver<S: PageSource> {
 
 impl<S: PageSource> Driver<S> {
     /// Must be called inside a tokio runtime.
-    pub fn new(cache: Arc<Cache<S>>, config: Config, viewport: Viewport) -> Self {
+    pub fn new(config: Config<S>, viewport: Viewport) -> Self {
         let Config {
+            cache,
             bucket,
             objects,
             max_parallelism,

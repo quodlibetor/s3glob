@@ -12,7 +12,7 @@ use crate::glob_matcher::GlobOptions;
 use crate::messaging::MessageLevel;
 use crate::run_control::ErrorPolicy;
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct GlobalOpts {
     /// A region to begin bucket region auto-discovery in
     ///

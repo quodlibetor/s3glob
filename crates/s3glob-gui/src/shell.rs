@@ -12,12 +12,10 @@ use gpui::{
     ParentElement as _, Render, Styled as _, Subscription, Task, Window, actions, div, px,
 };
 use gpui_component::{ActiveTheme as _, Theme};
-use s3glob::app::driver::Config;
 use s3glob::bucket::Bucket;
-use s3glob::cache::Cache;
-use s3glob::connect::{connect_bucket, new_retrier};
+use s3glob::connect::{self, Connected, new_retrier};
 use s3glob::messaging::error_lines;
-use s3glob::options::{GlobalOpts, PatternArg, split_pattern};
+use s3glob::options::{GlobalOpts, split_pattern};
 use s3glob::session::{Clock, WallClock};
 use s3glob::stop::StopSignal;
 use tokio::runtime::Handle;
@@ -84,30 +82,11 @@ impl<F: Future> Future for Entered<F> {
     }
 }
 
-/// What an app starts from, once its bucket has answered.
-pub(crate) struct Connected {
-    pub arg: PatternArg,
-    pub objects: Bucket,
-    pub opts: GlobalOpts,
-    /// The query log, if the app keeps one.
-    pub log: Option<PathBuf>,
-}
-
-impl Connected {
-    /// The app over the bucket, with the same parts as `s3glob tui`.
-    fn open(self, host: Host, window: &mut Window, cx: &mut Context<Shell>) -> State {
-        let Connected {
-            arg,
-            objects,
-            opts,
-            log,
-        } = self;
-        let PatternArg { bucket, glob } = arg;
-        let clock: Arc<dyn Clock> = Arc::new(WallClock);
-        let cache = Arc::new(Cache::new(objects.clone(), Arc::clone(&clock)));
-        let config = Config::new(&opts, bucket, objects, glob.unwrap_or_default(), log);
-        State::Open(cx.new(|cx| Screen::new(cache, config, clock, host, Feed::Loop, window, cx)))
-    }
+/// The app over the bucket.
+fn open(connected: Connected, host: Host, window: &mut Window, cx: &mut Context<Shell>) -> State {
+    let clock: Arc<dyn Clock> = Arc::new(WallClock);
+    let config = connected.into_config(Arc::clone(&clock));
+    State::Open(cx.new(|cx| Screen::new(config, clock, host, Feed::Loop, window, cx)))
 }
 
 /// Connect to the bucket that `pattern` names, or say why not, in the lines
@@ -122,19 +101,12 @@ async fn connect(
     };
     let arg = split_pattern(&pattern).map_err(|err| error_lines(&err))?;
     let retrier = new_retrier(&opts).map_err(|err| error_lines(&err))?;
-    match connect_bucket(&opts, &arg.bucket, &retrier).await {
-        Ok(objects) => Ok(Connected {
-            arg,
-            objects,
-            opts,
-            log,
-        }),
-        Err(err) => {
-            // Throttling explains a slow or failed connection.
-            let throttled = retrier.summary();
-            Err(throttled.into_iter().chain(error_lines(&err)).collect())
-        }
-    }
+    let connected = connect::connect(opts, arg, log, &retrier).await;
+    connected.map_err(|err| {
+        // Throttling explains a slow or failed connection.
+        let throttled = retrier.summary();
+        throttled.into_iter().chain(error_lines(&err)).collect()
+    })
 }
 
 enum State {
@@ -198,7 +170,7 @@ impl Shell {
             // An error is that the window has closed.
             let _ = this.update_in(cx, |this, window, cx| {
                 this.state = match connected {
-                    Ok(connected) => connected.open(of_screen, window, cx),
+                    Ok(connected) => open(connected, of_screen, window, cx),
                     Err(lines) => State::Failed(lines),
                 };
                 cx.notify();

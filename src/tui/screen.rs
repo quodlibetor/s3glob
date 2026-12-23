@@ -8,7 +8,6 @@
 //! `Driver::apply`'s.
 
 use std::io;
-use std::sync::Arc;
 
 use futures_util::stream::{Stream, StreamExt as _};
 use ratatui::Frame;
@@ -21,7 +20,6 @@ use super::keys;
 use super::render::{self, Shown, TextSelection};
 use super::select::{Act, Button, PaneText, Selection};
 use super::stop::Stop;
-use crate::cache::Cache;
 use crate::listing::PageSource;
 use crate::session::ListedAt;
 use s3glob::app::driver::{self, Config, Driver, Selected, Target, Viewport};
@@ -69,14 +67,9 @@ pub(crate) struct Screen<S: PageSource> {
 
 impl<S: PageSource> Screen<S> {
     /// Must be called inside a tokio runtime. `size` is the terminal's.
-    pub(crate) fn new(
-        cache: Arc<Cache<S>>,
-        config: Config,
-        clipboard: clipboard::Env,
-        size: Size,
-    ) -> Self {
+    pub(crate) fn new(config: Config<S>, clipboard: clipboard::Env, size: Size) -> Self {
         Screen {
-            driver: Driver::new(cache, config, viewport(size)),
+            driver: Driver::new(config, viewport(size)),
             size,
             selection: None,
             clipboard,

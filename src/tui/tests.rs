@@ -244,9 +244,8 @@ impl<S: PageSource> Drive for Harness<S> {
     type Source = S;
     type Flow = Flow;
 
-    fn on(fixture: Fixture<S>, config: Config) -> Self {
+    fn on(fixture: Fixture<S>, config: Config<S>) -> Self {
         let screen = Screen::new(
-            fixture.cache.clone(),
             config,
             clipboard::Env::plain(),
             ratatui::layout::Size::new(WIDTH, HEIGHT),

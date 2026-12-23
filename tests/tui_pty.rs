@@ -99,18 +99,16 @@ impl Pty {
     }
 }
 
-/// Answer the first request `listener` gets with an empty 200.
-fn answer_one_request(listener: &TcpListener) {
+/// The next connection `listener` gets.
+fn next_connection(listener: &TcpListener) -> TcpStream {
     let wait = Timespec::try_from(DEADLINE).unwrap();
     let mut fds = [PollFd::new(listener, PollFlags::IN)];
     assert_eq!(poll(&mut fds, Some(&wait)).unwrap(), 1, "no request came");
-    let (stream, _) = listener.accept().unwrap();
-    answer(stream);
+    listener.accept().unwrap().0
 }
 
-/// Answer a request: a listing with the bucket's one key, and anything else
-/// with an empty 200.
-fn answer(mut stream: TcpStream) {
+/// The request that `stream` carries, in lower case. None here has a body.
+fn read_request(stream: &mut TcpStream) -> String {
     stream.set_read_timeout(Some(DEADLINE)).unwrap();
     let mut request = Vec::new();
     while !request.ends_with(b"\r\n\r\n") {
@@ -118,10 +116,17 @@ fn answer(mut stream: TcpStream) {
         stream.read_exact(&mut byte).unwrap();
         request.extend(byte);
     }
+    String::from_utf8(request).unwrap().to_ascii_lowercase()
+}
+
+/// Answer a request: a listing with the bucket's one key, and anything else
+/// with an empty 200.
+fn answer(mut stream: TcpStream) {
+    let request = read_request(&mut stream);
     let listing = "<ListBucketResult><Name>bucket</Name><KeyCount>1</KeyCount>\
         <IsTruncated>false</IsTruncated><Contents><Key>a-key</Key><Size>1</Size>\
         <LastModified>2026-01-02T03:04:05.000Z</LastModified></Contents></ListBucketResult>";
-    let body = if request.starts_with(b"GET") {
+    let body = if request.starts_with("get") {
         listing
     } else {
         ""
@@ -195,7 +200,7 @@ impl Tui {
         let endpoint = format!("http://{}", s3.local_addr().unwrap());
         let mut tui = Self::spawn(terminal, stdin, home.path(), &endpoint, &["bucket"]);
         tui._home = Some(home);
-        answer_one_request(&s3);
+        answer(next_connection(&s3));
         tui.read_until(terminal, KEYBOARD_QUERY);
         tui
     }
@@ -331,6 +336,68 @@ fn a_signal_ends_the_tui_and_restores_the_terminal() {
         let status = tui.end(Some(&mut terminal), DEADLINE);
         tui.assert_restored(status, why);
         assert_eq!(settings(&tcgetattr(&terminal.slave).unwrap()), before);
+    }
+}
+
+/// It ends on the normal screen, which it never left, and says that S3
+/// throttled it as well as what failed.
+#[test]
+fn a_tui_that_cannot_connect_says_why() {
+    let mut terminal = Pty::open();
+    let home = TempDir::new().unwrap();
+    let s3 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", s3.local_addr().unwrap());
+    let args = ["bucket", "--max-retries=1", "--max-backoff=0.01"];
+    let stdin = terminal.stdio();
+    let mut tui = Tui::spawn(&terminal, stdin, home.path(), &endpoint, &args);
+    for _ in 0..2 {
+        let mut stream = next_connection(&s3);
+        read_request(&mut stream);
+        let slow_down = "HTTP/1.1 503 Slow Down\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        stream.write_all(slow_down.as_bytes()).unwrap();
+    }
+    let status = tui.end(Some(&mut terminal), DEADLINE);
+    assert_eq!(status.code(), Some(1), "{:?}", tui.output);
+    for says in [
+        "S3 throttled 1 request ",
+        "Error: failed to extract bucket region",
+    ] {
+        assert!(tui.output.contains(says), "{says:?}: {:?}", tui.output);
+    }
+    assert!(!tui.output.contains("\x1b[?1049h"), "{:?}", tui.output);
+}
+
+/// There are keys in its environment. The bucket is in another region, for
+/// which there is a second client.
+#[test]
+fn no_sign_request_sends_no_credentials() {
+    for (args, signed) in [
+        (&["bucket/a*"][..], true),
+        (&["bucket/a*", "--no-sign-request"], false),
+    ] {
+        let mut terminal = Pty::open();
+        let home = TempDir::new().unwrap();
+        let s3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", s3.local_addr().unwrap());
+        let mut tui = Tui::spawn(&terminal, terminal.stdio(), home.path(), &endpoint, args);
+        let mut asked = next_connection(&s3);
+        let head = read_request(&mut asked);
+        asked
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nx-amz-bucket-region: eu-west-1\r\n\
+                content-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .unwrap();
+        drop(asked);
+        tui.read_until(&mut terminal, KEYBOARD_QUERY);
+        terminal.master.write_all(KEYBOARD_REPLY).unwrap();
+        let listing = read_request(&mut next_connection(&s3));
+        assert!(listing.starts_with("get"), "{listing:?}");
+        assert_eq!(listing.contains("/eu-west-1/s3/"), signed, "{listing:?}");
+        for request in [head, listing] {
+            let has_it = request.contains("\r\nauthorization:");
+            assert_eq!(has_it, signed, "{request:?}");
+        }
     }
 }
 

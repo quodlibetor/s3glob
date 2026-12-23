@@ -21,17 +21,52 @@ use super::sheet::{self, Field, StartRefusal};
 use super::state::{App, Focus, LimitShown};
 use super::status::Fit;
 use crate::cache::Cache;
+use crate::connect::Connected;
 use crate::download::fake::{FakeS3, names, object};
 use crate::glob_matcher::{GlobOptions, PrefixResult};
 use crate::listing::fake::FakeKeyspace;
 use crate::listing::parked::Parked;
 use crate::listing::{PageRequest, PageSource};
 use crate::object::S3Object;
+use crate::options::{GlobalOpts, PatternArg};
 use crate::run_control::ErrorPolicy;
 use crate::session::{Clock, ListedAt, QueryEvent, RunState};
 
 pub fn at(secs: u64) -> ListedAt {
     ListedAt::from_clock(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+}
+
+/// What a driver starts from over the fakes: a program's comes from a
+/// [`Connected`].
+pub fn config<S>(
+    cache: &Arc<Cache<S>>,
+    s3: &FakeS3,
+    bucket: &str,
+    glob: &str,
+    glob_options: GlobOptions,
+    error_policy: ErrorPolicy,
+    log: Option<PathBuf>,
+) -> Config<S> {
+    Config {
+        cache: Arc::clone(cache),
+        bucket: bucket.to_owned(),
+        objects: s3.bucket(),
+        max_parallelism: 8,
+        glob: glob.to_owned(),
+        glob_options,
+        error_policy,
+        log,
+    }
+}
+
+/// `s3` as the bucket that `arg` names, once it has answered.
+pub fn connected(
+    s3: &FakeS3,
+    arg: PatternArg,
+    opts: GlobalOpts,
+    log: Option<PathBuf>,
+) -> Connected {
+    Connected::new(s3.bucket(), arg, opts, log)
 }
 
 /// Listing times the cache and the status line read.
@@ -274,7 +309,7 @@ pub trait Drive: Sized {
     type Flow;
 
     /// The app over `fixture`.
-    fn on(fixture: Fixture<Self::Source>, config: Config) -> Self;
+    fn on(fixture: Fixture<Self::Source>, config: Config<Self::Source>) -> Self;
 
     fn fixture(&self) -> &Fixture<Self::Source>;
 
@@ -371,15 +406,7 @@ pub trait Drive: Sized {
         let clock = Arc::new(TestClock(AtomicU64::new(1000)));
         let cache = Arc::new(cache(Arc::clone(&clock) as Arc<dyn Clock>));
         let s3 = FakeS3::default();
-        let config = Config {
-            bucket: bucket.to_owned(),
-            objects: s3.bucket(),
-            max_parallelism: 8,
-            glob: glob.to_owned(),
-            glob_options,
-            error_policy,
-            log,
-        };
+        let config = config(&cache, &s3, bucket, glob, glob_options, error_policy, log);
         Self::on(Fixture { clock, cache, s3 }, config)
     }
 

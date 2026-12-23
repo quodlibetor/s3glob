@@ -3710,8 +3710,11 @@ on Windows is built for the windows subsystem, so no console opens.
 
 **The global options are one type.** `GlobalOpts`, a clap `Args`, is in
 the core with `glob_options`, `error_policy` and `connect`. Both programs
-flatten it into their command line. *The start screen* connects with the
-same options while the app runs.
+flatten it into their command line, and give it to `connect` with the split
+argument, the log's path and a `Retrier`. What comes back, a `Connected`, is the
+one way to a `driver::Config`, and so to a `Driver`: a program can't put one
+bucket's listings beside another's client or glob. *The start screen* connects
+with the same options while the app runs.
 
 ### Inputs and outputs
 
@@ -3931,8 +3934,9 @@ are the TUI's.
 ### The start screen
 
 What `s3glob tui`, `s3glob gui` and a double-clicked app show when they are given no
-bucket: a box to type one in, and the searches of earlier runs. It is designed and not
-built; *Its changes*, at the end, is the order. Until then `tui` requires its argument,
+bucket: a box to type one in, and the searches of earlier runs. The screen is designed and
+not built; `Connected` and the closed `driver::Config` are. *Its changes*, at the end, is
+the order. Until then `tui` requires its argument,
 and the GUI says that it was given none.
 
 **With an argument nothing changes**: the TUI connects on the normal screen and prints
@@ -3960,10 +3964,11 @@ start::Flow   = Continue | Copy(String) | Quit | Open(Connected)
 
 A first text and a first refusal would be two more fields of `StartConfig`.
 
-**`Connected` is the only way on to a `Driver`.** Its fields are private, and it holds
-the bucket that answered, with its `Retrier`, the glob, the options, the access and the
-log's path. Only `connect` makes one, for an argument too. The caller gives `connect` the
-`Retrier`, and so has its throttling summary after a failure as well.
+**`Connected` is the only way on to a `Driver`**, as it is with an argument. Its fields
+are private, and it holds the bucket that answered, with its `Retrier`, the glob, the
+options, the log's path and, once the log has a use for it, the access. In a program only
+`connect` makes one; in tests `app::testing` does too. The caller gives `connect` the `Retrier`, and so has its throttling summary
+after a failure as well.
 
 - `Connected::into_config` gives a `driver::Config`, which holds the `Cache` as well, and
   `Driver::new` takes that and the viewport. So the glob of one bucket can't meet the
@@ -4425,18 +4430,16 @@ date. They rest on three others: persistence/056, by which `platform_tls` honour
 limit for connecting; persistence/057, which turns on the SDK's `credential_process`; and
 the GUI's text boxes.
 
-1. `connect`: `Connected`, for an argument, and `driver::Config` closed. `Access` has
-   `Usual` and `Unsigned`. Nothing a person sees changes.
-2. The query log: `sign_in`, and `saved`; `Access::Profile`, and the access in
+1. The query log: `sign_in`, and `saved`; `Access::Profile`, and the access in
    `Connected` and `Config`. *History across runs* says today that the
    credentials aren't stored.
-3. `app::start`, with `checked`, `Refusal` and its words, the endpoint given to the
-   client, and its scenarios in `app::testing`. After the text boxes' core commit: `Keymap`, `TextAct`, and the
-   `LineBox`'s selection and undo.
-4. The TUI: `pattern` is optional, `tui::start` draws and loops. *TUI* and the README.
-5. The GUI, after its text box: `shell::State::Start`, over the loop, the `list::List`,
+2. `app::start`, with `checked`, `Refusal` and its words, the endpoint given to the
+   client, and its scenarios in `app::testing`. After the text boxes' core commit:
+   `Keymap`, `TextAct`, and the `LineBox`'s selection and undo.
+3. The TUI: `pattern` is optional, `tui::start` draws and loops. *TUI* and the README.
+4. The GUI, after its text box: `shell::State::Start`, over the loop, the `list::List`,
    the `text_box` and the key routing that `Screen` has. `NO_BUCKET` goes.
-6. The GUI: an argument that can't be connected to lands on the start screen, by a first
+5. The GUI: an argument that can't be connected to lands on the start screen, by a first
    text and a first refusal in `StartConfig`. `shell::State::Failed` goes.
 
 Left out: filtering the list by what is typed, which can come later; a way back to the
@@ -6371,9 +6374,9 @@ it is too big, then writes what is queued, one call at a time, each in
   log is no failure. A warning would greet each quit on a read-only home.
 
 **What changes for an app.** `driver::Config` gains `log: Option<PathBuf>`,
-`None` for off, which each program sets from `query_log::path(&opts)`. `Input`
-gains `Past`, which only `poll_input` makes. `Driver`'s functions keep their
-signatures.
+`None` for off, which each program gives `connect` from
+`query_log::path(&opts)`. `Input` gains `Past`, which only `poll_input` makes.
+`Driver`'s functions keep their signatures.
 
 | Rule | Decider |
 | --- | --- |
@@ -7244,7 +7247,7 @@ A TUI download uses its own `RunControl`, with the TUI's `ErrorPolicy`,
 and a clone of the bucket the cache lists through. So superseding or
 cancelling a query never cancels a download, and `x` never touches a
 query, while requests of both share one `Retrier`, and with it
-`--max-parallelism` and the throttling backoff. `tui::Config` gains that
+`--max-parallelism` and the throttling backoff. `driver::Config` has that
 `Bucket` and the `max_parallelism` that `Settings` takes; its `bucket` is
 only the name.
 

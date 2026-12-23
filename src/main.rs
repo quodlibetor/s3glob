@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use humansize::{FormatSizeOptions, SizeFormatter};
 use num_format::{Locale, ToFormattedString};
 use s3glob::columns::{MatchColumns, decimal_format, match_columns};
-use s3glob::connect::{connect_bucket, new_retrier};
+use s3glob::connect::{connect, connect_bucket, new_retrier};
 use s3glob::glob_matcher::{
     ListResult, ListingError, MatchSender, PrefixLimit, PrefixResult, S3Engine,
 };
@@ -472,27 +472,17 @@ fn split_for_listing(arg: &str) -> Result<(String, String)> {
 /// `s3glob tui`. The bucket is connected before the TUI opens, so a missing
 /// bucket or bad credentials are reported on the normal screen.
 async fn run_tui(opts: &Opts, pattern: &str, retrier: &mut Option<retry::Retrier>) -> Result<()> {
-    let PatternArg { bucket, glob } = split_pattern(pattern)?;
-    let glob = glob.unwrap_or_default();
+    let arg = split_pattern(pattern)?;
     let retrier = retrier.insert(new_retrier(&opts.global)?);
-    let s3_bucket = connect_bucket(&opts.global, &bucket, retrier).await?;
-    let clock: std::sync::Arc<dyn session::Clock> = std::sync::Arc::new(session::WallClock);
-    let cache = std::sync::Arc::new(cache::Cache::new(
-        s3_bucket.clone(),
-        std::sync::Arc::clone(&clock),
-    ));
     #[expect(
         clippy::disallowed_methods,
         reason = "the program itself, whose log is the person's"
     )]
     let log = s3glob::query_log::path(&opts.global);
-    tui::run(
-        cache,
-        tui::Config::new(&opts.global, bucket, s3_bucket, glob, log),
-        tui::ClipboardEnv::read(),
-        clock,
-    )
-    .await
+    let connected = connect(opts.global.clone(), arg, log, retrier).await?;
+    let clock: std::sync::Arc<dyn session::Clock> = std::sync::Arc::new(session::WallClock);
+    let config = connected.into_config(std::sync::Arc::clone(&clock));
+    tui::run(config, tui::ClipboardEnv::read(), clock).await
 }
 
 /// `retrier` is filled in once options are validated, so `main` can report

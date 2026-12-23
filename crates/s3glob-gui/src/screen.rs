@@ -15,7 +15,6 @@ use gpui::{
 };
 use s3glob::app::driver::{Config, Driver, Flow, Held, Input, Selected, Viewport};
 use s3glob::app::input::Pane;
-use s3glob::cache::Cache;
 use s3glob::listing::PageSource;
 use s3glob::session::Clock;
 
@@ -145,19 +144,18 @@ pub enum Feed {
 
 impl<S: PageSource + 'static> Screen<S> {
     pub fn new(
-        cache: Arc<Cache<S>>,
-        config: Config,
+        config: Config<S>,
         clock: Arc<dyn Clock>,
         host: Host,
         feed: Feed,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        window.set_window_title(&drawn(&format!("s3://{} · s3glob", config.bucket)));
+        window.set_window_title(&drawn(&format!("s3://{} · s3glob", config.bucket())));
         let room = Room::new(window.scale_factor());
         let driver = {
             let _entered = host.runtime.enter();
-            Driver::new(cache, config, room.viewport())
+            Driver::new(config, room.viewport())
         };
         let focus = cx.focus_handle();
         window.focus(&focus, cx);

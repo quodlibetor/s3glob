@@ -1,14 +1,108 @@
 //! From the global options to the one bucket a run lists: the S3 client, its
-//! region, and the retries every request goes through.
+//! region, and the retries every request goes through; and what an app starts
+//! from once that bucket has answered.
 
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
+use aws_config::ConfigLoader;
 use aws_config::meta::region::RegionProviderChain;
 use aws_sdk_s3::{Client, config::BehaviorVersion, config::Region};
 
-use crate::options::GlobalOpts;
+use crate::app::driver::Config;
+use crate::cache::Cache;
+use crate::options::{GlobalOpts, PatternArg};
+use crate::session::Clock;
 use crate::{bucket, platform_tls, retry};
+
+/// What an app starts from: a bucket that answered, or that refused and named
+/// its region, and the glob and options it was asked for with. The one way to a
+/// [`Config`], and so to a driver.
+pub struct Connected {
+    bucket: bucket::Bucket,
+    arg: PatternArg,
+    opts: GlobalOpts,
+    /// The query log, if the app keeps one.
+    log: Option<PathBuf>,
+}
+
+impl Connected {
+    /// Calling this says that the bucket answered.
+    pub(crate) fn new(
+        bucket: bucket::Bucket,
+        arg: PatternArg,
+        opts: GlobalOpts,
+        log: Option<PathBuf>,
+    ) -> Self {
+        Connected {
+            bucket,
+            arg,
+            opts,
+            log,
+        }
+    }
+
+    /// `clock` is what the cache dates its listings by.
+    pub fn into_config(self, clock: Arc<dyn Clock>) -> Config<bucket::Bucket> {
+        let Connected {
+            bucket: objects,
+            arg: PatternArg { bucket, glob },
+            opts,
+            log,
+        } = self;
+        Config {
+            cache: Arc::new(Cache::new(objects.clone(), clock)),
+            bucket,
+            objects,
+            max_parallelism: opts.max_parallelism,
+            glob: glob.unwrap_or_default(),
+            glob_options: opts.glob_options(),
+            error_policy: opts.error_policy(),
+            log,
+        }
+    }
+}
+
+/// Connect an app to the bucket that `arg` names. `log` is the program's to
+/// give, so that no test reaches the person's. The caller keeps `retrier`,
+/// whose summary explains a failure too.
+pub async fn connect(
+    opts: GlobalOpts,
+    arg: PatternArg,
+    log: Option<PathBuf>,
+    retrier: &retry::Retrier,
+) -> Result<Connected> {
+    let bucket = connect_bucket(&opts, &arg.bucket, retrier).await?;
+    Ok(Connected::new(bucket, arg, opts, log))
+}
+
+/// Which credentials requests are signed with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// The SDK's own chain: the environment, the profile, and on.
+    Usual,
+    /// None: a public bucket.
+    Unsigned,
+}
+
+impl Access {
+    fn of(opts: &GlobalOpts) -> Self {
+        if opts.no_sign_request {
+            Access::Unsigned
+        } else {
+            Access::Usual
+        }
+    }
+
+    fn give(self, config: ConfigLoader) -> ConfigLoader {
+        match self {
+            Access::Usual => config,
+            Access::Unsigned => config.no_credentials(),
+        }
+    }
+}
 
 pub fn new_retrier(opts: &GlobalOpts) -> Result<retry::Retrier> {
     let max_backoff = Duration::try_from_secs_f64(opts.max_backoff)
@@ -54,11 +148,9 @@ async fn create_s3_client(
     bucket: &String,
     retrier: &retry::Retrier,
 ) -> Result<(Client, Option<String>)> {
+    let access = Access::of(opts);
     let region = RegionProviderChain::first_try(Region::new(opts.region.clone()));
-    let mut config = aws_config::defaults(BehaviorVersion::latest()).region(region);
-    if opts.no_sign_request {
-        config = config.no_credentials();
-    }
+    let mut config = access.give(aws_config::defaults(BehaviorVersion::latest()).region(region));
     if platform_tls_enabled() {
         config = config.http_client(platform_tls::build());
     }
@@ -81,10 +173,7 @@ async fn create_s3_client(
 
     let region = Region::new(bucket_region);
 
-    let mut config = aws_config::defaults(BehaviorVersion::latest()).region(region);
-    if opts.no_sign_request {
-        config = config.no_credentials();
-    }
+    let mut config = access.give(aws_config::defaults(BehaviorVersion::latest()).region(region));
     if platform_tls_enabled() {
         config = config.http_client(platform_tls::build());
     }
@@ -138,4 +227,45 @@ fn s3_endpoint_url(config: &aws_config::SdkConfig) -> Option<String> {
         .service_config()
         .and_then(|conf| conf.load_config(key))
         .or(general)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::*;
+    use crate::download::fake::FakeS3;
+    use crate::listing::PageSource as _;
+    use crate::options::{GuiOpts, split_pattern};
+    use crate::run_control::ErrorPolicy;
+    use crate::session::WallClock;
+
+    #[test]
+    fn an_app_starts_with_what_was_asked_for() {
+        let GuiOpts { pattern, global } = GuiOpts::parse_from([
+            "s3glob-gui",
+            "s3://bkt/a/*",
+            "--max-parallelism=7",
+            "--delimiter=:",
+            "--fail-fast",
+        ]);
+        let arg = split_pattern(&pattern.unwrap()).unwrap();
+        let bucket = FakeS3::default().bucket();
+        let connected = Connected::new(bucket, arg, global, Some(PathBuf::from("a-log")));
+        let Config {
+            cache,
+            bucket,
+            objects,
+            max_parallelism,
+            glob,
+            glob_options,
+            error_policy,
+            log,
+        } = connected.into_config(Arc::new(WallClock));
+        assert_eq!((bucket.as_str(), glob.as_str()), ("bkt", "a/*"));
+        assert_eq!(cache.identity(), objects.identity());
+        assert_eq!((max_parallelism, glob_options.delimiter), (7, ':'));
+        assert_eq!(error_policy, ErrorPolicy::FailFast);
+        assert_eq!(log, Some(PathBuf::from("a-log")));
+    }
 }

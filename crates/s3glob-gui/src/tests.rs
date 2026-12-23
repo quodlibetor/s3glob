@@ -26,9 +26,10 @@ use s3glob::app::key::{Key, KeyCode, Modifiers};
 use s3glob::app::sheet::Field;
 use s3glob::app::state::Focus;
 use s3glob::app::testing::{
-    Drive, Fixture, PARK_AT, Step, files, glob_options, input_name, park_late_p,
+    self, Drive, Fixture, PARK_AT, Step, files, glob_options, input_name, park_late_p,
 };
 use s3glob::cache::Cache;
+use s3glob::connect::Connected;
 use s3glob::download::fake::{Disk, DiskFault, FakeS3, names};
 use s3glob::listing::PageSource;
 use s3glob::listing::fake::FakeKeyspace;
@@ -42,7 +43,7 @@ use tokio::runtime::{Handle, Runtime};
 
 use crate::keys::tests::stroke_of;
 use crate::screen::{Feed, Screen};
-use crate::shell::{Close, Connected, Exit, Hide, Host, Minimize, Quit, Shell};
+use crate::shell::{Close, Exit, Hide, Host, Minimize, Quit, Shell};
 
 mod mouse;
 
@@ -155,8 +156,7 @@ fn host(runtime: Handle) -> (Host, Exits) {
 
 /// A window with a screen in it, whose tasks have not run yet.
 fn open<S: PageSource + 'static>(
-    cache: Arc<Cache<S>>,
-    config: Config,
+    config: Config<S>,
     clock: Arc<dyn Clock>,
     host: Host,
     feed: Feed,
@@ -168,7 +168,7 @@ fn open<S: PageSource + 'static>(
     cx.update(gpui_component::init);
     let mut opened = None;
     let window = cx.add_window(|window, cx| {
-        let screen = cx.new(|cx| Screen::new(cache, config, clock, host, feed, window, cx));
+        let screen = cx.new(|cx| Screen::new(config, clock, host, feed, window, cx));
         opened = Some(screen.clone());
         Root::new(screen, window, cx)
     });
@@ -261,23 +261,17 @@ impl<S: PageSource + 'static> Drive for Harness<S> {
     type Source = S;
     type Flow = ();
 
-    fn on(fixture: Fixture<S>, config: Config) -> Self {
-        let idle = Config {
-            bucket: String::new(),
-            objects: fixture.s3.bucket(),
-            max_parallelism: 1,
-            glob: String::new(),
-            glob_options: glob_options(1),
-            error_policy: ErrorPolicy::KeepGoing,
-            log: None,
-        };
-        let clock = Arc::clone(&fixture.clock) as Arc<dyn Clock>;
+    fn on(fixture: Fixture<S>, config: Config<S>) -> Self {
+        let Fixture { clock, cache, s3 } = &fixture;
+        let policy = ErrorPolicy::KeepGoing;
+        let idle = testing::config(cache, s3, "", "", glob_options(1), policy, None);
+        let clock = Arc::clone(clock) as Arc<dyn Clock>;
         let (host, _exits) = host(Handle::current());
-        let (mut cx, screen) = open(fixture.cache.clone(), config, clock, host, Feed::ByHand);
+        let (mut cx, screen) = open(config, clock, host, Feed::ByHand);
         read_aloud(&mut cx);
         cx.run_until_parked();
         let viewport = screen.update(&mut cx, |screen, _| screen.viewport());
-        let driver = Driver::new(fixture.cache.clone(), idle, viewport);
+        let driver = Driver::new(idle, viewport);
         let mut harness = Harness {
             cx,
             screen,
@@ -972,17 +966,10 @@ fn looped<S: PageSource + 'static>(
     let clock: Arc<dyn Clock> = Arc::new(WallClock);
     let cache = Arc::new(Cache::new(keys, Arc::clone(&clock)));
     let s3 = FakeS3::default();
-    let config = Config {
-        bucket: "bkt".to_owned(),
-        objects: s3.bucket(),
-        max_parallelism: 8,
-        glob: glob.to_owned(),
-        glob_options: glob_options(100),
-        error_policy: ErrorPolicy::KeepGoing,
-        log,
-    };
+    let policy = ErrorPolicy::KeepGoing;
+    let config = testing::config(&cache, &s3, "bkt", glob, glob_options(100), policy, log);
     let (host, exits) = host(runtime);
-    let (cx, screen) = open(cache, config, clock, host, Feed::Loop);
+    let (cx, screen) = open(config, clock, host, Feed::Loop);
     Looped {
         cx,
         screen,
@@ -1317,12 +1304,9 @@ impl Shelled {
             answer,
         } = self;
         let bucket = "bkt".to_owned();
-        let connected = Connected {
-            arg: PatternArg { bucket, glob: None },
-            objects: FakeS3::default().bucket(),
-            opts: GuiOpts::parse_from(["s3glob-gui"]).global,
-            log,
-        };
+        let arg = PatternArg { bucket, glob: None };
+        let opts = GuiOpts::parse_from(["s3glob-gui"]).global;
+        let connected = testing::connected(&FakeS3::default(), arg, opts, log);
         assert!(answer.send(Ok(connected)).is_ok());
         wait_for(&mut cx, "Type a glob to list s3://bkt/").await;
         (cx, exits)
