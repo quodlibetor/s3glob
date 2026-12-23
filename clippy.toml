@@ -57,6 +57,15 @@ disallowed-methods = [
   { path = "tokio::task::JoinError::into_panic", reason = "the spawn helper catches every task's panic and records it on the run; a payload can hold user data" },
   { path = "tokio::task::JoinError::try_into_panic", reason = "the spawn helper catches every task's panic and records it on the run; a payload can hold user data" },
   { path = "s3glob::query_log::path", reason = "it is the person's own query log: only a program's start may name it, and a test gives Config a file of its own (ARCHITECTURE.md § TUI § History § History across runs)" },
+  { path = "gpui::Window::handle_input", reason = "gpui's text input is the text box's alone: use text_box::TextBox (ARCHITECTURE.md § The shared app core § The text box)", allow-invalid = true },
+  { path = "gpui::ElementInputHandler::new", reason = "gpui's text input is the text box's alone: use text_box::TextBox (ARCHITECTURE.md § The shared app core § The text box)", allow-invalid = true },
+  { path = "gpui::App::read_from_clipboard", reason = "the clipboard is reached through Screen::clipboard alone (ARCHITECTURE.md § The shared app core § The clipboard)", allow-invalid = true },
+  { path = "gpui::App::read_from_clipboard_async", reason = "the clipboard is reached through Screen::clipboard alone (ARCHITECTURE.md § The shared app core § The clipboard)", allow-invalid = true },
+  { path = "gpui::App::write_to_clipboard", reason = "the clipboard is reached through Screen::clipboard alone (ARCHITECTURE.md § The shared app core § The clipboard)", allow-invalid = true },
+  { path = "gpui::App::read_from_primary", reason = "the clipboard is reached through Screen::clipboard alone (ARCHITECTURE.md § The shared app core § The clipboard)", allow-invalid = true },
+  { path = "gpui::App::write_to_primary", reason = "the clipboard is reached through Screen::clipboard alone (ARCHITECTURE.md § The shared app core § The clipboard)", allow-invalid = true },
+  { path = "gpui::App::read_from_find_pasteboard", reason = "the clipboard is reached through Screen::clipboard alone (ARCHITECTURE.md § The shared app core § The clipboard)", allow-invalid = true },
+  { path = "gpui::App::write_to_find_pasteboard", reason = "the clipboard is reached through Screen::clipboard alone (ARCHITECTURE.md § The shared app core § The clipboard)", allow-invalid = true },
   { path = "proptest::test_runner::Config::with_cases", reason = "build a config with s3glob::proptest_support::config, which honours PROPTEST_CASES" },
 ]
 
@@ -70,4 +79,15 @@ disallowed-macros = [
   { path = "std::eprint", reason = "write stderr through s3glob::stderr_capture, which holds output while the TUI owns the terminal" },
   { path = "std::println", reason = "a print draws over the TUI; write results with writeln! on a locked stdout, diagnostics through s3glob::stderr_capture" },
   { path = "std::print", reason = "a print draws over the TUI; write results with write! on a locked stdout, diagnostics through s3glob::stderr_capture" },
+]
+
+# Only the GUI's package builds gpui, so these are `allow-invalid`, as gpui's
+# methods above are.
+disallowed-types = [
+  { path = "gpui::ElementInputHandler", reason = "gpui's text input is the text box's alone: use text_box::TextBox (ARCHITECTURE.md § The shared app core § The text box)", allow-invalid = true },
+  { path = "gpui::UTF16Selection", reason = "gpui's text input is the text box's alone: use text_box::TextBox (ARCHITECTURE.md § The shared app core § The text box)", allow-invalid = true },
+  { path = "gpui_component::input::InputState", reason = "the app's text box is text_box::TextBox, which shows every character and leaves the text to the core (ARCHITECTURE.md § The shared app core § The text box)", allow-invalid = true },
+  { path = "gpui_component::input::TextareaState", reason = "the app's text box is text_box::TextBox, which shows every character and leaves the text to the core (ARCHITECTURE.md § The shared app core § The text box)", allow-invalid = true },
+  { path = "gpui_component::input::EditorState", reason = "the app's text box is text_box::TextBox, which shows every character and leaves the text to the core (ARCHITECTURE.md § The shared app core § The text box)", allow-invalid = true },
+  { path = "gpui_base::OtpState", reason = "the app's text box is text_box::TextBox, which shows every character and leaves the text to the core (ARCHITECTURE.md § The shared app core § The text box)", allow-invalid = true },
 ]

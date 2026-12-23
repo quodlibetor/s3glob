@@ -5,6 +5,17 @@ use gpui::{Keystroke, OperatingSystem};
 use s3glob::app::key::{Key, KeyCode, Modifiers};
 use s3glob::app::line_edit::{Keymap, is_edit_key};
 
+/// Whose keys edit the texts on `os`.
+pub fn keymap(os: OperatingSystem) -> Keymap {
+    match os {
+        OperatingSystem::Mac => Keymap::Mac,
+        OperatingSystem::Windows => Keymap::Windows,
+        OperatingSystem::Linux | OperatingSystem::FreeBsd => Keymap::Linux,
+        // No build is for these.
+        OperatingSystem::Ios | OperatingSystem::Android | OperatingSystem::Unknown => Keymap::Linux,
+    }
+}
+
 /// Whether `stroke` belongs to `os`: the app neither acts on it nor stops it,
 /// so that the platform can. On a Mac what Cmd-H, Cmd-M, Cmd-Q and Cmd-W do
 /// comes from the menus' items (`Shell`).
@@ -25,7 +36,7 @@ pub fn is_systems(stroke: &Keystroke, os: OperatingSystem) -> bool {
     let with_alt = alt && !control && !platform;
     match os {
         OperatingSystem::Mac => {
-            platform && key(stroke, os).is_some_and(|key| !is_edit_key(&key, Keymap::Terminal))
+            platform && key(stroke, os).is_some_and(|key| !is_edit_key(&key, Keymap::Mac))
         }
         OperatingSystem::Windows => {
             let alone = !alt && !control && !platform;
@@ -135,20 +146,18 @@ fn character(name: &str, typed: Option<&str>, modifiers: Modifiers, os: Operatin
     match (ctrl, alt, sup) {
         // With no character it is a dead key, or an input method has it.
         (false, false, false) => as_key(typed),
-        // How Windows reports AltGr.
-        (true, true, false) => as_key(typed.or(named)),
+        // How Windows reports AltGr. On a Mac it is a chord.
+        (true, true, false) if os != OperatingSystem::Mac => as_key(typed.or(named)),
         // Option types: on a German layout it is what gives `[`, `{` and `|`.
         // The chords that edit a line keep their meaning.
         (false, true, false) if os == OperatingSystem::Mac => match typed {
-            Some(c) if typed != named && !is_edit_key(&as_key(named), Keymap::Terminal) => {
+            Some(c) if typed != named && !is_edit_key(&as_key(named), Keymap::Mac) => {
                 let alt = false;
                 Key::new(KeyCode::Char(c), Modifiers { alt, ..modifiers })
             }
             Some(_) | None => as_key(named),
         },
-        (true, false, _) | (false, true, _) | (false, false, true) | (true, true, true) => {
-            as_key(named.or(typed))
-        }
+        (true, _, _) | (false, true, _) | (false, false, true) => as_key(named.or(typed)),
     }
 }
 
@@ -379,9 +388,24 @@ pub(crate) mod tests {
             // Cmd is the system's on a Mac, but for what edits a line.
             let (systems, apps) = owners(Mac, modifiers);
             if modifiers.platform {
-                let more = modifiers.control || modifiers.alt || modifiers.shift;
-                let edits: &[&str] = &["left", "right", "backspace"];
-                assert_eq!(apps, if more { none } else { edits }, "{modifiers:?}");
+                let edits: &[&str] = match modifiers {
+                    m if m.control || m.alt => none,
+                    // A letter with Fn is the system's.
+                    m if m.function && m.shift => &["up", "down", "left", "right"],
+                    m if m.function => &["up", "down", "left", "right", "backspace", "delete"],
+                    m if m.shift => &["z", "up", "down", "left", "right"],
+                    _ => &[
+                        "a",
+                        "z",
+                        "up",
+                        "down",
+                        "left",
+                        "right",
+                        "backspace",
+                        "delete",
+                    ],
+                };
+                assert_eq!(apps, edits, "{modifiers:?}");
             } else {
                 assert_eq!(systems, none, "{modifiers:?}");
             }
@@ -427,6 +451,7 @@ pub(crate) mod tests {
             // Option types, but for the chords that edit a line.
             (Mac, alt, "5", Some("["), '[', n),
             (Mac, alt, "b", Some("∫"), 'b', held(alt)),
+            (Mac, alt_gr, "b", Some("∫"), 'b', held(alt_gr)),
             (Linux, alt, "5", Some("["), '5', held(alt)),
         ] {
             let pressed = key(&stroke(modifiers, name, typed), os);

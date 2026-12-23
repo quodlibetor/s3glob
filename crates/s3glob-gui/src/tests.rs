@@ -3,7 +3,7 @@
 //! screen's. [`Harness`] is the core's [`Drive`], so its scenarios are this
 //! app's too, with every key a gpui key event.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::pending;
 use std::path::{Path, PathBuf};
@@ -41,11 +41,14 @@ use s3glob::stop::StopSignal;
 use serde_json::Value;
 use tokio::runtime::{Handle, Runtime};
 
+use crate::keys::keymap;
 use crate::keys::tests::stroke_of;
 use crate::screen::{Feed, Screen};
 use crate::shell::{Close, Exit, Hide, Host, Minimize, Quit, Shell};
 
+mod model;
 mod mouse;
+mod text;
 
 // ---------------------------------------------------------------------
 // What is on the screen
@@ -154,6 +157,11 @@ fn host(runtime: Handle) -> (Host, Exits) {
     (host, exits)
 }
 
+thread_local! {
+    /// Whose keyboard and keys a window that is opened has.
+    static SYSTEM: Cell<OperatingSystem> = const { Cell::new(OperatingSystem::Linux) };
+}
+
 /// A window with a screen in it, whose tasks have not run yet.
 fn open<S: PageSource + 'static>(
     config: Config<S>,
@@ -162,6 +170,8 @@ fn open<S: PageSource + 'static>(
     feed: Feed,
 ) -> (VisualTestContext, Entity<Screen<S>>) {
     let mut cx = TestAppContext::single();
+    let config = testing::with_keymap(config, keymap(SYSTEM.get()));
+    on(&mut cx, SYSTEM.get());
     // tokio's threads wake the window's tasks, which gpui takes for a mistake
     // without this, and spends seconds on a backtrace.
     cx.executor().allow_parking();
@@ -1330,6 +1340,20 @@ async fn the_window_goes_to_the_screen_once_it_is_connected() {
     assert_eq!(exits.all(), [], "the screen ends first");
     wait(&mut cx, |cx| cx.windows().is_empty()).await;
     assert_eq!(exits.all(), [Exit::Quit]);
+}
+
+/// The keys are those of the system that the program runs on: Ctrl-A selects all
+/// on Windows, and goes to the start on the others.
+#[tokio::test(start_paused = true)]
+async fn the_connected_screen_has_its_systems_keys() {
+    use OperatingSystem::{Linux, Mac, Windows};
+    for (os, want) in [(Mac, "xab"), (Windows, "x"), (Linux, "xab")] {
+        let (mut cx, _exits) = connecting(os).connect(None).await;
+        write(&mut cx, "ab");
+        assert!(takes(&mut cx, os, chord(gpui::Modifiers::control(), "a")));
+        write(&mut cx, "x");
+        wait_for(&mut cx, &format!("[s3://bkt/{want}]")).await;
+    }
 }
 
 /// A stop signal ends the app with no question, connected or not, and says

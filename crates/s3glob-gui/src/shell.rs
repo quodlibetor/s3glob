@@ -12,7 +12,6 @@ use gpui::{
     ParentElement as _, Render, Styled as _, Subscription, Task, Window, actions, div, px,
 };
 use gpui_component::{ActiveTheme as _, Theme};
-use s3glob::app::line_edit::Keymap;
 use s3glob::bucket::Bucket;
 use s3glob::connect::{self, Connected, new_retrier};
 use s3glob::messaging::error_lines;
@@ -22,6 +21,7 @@ use s3glob::stop::StopSignal;
 use tokio::runtime::Handle;
 
 use crate::draw::text;
+use crate::keys::keymap;
 use crate::screen::{Feed, Screen};
 
 /// What a window started with no bucket says.
@@ -86,7 +86,7 @@ impl<F: Future> Future for Entered<F> {
 /// The app over the bucket.
 fn open(connected: Connected, host: Host, window: &mut Window, cx: &mut Context<Shell>) -> State {
     let clock: Arc<dyn Clock> = Arc::new(WallClock);
-    let config = connected.into_config(Arc::clone(&clock), Keymap::Terminal);
+    let config = connected.into_config(Arc::clone(&clock), keymap(cx.platform_info().os));
     State::Open(cx.new(|cx| Screen::new(config, clock, host, Feed::Loop, window, cx)))
 }
 
@@ -259,7 +259,7 @@ impl Shell {
     fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
         match &self.state {
             State::Connecting(_) | State::Failed(_) => self.host.exit(Exit::Quit, cx),
-            State::Open(screen) => screen.update(cx, |screen, cx| screen.close(window, cx)),
+            State::Open(screen) => Screen::close(&screen.downgrade(), window, cx),
         }
     }
 }

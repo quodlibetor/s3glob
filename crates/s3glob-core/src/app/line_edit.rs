@@ -198,8 +198,14 @@ const SUPER_SHIFT: Modifiers = Modifiers {
     ..Modifiers::SUPER
 };
 
+/// AltGr, as Windows says it, with Shift: a layout's fourth character.
+const CTRL_ALT_SHIFT: Modifiers = Modifiers {
+    shift: true,
+    ..Modifiers::CTRL_ALT
+};
+
 /// The modifiers a character is typed with. `CTRL_ALT` is AltGr.
-const TYPES: &[Modifiers] = &[NONE, SHIFT, CTRL_ALT];
+const TYPES: &[Modifiers] = &[NONE, SHIFT, CTRL_ALT, CTRL_ALT_SHIFT];
 
 /// The edit a key asks for: its row in [`EDITS`], a selection to where the row
 /// without Shift goes, or the character it types. The one decider for which key
@@ -214,7 +220,8 @@ pub(crate) fn request(key: &Key, keymap: Keymap) -> Option<Edit> {
     match key.code {
         // AltGr is a modifier of its own there, so these are Ctrl and Alt.
         KeyCode::Char(_)
-            if key.modifiers == CTRL_ALT && matches!(keymap, Keymap::Mac | Keymap::Linux) =>
+            if matches!(key.modifiers, CTRL_ALT | CTRL_ALT_SHIFT)
+                && matches!(keymap, Keymap::Mac | Keymap::Linux) =>
         {
             None
         }

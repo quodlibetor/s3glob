@@ -3880,8 +3880,7 @@ don't depend on `tui-input`, so they can't name its types.
 four keymaps have them. An app names its keymap once, in `Config`. `tui-input` is built
 without its terminal backend, whose key map takes crossterm events.
 `line_editing_keys_do_what_they_say` pins the terminal's bindings over the product of
-keys and modifiers. The tests of the other three come with the GUI's text boxes, through
-its window's own events; until then the GUI has the terminal's.
+keys and modifiers, and the GUI pins the other three through its window's own events.
 
 The driver has one path from there: only a changed text in the pattern arms
 the debounce, a whole new text goes through `replace`, and an emptied pattern
@@ -4613,13 +4612,14 @@ app runs; edges and the selected row's ground are stronger than the theme's own
 window's title, in the status area, and before the glob, where a long name is cut
 and keeps its `/`.
 
-**Every key is the core's, but for the system's own chords.** gpui's keystroke
-interceptor stops each key before any widget's binding gets it. A listener on the
-screen's element (`Screen::on_key_down`) still hears it, as the first on the path to
-the focus, and sends it to `apply` as a `Key`. It is the listener that acts because
-only there does gpui say whether a key is held. The text boxes are drawn from the core's `LineBox`es, with its
-cursor. A chord that `keys::is_systems` names is neither sent nor stopped, or the
-platform would never hear of it, but for the chords that close the window or the app
+**Every key is the core's, but for the system's own chords and what types in a text
+box.** gpui's keystroke interceptor stops each key before any widget's binding gets it.
+A listener on the screen's element (`Screen::on_key_down`) still hears it, as the first
+on the path to the focus, and does what `Screen::route` says: most keys go to `apply` as
+a `Key`. It is the listener that acts because only there does gpui say whether a key is
+held. What types is let through to the platform, which composes it and gives the text
+back (*Typing and composing*). A chord that `keys::is_systems` names is let through, or
+the platform would never hear of it, but for the chords that close the window or the app
 (`keys::closes`): the screen takes Cmd-Q and Cmd-W itself, and stops the repeats of a
 held Alt-F4 on Windows.
 
@@ -4652,8 +4652,8 @@ is the one decider for how many items that holds. When that number changes the c
 gets a `Viewport`, after the frame.
 
 **Clicks.** Each control and each row is a gpui element that sends the `Target` it
-is. A text box acts on the press, as it does in the TUI, and the rest on a release
-over the same element. A list's items are keyed by `RowRef`, so a press on one row
+is. A text box acts on the press, as *The mouse and the drawing* says, and the rest
+on a release over the same element. A list's items are keyed by `RowRef`, so a press on one row
 and a release on the one that took its place is no click (M12). A row is as wide
 as its pane, and its mark takes clicks from the pane's edge. The
 left button sends `Press` first, wherever it goes down. While
@@ -4743,8 +4743,9 @@ log's last line written. Before there is a `Screen` there is nothing to stop.
 - **A Mac's menu** has Hide (Cmd-H) under the app's name, with Quit, and Minimize
   (Cmd-M) and Close (Cmd-W) under Window.
 
-It has no clipboard and no input method yet, and a click in a text box only
-focuses it. *Its first commits* says what brings them.
+**The text boxes** are `text_box`'s, over the core's `LineBox`es: *The text box* and
+what follows it. There is no clipboard yet, and so no menu, and the mouse doesn't reach
+To's.
 
 ### What the GUI adds
 
@@ -4780,7 +4781,8 @@ composing, how far the line is scrolled, the drag in progress and its open menu.
 
 ```text
 TextBox::new(read: Fn(&gpui::App) -> Option<Content>, tell: Fn(Out, ...)) -> TextBox
-element(&Entity<TextBox>, Style, &FocusHandle) -> AnyElement
+element(&Entity<TextBox>, Style, before: Option<AnyElement>, &FocusHandle) -> AnyElement
+                                                     fills its frame; `before` is the bucket's name
 TextBox::wants(&self) -> Wants                       which keys are to reach it by the platform
 TextBox::settle(&mut self, &mut Window, &mut Context<TextBox>) -> Vec<Out>
                                                      what it holds that the core hasn't
@@ -4788,7 +4790,8 @@ TextBox::open_menu(&mut self, &mut Window, &mut Context<TextBox>)   for the menu
 
 Content = { text, anchor, head, has_keys, types }    in, read at each use, never stored
 Style   = { font, size, colours, the frame's padding }   in
-Wants   = Every | Typing | Nothing                   its menu is open | as usual | after `settle`
+Wants   = Every | Typing | Composing | Nothing       its menu is open | as usual | the same, and
+                                                     it composes | after `settle`
 Out     = Press                                      it was pressed, so it wants the keys
         | Replace { range, text } | Select { anchor, head }
         | Do(Copy | Cut | Paste | Undo | Redo | SelectAll)   its menu's
@@ -4858,8 +4861,8 @@ key would count twice. The first row that fits is it:
 | `OpenMenu` | Windows and Linux, the Menu key or Shift-F10, and a box has the keys | settle, then `open_menu` |
 | `Nothing` | macOS, Ctrl-C | nothing. It isn't copy's key there, and the core quits on it |
 | `System` | `keys::is_systems` | let through |
-| `Composing` | a box composes and the core has no name for the key (`KeyCode::Other`), as for a dead key | stopped, and nothing done |
-| `Typing` | `App::types_in_box(&Key)`, and the box `wants` `Typing` | let through: the platform composes it and gives the text back, as `Replace` |
+| `Composing` | a box `wants` `Composing` and the core has no name for the key (`KeyCode::Other`), as for a dead key | stopped, and nothing done |
+| `Typing` | `App::types_in_box(&Key)`, and the box `wants` `Typing` or `Composing` | let through: the platform composes it and gives the text back, as `Replace` |
 | `Core` | any other | settle, then `Input::Key` |
 
 **A key that is let through reaches the listener too**, unless a binding took it, as the
@@ -5884,7 +5887,7 @@ selection and undo that no key of the terminal's reaches.
 
 `request` is the one decider for which key is which edit: a key in
 `EDITS` takes that row's request, and any other character with no
-modifier, with Shift, or with Ctrl+Alt (how Windows reports AltGr; not on
+modifier, with Shift, or with Ctrl+Alt, with or without Shift (how Windows reports AltGr; not on
 macOS or Linux, whose windows tell the two apart) is
 inserted. `Edit` is the table's own word for what a key does, over the
 library's requests, which can't select or undo.
@@ -9177,7 +9180,7 @@ test `Clock` shared by the cache and the driver.
   digit `1` and the punctuation `/` and `*`; Backspace, Delete, Enter,
   Tab, Esc, Home, End, PgUp, PgDn and a key with no name here; the four
   arrows) × every modifier set the bindings use or a terminal sends alone
-  (none, Ctrl, Alt, Meta, Super, Shift, and Ctrl+Alt, which is AltGr), it
+  (none, Ctrl, Alt, Meta, Super, Shift, and Ctrl+Alt, which is AltGr, with and without Shift), it
   calls `line_edit::request` on each combination and asserts that every
   combination where it returns `Some` is covered by exactly one row, and
   that every row's keys all return `Some`. So a binding added to `EDITS`
@@ -9440,15 +9443,17 @@ In `s3glob-gui`, whose `main` starts the runtime and gpui:
 - `shell`: `Shell`, the window, which connects and then holds a `Screen` or says
   why not, takes the stop signal, and a Mac's menus; `Host`, the runtime and how the
   process ends, for an `Exit`; and `Entered`, a future polled with tokio's runtime entered.
-- `screen`: `Screen`, the `Driver` with its loop, the keys, the clicks, the ending
+- `screen`: `Screen`, the `Driver` with its loop, the keys and `route`, the clicks, the ending
   and the `Room` of each `Part` as last drawn.
 - `list`: `Panes`, which keeps the two lists and the core in step; `List`, a pane's
   list in pixels; and `Shape`, the rules for them.
 - `draw`: draws an `App`, and tells the room and what a click is on; `items_in`,
   `item_height`, `Columns` and `Colors`.
   It reads state only.
-- `keys`: `is_systems`, and `key`, gpui's keystrokes to `Key`s.
-- `fit`: `drawn`, how any text is drawn; `cursor_byte`; and `Measure`, the GUI's
+- `text_box`: `TextBox`, where a person types, points and composes, behind the
+  interface in *The text box*. All of gpui's text input is in it.
+- `keys`: `keymap`, `is_systems`, and `key`, gpui's keystrokes to `Key`s.
+- `fit`: `drawn`, how any text is drawn; `cursor_byte` and `boundaries`; and `Measure`, the GUI's
   `Fit`.
 
 Elsewhere in the core:

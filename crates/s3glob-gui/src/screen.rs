@@ -9,12 +9,16 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement as _, Pixels, Render, Role, Size,
-    StatefulInteractiveElement as _, Subscription, Task, Window,
+    App as Gpui, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, OperatingSystem,
+    ParentElement as _, Pixels, Render, Role, Size, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, WeakEntity, Window, canvas, div,
 };
-use s3glob::app::driver::{Config, Driver, Flow, Held, Input, Selected, Viewport};
+use s3glob::app::driver::{Config, Driver, Flow, Held, Input, Selected, Target, Viewport};
 use s3glob::app::input::Pane;
+use s3glob::app::key::{Key, KeyCode};
+use s3glob::app::line_edit::TextAct;
+use s3glob::app::state::BoxId;
 use s3glob::listing::PageSource;
 use s3glob::session::Clock;
 
@@ -23,6 +27,7 @@ use crate::fit::drawn;
 use crate::keys::{self, Closer};
 use crate::list::{Panes, Shape};
 use crate::shell::{Entered, Exit, Host};
+use crate::text_box::{Content, Out, TextBox, Wants};
 
 /// The longest that inputs are applied before a frame may be drawn.
 const BUDGET: Duration = Duration::from_millis(4);
@@ -113,6 +118,50 @@ impl Room {
     }
 }
 
+/// The app's text boxes.
+#[derive(Clone)]
+pub struct TextBoxes {
+    pattern: Entity<TextBox>,
+    limit: Entity<TextBox>,
+    to: Entity<TextBox>,
+}
+
+impl TextBoxes {
+    pub fn get(&self, id: BoxId) -> &Entity<TextBox> {
+        match id {
+            BoxId::Pattern => &self.pattern,
+            BoxId::Limit => &self.limit,
+            BoxId::To => &self.to,
+        }
+    }
+}
+
+/// Where a keystroke goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// Closes the window or the app.
+    Close(Closer),
+    /// No key at all, or none of the app's.
+    Nothing,
+    /// To the platform, which has a use for it.
+    System,
+    /// To nobody: an input method had it, and will say what comes of it.
+    Composing,
+    /// To the platform, which gives back what it types.
+    Typing,
+    Core(Key),
+}
+
+impl Route {
+    /// Whether the platform and the bindings get the key.
+    fn lets_through(self) -> bool {
+        match self {
+            Route::Close(Closer::System) | Route::System | Route::Typing => true,
+            Route::Close(Closer::App) | Route::Nothing | Route::Composing | Route::Core(_) => false,
+        }
+    }
+}
+
 pub struct Screen<S: PageSource> {
     driver: Driver<S>,
     /// What listings' ages are counted to.
@@ -124,11 +173,13 @@ pub struct Screen<S: PageSource> {
     panes: Panes,
     /// Has the keys, so a screen reader follows the core's focus inside it.
     focus: FocusHandle,
+    text_boxes: TextBoxes,
     /// Set once the app is to end: it waits for the downloads to stop.
     ending: Option<Task<()>>,
     /// Feeds the driver's own inputs. `None` in a test that does so itself.
     _loop: Option<Task<()>>,
     _keys: Subscription,
+    _activation: Subscription,
     /// Stops the downloads when the platform ends the app.
     _at_quit: Subscription,
 }
@@ -161,23 +212,35 @@ impl<S: PageSource + 'static> Screen<S> {
         window.focus(&focus, cx);
 
         let own = window.window_handle();
-        // Before any binding, `Root`'s Tab among them: every key that isn't the
-        // system's is the core's. `on_key_down` gets it even so, as the first
-        // listener, and only there does gpui say whether the key is held. So the
-        // focus must stay on the screen's element or inside it: a key pressed
-        // while nothing has the focus is lost.
+        let this = cx.weak_entity();
+        // Before any binding, `Root`'s Tab among them. `on_key_down` gets a
+        // stopped key even so, as the first listener, and only there does gpui
+        // say whether the key is held. So the focus must stay on the screen's
+        // element or inside it: a key pressed while nothing has the focus is
+        // lost.
         let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != own {
+                return;
+            }
             let (stroke, os) = (&event.keystroke, cx.platform_info().os);
-            let ours =
-                !keys::is_systems(stroke, os) || keys::closes(stroke, os) == Some(Closer::App);
-            if window.window_handle() == own && ours {
+            let route = this.read_with(cx, |this, cx| this.route(stroke, Held::No, os, cx));
+            // An error is that the window is gone.
+            if route.is_ok_and(|route| !route.lets_through()) {
                 cx.stop_propagation();
+            }
+        });
+        let activation = cx.observe_window_activation(window, |_, window, cx| {
+            if !window.is_window_active() {
+                // Afterwards: this screen can't be read while it is updated.
+                let this = cx.weak_entity();
+                window.defer(cx, move |window, cx| Self::settle(&this, window, cx));
             }
         });
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
+            Self::close(&this, window, cx);
             // Refused while there is a screen: ending it closes the window.
-            this.update(cx, |this, cx| this.close(window, cx)).is_err()
+            this.upgrade().is_none()
         });
         let at_quit = cx.on_app_quit(|this, _| {
             // Here and not in the future, which gpui drops after 200 ms. No
@@ -192,6 +255,11 @@ impl<S: PageSource + 'static> Screen<S> {
             host,
             panes: Panes::new(room),
             focus,
+            text_boxes: TextBoxes {
+                pattern: Self::text_box(BoxId::Pattern, cx),
+                limit: Self::text_box(BoxId::Limit, cx),
+                to: Self::text_box(BoxId::To, cx),
+            },
             ending: None,
             _loop: match feed {
                 Feed::Loop => Some(Self::feed(window, cx)),
@@ -199,7 +267,66 @@ impl<S: PageSource + 'static> Screen<S> {
                 Feed::ByHand => None,
             },
             _keys: keys,
+            _activation: activation,
             _at_quit: at_quit,
+        }
+    }
+
+    fn text_box(id: BoxId, cx: &mut Context<Self>) -> Entity<TextBox> {
+        let (read, tell) = (cx.weak_entity(), cx.weak_entity());
+        let read = move |cx: &Gpui| read.upgrade()?.read(cx).content(id);
+        let tell = move |out, window: &mut Window, cx: &mut Gpui| {
+            // An error is that the window is gone.
+            let _ = tell.update(cx, |this, cx| this.on_text_box(id, out, window, cx));
+        };
+        cx.new(|_| TextBox::new(Rc::new(read), Rc::new(tell)))
+    }
+
+    /// What the box shows, from the core.
+    fn content(&self, id: BoxId) -> Option<Content> {
+        let app = self.driver.app();
+        let line = app.text_box(id)?;
+        Some(Content {
+            text: line.value().to_owned(),
+            anchor: line.anchor(),
+            head: line.cursor(),
+            has_keys: app.box_with_keys() == Some(id) && self.ending.is_none(),
+            // The limit's digits are the core's keys, as its commands are.
+            types: match id {
+                BoxId::Pattern | BoxId::To => true,
+                BoxId::Limit => false,
+            },
+        })
+    }
+
+    fn on_text_box(&mut self, id: BoxId, out: Out, window: &mut Window, cx: &mut Context<Self>) {
+        let act = match out {
+            Out::Press => {
+                let target = match id {
+                    BoxId::Pattern => Target::Pattern,
+                    BoxId::Limit => Target::Limit,
+                    BoxId::To => Target::To,
+                };
+                return self.send_by_hand(Input::Click(target), window, cx);
+            }
+            Out::Replace { range, text } => TextAct::Replace { range, text },
+            Out::Select { anchor, head } => TextAct::Select { anchor, head },
+        };
+        let text_box = id;
+        self.send_by_hand(Input::Text { text_box, act }, window, cx);
+    }
+
+    /// End what is half done in the boxes: before a key, a press and the close,
+    /// and when the window loses the keys. Not in an update of a box or of the screen.
+    fn settle(this: &WeakEntity<Self>, window: &mut Window, cx: &mut Gpui) {
+        for id in [BoxId::Pattern, BoxId::Limit, BoxId::To] {
+            let Ok(text_box) = this.read_with(cx, |this, _| this.text_boxes.get(id).clone()) else {
+                return;
+            };
+            let outs = text_box.update(cx, |text_box, cx| text_box.settle(window, cx));
+            for out in outs {
+                let _ = this.update(cx, |this, cx| this.on_text_box(id, out, window, cx));
+            }
         }
     }
 
@@ -268,50 +395,100 @@ impl<S: PageSource + 'static> Screen<S> {
         }
     }
 
+    /// A press anywhere, before anything under it hears of it.
     fn on_mouse_down(
-        &mut self,
+        this: &WeakEntity<Self>,
         event: &MouseDownEvent,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        cx: &mut Gpui,
     ) {
+        Self::settle(this, window, cx);
         if event.button == MouseButton::Left {
-            self.send_by_hand(Input::Press, window, cx);
+            // An error is that the window is gone.
+            let _ = this.update(cx, |this, cx| {
+                this.send_by_hand(Input::Press, window, cx);
+            });
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// Where a keystroke goes: the one decider. The interceptor stops the key or
+    /// lets it through by this, and the listener does the rest.
+    fn route(&self, stroke: &Keystroke, held: Held, os: OperatingSystem, cx: &Gpui) -> Route {
+        match self.route_of_press(stroke, os, cx) {
+            route @ (Route::Close(_) | Route::System) => route,
+            // The platform would type it, and its text says of no key that it is
+            // held.
+            _ if held == Held::Yes && self.driver.drops_repeats() => Route::Nothing,
+            route @ (Route::Nothing | Route::Composing | Route::Typing | Route::Core(_)) => route,
+        }
+    }
+
+    /// The first that fits is it.
+    fn route_of_press(&self, stroke: &Keystroke, os: OperatingSystem, cx: &Gpui) -> Route {
+        if let Some(closer) = keys::closes(stroke, os) {
+            return Route::Close(closer);
+        }
+        if keys::is_systems(stroke, os) {
+            return Route::System;
+        }
+        let Some(key) = keys::key(stroke, os) else {
+            return Route::Nothing;
+        };
+        // The core quits on it, as a terminal does. In a window it is copy's
+        // key, or no key at all.
+        if key.is_ctrl_c() {
+            return Route::Nothing;
+        }
+        let app = self.driver.app();
+        let wants = app
+            .box_with_keys()
+            .map(|id| self.text_boxes.get(id).read(cx).wants());
+        match wants {
+            Some(Wants::Composing) if key.code == KeyCode::Other => Route::Composing,
+            Some(Wants::Composing | Wants::Typing) if app.types_in_box(&key) => Route::Typing,
+            Some(Wants::Composing | Wants::Typing | Wants::Nothing) | None => Route::Core(key),
+        }
+    }
+
+    /// Do what the route of a key says. A key that is let through comes here too,
+    /// and nothing is done.
+    fn on_key_down(
+        this: &WeakEntity<Self>,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Gpui,
+    ) {
         let KeyDownEvent {
             keystroke: stroke,
             is_held,
             prefer_character_input: _,
         } = event;
+        let held = if *is_held { Held::Yes } else { Held::No };
         let os = cx.platform_info().os;
-        if let Some(closer) = keys::closes(stroke, os) {
-            match closer {
-                // The system then sends no message to close, either.
-                Closer::App | Closer::System if *is_held => cx.stop_propagation(),
-                Closer::App => self.close(window, cx),
-                Closer::System => {}
+        // An error is that the window is gone.
+        let Ok(route) = this.read_with(cx, |this, cx| this.route(stroke, held, os, cx)) else {
+            return;
+        };
+        match route {
+            // The system then sends no message to close, either.
+            Route::Close(Closer::App | Closer::System) if held == Held::Yes => {}
+            Route::Close(Closer::App) => Self::close(this, window, cx),
+            Route::Close(Closer::System) | Route::System | Route::Typing => return,
+            Route::Nothing | Route::Composing => {}
+            Route::Core(key) => {
+                Self::settle(this, window, cx);
+                let _ = this.update(cx, |this, cx| {
+                    let selected = Selected::Nothing;
+                    let key = Input::Key {
+                        key,
+                        held,
+                        selected,
+                    };
+                    this.send_by_hand(key, window, cx);
+                });
             }
-            return;
         }
-        if keys::is_systems(stroke, os) {
-            return;
-        }
-        let Some(key) = keys::key(stroke, os) else {
-            return;
-        };
-        // The core quits on it, as a terminal does. In a window it is copy's
-        // key, or no key at all.
-        if key.is_ctrl_c() {
-            return;
-        }
-        let key = Input::Key {
-            key,
-            held: if *is_held { Held::Yes } else { Held::No },
-            selected: Selected::Nothing,
-        };
-        self.send_by_hand(key, window, cx);
+        cx.stop_propagation();
     }
 
     fn drew(
@@ -330,12 +507,18 @@ impl<S: PageSource + 'static> Screen<S> {
 
     /// The person closes the window: the core ends the app, or asks first,
     /// which a minimised window or one behind another has to come forward for.
-    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.send_by_hand(Input::Close, window, cx);
-        if self.driver.app().view().asked().is_some() {
-            cx.activate(true);
-            window.activate_window();
-        }
+    /// Not in an update of the screen or of a box, as for `settle`.
+    pub fn close(this: &WeakEntity<Self>, window: &mut Window, cx: &mut Gpui) {
+        // Or an input method would get the answer.
+        Self::settle(this, window, cx);
+        // An error is that the window is gone.
+        let _ = this.update(cx, |this, cx| {
+            this.send_by_hand(Input::Close, window, cx);
+            if this.driver.app().view().asked().is_some() {
+                cx.activate(true);
+                window.activate_window();
+            }
+        });
     }
 
     /// End the app: stop the downloads, wait until they have removed their
@@ -385,19 +568,41 @@ impl<S: PageSource + 'static> Render for Screen<S> {
             app,
             drew,
             clicked,
+            text_boxes: self.text_boxes.clone(),
+            focus: self.focus.clone(),
             results: self.panes.handle(Pane::Results).clone(),
             history: self.panes.handle(Pane::History).clone(),
         };
         let look = Rc::new(draw::Look::new(self.panes.room(), hooks, window, cx));
+        let this = cx.weak_entity();
+        let on_key_down = move |event: &KeyDownEvent, window: &mut Window, cx: &mut Gpui| {
+            Self::on_key_down(&this, event, window, cx);
+        };
+        let this = cx.weak_entity();
+        // The window's listener, since an element's hears nothing under the
+        // cover. The first in the frame, so the first to hear.
+        let presses = canvas(
+            |_, _, _| {},
+            move |_, (), window, _| {
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase.capture() {
+                        Self::on_mouse_down(&this, event, window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0();
         let app = self.driver.app();
-        draw::screen(app, self.clock.now(), &look)
+        div()
             .id("screen")
-            // Before any click, which comes with the release or from an
-            // element's own handler.
-            .capture_any_mouse_down(cx.listener(Self::on_mouse_down))
-            .capture_key_down(cx.listener(Self::on_key_down))
+            .relative()
+            .size_full()
+            .child(presses)
+            .child(draw::screen(app, self.clock.now(), &look))
             .children((!app.takes_mouse()).then(draw::cover))
             .role(Role::Application)
+            .capture_key_down(on_key_down)
             .track_focus(&self.focus)
     }
 }
@@ -418,5 +623,9 @@ impl<S: PageSource> Screen<S> {
 
     pub(crate) fn viewport(&self) -> Viewport {
         self.panes.room().viewport()
+    }
+
+    pub(crate) fn text_box_of(&self, id: BoxId) -> Entity<TextBox> {
+        self.text_boxes.get(id).clone()
     }
 }

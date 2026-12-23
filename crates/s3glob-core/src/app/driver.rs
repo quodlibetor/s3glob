@@ -1348,13 +1348,19 @@ impl<S: PageSource> Driver<S> {
         flow
     }
 
+    /// Whether the repeats of a held key do nothing: a question is up, or the
+    /// last press answered one.
+    pub fn drops_repeats(&self) -> bool {
+        self.answered || self.app.view.asked.is_some()
+    }
+
     fn apply_input(&mut self, input: Input) -> Flow {
         match input {
             Input::Key {
                 key: _,
                 held: Held::Yes,
                 selected: _,
-            } if self.answered || self.app.view.asked.is_some() => {}
+            } if self.drops_repeats() => {}
             Input::Key {
                 key,
                 held,

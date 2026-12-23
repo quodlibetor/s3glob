@@ -541,9 +541,7 @@ async fn the_mouse_does_nothing_once_the_app_ends() {
     // The window stays until the end is reached, which takes the loop.
     let at = cx.debug_bounds("entry-0").unwrap().center();
     cx.update(|native, cx| {
-        window
-            .screen
-            .update(cx, |screen, cx| screen.close(native, cx));
+        Screen::close(&window.screen.downgrade(), native, cx);
         let (button, click_count, position) = (LEFT, 1, at);
         let down = MouseDownEvent {
             button,
@@ -595,6 +593,11 @@ enum Turn {
     Tick,
 }
 
+/// Heights of a pane as a window gives them: whole pixels, and a row at least.
+fn heights() -> impl Strategy<Value = f32> {
+    (23u16..260).prop_map(f32::from)
+}
+
 fn turn() -> impl Strategy<Value = Turn> {
     let keys = prop::sample::select(vec![
         KeyCode::Up,
@@ -609,7 +612,7 @@ fn turn() -> impl Strategy<Value = Turn> {
         3 => (-150f32..150.).prop_map(Turn::Wheel),
         1 => prop::sample::select(vec![-1e6f32, 1e6]).prop_map(Turn::Wheel),
         1 => (0f32..1.).prop_map(Turn::Click),
-        2 => (0f32..260.).prop_map(Turn::Height),
+        2 => heights().prop_map(Turn::Height),
         2 => (1usize..30).prop_map(Turn::Rows),
         1 => Just(Turn::Tick),
     ]
@@ -747,10 +750,8 @@ impl<'a> Paired<'a> {
                 let Shape { item, height, .. } = self.shape();
                 let from = item * self.scroll().selected() - top;
                 let out = (-from).max(from + item - height).max(px(0.));
-                if height >= item {
-                    let moved = (self.top() - top).abs();
-                    prop_assert!(moved < out + px(1.02), "{moved:?} for {out:?}");
-                }
+                let moved = (self.top() - top).abs();
+                prop_assert!(moved < out + px(1.02), "{moved:?} for {out:?}");
             }
             Turn::Wheel(_) | Turn::Height(_) => {
                 prop_assert_eq!(self.scroll().selected(), selected);
@@ -763,7 +764,9 @@ impl<'a> Paired<'a> {
         self.agree()?;
         let settled = self.top();
         self.send(Input::Other);
-        prop_assert_eq!(self.top(), settled, "a second input moved it");
+        // `Panes::hear` takes less than this for rounding.
+        let moved = (self.top() - settled).abs();
+        prop_assert!(moved < px(0.02), "a second input moved it by {moved:?}");
         Ok(())
     }
 
@@ -771,10 +774,8 @@ impl<'a> Paired<'a> {
         let Shape { item, height, .. } = self.shape();
         let from = item * self.scroll().selected() - self.top();
         prop_assert!(!self.scroll().off_screen());
-        // A pane lower than an item has the item's top.
         prop_assert!(
-            self.in_view(self.scroll().selected()) != Some(false)
-                || height < item && from.abs() < px(0.01),
+            self.in_view(self.scroll().selected()) != Some(false),
             "{from:?} in {height:?}"
         );
         Ok(())
@@ -787,9 +788,6 @@ impl<'a> Paired<'a> {
     fn agree(&self) -> Result<(), TestCaseError> {
         let (shape, top, scroll) = (self.shape(), self.top(), self.scroll());
         prop_assert_eq!(top, shape.clamped(top));
-        if shape.height < shape.item {
-            return Ok(());
-        }
         if let Some(whole) = self.in_view(scroll.selected()) {
             prop_assert_eq!(!scroll.off_screen(), whole, "{:?} at {:?}", scroll, top);
         }
@@ -814,7 +812,7 @@ async fn a_list_in_pixels_and_the_cores_items_agree() {
     let driver = RefCell::new(h.driver_mut());
     proptest!(proptest_support::config(512), |(
         scale in prop::sample::select(vec![1f32, 1.25, 1.5, 2.]),
-        height in 0f32..260.,
+        height in heights(),
         len in prop::sample::select(vec![1usize, 9, 60]),
         turns in prop::collection::vec(turn(), 1..25),
     )| {

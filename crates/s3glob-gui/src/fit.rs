@@ -45,6 +45,17 @@ pub fn cursor_byte(text: &str, cursor: usize) -> usize {
         .sum()
 }
 
+/// Where a cursor can stand in `text`, on either side of what one symbol is
+/// drawn for: in characters, each with its [`cursor_byte`].
+pub fn boundaries(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let ends = graphemes(text).scan((0, 0), |(at, byte), (symbol, len)| {
+        *at += len;
+        *byte += symbol.len();
+        Some((*at, *byte))
+    });
+    std::iter::once((0, 0)).chain(ends)
+}
+
 /// Measures in whole pixels, rounded up, in one font and size.
 pub struct Measure {
     pub text_system: Rc<WindowTextSystem>,
@@ -120,5 +131,8 @@ mod tests {
         assert_eq!(at(5), "z");
         assert_eq!(at(6), "");
         assert_eq!(at(99), "");
+        let places: Vec<_> = boundaries(text).collect();
+        let want = [0, 1, 2, 3, 5, 6].map(|at| (at, cursor_byte(text, at)));
+        assert_eq!(places, want);
     }
 }

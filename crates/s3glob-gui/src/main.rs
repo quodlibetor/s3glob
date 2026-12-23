@@ -4,7 +4,7 @@
 //! [`shell`] is the window: it connects, or says why it can't. [`screen`] is
 //! what it holds then: the core's driver, its loop and the keys, which
 //! [`keys`] translates. [`draw`] draws the core's state, and [`fit`] measures
-//! text for it.
+//! text for it. [`text_box`] is where a person types, points and composes.
 
 // Started by a click, it opens no console.
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -19,6 +19,7 @@ mod screen;
 mod shell;
 #[cfg(test)]
 mod tests;
+mod text_box;
 
 use std::cell::Cell;
 use std::mem::ManuallyDrop;

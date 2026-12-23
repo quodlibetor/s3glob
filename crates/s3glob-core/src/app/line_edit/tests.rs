@@ -1,6 +1,6 @@
 //! The terminal's line-editing keymap's table test, and its product guard; then
-//! selection, undo and the kill buffer. The tests of the other systems' keys
-//! come with the GUI's text boxes, through a window's own events.
+//! selection, undo and the kill buffer. The other systems' keys are tested
+//! through a window's own events, in `s3glob-gui`.
 
 use super::{
     Applied, EDITS, Key, KeyCode, Keymap, LineBox, Modifiers, TYPES, TextAct, request, word_at,
@@ -42,11 +42,24 @@ const META: Modifiers = Modifiers::META;
 const SUPER: Modifiers = Modifiers::SUPER;
 const SHIFT: Modifiers = Modifiers::SHIFT;
 const CTRL_ALT: Modifiers = Modifiers::CTRL_ALT;
+const CTRL_ALT_SHIFT: Modifiers = Modifiers {
+    shift: true,
+    ..CTRL_ALT
+};
 const TERMINAL: Keymap = Keymap::Terminal;
 
 /// Every modifier set a binding uses or a terminal sends alone; Ctrl+Alt
 /// is how Windows reports AltGr, which types a character.
-const MODIFIERS: &[Modifiers] = &[NONE, CTRL, ALT, META, SUPER, SHIFT, CTRL_ALT];
+const MODIFIERS: &[Modifiers] = &[
+    NONE,
+    CTRL,
+    ALT,
+    META,
+    SUPER,
+    SHIFT,
+    CTRL_ALT,
+    CTRL_ALT_SHIFT,
+];
 
 /// What a row's keys do to `TEXT` with the cursor at `CURSOR`.
 #[derive(Debug, Clone, Copy)]
@@ -101,6 +114,7 @@ fn rows() -> Vec<(Keys, Effect)> {
         (AnyChar(NONE), Insert),
         (AnyChar(SHIFT), Insert),
         (AnyChar(CTRL_ALT), Insert),
+        (AnyChar(CTRL_ALT_SHIFT), Insert),
         // Characters.
         (One(KeyCode::Left, NONE), Move(6)),
         (One(c('b'), CTRL), Move(6)),
@@ -494,9 +508,11 @@ fn ctrl_with_alt_types_only_where_it_is_alt_gr() {
         (Keymap::Mac, ""),
         (Keymap::Linux, ""),
     ] {
-        let mut line = LineBox::default();
-        line.apply(&key(c('['), CTRL_ALT), keymap);
-        assert_eq!(line.value(), want, "{keymap:?}");
+        for modifiers in [CTRL_ALT, CTRL_ALT_SHIFT] {
+            let mut line = LineBox::default();
+            line.apply(&key(c('['), modifiers), keymap);
+            assert_eq!(line.value(), want, "{modifiers:?} {keymap:?}");
+        }
     }
 }
 

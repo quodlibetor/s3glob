@@ -24,10 +24,10 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App as Gpui, BoxShadow, Div, ElementId, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement as _, ListSizingBehavior, MouseButton, ParentElement as _, Pixels, Role,
-    SharedString, Size, Stateful, StatefulInteractiveElement as _, Styled as _, Text, Toggled,
-    UniformListScrollHandle, Window, WindowTextSystem, canvas, div, fill, font, point, px, size,
+    AnyElement, App as Gpui, BoxShadow, Div, ElementId, FocusHandle, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement as _, ListSizingBehavior, ParentElement as _, Pixels,
+    Role, SharedString, Size, Stateful, StatefulInteractiveElement as _, Styled as _, Text,
+    Toggled, UniformListScrollHandle, Window, WindowTextSystem, canvas, div, font, px,
     uniform_list,
 };
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
@@ -37,13 +37,14 @@ use s3glob::app::driver::{HistoryItem, ResultsRow, RowRef, Target};
 use s3glob::app::input::Pane;
 use s3glob::app::line_edit::LineBox;
 use s3glob::app::sheet::{self, Field, Sheet};
-use s3glob::app::state::{App, Focus};
+use s3glob::app::state::{App, BoxId, Focus};
 use s3glob::app::status::{self, LimitWords, Said, StatusWords, Tone};
 use s3glob::columns::{decimal_format, match_columns, object_columns};
 use s3glob::session::ListedAt;
 
-use crate::fit::{Measure, cursor_byte, drawn};
-use crate::screen::{Part, Room};
+use crate::fit::{Measure, drawn};
+use crate::screen::{Part, Room, TextBoxes};
+use crate::text_box::{Style, TextBox};
 
 /// Told the size that a part was drawn with, when it is another one.
 pub type Drew = Rc<dyn Fn(Part, Size<Pixels>, &mut Window, &mut Gpui)>;
@@ -59,6 +60,9 @@ pub struct Hooks {
     pub app: ReadApp,
     pub drew: Drew,
     pub clicked: Clicked,
+    pub text_boxes: TextBoxes,
+    /// What has the window's keys.
+    pub focus: FocusHandle,
     /// Where each pane's list is scrolled to.
     pub results: UniformListScrollHandle,
     pub history: UniformListScrollHandle,
@@ -157,9 +161,11 @@ struct Colors {
     /// Between a pane's title and what is in it.
     divider: Hsla,
     accent: Hsla,
-    /// Under the selected row and the sheet's field that has the keys, whose
-    /// words are all `text`.
+    /// Under the selected row, the sheet's field that has the keys and what is
+    /// selected in a text box, whose words are all `text`.
     selected: Hsla,
+    /// Under what is selected in a text box that hasn't the keys.
+    left_selected: Hsla,
     alert: Hsla,
 }
 
@@ -178,6 +184,7 @@ impl Colors {
             divider: theme.border,
             accent: theme.blue,
             selected: theme.blue.opacity(if dark { 0.4 } else { 0.3 }),
+            left_selected: theme.muted_foreground.opacity(0.35),
             alert: theme.red,
         }
     }
@@ -370,7 +377,16 @@ pub fn cover() -> Div {
 
 fn pattern(app: &App, look: &Look) -> impl gpui::IntoElement {
     let focused = app.has_keys(Focus::Pattern);
-    let bucket = format!("s3://{}", app.bucket());
+    // A long name gives way to the glob, but for the `/` that tells the two
+    // apart. The status area has all of it.
+    let bucket = div()
+        .flex()
+        .flex_none()
+        .max_w(gpui::relative(0.5))
+        .text_color(look.colors.dim)
+        .child(look.line("bucket", format!("s3://{}", app.bucket())))
+        .child(div().flex_none().child(text("bucket-end", "/")))
+        .into_any_element();
     div()
         .flex()
         .flex_col()
@@ -378,21 +394,14 @@ fn pattern(app: &App, look: &Look) -> impl gpui::IntoElement {
         .min_w_0()
         .gap(px(4.))
         .child(look.aside("pattern-label", "Pattern"))
-        .child(
-            text_box("pattern", "Pattern", app.pattern(), focused, false, look)
-                .on_press(Target::Pattern, look)
-                .child(
-                    // A long name gives way to the glob, but for the `/` that
-                    // tells the two apart. The status area has all of it.
-                    div()
-                        .flex()
-                        .flex_none()
-                        .max_w(gpui::relative(0.5))
-                        .text_color(look.colors.dim)
-                        .child(look.line("bucket", bucket))
-                        .child(div().flex_none().child(text("bucket-end", "/"))),
-                ),
-        )
+        .child(text_box(
+            BoxId::Pattern,
+            "Pattern",
+            app.pattern(),
+            focused,
+            look,
+            Some(bucket),
+        ))
 }
 
 /// The limit control, while the core shows it.
@@ -416,10 +425,14 @@ fn limit(app: &App, look: &Look) -> Option<impl gpui::IntoElement> {
                     .child(look.aside("limit-label", &label).flex_none())
                     .child(look.aside("limit-found", note.words).text_color(note_color)),
             )
-            .child(
-                text_box("limit", label, limit.text(), focused, false, look)
-                    .on_press(Target::Limit, look),
-            ),
+            .child(text_box(
+                BoxId::Limit,
+                label,
+                limit.text(),
+                focused,
+                look,
+                None,
+            )),
     )
 }
 
@@ -443,104 +456,45 @@ fn download(app: &App, look: &Look) -> impl gpui::IntoElement {
     }
 }
 
-/// A text box: its text, the cursor while it is `focused`, and a coloured
-/// ground while typing would replace all of it. What is put in it comes before
-/// the text.
+/// A text box's frame with its box in it, `before` coming before the text.
 fn text_box(
-    id: &'static str,
+    id: BoxId,
     label: impl Into<SharedString>,
     text: &LineBox,
     focused: bool,
-    replaced: bool,
     look: &Look,
-) -> TextBox {
-    TextBox {
-        frame: has_keys(look.framed(id, Role::TextInput, focused), focused)
-            .aria_label(label)
-            .aria_value(drawn(text.value()))
-            .aria_selected(replaced)
-            .flex()
-            .items_center()
-            .w_full()
-            .h(BOX_HEIGHT)
-            .max_h_full()
-            .px(px(8.))
-            .overflow_hidden()
-            .font_family(look.keys.clone())
-            .text_size(KEY_SIZE),
-        text: box_text(text, focused, replaced, look),
-    }
-}
-
-/// [`text_box`]'s, so that what is put before its text can be given last.
-#[derive(gpui::IntoElement)]
-struct TextBox {
-    frame: Stateful<Div>,
-    text: AnyElement,
-}
-
-impl TextBox {
-    /// Let a press on it, before the release, be a click on `target`.
-    fn on_press(self, target: Target, look: &Look) -> Self {
-        let TextBox { frame, text } = self;
-        let clicked = Rc::clone(&look.hooks.clicked);
-        let frame = frame.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            clicked(target, window, cx);
-        });
-        TextBox { frame, text }
-    }
-
-    fn child(self, before: impl gpui::IntoElement) -> Self {
-        TextBox {
-            frame: self.frame.child(before),
-            text: self.text,
-        }
-    }
-}
-
-impl gpui::RenderOnce for TextBox {
-    fn render(self, _: &mut Window, _: &mut Gpui) -> impl gpui::IntoElement {
-        self.frame.child(self.text)
-    }
-}
-
-/// A box's text on one line, moved to the left as far as the cursor needs to
-/// be seen.
-fn box_text(text: &LineBox, focused: bool, replaced: bool, look: &Look) -> AnyElement {
-    let measure = Measure {
-        text_system: look.text_system.clone(),
-        font: font(look.keys.clone()),
-        size: KEY_SIZE,
+    before: Option<AnyElement>,
+) -> Stateful<Div> {
+    let Hooks {
+        text_boxes, focus, ..
+    } = &look.hooks;
+    let name = match id {
+        BoxId::Pattern => "pattern",
+        BoxId::Limit => "limit",
+        BoxId::To => "to",
     };
-    let line = measure.shape(drawn(text.value()), look.colors.text);
-    let cursor = line.x_for_index(cursor_byte(text.value(), text.cursor()));
-    let (caret, ground) = (look.colors.accent, look.colors.accent.opacity(0.25));
-    canvas(
-        |_, _, _| {},
-        move |bounds, (), window, cx| {
-            const CARET: Pixels = px(2.);
-            let hidden = (cursor + CARET - bounds.size.width).max(px(0.));
-            let start = point(bounds.left() - hidden, bounds.top());
-            let height = bounds.size.height;
-            let mask = Some(gpui::ContentMask { bounds });
-            window.with_content_mask(mask, |window| {
-                if replaced {
-                    let ground_bounds = gpui::Bounds::new(start, size(line.width, height));
-                    window.paint_quad(fill(ground_bounds, ground));
-                }
-                // An error is a glyph no font could draw; the others are.
-                let _ = line.paint(start, height, gpui::TextAlign::Left, None, window, cx);
-                if focused {
-                    let at = point(start.x + cursor, start.y);
-                    window.paint_quad(fill(gpui::Bounds::new(at, size(CARET, height)), caret));
-                }
-            });
+    let style = Style {
+        measure: Measure {
+            text_system: look.text_system.clone(),
+            font: font(look.keys.clone()),
+            size: KEY_SIZE,
         },
-    )
-    .flex_1()
-    .min_w(px(40.))
-    .h(px(18.))
-    .into_any_element()
+        text: look.colors.text,
+        caret: look.colors.accent,
+        selected: look.colors.selected,
+        left_selected: look.colors.left_selected,
+        padding: px(8.),
+    };
+    has_keys(look.framed(name, Role::TextInput, focused), focused)
+        .aria_label(label)
+        .aria_value(drawn(text.value()))
+        .w_full()
+        .h(BOX_HEIGHT)
+        .max_h_full()
+        .overflow_hidden()
+        .font_family(look.keys.clone())
+        .text_size(KEY_SIZE)
+        .child(TextBox::element(text_boxes.get(id), style, before, focus))
 }
 
 /// A pane: its title, words at the title's other end, and what is in it.
@@ -969,12 +923,12 @@ fn sheet_field(app: &App, sheet: &Sheet, field: Field, look: &Look) -> Stateful<
                 .h_full()
                 .font_weight(FontWeight::NORMAL)
                 .child(text_box(
-                    "to",
+                    BoxId::To,
                     field.label(),
                     sheet.to(),
                     focused,
-                    sheet.untouched(),
                     look,
+                    None,
                 )),
         );
     };
@@ -1086,9 +1040,11 @@ mod tests {
                 divider: _,
                 accent,
                 selected,
+                left_selected,
                 alert,
             } = colors;
             let selected = surface.blend(selected);
+            let left_selected = surface.blend(left_selected);
             for (what, on, ground, least) in [
                 ("text", text, surface, 4.5),
                 ("text", text, background, 4.5),
@@ -1103,6 +1059,8 @@ mod tests {
                 ("edge", edge, background, 3.),
                 ("focused edge", accent, surface, 3.),
                 ("selected row", selected, surface, 1.5),
+                ("text selected elsewhere", text, left_selected, 4.5),
+                ("what is selected elsewhere", left_selected, surface, 1.2),
             ] {
                 let is = contrast(on, ground);
                 assert!(is >= least, "{what} in {mode:?}: {is:.2} < {least}");
