@@ -8,17 +8,18 @@ direction: down
 program: "s3glob tui, s3glob gui\nor a double-clicked app" {shape: oval}
 
 start: "app::start::Start" {
-  choosing: "Choosing\nthe box, Open, the sign-in control, the list;\nand why the last attempt was refused"
+  choosing: "Choosing\nthe box, Open, the sign-in control, the options,\nthe list; and why the last attempt was refused"
   connecting: "Connecting\nOpen has become Stop;\nholds the attempt: its RunControl\nand the receiver of its answer"
 
-  choosing -> choosing: "a text that names no bucket"
+  choosing -> choosing: "a text that names no bucket, or an option\nthat can't be read: nothing is sent"
+  choosing -> choosing: "a row of another store was refused: Tab puts\nits endpoint in the field, and connects nothing"
   choosing -> connecting: "Enter in the box, or a click on Open;\na row picked, by Enter or a click"
   connecting -> choosing: "refused"
   connecting -> choosing: "Esc, or a click on Stop"
   connecting -> connecting: "a credential_process is next:\nin the TUI, the terminal is lent first"
 }
 
-query_log: "query_log\nevery bucket's searches, which each Driver adds to;\na line's endpoint is only compared" {shape: cylinder}
+query_log: "query_log\nevery bucket's searches, which each Driver adds to;\na line's endpoint is only compared,\nor offered to the person" {shape: cylinder}
 connect: "connect::checked\nthe endpoint can be used, and is the row's,\nor nothing is sent;\nHEAD, then a listing of one key if refused"
 connected: "Connected\nbucket, glob, options, access, log"
 driver: "app::driver::Driver\nthe bucket's own screen; the only one"

@@ -4039,6 +4039,7 @@ start::Input  = Key { key, held } | Click(start::Target) | Wheel | ScrolledTo
               | Text(TextAct) | Viewport | TerminalLent | Close | Other
               | HelperNext | Answered | Saved | Profiles | Tick     only poll_input makes these
 start::Target = Box | Button(Action) | SignIn | Change(Previous | Next) | Row(SavedRef)
+              | Options | Field(Field) | Turn(Field, Previous | Next) | Remedy(Remedy)
 start::Action = Open | Stop
 start::Flow   = Continue | Copy(String) | LendTerminal | Quit | Open(Connected) | Fail(String)
 ```
@@ -4073,8 +4074,8 @@ refused, or **Connecting**. Once a bucket is open the screen is gone.
 
 | Event | Choosing | Connecting |
 | --- | --- | --- |
-| Enter in the box, on the button or on the sign-in control; a click on Open | S1: opens what is typed: `options::split_pattern` splits it. No bucket in it: the line says so. Else Connecting | nothing |
-| Enter on a row, a click on one | S2: the box takes the row's text, and the control its sign-in, or, if the log doesn't say, what the person last chose on it. Then Connecting | nothing |
+| Enter in the box, on the button, on the sign-in control or in a field; a click on Open | S1: opens what is typed: `options::split_pattern` splits it. No bucket in it: the line says so. Else Connecting | nothing |
+| Enter on a row, a click on one | S2: the box takes the row's text, and the control and the fields its sign-in and settings, or, for what the log doesn't say, by *The options*' rules. Then Connecting | nothing |
 | the box's text changes | S3: the line goes | nothing: the box only shows |
 | `e` on a row | S4: as S2, but the keys go to the box and nothing connects. The line goes | nothing |
 | the sign-in control changes | S5: the line goes | nothing |
@@ -4382,9 +4383,10 @@ connects. The button is beside the box in the tree, as it is drawn.
 
 #### The keys and the mouse
 
-`start::handle_key` is the one decider. The focus is on the box, the sign-in control, the
-button or the list, in that order for Tab, which wraps; Shift-Tab goes back. A list with no
-rows, or none under `--no-history`, is passed over, and the hint doesn't name it.
+`start::handle_key` is the one decider. The focus is on the box, the sign-in control, *The
+options* with its own keys, the button or the list, in that order for Tab, which wraps;
+Shift-Tab goes back. A list with no rows, or none under `--no-history`, is passed over, and
+the hint doesn't name it.
 
 **Tab from the box goes to the sign-in control, though the button is drawn between them.** On
 the screen after this one Tab goes to the Download button first, since that is how a key gets
@@ -4402,7 +4404,7 @@ later for Tab than it is drawn. Left and Right go by what is drawn.
 | Up, `k`, Down, `j`, PageUp, PageDown, Home, End | list | move, by `Scroll`. Up on the first row goes to the box |
 | Enter | box, control, button | S1 |
 | Enter | list | S2 |
-| `e` | list | puts the row's text and sign-in in place, and goes to the box. Nothing connects |
+| `e` | list | puts the row's text, sign-in and settings in place, and goes to the box. Nothing connects |
 | another printable character, Space too | control, button, list | goes into the box, at its end, as from the results and the Download button. `q` is no such character there |
 
 - **A row that the wheel left off screen is only shown** by Enter and `e`, as
@@ -4427,9 +4429,9 @@ and there are `PAST_SHOWN` at most. A row for each bucket would lose the globs.
   AWS's.
 - **The box never changes the list.** Enter in the box opens what is typed, whatever rows
   there are.
-- **A search longer than `SAVED_LIMIT`** (4 KiB) isn't shown. A key ends at 1,024 bytes,
-  and a glob picked from one is at most three times as long. Each frame measures what it
-  cuts, so a hostile line would hold up the screen.
+- **A search longer than `SAVED_LIMIT`** (4 KiB), with its bucket and its endpoint, isn't
+  shown. A key ends at 1,024 bytes, and a glob picked from one is at most three times as long.
+  Each frame measures what it cuts, so a hostile line would hold up the screen.
 - **A damaged line isn't shown.** `saved` skips one whose text doesn't split back into its
   own bucket and glob: `{"bucket":"a/b","glob":"c"}` would show as `a/b/c` and open
   bucket `a`.
@@ -4474,12 +4476,8 @@ and if it can't, there are the two.
   profile that was picked.
 - s3glob never asks for a key, and stores none.
 
-**The options hold for whatever is chosen**, the rest of the command line included:
-`--region`, `--force-path-style`, `--delimiter`. `--no-sign-request` makes `Unsigned` the
-only choice, for a picked row too, as a promise that no credential is sent. No words then
-name another choice. There is no
-control for the region or the endpoint: S3 names a bucket's region, and an endpoint is
-in the profile (`endpoint_url`) or the environment.
+`--no-sign-request` makes `Unsigned` the only choice, for a picked row too, as a promise that no
+credential is sent. No words then name another choice. The store and the rest are *The options*'.
 
 #### What a picked row connects with
 
@@ -4512,18 +4510,20 @@ The log's `sign_in` (*History across runs*), which every app writes, for an argu
 - It is not part of the `Place`: an open bucket's history shows all its lines,
   however it was signed in to.
 
-**A row is never connected to where the log says.** The client's endpoint comes from
-the options, the environment and `~/.aws`, as ever. Before anything is sent,
-`connect::checked` settles these, in this order:
+**A row is never connected to where the log says**, unless the person agrees to it (*The
+options*). The client's endpoint comes from its field, the environment and `~/.aws`. Before
+anything is sent, `connect::checked` settles these, in this order:
 
 1. An endpoint is set that the SDK can't use: `BadEndpoint`. The SDK's own resolver
    (`config::endpoint::DefaultResolver`) is asked for it with a plain bucket's name, a
    plain region, and the FIPS and dual-stack flags that are in force, so only the endpoint
    can be at fault. It takes only an `http` or `https` address, so each that passes has a
    `Place`, and "no place" is never compared as if it were AWS.
-2. The bucket's name is one that the SDK can't use: `BadName`. The same resolver is asked,
-   with that name.
-3. The row's endpoint isn't the client's, both as `Place` has them: `OtherEndpoint`.
+2. The region is one that the SDK can't use: `BadRegion`. The same resolver is asked, with that
+   region, the plain name, **no endpoint and the bucket in the host name**, whatever is set:
+   only so does it refuse a region with a dot in it.
+3. The bucket's name is one that the SDK can't use: `BadName`. It is asked with both.
+4. The row's endpoint isn't the client's, both as `Place` has them: `OtherEndpoint`.
    Neither credentials nor a request go to a host that was read from a file, and the search
    doesn't run on another store's bucket of the same name.
 
@@ -4532,8 +4532,443 @@ when it finds one, the client is given it, and what is compared is what is used.
 
 Rows of another endpoint are shown, with it. Hiding them would look like lost history, and
 which they are depends on the profile, whose `endpoint_url` can be the one that fits.
-After the refusal the box has the text. Enter there is about the present endpoint, as for
-any text.
+After the refusal the box has the text, and still expects the row's store.
+
+#### The options
+
+What the command line and the environment set can be set here, for a person who started the app
+by a click. **It is one line under the box, "Options"**, which opens to five fields in two
+rows. Most people never open it.
+
+**What gets a control** is what changes which store is asked, or what a glob matches. A control
+that nobody who opened the app by a click would look for is left out.
+
+| Option or variable | Control | Why |
+| --- | --- | --- |
+| `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3`, a profile's `endpoint_url` | Endpoint | there is no S3-compatible store without it. There is no flag |
+| `--force-path-style` | Bucket in | such a store at a host name mostly needs it |
+| `--region` | Region | such a store may insist on its own name for it (`garage`). On AWS a bucket's region is found, but only from a region of the same partition: China's need `cn-north-1`, GovCloud's `us-gov-west-1` |
+| `--delimiter` | Delimiter | changes what matches |
+| `--cross-delim`, `S3GLOB_CROSS_DELIM` | ? and [!a] | changes what matches |
+| `--no-sign-request`, `AWS_PROFILE` | Sign in with | *Signing in* |
+| `--max-prefixes` | *The limit control* | there when it is hit |
+| `AWS_ACCESS_KEY_ID` and the rest of a key | none | s3glob asks for no key and stores none. A profile has it |
+| `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_USE_FIPS_ENDPOINT`, `AWS_USE_DUALSTACK_ENDPOINT` | none | somebody who has moved the files sets it for every program; the last two are a profile's settings too |
+| `AWS_REGION`, a profile's `region` | none | s3glob reads neither, in any command: the region is `--region` or `us-east-1` |
+| `--max-parallelism`, `--max-retries`, `--max-backoff` | none | s3glob lowers its parallelism by itself when it is throttled, and Esc stops what takes too long |
+| `--no-recursive-auto-parallel` | none | the same matches, by other requests |
+| `--fail-fast` | none | an app shows an error as it comes, and Esc stops the rest |
+| `--no-history`, `S3GLOB_HISTORY` | none | off for one run only is of little use, and there is no file to remember it in |
+| `-v`, `-q`, `S3GLOB_LOG`, `RUST_LOG` | none | they are about stderr, which an app started by a click doesn't have |
+| `S3GLOB_PLATFORM_TLS` | none | on is right for a store with a company's own certificate; off is for a fault of the system's verifier |
+| `--min-prefixes`, `--page-size` | none | hidden, for tests and tuning |
+
+`dl`'s own options, `--path-mode` and `--flatten`, are in the download sheet, and `ls`'s are
+about what it prints.
+
+**An S3-compatible store needs** its endpoint; the bucket in the path, unless its DNS has a name
+for each bucket; a region only if it checks the one that is signed for, and most take
+`us-east-1`; and a profile of `~/.aws` with its key.
+
+**What it looks like.** Closed, just started:
+
+```text
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┃▏                                             ┃│ Open ││◂    AWS default     ▸│
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
+  ▸ Options  endpoint, region, delimiter
+┌ Recent searches · 3 ─────────────────────────────────────────────────────────┐
+│  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
+│  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
+│  scratch/tmp/*                  3 matches · ran 2d ago · at http://minio:9000│
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ s3glob ──────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│                                                                              │
+│Enter: open what you type · ↓: recent · Tab: sign in · Ctrl-C quit            │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+Closed, with settings changed. Nothing that is changed is hidden:
+
+```text
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┃▏                                             ┃│ Open ││◂       minio        ▸│
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
+  ▸ Options  endpoint http://minio:9000 · region garage · delimiter “|”
+┌ Recent searches · 3 ─────────────────────────────────────────────────────────┐
+│  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
+│  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
+│  scratch/tmp/*                  3 matches · ran 2d ago · at http://minio:9000│
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ s3glob ──────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│                                                                              │
+│Enter: open what you type · ↓: recent · Tab: sign in · Ctrl-C quit            │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+Open, with nothing changed: two rows, which begin on the line's own. In the empty field the words
+are dim:
+
+```text
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┃▏                                             ┃│ Open ││◂    AWS default     ▸│
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
+  ▾ Options  Endpoint [AWS, unless set elsewhere     ]  Region [us-east-1      ]
+  Bucket in ◂ auto (host name) ▸  Delimiter [/ ]  ? and [!a] ◂    match it    ▸
+┌ Recent searches · 3 ─────────────────────────────────────────────────────────┐
+│  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
+│  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
+│  scratch/tmp/*                  3 matches · ran 2d ago · at http://minio:9000│
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ s3glob ──────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│                                                                              │
+│Enter: open what you type · ↓: recent · Tab: sign in · Ctrl-C quit            │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+Refused, after a click on the last row, in an app that uses AWS. Nothing was sent:
+
+```text
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┃scratch/tmp/*▏                                ┃│ Open ││◂    AWS default     ▸│
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
+  ▸ Options  endpoint, region, delimiter
+┌ Recent searches · 3 ─────────────────────────────────────────────────────────┐
+│  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
+│  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
+│  scratch/tmp/*                  3 matches · ran 2d ago · at http://minio:9000│
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ s3glob ──────────────────────────────────────────────────────────────────────┐
+│That search was at http://minio:9000, and s3glob now uses AWS                 │
+│To search there, press Tab to use that endpoint, then Enter                   │
+│Enter: open what you type · ↓: recent · Tab: use that endpoint · Ctrl-C quit  │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+Then Tab, which puts that endpoint in place and gives it the keys. Enter opens the search:
+
+```text
+┌ Bucket, or bucket/glob ──────────────────────┐┌──────┐┌ Sign in with ────────┐
+│scratch/tmp/*                                 ││ Open ││◂    AWS default     ▸│
+└──────────────────────────────────────────────┘└──────┘└──────────────────────┘
+  ▾ Options >Endpoint [http://minio:9000▏            ]  Region [us-east-1      ]
+  Bucket in ◂   auto (path)    ▸  Delimiter [/ ]  ? and [!a] ◂    match it    ▸
+┌ Recent searches · 3 ─────────────────────────────────────────────────────────┐
+│  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
+│  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
+│  scratch/tmp/*                  3 matches · ran 2d ago · at http://minio:9000│
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ s3glob ──────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│                                                                              │
+│Tab: next · Enter: open what you type · ↓: recent · Esc: back · Ctrl-C quit   │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+The keys on the last field, with other settings, and nothing above or below:
+
+```text
+  ▾ Options  Endpoint [http://minio:9000             ]  Region [garage         ]
+  Bucket in ◂   auto (path)    ▸  Delimiter [| ] >? and [!a] ◂ don't match it ▸
+┌ s3glob ──────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│                                                                              │
+│←→: change · Tab: next · Enter: open what you type · ↓: recent · Esc: back    │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+In 60 columns, three rows:
+
+```text
+  ▾ Options  Endpoint [AWS, unless set elsewhere           ]
+  Region [us-east-1      ]  Bucket in ◂ auto (host name) ▸
+  Delimiter [/ ]  ? and [!a] ◂    match it    ▸
+```
+
+The same in a window. A field that takes text has the box's look, and one with choices the
+sign-in control's arrows with no frame:
+
+```text
+╭──────────────────────────────── s3glob ──────────────────────────────── – □ ✕ ─╮
+│ ╔════════════════════════════════╗ ╭──────╮ ╭────────────────────────────────╮ │
+│ ║ bucket, or bucket/glob         ║ │ Open │ │ Sign in with ‹  AWS default  › │ │
+│ ╚════════════════════════════════╝ ╰──────╯ ╰────────────────────────────────╯ │
+│ › Options   endpoint, region, delimiter                                        │   closed
+│ Recent searches · 3                                                            │
+│ ╭────────────────────────────────────────────────────────────────────────────╮ │
+╰────────────────────────────────────────────────────────────────────────────────╯
+
+│ › Options   endpoint http://minio:9000 · region garage · delimiter “|”         │   changed
+
+│                      ╭─────────────────────────────╮          ╭──────────────╮ │   open, at the default
+│ ⌄ Options   Endpoint │ AWS, unless set elsewhere   │   Region │ us-east-1    │ │   width: two rows
+│                      ╰─────────────────────────────╯          ╰──────────────╯ │
+│                                            ╭───╮                               │
+│ Bucket in ‹ auto (host name) ›   Delimiter │ / │   ? and [!a] ‹ match it ›     │
+│                                            ╰───╯                               │
+
+│ The bucket is in another region                                                │   refused; the line that
+│ Type its region in Options (Tab), then press Enter                             │   says Tab is a button
+│ Enter: open what you type · ↓: recent · Tab: region                            │
+```
+
+- **The line says what is changed** (`status::settings_words`): each setting that isn't what it
+  is by itself, whether a flag, the person or a row changed it. With nothing changed it has
+  three dim names, so that somebody with a store of their own finds it. The endpoint is as
+  `Place` has it, and is cut in its middle if the line is too long; what still has no room is
+  counted ("and 1 more").
+- **Open, the fields flow in rows from the line on.** Their order is Endpoint, Region, Bucket
+  in, Delimiter, ? and [!a]. The line, now only its name, is on the first row with Endpoint.
+  There is no frame.
+- **`start::flow` decides the rows, for both apps**, over widths that each has measured. All five
+  on one row if they fit. Else two, with the break before Bucket in, so that Endpoint and
+  Region stay together, with the room. Else a field goes on the row while it fits, and begins
+  the next when it doesn't. None is split, and only one that is alone on a row too narrow for
+  it is cut. The name and Endpoint count as one. Endpoint is at least three tenths of the width
+  and 20 characters, and takes what its row has left. A field with choices is as wide as its
+  longest, and Region has room for 15 characters, so nothing moves as a value changes.
+
+  | The terminal's columns | Rows |
+  | --- | --- |
+  | 181 and more | one |
+  | 79 to 180 | two |
+  | 58 to 78 | three |
+  | 47 to 57 | four |
+  | fewer | five |
+
+  A window has two at its default width and at the narrowest that it asks to be, 800 pixels.
+- **What has the keys is marked `>`** in the TUI, in the gap before a field or the line, with
+  its cursor if it takes text; in a window by its outline, and one with choices gets a frame of
+  its own then, in room that it always has.
+- **It starts closed, always**, and only Tab after a refusal opens it unasked. Whether it was
+  open isn't remembered.
+- While a bucket is being opened the line and the fields are inert and dim, like the box.
+- **What the list keeps, in a terminal of 80 columns.** Closed the line takes one row from it,
+  open two. Open, on 24 rows, it shows 12 searches. It keeps five down to 15 rows, once the
+  foot's empty lines have gone, and one at 11. Below that it goes; then the rows of fields that
+  don't fit, but never the one with the keys; the line goes last.
+- An open bucket has the same words after its name, in the TUI's frame and in the window's
+  ("s3://logs · at http://minio:9000 · delimiter “|”"), since they say what a typed glob will
+  match.
+
+**The fields.**
+
+```text
+Settings { endpoint: Endpoint, path_style: bool, region: String, delimiter: char, cross_delim: bool }
+Endpoint   = AsSet            what the profile or the environment says, or else AWS
+           | Aws              AWS itself, whatever they say
+           | Typed(TypedUrl)
+Addressing = Auto | Path | Host        the field's; Fields::read makes a path_style of it
+```
+
+| Field | Takes | Empty, or untouched |
+| --- | --- | --- |
+| Endpoint | an `http` or `https` address, a path allowed; or `AWS`, in either case | `AsSet` |
+| Region | a region's name | `us-east-1` |
+| Bucket in | "auto", "path", "host name" | auto, or the path with `--force-path-style`. Auto is the path at a typed endpoint, and else the SDK's way, the host name. The field says which: "auto (path)" |
+| Delimiter | one character | `/` |
+| ? and [!a] | "match it", "don't match it": the delimiter, which stands before it | the first |
+
+- The words are the same in both apps, and short for the sake of 80 columns. A screen reader gets
+  "? and [!a] match the delimiter", and the line says "? and [!a] don't match the delimiter". The
+  empty Endpoint's "elsewhere" is the profile or `AWS_ENDPOINT_URL`.
+- **`Fields::read` is the one decider for what the fields say.** It gives a `Settings` or why
+  not, and is asked when a bucket is opened. What it needs the SDK for (whether a region can be
+  one) `connect::checked` decides before anything is sent. Spaces around an endpoint or a
+  region don't count; one in Delimiter is the delimiter.
+- **Auto is the path at a typed endpoint** because nearly every such store takes that,
+  and few have a DNS name for each bucket. An endpoint that the environment or the profile says
+  keeps the SDK's way, as `ls` has it. `Fields::read` resolves it, so it follows an endpoint
+  that is typed later. The SDK puts the bucket in the path for an address in numbers, whatever
+  the field says.
+- **A typed endpoint is given to S3's client alone**, last, over the profile's and the
+  environment's. The loader of the settings isn't told: it would let `AWS_ENDPOINT_URL_S3` win
+  over the typed one. `Aws` unsets it at the same place.
+- **An endpoint can hold a password.** A typed one with a user name, a password, a query or a
+  fragment is refused before it is used: S3 has no use for them. In the environment or a
+  profile the SDK accepts a user name and password, and so does s3glob. What is typed is shown
+  in its field, and nowhere else: not in the line, a refusal, a log line or the query log.
+  Those have scheme, host and port. `TypedUrl` is a type of its own, whose `Debug` prints only
+  its `Place`, or "no address" for a text that has none, since the options are logged whole
+  (`debug!(?opts)`) and a `Settings` could be.
+
+**Flags and variables are where the fields start.** `--region`, `--force-path-style`,
+`--delimiter`, `--cross-delim` and its variable fill them, and from then on the field counts,
+so a person or a row can change it. A variable that names an endpoint, and a profile's, fill
+nothing: they are what an empty field means. **`--no-sign-request` is no start but a promise**:
+`Unsigned` is the only choice, for every row and every endpoint, and no field can lead to a
+signed request.
+
+**The keys** are those of the top row: Tab goes from one to the next, the arrows leave a text
+at its ends, and Down goes to the list. **None depends on where a row breaks**: `handle_key`
+isn't told the rows, and no key means "the field below".
+
+| Key | On the line | In a field that takes text | On one with choices |
+| --- | --- | --- | --- |
+| Tab, Shift-Tab | next, previous: box → sign-in → Options → Endpoint → Region → Bucket in → Delimiter → ? and [!a] → button → list, which wraps. Hidden fields are passed over | the same | the same |
+| Right | opens the fields; open, goes to Endpoint | moves the cursor; at the end, the next field | the next choice, wrapping |
+| Left | closes them | moves the cursor; at the start, what Shift-Tab goes to | the previous choice, wrapping |
+| Down | the list; with no rows nothing | the same | the same |
+| Up, Esc | the box; the fields stay as they are | the same | the same |
+| Enter | opens the fields, or closes them | S1: opens the bucket | S1 |
+| a printable character | goes into the box | is typed, `q` too | goes into the box |
+| `q` | quits | is typed | quits |
+
+- So Tab reaches every field, and the arrows alone go from a text to its neighbours but not past
+  one with choices, as with the sign-in control. A field that is left keeps its cursor. Which
+  modifiers an arrow may have as it leaves is `leaves_box`'s, as for the box.
+- **Delimiter has its text selected when a key brings the keys to it**, so that the character
+  typed takes its place. An arrow first drops the selection, as in every box.
+- Down in the box still goes to the list, past the fields.
+- **A field that takes text is a `LineBox`** with everything that a text box has: the keymap,
+  selection, undo, the clipboard, paste, the mouse and the input method. `types_in_box` and
+  `copied` ask about the box that has the keys, and `Input::Text` names the box it is of.
+- A click on the line is Enter there. One on a field gives it the keys, and one on an arrow
+  changes the choice too. A held Enter does nothing on the line, as everywhere on this screen.
+- The hints. On the line: "→ or Enter: show the options · ↓: recent · Esc: back · q quit", and
+  open "← or Enter: hide the options · Tab: next · ↓: recent · Esc: back · q quit". In a text:
+  "Tab: next · Enter: open what you type · ↓: recent · Esc: back · Ctrl-C quit". On choices:
+  "←→: change · Tab: next · Enter: open what you type · ↓: recent · Esc: back", with "q quit"
+  where there is room, in a window. With no rows "↓: recent" is left out. With a remedy a
+  window's hint leaves out "click: open one".
+- A hidden field never has the keys: only the line's own keys and a click on it hide the
+  fields, and each leaves the keys on the line.
+
+**A refusal that names a control leads to it.** `Refusal::remedy` is the one decider: it gives
+`SignIn`, a field, `UsePlace` or nothing, by an exhaustive `match`; the table of refusals has
+it for each. While such a line shows, **Tab in the box goes to that control**, opening the
+fields if it is one of them, and the hint names it ("Tab: region"). For `SignIn` that is where
+Tab goes anyway. In the window a click on the line that says "(Tab" does the same, be it the
+first or the second, and in the TUI a click on either. **The click names the remedy that was
+drawn**, `Remedy(which)`, `UsePlace` with its `Place`, and `apply` drops one that isn't the
+present one, as for `Button(Action)`. Under `--no-sign-request` no refusal has `SignIn`. Any
+edit takes the line away, and Tab is as before.
+
+These rows continue *States*. While Connecting each does nothing.
+
+| Event | Choosing |
+| --- | --- |
+| Enter or a click on the line; Right on it while they are hidden, Left while they are shown | S20: the fields are shown, or not. The refusal's line stays |
+| Tab, an arrow at a text's end, Up, Down, Esc, Right on the open line; a click on a field | S6: only the focus moves, by the table above |
+| a field changes, by a person | S21: the refusal's line goes. An endpoint whose `Place` changes is then the person's own, and ends what a row expects (below) |
+| Tab in the box, or a click on the line at the foot, with a remedy | S22: its control has the keys. For `UsePlace` the row's endpoint is put in the field, as one to agree to, and the line goes. Nothing connects |
+| Enter, or Open, and `Fields::read` refuses | S23: the line says why; the box has the keys. Nothing is sent |
+
+**What is remembered** is each search's own, in its line of the query log: `region`,
+`path_style`, `delimiter` and `cross_delim`, beside the endpoint and `sign_in` that it has.
+They change the store or the matches, so without them the row wouldn't bring back the search
+that it shows. Nothing is remembered for the app itself: there is no configuration file, and
+the next start has the flags' values or the plain ones.
+
+- Every new line says all four, the plain values too, so that a line keeps its meaning if a
+  default changes.
+- **A line that doesn't say** `region` or `path_style` gets what the person last set in that
+  field, or where it started, as with `sign_in`: they are about reaching a store. One that
+  doesn't say `delimiter` or `cross_delim` puts those two back to **where the field started**:
+  a `|` that was set for another bucket would change what an old search matches.
+- They are no part of the `Place`, nor of what makes two lines one search. A row for each
+  delimiter would show the same words twice. The newest line counts.
+- **A region from the log can't choose a host.** `BadRegion` lets only one DNS label through,
+  without a dot, and the rest of the name is AWS's. The SDK alone doesn't: with the bucket in
+  the path it takes `a.b`, and asks `s3.a.b.amazonaws.com`.
+- In the history of an open bucket Enter runs a past glob under the settings now in force, as
+  before (*History across runs*).
+
+**What a picked row brings back**: its text, its sign-in and those four. Its endpoint is never
+brought back by itself:
+
+- **The row expects its store.** `Fields` keeps the row's `Place` as `expects`. An Open whose
+  text names that `Place`'s bucket gives it to `checked` as `was_at`. **No edit of the text ends it**: a name that is changed and put back is still the
+  row's. It ends when the person changes the `Place` in the endpoint's field, agrees, or picks
+  another row.
+- **A pick leaves the endpoint's field alone, or empties it** (`Fields::take_row`). It stays
+  only if it says the row's `Place`, and is the person's own or was agreed to for the sign-in
+  that the control has after the pick, which covers a line that doesn't say. Else it is
+  emptied, a text that has no `Place` (`minio:9000`) too. Nothing remembers an endpoint that
+  was emptied.
+- **A row's endpoint is used without asking exactly when it is the one that this app would
+  use anyway**, for that sign-in: in the field now, set in the profile or the environment, or
+  AWS's own with none of these. They are compared as `Place`s, and the person's own is what is
+  used, with its path.
+- **Else nothing is sent, and `OtherEndpoint` asks.** The person agrees with two different
+  acts: Tab, or a click on the line, puts the endpoint in the field, where it is read, with the
+  keys at its end; then Enter or Open. No single key or click, held or doubled, does both.
+  A paste in a terminal can: it arrives as keys, as for downloads, so once a picked row has been
+  refused, a pasted tab and line end agree to that row's host with the sign-in shown. The window
+  takes a paste as text.
+- **The agreement is to the host with what signs the request**, which the control beside it
+  shows. So the field knows whose its endpoint is:
+
+  ```text
+  Own                       the person typed it, or changed its `Place`
+  Offered                   the remedy put it there; nothing has been opened with it
+  Agreed(Access)            offered, and then opened with this sign-in
+  ```
+
+  A row at that host that is signed otherwise finds it emptied, and `OtherEndpoint` asks again,
+  now with that sign-in in the control. Without this a second row could have a profile sign for
+  a host that was agreed to for "no credentials", and the log would have chosen both. A profile
+  that the person changes by hand is their own act: the next Open agrees with that one instead,
+  and asks nothing.
+
+  An edit that leaves the `Place` as it was, such as a path added to it, leaves `Offered` or
+  `Agreed` too: only another `Place` makes the endpoint the person's own.
+- **The same text asks again** until the person has said otherwise. So a second Enter doesn't
+  run the search on another store's bucket of that name. To do that, type `AWS`, or the other
+  endpoint.
+- **Where the bucket goes comes back as auto if that gives the same**, with the endpoint's
+  field as the pick leaves it, and again as the remedy fills it, unless the person has set the
+  field since. So an ordinary row of AWS's pins nothing for an endpoint that is typed later,
+  and one whose store has the bucket in the path keeps that where a profile names the endpoint,
+  for which auto is the host name.
+- **It holds for one run of the app.** The log can't say who agreed, since whoever can write
+  the endpoint into it could write that too. A person who uses such a store daily puts
+  `endpoint_url` in its profile, and is never asked.
+- What the log has is scheme, host and port. An endpoint with a path comes back without it, and
+  the person adds it.
+
+**Only here can they be changed.** An open bucket's client, cache and history are for one
+store, and its history has one entry for each glob, so a second delimiter would put two answers
+in one. **There is no way back from an open bucket to this screen** (*Who owns it*): a person
+quits and starts the app again. A search that matched something is then the first row, and `e`
+puts it back to be changed.
+
+| Rule | Decider |
+| --- | --- |
+| What the fields say, and why not | `Fields::read` |
+| Which fields share a row | `start::flow`, over each app's widths |
+| What a flag or variable starts a field with | `Fields::of`, from `GlobalOpts` |
+| What a run lists with | `GlobalOpts::with`, which puts a `Settings` over the flags; `glob_options` and the client read that. It sets `cross_delim` and clears `no_cross_delim`, which would win over it |
+| What a pick does to the fields | `Fields::take_row` |
+| Whether a click on a refusal's line counts | `Start::on_click`, by the `Remedy` it names |
+| Which endpoint is used | `build_s3_client`, from `Endpoint` |
+| Whether a row's endpoint may be used | `connect::checked`, by `was_at` |
+| What a row still expects | `Start::expects`, given the bucket named at Open |
+| Where a refusal leads | `Refusal::remedy` |
+| What is said to be changed | `status::settings_words` |
+
+| Invariant | Test |
+| --- | --- |
+| Every option has a control or a reason | `every_option_has_a_control_or_a_reason`: `GuiOpts`' own list of arguments against the table's |
+| A setting that isn't plain is always said, and no password is | `settings_words` takes `Settings` apart with no `..`; `a_changed_setting_shows`, each alone and all at once, closed and, from part 3 on, in an open bucket; an endpoint with a user name, a path and a query |
+| No request, and no credential, goes to a host that only the log named, until the person agrees to it with that sign-in | `a_rows_endpoint_waits_for_the_person`, against a server that counts what reaches it: each way to pick a row, then Enter twice; a double click; `e` and Enter; the bucket's name changed and put back. Then an unsigned row agreed to and opened, and a second row there whose line names a profile: nothing more arrives until it is agreed to. The same with a path added to the endpoint before it is agreed to. A profile changed by hand asks nothing |
+| `with(s)` lists with exactly `s` | `with_puts_every_setting_over_the_flags`: the region, path style, delimiter and `cross_delim` that come out, for each of `--cross-delim`, `--no-cross-delim`, its variable, `--force-path-style`, `--region` and `--delimiter`, given or not, in every combination |
+| A row pins no default | `an_ordinary_row_leaves_the_bucket_automatic`: a row of AWS's, then a typed endpoint; a row of a store's, with its endpoint typed, offered and set in a profile |
+| No region has a dot | `a_region_is_one_label`: `a.b`, with and without an endpoint, and with the bucket in the path |
+| `--no-sign-request` holds | `nothing_on_the_screen_signs`: every control turned, every row picked, with keys in the environment |
+| No typed password is in a debug text | `a_typed_endpoint_debugs_as_its_place` |
+| A typed endpoint is the one used | `a_typed_endpoint_wins`, over both variables and the profile's; `AWS` too |
+| A row brings back the search that it shows | `a_row_brings_back_its_settings`, over lines that say each, some or none, after a delimiter was set for another bucket |
+| A line of either age reads | `a_line_of_either_age_reads`, `a_line_holds_only_its_fields` |
+| No refusal asks for a restart, and each control that one names has the keys after Tab | `each_remedy_is_where_tab_goes`, for every `Refusal` and both values of `sign_in_changes` |
+| Every field is reached, Tab and Shift-Tab undo each other, and no hidden field has the keys | `every_field_is_reached`: a walk from each focus, by Tab and by the arrows, closed and open, with and without rows |
+| No key depends on where a row breaks | type: `handle_key` has no rows and no width; `app::agreement`, whose TUI and window break them differently |
+| No field is split, lost or out of order, and there are no more rows than putting each where it first fits gives | `prop_the_fields_flow`: `start::flow` over any widths; `two_rows_at_80_columns`: the table's columns, each side of each bound, and a window of 1100 and of 800 pixels |
+| Nothing moves as a value changes | `a_choice_changes_only_its_word`, in each app |
+| What is drawn is what is clicked, wherever the rows break | `a_click_is_on_what_is_drawn_there`, open, at 200, 80, 60 and 45 columns; in a window at 800 pixels |
 
 #### Connecting, and why it fails
 
@@ -4572,22 +5007,26 @@ network that fails for a while: this screen gives up sooner, and Enter tries aga
 `connect::Refusal::of` is the one decider, from an SDK error to a closed set; what is
 refused before anything is sent is `checked`'s. `status` has the words.
 
-| `Refusal` | When | The first line | The second line |
-| --- | --- | --- | --- |
-| `NothingNamed` | the text has no bucket | "Type a bucket, or a bucket and a glob: my-bucket/logs/*.gz" | |
-| `NoSuchBucket` | `NoSuchBucket`, `InvalidBucketName` | "There is no bucket named “logz”" | "Correct the name, then press Enter" |
-| `NotAllowed` | `AccessDenied`, `AllAccessDisabled`, for a lead that the engine asks for | "You may not list s3://team"; unsigned, "s3://team is not public" | "Add the part you may list (team/dir/), or pick “no credentials” (Tab, then ←→)", or under `--no-sign-request` "If you may list part of it, type that part too: team/dir/". Unsigned: "Choose the credentials to use (Tab, then ←→)", or under `--no-sign-request` that s3glob was started with it |
-| `NoCredentials` | the chain or the profile has none (`CredentialsNotLoaded`) | "No AWS credentials were found"; of a profile, "~/.aws has no profile “work”, or no credentials in it" | "Choose a profile, or “no credentials” for a public bucket (Tab, then ←→)" |
-| `CredentialsFailed` | there are some and they can't be loaded (any other `CredentialsError`), an SSO login that has ended among them | "Your AWS credentials could not be loaded · try “no credentials” (Tab, then ←→)" | "With SSO, run `aws sso login` first.", then the detail |
-| `HelperFailed` | the profile's `credential_process` gave none | "Could not sign in: " and the guard's own words (*Credentials*), over both lines | |
-| `Expired` | `ExpiredToken`, `TokenRefreshRequired` | "Your AWS credentials have expired" | "Renew them, then press Enter, or choose “no credentials” (Tab, then ←→)" |
-| `Rejected` | `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `InvalidToken` | "S3 did not accept your credentials · try “no credentials” (Tab, then ←→)" | the detail |
-| `Unreachable` | no answer: no network, no such host, refused, TLS, a time limit | "Could not reach S3", or "Could not reach http://minio:9000" | the detail |
-| `WrongRegion` | `PermanentRedirect`, `AuthorizationHeaderMalformed`, `IllegalLocationConstraintException`, with no region named | "The bucket is in another region" | "Start s3glob with --region" |
-| `BadEndpoint` | the SDK's resolver refuses the endpoint that is set: no address, one with a query, or with FIPS | "The endpoint that is set can't be used" | "Look at AWS_ENDPOINT_URL, and at endpoint_url in ~/.aws/config" |
-| `BadName` | the resolver takes the endpoint and refuses the name: the SDK reads it as an ARN | "“arn:aws:s3:::my-bucket” is not a bucket s3glob can open" | the detail |
-| `OtherEndpoint` | a picked row's isn't the present one | "That search was at http://minio:9000, and s3glob now uses AWS" | "Start it with AWS_ENDPOINT_URL set, or choose the profile that has it" |
-| `Other` | anything else, throttling, a clock that is wrong and a panic among them | "Could not open s3://logs" | the detail |
+| `Refusal` | When | The first line | The second line | Remedy |
+| --- | --- | --- | --- | --- |
+| `NothingNamed` | the text has no bucket | "Type a bucket, or a bucket and a glob: my-bucket/logs/*.gz" | | none |
+| `NoSuchBucket` | `NoSuchBucket`, `InvalidBucketName` | "There is no bucket named “logz”" | "Correct the name, then press Enter" | none |
+| `NotAllowed` | `AccessDenied`, `AllAccessDisabled`, for a lead that the engine asks for | "You may not list s3://team"; unsigned, "s3://team is not public" | "Add the part you may list (team/dir/), or pick “no credentials” (Tab, then ←→)", or under `--no-sign-request` "If you may list part of it, type that part too: team/dir/". Unsigned: "Choose the credentials to use (Tab, then ←→)", or under `--no-sign-request` that s3glob was started with it | `SignIn`; under `--no-sign-request` none |
+| `NoCredentials` | the chain or the profile has none (`CredentialsNotLoaded`) | "No AWS credentials were found"; of a profile, "~/.aws has no profile “work”, or no credentials in it" | "Choose a profile, or “no credentials” for a public bucket (Tab, then ←→)" | `SignIn` |
+| `CredentialsFailed` | there are some and they can't be loaded (any other `CredentialsError`), an SSO login that has ended among them | "Your AWS credentials could not be loaded · try “no credentials” (Tab, then ←→)" | "With SSO, run `aws sso login` first.", then the detail | `SignIn`; under `--no-sign-request` none |
+| `HelperFailed` | the profile's `credential_process` gave none | "Could not sign in: " and the guard's own words (*Credentials*), over both lines | | none |
+| `Expired` | `ExpiredToken`, `TokenRefreshRequired` | "Your AWS credentials have expired" | "Renew them, then press Enter, or choose “no credentials” (Tab, then ←→)" | `SignIn`; under `--no-sign-request` none |
+| `Rejected` | `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `InvalidToken` | "S3 did not accept your credentials · try “no credentials” (Tab, then ←→)" | the detail | `SignIn`; under `--no-sign-request` none |
+| `Unreachable` | no answer: no network, no such host, refused, TLS, a time limit | "Could not reach S3", or "Could not reach http://minio:9000" | the detail. At an endpoint that isn't numbers, with the bucket in the host name: the detail, then "Does the bucket go in the path? See Options (Tab)", which is never what is cut | Bucket in, when the line names it |
+| `WrongRegion` | `PermanentRedirect`, `AuthorizationHeaderMalformed`, `IllegalLocationConstraintException`, with no region named | "The bucket is in another region" | "Type its region in Options (Tab), then press Enter" | Region |
+| `BadEndpoint`, typed | `Fields::read` refuses it, or the SDK's resolver | "The endpoint can't be used" | "Type one like http://minio:9000, with no user name, password or query (Tab)" | Endpoint |
+| `BadEndpoint`, set | the resolver refuses what the environment or the profile says: no address, one with a query | "The endpoint that is set can't be used" | "Type another in Options (Tab), or correct AWS_ENDPOINT_URL or ~/.aws/config" | Endpoint |
+| `BadEndpoint`, with FIPS | there is an endpoint, and FIPS endpoints are asked for | "FIPS endpoints are on, and so no other endpoint can be used" | "Choose a profile without it, or type AWS in Options (Tab) to use AWS itself". Under `--no-sign-request`: "Type AWS in Options (Tab) to use AWS itself" | Endpoint |
+| `BadRegion` | the resolver refuses the region | "“us east” is not a region" | "Correct it in Options (Tab): us-east-1, eu-west-2" | Region |
+| `BadDelimiter` | the field has more than one character | "The delimiter is one character" | "Correct it in Options (Tab). Most buckets use /" | Delimiter |
+| `BadName` | the resolver takes the endpoint and refuses the name: the SDK reads it as an ARN | "“arn:aws:s3:::my-bucket” is not a bucket s3glob can open" | the detail | none |
+| `OtherEndpoint` | a picked row's isn't the present one | "That search was at http://minio:9000, and s3glob now uses AWS" | "To search there, press Tab to use that endpoint, then Enter". For a row of AWS's, "press Tab to use AWS". Each endpoint is cut in its middle, never at its end, so that `https://s3.us-east-1.amazonaws.com.….evil.com` shows its end too | `UsePlace`, the row's |
+| `Other` | anything else, throttling, a clock that is wrong and a panic among them | "Could not open s3://logs" | the detail | none |
 
 - **A refusal that a public bucket can meet when it is tried with credentials names
   “no credentials”**, which opens it: nothing is retried unsigned by itself.
@@ -4604,6 +5043,10 @@ refused before anything is sent is `checked`'s. `status` has the words.
   `CredentialsFailed`.
 - An endpoint can hold a password. The words show it as `Place` does: scheme, host and
   port. `BadEndpoint` has no detail, since the SDK's quotes the endpoint whole.
+- **None asks for a restart.** The one that names a flag, "s3glob was started with
+  --no-sign-request, so it uses no credentials", tells of a promise and offers nothing
+  against it. What isn't s3glob's to mend (`aws sso login`, `~/.aws`) is done beside the
+  running app, and Enter then reads it again.
 
 **How long it takes.** With the default ten retries, a machine with no network says so
 after 44 s. **The start screen's requests are retried three times**, or `--max-retries` if
@@ -4712,7 +5155,7 @@ dialog, and has a minute. So the attempt stops before the first request that cou
 | A `Driver` starts only from a bucket that answered, with its own glob and listings. For an argument, one whose `HEAD` was refused but named a region has answered | type: `Connected`, and `Config` that only the core makes; `what_is_picked_is_what_opens` compares bucket, glob and access | a pick that opens with the text typed before it |
 | What the box does is what the argument does | `the_box_takes_what_the_argument_takes`: texts through both | a second parser |
 | A row's text reads back as its bucket and glob, and its endpoint is one that `Place::of` gives | `prop_a_saved_search_reads_back`: damaged buckets, globs and endpoints | a glob that starts with `/`; a bucket that holds one; a password on the screen |
-| Nothing is sent to an endpoint out of the log | `a_saved_endpoint_is_only_compared`: an S3 at the present endpoint and one at the row's, over each source of the present one | the row's endpoint given to the client; a comparison after the `HEAD` |
+| Nothing is sent to an endpoint out of the log until the person agrees | `a_saved_endpoint_is_only_compared`: an S3 at the present endpoint and one at the row's, over each source of the present one | the row's endpoint given to the client; a comparison after the `HEAD` |
 | `Unsigned` sends no credential, and `--no-sign-request` holds for a picked row | `a_profile_wins_over_the_environment`, with keys in the environment; `a_row_never_signs_against_a_choice` | a pick that overrules the option; an old line read as `Usual`, or as the row before it |
 | A picked profile is the one used, an SSO profile too | `a_profile_wins_over_the_environment` | `profile_name` alone |
 | The log holds no secret; old and new lines are read by old and new programs | `a_line_holds_only_its_fields`, `a_line_of_either_age_reads` | a field that is required |
@@ -4737,12 +5180,33 @@ own, which has a home and an environment of the test's and nothing of the person
 
 #### Its changes
 
-All are in, with its cases in `app::agreement` (*What the GUI adds § What shows that the apps
-agree*).
+**To come: *The options***, with the words and remedies that *Connecting, and why it fails* has for
+them. The rest is in, with its cases in `app::agreement` (*What the GUI adds § What shows that the
+apps agree*). Four parts, each of which can land alone, brings its states and fields to
+`app::agreement` (its values, which field has the keys, the hints and the order; not the rows, which
+each app's widths decide), and runs the tests that its invariants name:
+
+1. **The store.** The line, with Endpoint, Bucket in and Region; `Settings` under `checked`
+   and `Connected`; the remedies and the new words; `expects` and the agreement. Also one run
+   against versitygw at a host name, with the bucket in the path, and
+   `the_words_fit_80_columns_and_name_keys_that_act` over every refusal. *If nothing follows*: a
+   clicked app reaches every store. The delimiter and what `?` matches are the flags', and the
+   line says them if they aren't plain. A row brings back its text, its sign-in and, once agreed
+   to, its endpoint; the region and where the bucket goes stay as the person last set them.
+2. **The matches.** Delimiter and ? and [!a], and `every_option_has_a_control_or_a_reason`,
+   which holds only from here; at 80 columns part 1 has two rows as well. Through a `Driver`: a
+   delimiter that was typed decides what a glob matches. *If nothing follows*: every option
+   that needs a control has one, and the start screen shows and can undo each. A row still says
+   nothing of them, and an open bucket doesn't show them.
+3. **The open bucket's words**, after its name. *If nothing follows*: a setting is shown wherever
+   it is in force. A row is run with what the fields say.
+4. **The row.** The four fields of a log line, and what a picked row brings back. It comes last,
+   since what a row sets needs a control that undoes it and words that show it.
 
 Left out: filtering the list by what is typed, which can come later; a way back to the
-start screen; a control for the region or the endpoint; `--profile`; removing a row; `aws
-login`'s sessions, whose feature adds crates.
+start screen; typing a key; a configuration file, and so an endpoint that is trusted from one
+run to the next, or a history that stays off; `--endpoint-url` and `--profile` for the command line;
+removing a row; `aws login`'s sessions, whose feature adds crates.
 
 ### Tests
 
@@ -7082,7 +7546,7 @@ picked from a result is that result's key; no other key, and no size or listing.
 `dl` and the daemon neither read nor write it.
 
 ```text
-{"at":"2026-12-22T16:02:12Z","bucket":"logs","endpoint":"http://minio:9000","glob":"2026-*/*.gz","matches":42,"end":"complete","sign_in":"usual"}
+{"at":"2026-12-22T16:02:12Z","bucket":"logs","endpoint":"http://minio:9000","glob":"2026-*/*.gz","matches":42,"end":"complete","sign_in":"usual","region":"us-east-1","path_style":true,"delimiter":"/","cross_delim":true}
 ```
 
 **A stored query is an entry of `session::history` that no run has touched.**
@@ -7205,14 +7669,16 @@ whole snapshot after every input.
 **Which bucket.** An app shows the lines of its `Place`: the bucket's name, and
 the endpoint's scheme, host and port, absent for AWS's own.
 The only one ever written comes from `Place::of(&BucketIdentity)`; one read back
-is only compared with it. So a user name, a password, or a token in the endpoint's
-path or query string reaches neither the file nor a log line. The cost: two stores behind one host that differ only by path share the
-history of a bucket name they both have. With an endpoint that doesn't parse there
-is no history across runs. The region is not stored, and of the credentials only `sign_in`.
-**Nor are the delimiter and `cross_delim`, though they change what a glob
-matches.** A past entry says what its run found, which stays true, and running it
-is like typing it, under the options now in force. As part of the key they would
-hide a whole history on the day a default changes.
+is only compared with it, or, once the person agrees, put in the start screen's field.
+So a user name, a password, or a token in the endpoint's path or query string reaches neither
+the file nor a log line. The cost: two stores behind one host that differ only by path share
+the history of a bucket name they both have. With an endpoint that doesn't parse there is no
+history across runs. Of the credentials only `sign_in` is stored.
+**The region, the path style, the delimiter and `cross_delim` are in the line but no part of the
+`Place`**, though the last two change what a glob matches. The start screen puts them back with
+the row (*The options*). In an open bucket a past entry says what its run found, which stays
+true, and running it is like typing it, under the options now in force. As part of the key they
+would hide a whole history on the day a default changes.
 
 **Turning it off.** `--no-history`, or `S3GLOB_HISTORY=false` (`0`, `no` and `off`
 too). Off, the log is neither opened nor created. They are in `GlobalOpts`; the
