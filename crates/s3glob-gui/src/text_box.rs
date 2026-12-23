@@ -321,7 +321,12 @@ impl TextBox {
                 this.close_menu(window, cx);
             }),
             // The keys went to another control, or the window lost them.
-            cx.on_blur(&focus, window, Self::close_menu),
+            cx.on_blur(&focus, window, |this, window, cx| {
+                this.close_menu(window, cx);
+                // gpui says this at the end of a frame, and asks for no other
+                // one: the closed menu would stay on the screen.
+                cx.defer_in(window, |_, _, cx| cx.notify());
+            }),
         ];
         window.focus(&focus, cx);
         self.menu = Some(Menu {

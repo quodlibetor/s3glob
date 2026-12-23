@@ -7,7 +7,7 @@ use gpui::{
     ScrollDelta, ScrollEvent, Window, point,
 };
 use s3glob::app::line_edit::Keymap;
-use s3glob::app::start::{Input as StartInput, Start, StartFocus, StartViewport};
+use s3glob::app::start::{Input as StartInput, Start, StartFocus, StartViewport, Target};
 use s3glob::app::testing::{Attempted, LOG, START_NOW, StartProbe, at, count_of_refusals, start};
 use s3glob::session::ListedAt;
 
@@ -106,6 +106,15 @@ impl Choosing {
 
     fn lines(&mut self) -> Vec<String> {
         Seen::of(&mut self.cx).lines()
+    }
+
+    /// Whether the box's menu is open.
+    fn has_menu(&mut self) -> bool {
+        let seen = Seen::of(&mut self.cx);
+        let nodes = seen.0["nodes"].as_object().unwrap();
+        nodes
+            .values()
+            .any(|node| node["aria"]["role"] == "MenuItem")
     }
 
     /// The lines of the foot, the hints last.
@@ -646,6 +655,7 @@ async fn nothing_reaches_the_box_while_a_bucket_is_being_opened() {
     let at = window.place("bucket");
     window.down(at, MouseButton::Right);
     window.up(at, MouseButton::Right);
+    assert!(!window.has_menu());
     window.strike("down enter");
     assert_eq!(window.text(), "logs");
     assert_eq!(window.copied().as_deref(), Some("theirs"));
@@ -655,6 +665,29 @@ async fn nothing_reaches_the_box_while_a_bucket_is_being_opened() {
     assert!(window.accepts());
     window.strike("x");
     assert_eq!(window.text(), "x", "what was selected still is");
+}
+
+/// The menu goes when its box loses the keys, and doesn't keep them.
+#[tokio::test(start_paused = true)]
+async fn the_boxs_menu_goes_with_its_keys() {
+    let mut window = choosing().await;
+    // Only then does gpui say that a focus is lost.
+    window.cx.update(|window, _| window.activate_window());
+    window.strike("a");
+    let at = window.place("bucket");
+    window.down(at, MouseButton::Right);
+    window.up(at, MouseButton::Right);
+    assert!(window.has_menu());
+    let screen = window.screen();
+    window.cx.update(|gpui, cx| {
+        let to = StartInput::Click(Target::SignIn);
+        screen.update(cx, |screen, cx| screen.send(to, gpui, cx));
+    });
+    window.cx.run_until_parked();
+    assert!(!window.has_menu());
+    let before = window.lines();
+    window.strike("right");
+    assert_ne!(window.lines(), before, "the control has the keys");
 }
 
 /// Enter's composition is the input method's; what ends one keeps it, and is
