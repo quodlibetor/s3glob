@@ -26,11 +26,11 @@ use tracing::debug;
 
 // The engine's modules, so `crate::session` names the same one here, in the
 // daemon and in the TUI.
-use s3glob::{
-    cache, download, listing, message_err, progress, progressln, retry, session, stderr_capture,
-};
 #[cfg(unix)]
-use s3glob::{glob_matcher, run_control};
+use s3glob::{cache, glob_matcher, run_control};
+use s3glob::{
+    download, listing, message_err, progress, progressln, retry, session, stderr_capture,
+};
 
 #[cfg(unix)]
 mod daemon;
