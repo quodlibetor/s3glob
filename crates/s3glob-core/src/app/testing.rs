@@ -7,17 +7,18 @@ mod start;
 
 pub use start::*;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
+use futures::FutureExt as _;
 use tokio_util::sync::CancellationToken;
 
 use super::downloads::{Download, DownloadOf, EntryDownload};
-use super::driver::{Config, Driver, Input, Phase};
+use super::driver::{Config, Driver, Flow, Held, Input, Phase, Selected, Viewport};
 use super::input::{HasMarks, Hint, HistoryAt, KeyClass, LiveDownload, Panes, ResultsAt};
 use super::input::{ResultsShow, hints};
 use super::key::{Key, KeyCode, Modifiers};
@@ -124,6 +125,22 @@ pub struct Fixture<S: PageSource> {
     pub cache: Arc<Cache<S>>,
     /// What downloads come from.
     pub s3: FakeS3,
+}
+
+/// What a [`Fixture`]'s clock starts at.
+pub const FIXTURE_NOW: u64 = 1000;
+
+impl<S: PageSource> Fixture<S> {
+    /// One with the cache that `cache` makes with its clock.
+    pub(crate) fn over(cache: impl FnOnce(Arc<dyn Clock>) -> Cache<S>) -> Self {
+        let clock = Arc::new(TestClock(AtomicU64::new(FIXTURE_NOW)));
+        let cache = Arc::new(cache(Arc::clone(&clock) as Arc<dyn Clock>));
+        Fixture {
+            clock,
+            cache,
+            s3: FakeS3::default(),
+        }
+    }
 }
 
 /// What one step woke for, and what the loop does next.
@@ -406,11 +423,14 @@ pub trait Drive: Sized {
         error_policy: ErrorPolicy,
         log: Option<PathBuf>,
     ) -> Self {
-        let clock = Arc::new(TestClock(AtomicU64::new(1000)));
-        let cache = Arc::new(cache(Arc::clone(&clock) as Arc<dyn Clock>));
-        let s3 = FakeS3::default();
-        let config = config(&cache, &s3, bucket, glob, glob_options, error_policy, log);
-        Self::on(Fixture { clock, cache, s3 }, config)
+        let fixture = Fixture::over(cache);
+        let Fixture {
+            clock: _,
+            cache,
+            s3,
+        } = &fixture;
+        let config = config(cache, s3, bucket, glob, glob_options, error_policy, log);
+        Self::on(fixture, config)
     }
 
     fn parked() -> (Self, FakeKeyspace, Arc<AtomicUsize>, CancellationToken)
@@ -858,5 +878,76 @@ pub trait Drive: Sized {
                 assert_eq!(self.app().view().history_at(), HistoryAt::Marked);
             }
         }
+    }
+}
+
+/// An app with nothing of its own: the driver, and the inputs sent to it.
+pub struct Direct<S: PageSource> {
+    pub(crate) driver: Driver<S>,
+    /// Read before the driver is waited for, as an app's own events are.
+    pub(crate) sent: VecDeque<Input>,
+    pub(crate) fixture: Fixture<S>,
+}
+
+impl<S: PageSource> Direct<S> {
+    pub(crate) fn new(fixture: Fixture<S>, config: Config<S>, viewport: Viewport) -> Self {
+        Direct {
+            driver: Driver::new(config, viewport),
+            sent: VecDeque::new(),
+            fixture,
+        }
+    }
+}
+
+impl<S: PageSource> Drive for Direct<S> {
+    type Source = S;
+    type Flow = Flow;
+
+    fn on(fixture: Fixture<S>, config: Config<S>) -> Self {
+        let viewport = Viewport {
+            results: 27,
+            history: 13,
+            count_line: true,
+        };
+        Direct::new(fixture, config, viewport)
+    }
+
+    fn fixture(&self) -> &Fixture<S> {
+        &self.fixture
+    }
+
+    fn driver(&self) -> &Driver<S> {
+        &self.driver
+    }
+
+    fn driver_mut(&mut self) -> &mut Driver<S> {
+        &mut self.driver
+    }
+
+    fn send_key(&mut self, key: Key) {
+        self.sent.push_back(Input::Key {
+            key,
+            held: Held::No,
+            selected: Selected::Nothing,
+        });
+    }
+
+    async fn step(&mut self) -> Step<Flow> {
+        let input = match self.sent.pop_front() {
+            Some(input) => input,
+            None => self.driver.next_input().await,
+        };
+        Step {
+            input: input_name(&input),
+            flow: self.driver.apply(input),
+        }
+    }
+
+    fn nothing_ready(&mut self) -> bool {
+        self.sent.is_empty() && self.driver.next_input().now_or_never().is_none()
+    }
+
+    fn feed(&mut self, input: Input) -> Flow {
+        self.driver.apply(input)
     }
 }

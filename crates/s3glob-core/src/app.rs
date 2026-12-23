@@ -12,6 +12,8 @@
 //! which hands over what a driver starts from. Nothing here names a toolkit or counts in pixels or
 //! cells: an app says how wide a text is through [`status::Fit`].
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod agreement;
 pub mod downloads;
 pub mod driver;
 pub mod input;

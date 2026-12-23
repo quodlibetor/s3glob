@@ -1016,6 +1016,12 @@ pub mod testing {
             })
         }
 
+        /// The text that was last drawn, with a mark for each character that
+        /// is not seen.
+        pub fn drawn_text(&self) -> Option<String> {
+            Some(self.laid.as_ref()?.line.text.to_string())
+        }
+
         /// The left edge of the character numbered `at`, in the window.
         pub fn x_of(&self, at: usize) -> Option<Pixels> {
             let laid = self.laid.as_ref()?;

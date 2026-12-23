@@ -68,8 +68,13 @@ pub(crate) struct Screen<S: PageSource> {
 impl<S: PageSource> Screen<S> {
     /// Must be called inside a tokio runtime. `size` is the terminal's.
     pub(crate) fn new(config: Config<S>, clipboard: clipboard::Env, size: Size) -> Self {
+        Self::over(Driver::new(config, viewport(size)), clipboard, size)
+    }
+
+    /// A screen of `driver`, which has the terminal's [`viewport`].
+    pub(super) fn over(driver: Driver<S>, clipboard: clipboard::Env, size: Size) -> Self {
         Screen {
-            driver: Driver::new(config, viewport(size)),
+            driver,
             size,
             selection: None,
             clipboard,
@@ -333,7 +338,7 @@ fn pane_height(size: Size, pane: Pane) -> usize {
     render::pane_height(pane, pane_area(size, pane))
 }
 
-fn viewport(size: Size) -> Viewport {
+pub(super) fn viewport(size: Size) -> Viewport {
     Viewport {
         results: pane_height(size, Pane::Results),
         history: pane_height(size, Pane::History),

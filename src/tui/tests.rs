@@ -6,6 +6,7 @@
 //! leaves behind in [`wheel`], the downloads' in [`download`] and the marked
 //! files' in [`marks`].
 
+mod agreement;
 mod download;
 mod marks;
 mod mouse;
@@ -153,39 +154,6 @@ async fn the_empty_layout_puts_download_beside_the_pattern_and_history_beside_re
         "{status:?}"
     );
     assert!(row(&buf, HEIGHT - 2).contains("Ctrl-C quit"));
-}
-
-#[tokio::test(start_paused = true)]
-async fn tab_moves_focus_to_download_and_back_and_the_border_follows() {
-    let (mut h, _fake) = Harness::fake(&[], 1);
-    let thick_corners = |h: &Harness<FakeKeyspace>| {
-        let buf = h.screen();
-        let button_left = WIDTH - 12;
-        (cell(&buf, 0, 0) == "┏", cell(&buf, button_left, 0) == "┏")
-    };
-    assert_eq!(thick_corners(&h), (true, false));
-
-    h.press(KeyCode::Tab).await;
-    assert_eq!(h.app().focus(), Focus::Download);
-    assert_eq!(thick_corners(&h), (false, true));
-
-    h.press(KeyCode::BackTab).await;
-    assert_eq!(h.app().focus(), Focus::Pattern);
-    assert_eq!(thick_corners(&h), (true, false));
-
-    // The arrows cross only at the pattern's end; inside it they move the
-    // cursor.
-    for (code, focus) in [
-        (KeyCode::Char('a'), Focus::Pattern),
-        (KeyCode::Left, Focus::Pattern),
-        (KeyCode::Right, Focus::Pattern),
-        (KeyCode::Right, Focus::Download),
-        (KeyCode::Left, Focus::Pattern),
-    ] {
-        h.press(code).await;
-        assert_eq!(h.app().focus(), focus, "{code:?}");
-    }
-    assert_eq!(h.app().pattern().value(), "a");
 }
 
 #[tokio::test(start_paused = true)]

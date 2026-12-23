@@ -4700,9 +4700,8 @@ own, which has a home and an environment of the test's and nothing of the person
 
 #### Its changes
 
-One is to come: the start screen's cases in `app::agreement`, with that module (*What the GUI
-adds § Its first commits*). It builds, passes the gate, and brings the sections it makes false
-up to date.
+All are in, with its cases in `app::agreement` (*What the GUI adds § What shows that the apps
+agree*).
 
 Left out: filtering the list by what is typed, which can come later; a way back to the
 start screen; a control for the region or the endpoint; `--profile`; removing a row; `aws
@@ -5542,19 +5541,41 @@ lifecycle to save a pause that few would see once.
 
 #### What shows that the apps agree
 
-`app::agreement`, in `test-support`, is a list of cases: every focus, `KeyClass`
-and named state, so a new one joins by itself. **What is expected comes from the
-core**, driven with the `Key` directly; the core's own tables say whether that is
-right. Each app runs every case through its **native** key event and reads
-`Facts` back from what it drew: focus, the three texts and cursors, the selected
-row of each pane, the sheet's field, the question asked, the status words. It
-also gives its `Fit` a control and a zero-width character. An app lists the
-classes it can't produce, with a reason; the test fails for one that is neither
-run nor listed.
+`app::agreement`, in `test-support`, is a list of cases: every named state, each
+place that the keys can be in it, and every `KeyClass`. `states!` and `key_classes!`
+declare them with their lists, so a new one joins by itself. The states are of both
+screens: what was found, scrolled, marked, asked and refused; the limit; a listing and
+a download going on; the sheet as it opens, typed in and refused; the start screen with
+its searches or none, connecting and refused; and a text with the cursor at its end,
+at its start and inside it. Left out is the start screen while a helper has the
+terminal, when a TUI draws nothing.
 
-`KeyClass` gains a class for Super with a letter, since `q`, `r`, `j` and `k` are
-commands with any modifier. On macOS the core sees none of them, since those
-chords are the system's (`keys::is_systems`).
+**What is expected comes from the core**, driven with the `Key` directly; the core's
+own tables say whether that is right. Each app is given the same state, gets the key as
+its **native** event and reads `Facts` back from what it drew: what has the keys, each
+text with its cursor and its selection, the selected rows and the marked ones, the
+sheet's values, the button and the sign-in, the status words with the question or the
+message, and the hints. The TUI reads cells, their styles and the terminal's cursor; the
+GUI the last frame's painted rectangles, and the words from the accessibility tree. The TUI runs
+every case, and so does the GUI with Linux's keys. With those of macOS and of Windows
+it runs the states that a system's keys turn on (`Which::OfKeys`), since the rest of the
+screen is the same code. A letter with Option comes as it does from a terminal, not as
+the character that a Mac's layout types with it.
+
+**The terminal's keys are the measure for both.** What the GUI does otherwise is a list in
+its `tests/agreement.rs`: the row of *What differs in the GUI*, where, which classes, and
+what is expected instead. A difference that isn't listed fails; so does an entry that has
+come to be the same in every state (`everything_listed_still_differs`), and a row of the
+table that is neither in the list nor among those that no case can show, each with its
+reason (`the_lists_are_the_table`). There is no list of classes that an app can't
+produce: both can send every one, and a class that has another's key fails.
+
+Each app also gives its `Fit` a control and a zero-width character. The mouse is not in
+it.
+
+`KeyClass::SuperChar` is Super, which is Cmd, with a letter, since `q`, `r`, `j` and `k`
+are commands with any modifier. On macOS the core sees none of them, since those chords
+are the system's (`keys::is_systems`).
 
 | Rule | Decider |
 | --- | --- |
@@ -5572,8 +5593,10 @@ is no difference: in both it leaves the selection.
 | Where | TUI | GUI by default |
 | --- | --- | --- |
 | Ctrl-C | quits at once | the platform's own: it copies on Windows and Linux, as Cmd-C does on macOS, and never quits. *The clipboard* says what it copies |
+| A letter with Cmd, on macOS | a terminal that sends it has `q`, `r`, `j` and `k` do as they do alone | the system's: Cmd-Q closes the window, and what is no menu's does nothing |
+| The clipboard's keys while a question is up or a mark was refused | any key withdraws it, and Ctrl-C quits | they leave it there: they are no key of the core's |
 | Keys in a text box | emacs's and a shell's, and what terminals send for each system's | each system's own too, by *The keys*: selecting, undo, the clipboard |
-| To, when the sheet opens | its text is replaced by typing, and Left moves back from its end | the same text is selected, so Left goes to its start |
+| To, when the sheet opens | its text is replaced by typing, Left moves back from its end, and Backspace deletes a character there | the same text is selected, so Left goes to its start and Backspace deletes it all |
 | Down, Right and Left that leave a text box | with any modifiers | with none |
 | A copied key with a character that isn't drawn | has `�` for it, as on the screen | has the character |
 | A dead key, on Windows | the terminal composes it | composes in a text box. From the results `^` then `e` starts a glob with `^e` |
@@ -5581,6 +5604,7 @@ is no difference: in both it leaves the selection.
 | Closing the window | no such thing; the terminal's end stops downloads | asks while a download runs, as `q` does |
 | A held key while a question is up | answers it: most terminals send a repeat as a press, and one that tells them apart has its repeats dropped | does nothing. gpui can't tell a repeat under X11, so there it answers too |
 | A key held as the start screen becomes another | acts there, since a repeat is a press | does nothing until a key is pressed, but under X11 it acts, for the same reason |
+| What the start screen says | "↓: recent"; a helper "may ask you for something" | in the box also "click: open one"; a helper "may open a window or a browser page" |
 | A row of the start screen under the mouse | nothing shows it | outlined |
 | A click on the start screen's button | the press | the press and the release on the same word |
 | The second press of a double click that opened a bucket | focuses what it is on | dropped |
@@ -5598,7 +5622,7 @@ progress and sends log lines to a file or its own view. That doesn't change `app
 
 #### Its first commits
 
-All but the fifth are in. Each adds to the core only what it calls.
+All are in. Each adds to the core only what it calls.
 
 1. The `s3glob-gui` package and `s3glob gui`: a window, the loop, the results and
    the native key map; `precise-builds`, the package's `publish` and `release`
@@ -5924,7 +5948,7 @@ the function is `hints(Focus, LimitShown, Panes, LiveDownload, HasMarks)`. `shee
 takes the field, whether the plan is `Ok` and What's choices, and gives
 `Hint`s too.
 `KeyClass` has a class each for `D`, `X`, `Esc`, `Space`, `ShiftUp` and
-`ShiftDown`.
+`ShiftDown`, and `SuperChar` for the letters that are commands with any modifier.
 
 "↑" leaving the results at the first row is not hinted: Up also moves
 the selection, so the hint would read as a move. "→" from the pattern box

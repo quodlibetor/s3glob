@@ -190,6 +190,14 @@ pub(crate) enum ListAt {
 }
 
 impl StartFocus {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) const ALL: [StartFocus; 4] = [
+        StartFocus::Box,
+        StartFocus::Button,
+        StartFocus::SignIn,
+        StartFocus::List,
+    ];
+
     /// In Tab's order, which wraps, and passes over a list with no row. The
     /// control comes before the button, which is drawn before it: a key opens
     /// from the box, but only the control changes the sign-in.

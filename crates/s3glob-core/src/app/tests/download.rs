@@ -1549,7 +1549,9 @@ fn sheet_row(field: Field, class: KeyClass, startable: bool, choices: &[What]) -
             K::R | K::D | K::X | K::J | K::K | K::Space | K::Char | K::E | K::Digit | K::ShiftChar,
         ) => D::Types,
         (F::What | F::Paths | F::Flatten, K::Home | K::End | K::Backspace)
-        | (_, K::PageUp | K::PageDown | K::CtrlChar | K::AltChar | K::Unused) => D::Nothing,
+        | (_, K::PageUp | K::PageDown | K::CtrlChar | K::AltChar | K::SuperChar | K::Unused) => {
+            D::Nothing
+        }
     }
 }
 

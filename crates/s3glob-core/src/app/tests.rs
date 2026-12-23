@@ -12,7 +12,7 @@ mod past;
 mod start;
 mod texts;
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,13 +21,12 @@ use std::time::Duration;
 
 use assert_fs::TempDir;
 use aws_sdk_s3::primitives::DateTime;
-use futures::FutureExt as _;
 use tokio::time::Instant;
 
 use super::downloads;
 use super::driver::{
-    Config, DEBOUNCE, Driver, Finished, Flow, Held, HistoryItem, Input, Matched, PhaseView,
-    Selected, Target, Viewport,
+    DEBOUNCE, Finished, Flow, Held, HistoryItem, Input, Matched, PhaseView, Selected, Target,
+    Viewport,
 };
 use super::input::{
     Hint, HistoryAt, KEY_CLASSES, KeyClass, KeyOutcome, Pane, Panes, Quit, ResultsAt, ResultsShow,
@@ -41,7 +40,7 @@ use super::scroll::{Move, Scroll, Wheel};
 use super::sheet::{self, Field, StartRequest, refusal_words};
 use super::state::{App, BoxId, Focus, LimitShown};
 use super::status::{self, Fit as _, LimitWords, StatusWords, Tone};
-use super::testing::*;
+use super::testing::{Direct as Harness, *};
 use crate::glob_matcher::{PrefixLimit, PrefixResult};
 use crate::listing::fake::{FakeKeyspace, FakeRequest};
 use crate::listing::parked::Parked;
@@ -49,71 +48,6 @@ use crate::listing::{PageRequest, PageSource};
 use crate::object::S3Object;
 use crate::run_control::{ErrorPolicy, Lost};
 use crate::session::{Clock as _, CoverageReport, Failure, QueryEvent, RunState, TerminalStatus};
-
-/// An app with nothing of its own: the driver, and the inputs sent to it.
-struct Harness<S: PageSource> {
-    driver: Driver<S>,
-    /// Read before the driver is waited for, as an app's own events are.
-    sent: VecDeque<Input>,
-    fixture: Fixture<S>,
-}
-
-impl<S: PageSource> Drive for Harness<S> {
-    type Source = S;
-    type Flow = Flow;
-
-    fn on(fixture: Fixture<S>, config: Config<S>) -> Self {
-        let viewport = Viewport {
-            results: 27,
-            history: 13,
-            count_line: true,
-        };
-        Harness {
-            driver: Driver::new(config, viewport),
-            sent: VecDeque::new(),
-            fixture,
-        }
-    }
-
-    fn fixture(&self) -> &Fixture<S> {
-        &self.fixture
-    }
-
-    fn driver(&self) -> &Driver<S> {
-        &self.driver
-    }
-
-    fn driver_mut(&mut self) -> &mut Driver<S> {
-        &mut self.driver
-    }
-
-    fn send_key(&mut self, key: Key) {
-        self.sent.push_back(Input::Key {
-            key,
-            held: Held::No,
-            selected: Selected::Nothing,
-        });
-    }
-
-    async fn step(&mut self) -> Step<Flow> {
-        let input = match self.sent.pop_front() {
-            Some(input) => input,
-            None => self.driver.next_input().await,
-        };
-        Step {
-            input: input_name(&input),
-            flow: self.driver.apply(input),
-        }
-    }
-
-    fn nothing_ready(&mut self) -> bool {
-        self.sent.is_empty() && self.driver.next_input().now_or_never().is_none()
-    }
-
-    fn feed(&mut self, input: Input) -> Flow {
-        self.driver.apply(input)
-    }
-}
 
 /// What the core says, in its words, each whole.
 impl<S: PageSource> Harness<S> {
@@ -1150,6 +1084,7 @@ fn key_row(
             | K::End
             | K::CtrlChar
             | K::AltChar
+            | K::SuperChar
             | K::Esc
             | K::Unused,
         ) => (F::Pattern, O::Nothing),
@@ -1188,7 +1123,9 @@ fn key_row(
         (F::Download, K::Right | K::RightNotAtEnd | K::CtrlRight) if shown == LimitShown::Yes => {
             (F::Limit, O::Nothing)
         }
-        (F::Limit | F::Download | F::Results | F::History, K::Q) => (focus, O::Quit(Quit::Ask)),
+        (F::Limit | F::Download | F::Results | F::History, K::Q | K::SuperChar) => {
+            (focus, O::Quit(Quit::Ask))
+        }
         // The pattern is "ab": an empty one is
         // `an_empty_pattern_downloads_nothing`'s.
         (F::Download, K::Enter) => (F::Download, O::OpenSheet),
@@ -1325,6 +1262,7 @@ fn did(focus: Focus, class: KeyClass, panes: Panes, shown: LimitShown, limit_tex
         | KeyClass::ShiftChar
         | KeyClass::CtrlChar
         | KeyClass::AltChar
+        | KeyClass::SuperChar
         | KeyClass::Backspace
         | KeyClass::Unused => 1,
     };

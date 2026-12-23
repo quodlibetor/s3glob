@@ -573,7 +573,7 @@ macro_rules! key_classes {
             $($(#[$meta])* $class),*
         }
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         pub(crate) const KEY_CLASSES: &[KeyClass] = &[$(KeyClass::$class),*];
     };
 }
@@ -615,6 +615,8 @@ key_classes!(
     ShiftChar,
     CtrlChar,
     AltChar,
+    /// Super, which is Cmd, with a letter that is a command with any modifier.
+    SuperChar,
     Backspace,
     Unused,
 );
@@ -630,6 +632,8 @@ impl KeyClass {
             KeyClass::ShiftChar => Key::new(KeyCode::Char('X'), Modifiers::SHIFT),
             KeyClass::CtrlChar => ctrl(KeyCode::Char('x')),
             KeyClass::AltChar => Key::new(KeyCode::Char('x'), Modifiers::ALT),
+            // Of those letters, the one that is a command in the most places.
+            KeyClass::SuperChar => Key::new(KeyCode::Char('q'), Modifiers::SUPER),
             KeyClass::CtrlRight => ctrl(KeyCode::Right),
             KeyClass::CtrlDown => ctrl(KeyCode::Down),
             KeyClass::ShiftUp => Key::new(KeyCode::Up, Modifiers::SHIFT),

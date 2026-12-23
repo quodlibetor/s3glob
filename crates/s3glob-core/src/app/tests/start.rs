@@ -98,7 +98,7 @@ fn key_row(focus: StartFocus, class: KeyClass, list: ListAt) -> (StartFocus, Key
         )
         | (F::Box, K::Q | K::Backspace)
         | (F::List, K::R | K::D | K::X | K::Space | K::Char | K::Digit | K::ShiftChar) => edited,
-        (F::Button | F::SignIn | F::List, K::Q) => (focus, O::Quit),
+        (F::Button | F::SignIn | F::List, K::Q | K::SuperChar) => (focus, O::Quit),
         (F::Button | F::SignIn | F::List, K::Esc) => (F::Box, O::Nothing),
         (F::SignIn, K::Left | K::LeftNotAtStart | K::CtrlLeft) => {
             (focus, O::Change(Turn::Previous))
@@ -131,6 +131,7 @@ fn key_row(focus: StartFocus, class: KeyClass, list: ListAt) -> (StartFocus, Key
             | K::Esc
             | K::CtrlChar
             | K::AltChar
+            | K::SuperChar
             | K::Unused,
         )
         | (
@@ -168,7 +169,15 @@ fn key_row(focus: StartFocus, class: KeyClass, list: ListAt) -> (StartFocus, Key
 #[test]
 fn start_key_table_is_exhaustive() {
     use StartFocus as F;
-    for focus in [F::Box, F::Button, F::SignIn, F::List] {
+    // A new one fails to compile here: add it to `ALL`.
+    let index = |focus| match focus {
+        F::Box => 0,
+        F::Button => 1,
+        F::SignIn => 2,
+        F::List => 3,
+    };
+    check!(F::ALL.map(index) == [0, 1, 2, 3]);
+    for focus in F::ALL {
         for list in [
             ListAt::NoRows,
             ListAt::FirstRow,
@@ -226,7 +235,7 @@ fn seen(start: &Start) -> Seen {
 #[tokio::test(start_paused = true)]
 async fn nothing_else_acts_while_it_connects() {
     use StartFocus as F;
-    for from in [F::Box, F::Button, F::SignIn, F::List] {
+    for from in F::ALL {
         let connecting = async || {
             let (mut start, mut probe) = screen(Keymap::Terminal).await;
             match from {
@@ -255,7 +264,8 @@ async fn nothing_else_acts_while_it_connects() {
             let before = seen(&start);
             let flow = press(&mut start, class);
             let case = format!("{from:?} {class:?}");
-            let quits = class == KeyClass::CtrlC || (class == KeyClass::Q && from != F::Box);
+            let is_q = matches!(class, KeyClass::Q | KeyClass::SuperChar);
+            let quits = class == KeyClass::CtrlC || (is_q && from != F::Box);
             check!(
                 name(&flow) == if quits { "Quit" } else { "Continue" },
                 "{case}"
@@ -842,7 +852,7 @@ async fn the_words_fit_80_columns_and_name_keys_that_act() {
     }
     use StartFocus as F;
     let mut named = 0;
-    for focus in [F::Box, F::Button, F::SignIn, F::List] {
+    for focus in F::ALL {
         for list in [
             ListAt::NoRows,
             ListAt::FirstRow,
@@ -1027,7 +1037,7 @@ async fn the_box_types_and_copies_while_it_has_the_keys() {
     let (mut start, mut probe) = screen(Keymap::Linux).await;
     let has = |start: &Start| {
         use StartFocus as F;
-        [F::Box, F::Button, F::SignIn, F::List].map(|at| start.has_keys(at))
+        F::ALL.map(|at| start.has_keys(at))
     };
     enter("logs", &mut start);
     let select = || Input::Text(TextAct::Select { anchor: 0, head: 3 });

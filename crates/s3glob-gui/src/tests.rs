@@ -48,6 +48,7 @@ use crate::page::Feed;
 use crate::screen::Screen;
 use crate::shell::{Asked, Close, Exit, Hide, Host, Minimize, Quit, Shell};
 
+mod agreement;
 mod menu;
 mod model;
 mod mouse;
@@ -267,10 +268,6 @@ impl<S: PageSource + 'static> Harness<S> {
     fn pane(&mut self, pane: &str) -> Vec<String> {
         self.see().lines_in(pane)
     }
-
-    fn is_open(&self) -> bool {
-        !self.cx.windows().is_empty()
-    }
 }
 
 impl<S: PageSource + 'static> Drive for Harness<S> {
@@ -487,30 +484,6 @@ async fn the_status_line_says_every_state() {
             "Raise it in the box beside Download",
         ]
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn both_questions_are_asked_in_the_status_line_and_withdrawn() {
-    let dir = TempDir::new().unwrap();
-    let mut h = Harness::half_saved(dir.path()).await;
-    let running = h.said();
-    h.press(KeyCode::Char('q')).await;
-    assert_eq!(
-        h.said(),
-        "1 download running · q again: stop it and quit · Esc or n: stay"
-    );
-    h.press(KeyCode::Down).await;
-    assert_eq!(h.said(), running);
-
-    let mut h = Harness::listing(&["a/b", "a/c"], "a/*").await;
-    h.mark("a/b").await;
-    h.press(KeyCode::Esc).await;
-    assert_eq!(h.said(), "clear 1 mark? · Esc again: clear");
-    h.press(KeyCode::Down).await;
-    assert_eq!(h.said(), "2 matches · 0 B");
-    h.press(KeyCode::Esc).await;
-    h.press(KeyCode::Esc).await;
-    assert!(h.marked().is_empty());
 }
 
 /// gpui says of each key press whether the key is held, and the core hears it.
@@ -761,32 +734,6 @@ async fn the_bucket_is_named_whole() {
 // Keys
 // ---------------------------------------------------------------------
 
-/// Tab goes to each control in turn, and what is drawn with the ring is what
-/// has the keys.
-#[tokio::test(start_paused = true)]
-async fn tab_reaches_every_control() {
-    let (mut h, _fake) = Harness::limited();
-    h.search("*/x").await;
-    let mut reached = Vec::new();
-    for _ in Focus::ALL {
-        let drawn = match h.app().focus() {
-            Focus::Pattern => "pattern",
-            Focus::Limit => "limit",
-            Focus::Download => "download",
-            Focus::Results => "results",
-            Focus::History => "history",
-        };
-        assert_eq!(h.see().focused(), drawn);
-        reached.push(drawn);
-        h.press(KeyCode::BackTab).await;
-    }
-    reached.sort_unstable();
-    assert_eq!(
-        reached,
-        ["download", "history", "limit", "pattern", "results"]
-    );
-}
-
 #[tokio::test(start_paused = true)]
 async fn the_limit_is_raised_from_its_box() {
     let (mut h, _fake) = Harness::limited();
@@ -854,39 +801,6 @@ async fn the_systems_chords_go_through_and_no_other_key_does() {
         assert!(h.act(|cx, _| takes(cx, os, stroke)), "{name}");
     }
     assert_ne!(h.lines(), asked);
-}
-
-/// It is no quit here. It may copy, which shows nowhere, and on a Mac it is no
-/// key at all.
-#[tokio::test(start_paused = true)]
-async fn ctrl_c_does_nothing_anywhere() {
-    let ctrl = Modifiers {
-        ctrl: true,
-        ..Modifiers::NONE
-    };
-    let ctrl_c = Key::new(KeyCode::Char('c'), ctrl);
-    for os in text::SYSTEMS {
-        SYSTEM.set(os);
-        let (mut h, _fake) = Harness::limited();
-        h.search("*/x").await;
-        for _ in Focus::ALL {
-            let before = h.lines();
-            h.send_key(ctrl_c);
-            h.step().await;
-            assert!(h.is_open(), "{:?} on {os:?}", h.app().focus());
-            assert_eq!(h.lines(), before, "{os:?}");
-            assert!(!before.last().unwrap().contains("Ctrl-C"), "{before:#?}");
-            h.press(KeyCode::BackTab).await;
-        }
-        // It does not answer `q`'s question, nor withdraw it.
-        let dir = TempDir::new().unwrap();
-        let mut h = Harness::half_saved(dir.path()).await;
-        h.press(KeyCode::Char('q')).await;
-        let asked = h.lines();
-        h.send_key(ctrl_c);
-        h.step().await;
-        assert_eq!(h.lines(), asked, "{os:?}");
-    }
 }
 
 // ---------------------------------------------------------------------

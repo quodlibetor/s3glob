@@ -65,6 +65,33 @@ struct Areas {
     foot: Rect,
 }
 
+fn whole(size: Size) -> Rect {
+    Rect::from((Position::ORIGIN, size))
+}
+
+/// How much of the list a terminal of this size shows: less while there is
+/// something to say below it.
+pub(super) fn viewport(start: &Start, size: Size) -> StartViewport {
+    StartViewport {
+        rows: usize::from(inside(areas_in(start, whole(size)).list).height),
+        count_line: true,
+    }
+}
+
+fn areas_in(start: &Start, area: Rect) -> Areas {
+    let message = message_lines(start, area).len();
+    let message = u16::try_from(message).unwrap_or(MESSAGE_LINES);
+    layout(area, start.has_list(), message)
+}
+
+fn message_lines(start: &Start, area: Rect) -> Vec<String> {
+    let width = usize::from(inside(area).width);
+    status::start_message(start, &Columns, width)
+        .into_iter()
+        .map(|said| said.words)
+        .collect()
+}
+
 /// The screen's geometry, for a list or none and a message of so many lines:
 /// the one decider, for drawing, the list's height and the mouse. On a low
 /// screen the foot's empty lines go before the list's last rows.
@@ -142,33 +169,12 @@ impl StartScreen {
     /// The terminal has this size now.
     pub(super) fn resized(&mut self, size: Size) -> Flow {
         self.size = size;
-        let viewport = self.viewport();
+        let viewport = viewport(&self.start, size);
         self.start.apply(start::Input::Viewport(viewport))
     }
 
-    fn viewport(&self) -> StartViewport {
-        StartViewport {
-            rows: usize::from(inside(self.areas().list).height),
-            count_line: true,
-        }
-    }
-
     fn areas(&self) -> Areas {
-        self.areas_in(Rect::from((Position::ORIGIN, self.size)))
-    }
-
-    fn areas_in(&self, area: Rect) -> Areas {
-        let message = self.message(area).len();
-        let message = u16::try_from(message).unwrap_or(MESSAGE_LINES);
-        layout(area, self.start.has_list(), message)
-    }
-
-    fn message(&self, area: Rect) -> Vec<String> {
-        let width = usize::from(inside(area).width);
-        status::start_message(&self.start, &Columns, width)
-            .into_iter()
-            .map(|said| said.words)
-            .collect()
+        areas_in(&self.start, whole(self.size))
     }
 
     /// Wait for the next input, in the order of `Screen::next_input`, and for
@@ -338,7 +344,7 @@ impl StartScreen {
             sign_in,
             list,
             foot,
-        } = self.areas_in(frame.area());
+        } = areas_in(&self.start, frame.area());
         let has_keys = |focus| self.start.has_keys(focus);
         let typing = has_keys(StartFocus::Box);
         let block = control_block(typing).title(format!(" {} ", status::START_BOX));
@@ -421,8 +427,7 @@ impl StartScreen {
         frame.render_widget(block, area);
         let [message, hints] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
-        let lines: Vec<Line> = self
-            .message(frame.area())
+        let lines: Vec<Line> = message_lines(&self.start, frame.area())
             .into_iter()
             .map(Line::from)
             .collect();

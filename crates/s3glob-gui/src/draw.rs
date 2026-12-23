@@ -989,6 +989,7 @@ fn sheet_field(app: &App, sheet: &Sheet, field: Field, look: &Look) -> Stateful<
     // To's box has the keys itself.
     let row = has_keys(div().id(field.label()), focused && value.is_some())
         .role(Role::ListItem)
+        .debug_selector(|| field.label().to_owned())
         .aria_label(field.label())
         .aria_selected(focused)
         .flex()
@@ -1103,6 +1104,27 @@ fn status_lines(app: &App, now: ListedAt, look: &Look) -> impl gpui::IntoElement
                 .child(div().flex().flex_none().children(right)),
         )
         .child(hints)
+}
+
+/// The colours that say where the keys are and what is selected, for a test that
+/// reads them off the screen.
+#[cfg(test)]
+pub(crate) struct Telling {
+    pub accent: Hsla,
+    pub selected: Hsla,
+    pub left_selected: Hsla,
+}
+
+#[cfg(test)]
+impl Telling {
+    pub(crate) fn new(cx: &Gpui) -> Self {
+        let colors = Colors::new(cx.theme());
+        Telling {
+            accent: colors.accent,
+            selected: colors.selected,
+            left_selected: colors.left_selected,
+        }
+    }
 }
 
 #[cfg(test)]
