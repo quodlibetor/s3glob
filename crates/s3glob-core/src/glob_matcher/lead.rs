@@ -34,6 +34,14 @@ impl LiteralLead {
     }
 }
 
+/// See `S3GlobMatcher::asks_for_lead`. `parts` as for [`LiteralLead::of`].
+pub(super) fn asks_for_lead(parts: &[Glob]) -> bool {
+    match parts.iter().find(|part| only_text(part).is_none()) {
+        Some(Glob::Choice { .. }) => false,
+        Some(Glob::Any { .. } | Glob::SyntheticAny | Glob::Recursive) | None => true,
+    }
+}
+
 /// The one text `part` matches, or `None` if it could match another.
 fn only_text(part: &Glob) -> Option<&str> {
     match part {
@@ -50,6 +58,66 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::glob_matcher::{S3Engine, S3GlobMatcher};
+    use crate::listing::fake::FakeKeyspace;
+    use crate::listing::{BucketIdentity, Direct, PageError, PageRequest, PageSource, RawPage};
+    use crate::object::S3Object;
+
+    /// A store that lets nothing be listed but what starts with `under`. A key
+    /// whose name is known can be read.
+    struct ListsUnder {
+        fake: FakeKeyspace,
+        under: String,
+    }
+
+    impl PageSource for ListsUnder {
+        async fn list_page(&self, request: &PageRequest) -> Result<RawPage, PageError> {
+            if request.prefix.starts_with(&self.under) {
+                self.fake.list_page(request).await
+            } else {
+                Err(PageError::Fake("AccessDenied".to_owned()))
+            }
+        }
+
+        async fn head_object(&self, key: &str) -> Result<Option<S3Object>, PageError> {
+            self.fake.head_object(key).await
+        }
+
+        fn page_size(&self) -> usize {
+            self.fake.page_size()
+        }
+
+        fn identity(&self) -> &BucketIdentity {
+            self.fake.identity()
+        }
+    }
+
+    fn keys() -> Vec<String> {
+        let mut keys = Vec::new();
+        for dir in ["", "a/", "b/", "ab/", "a/b/"] {
+            keys.extend(["a", "b", "ab"].map(|name| format!("{dir}{name}")));
+        }
+        keys
+    }
+
+    /// Whether the engine finds anything for `glob` in such a store.
+    async fn finds(matcher: &S3GlobMatcher, under: &str) -> bool {
+        let source = ListsUnder {
+            fake: FakeKeyspace::new(keys(), 2),
+            under: under.to_owned(),
+        };
+        let engine = S3Engine::new(Direct::new(source));
+        match matcher.get_objects_keep_going(engine).await {
+            Ok(mut run) => {
+                let mut found = false;
+                while let Some(batch) = run.rx.recv().await {
+                    found |= batch.is_ok_and(|batch| !batch.is_empty());
+                }
+                found
+            }
+            Err(_) => false,
+        }
+    }
 
     proptest! {
         #![proptest_config(crate::proptest_support::config(256))]
@@ -66,6 +134,29 @@ mod tests {
                 .filter_map(|end| a.0.get(..end))
                 .rfind(|start| b.0.starts_with(start));
             prop_assert_eq!(Some(shared), longest);
+        }
+
+        /// Who may not list the lead of a pattern that asks for it finds
+        /// nothing, whatever else they may list.
+        #[test]
+        fn prop_a_denied_lead_is_the_end_of_it(
+            parts in prop::collection::vec(prop::sample::select(vec![
+                "a", "b", "/", "*", "?", "[ab]", "{a,b}", "{a/,b/}", "{a,a}", "{a,}", "**/",
+            ]), 1..5),
+            under in prop::sample::select(vec!["a/", "b/", "ab/", "a/b/", "a", "b"]),
+        ) {
+            let glob = parts.concat();
+            let matcher = S3GlobMatcher::parse(glob.clone(), "/", false);
+            prop_assume!(matcher.is_ok());
+            let matcher = matcher.unwrap();
+            let denied = !matcher.literal_lead().as_str().starts_with(under);
+            if matcher.asks_for_lead() && denied {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                prop_assert!(!runtime.block_on(finds(&matcher, under)), "{}", glob);
+            }
         }
     }
 }

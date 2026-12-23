@@ -1,0 +1,274 @@
+//! A start screen under test: the log and the profiles are given as they would
+//! be read, and each attempt to connect ends as the test says.
+
+use tokio::sync::{mpsc, oneshot};
+
+use super::super::line_edit::Keymap;
+use super::super::start::{HelperGate, Input, Sources, Start, StartViewport};
+#[cfg(test)]
+use crate::connect::Access;
+use crate::connect::{Connected, Refusal, Wanted};
+use crate::credential_process::HelperFailed;
+use crate::download::fake::FakeS3;
+use crate::options::GlobalOpts;
+use crate::query_log;
+
+/// An hour after the last search of [`LOG`].
+pub const START_NOW: u64 = 1_798_131_732;
+
+/// The log of a person who has been using s3glob, the newest line last.
+pub const LOG: &str = r#"
+{"at":"2026-12-22T17:02:12Z","bucket":"scratch","endpoint":"http://minio:9000","glob":"tmp/*","matches":3,"end":"complete","sign_in":"usual"}
+{"at":"2026-12-23T17:02:12Z","bucket":"team-data","glob":"exports/**","matches":87,"end":"failed","sign_in":{"profile":"work"}}
+{"at":"2026-12-24T12:02:12Z","bucket":"logs","glob":"2025-12-*/api/**/error-*.json.gz","matches":1204,"end":"complete","sign_in":"usual"}
+{"at":"2026-12-24T15:02:12Z","bucket":"noaa-goes16","glob":"ABI-L1b-RadC/2026/001/*/OR_ABI-L1b-RadC-M6C01_G16*.nc","matches":24,"end":"complete","sign_in":"none"}
+{"at":"2026-12-24T16:02:12Z","bucket":"logs","glob":"2026-*/*.gz","matches":42,"end":"complete"}
+"#;
+
+/// What holds the other end of a [`Start`].
+pub struct StartProbe {
+    attempts: mpsc::UnboundedReceiver<Attempted>,
+    saved: Option<oneshot::Sender<Vec<query_log::Saved>>>,
+    profiles: Option<oneshot::Sender<Vec<String>>>,
+}
+
+/// An attempt that the screen has begun.
+pub struct Attempted {
+    pub(crate) wanted: Wanted,
+    gate: HelperGate,
+    answer: oneshot::Sender<Result<Connected, Refusal>>,
+}
+
+/// A screen of an app that has these keys, which keeps a history or doesn't.
+/// Must be called inside a tokio runtime.
+pub fn start(
+    history: bool,
+    unsigned_only: bool,
+    keymap: Keymap,
+    viewport: StartViewport,
+) -> (Start, StartProbe) {
+    let (log, saved) = oneshot::channel();
+    let (names, profiles) = oneshot::channel();
+    let (begun, attempts) = mpsc::unbounded_channel();
+    let sources = Sources {
+        saved: history.then_some(saved),
+        profiles,
+        usual_profile: None,
+        connect: Box::new(move |wanted, gate| {
+            let (answer, answered) = oneshot::channel();
+            let _ = begun.send(Attempted {
+                wanted,
+                gate,
+                answer,
+            });
+            // A test that drops the answer has the attempt panic.
+            Box::pin(async move { answered.await.unwrap() })
+        }),
+    };
+    let probe = StartProbe {
+        attempts,
+        saved: history.then_some(log),
+        profiles: Some(names),
+    };
+    let start = Start::over(sources, unsigned_only, keymap, viewport);
+    (start, probe)
+}
+
+impl StartProbe {
+    /// The log and `~/.aws` are read: the screen has this log's searches, and
+    /// these profiles.
+    pub async fn read(&mut self, start: &mut Start, log: &str, profiles: &[&str]) {
+        if let Some(saved) = self.saved.take() {
+            let _ = saved.send(query_log::saved_in(log));
+            let read = start.next_input().await;
+            assert!(matches!(read, Input::Saved(_)));
+            start.apply(read);
+        }
+        let names = profiles.iter().map(|name| (*name).to_owned()).collect();
+        let _ = self.profiles.take().unwrap().send(names);
+        let read = start.next_input().await;
+        assert!(matches!(read, Input::Profiles(_)));
+        start.apply(read);
+    }
+
+    /// The attempt that the last input began, if it did.
+    pub fn attempted(&mut self) -> Option<Attempted> {
+        self.attempts.try_recv().ok()
+    }
+}
+
+impl Attempted {
+    /// The bucket answers.
+    pub fn answer(self, opts: GlobalOpts) {
+        let Attempted {
+            wanted,
+            gate: _,
+            answer,
+        } = self;
+        let Wanted {
+            arg,
+            access,
+            was_at: _,
+        } = wanted;
+        let bucket = FakeS3::default().bucket();
+        let _ = answer.send(Ok(Connected::new(bucket, arg, access, opts, None)));
+    }
+
+    /// It ends with the refusal at `index` of [`refusals_to_open`].
+    pub fn refuse(self, index: usize) {
+        let refusal = refusals_to_open().into_iter().nth(index).unwrap();
+        let _ = self.answer.send(Err(refusal));
+    }
+
+    /// It panics.
+    #[cfg(test)]
+    pub(crate) fn fail(self) {
+        drop(self.answer);
+    }
+
+    /// Whether nobody waits for it any more.
+    #[cfg(test)]
+    pub(crate) fn is_over(&self) -> bool {
+        self.answer.is_closed()
+    }
+
+    /// It comes to a `credential_process`, and this is the answer of the app
+    /// once it may run.
+    pub fn at_helper(self) -> WithHelper {
+        let HelperGate { reached, open } = self.gate;
+        reached.send(()).unwrap();
+        WithHelper {
+            open,
+            answer: self.answer,
+        }
+    }
+}
+
+/// An attempt that has a `credential_process` to run.
+pub struct WithHelper {
+    open: oneshot::Receiver<()>,
+    answer: oneshot::Sender<Result<Connected, Refusal>>,
+}
+
+impl WithHelper {
+    /// Whether it may run now, which is asked until it may.
+    pub fn runs(&mut self) -> bool {
+        self.open.try_recv().is_ok()
+    }
+
+    /// As [`Attempted::refuse`].
+    pub fn refuse(self, index: usize) {
+        let refusal = refusals_to_open().into_iter().nth(index).unwrap();
+        let _ = self.answer.send(Err(refusal));
+    }
+
+    /// The program is given up, and goes on.
+    pub fn give_up(self) {
+        let refusal = Refusal::HelperFailed(HelperFailed::sample("it gave no credentials", true));
+        let _ = self.answer.send(Err(refusal));
+    }
+}
+
+/// One of every refusal, with texts of ordinary lengths: a new one fails to
+/// compile in [`index_of`].
+pub(crate) fn refusals_to_open() -> Vec<Refusal> {
+    let minio = || Some("http://minio.internal.example:9000".to_owned());
+    let bucket = || "noaa-goes16".to_owned();
+    let detail = || {
+        "InvalidAccessKeyId: The AWS Access Key Id you provided does not exist in our records."
+            .to_owned()
+    };
+    let not_allowed = |signed| Refusal::NotAllowed {
+        uri: "s3://noaa-goes16/ABI-L1b-RadC/2026/001/".to_owned(),
+        signed,
+    };
+    let all = vec![
+        Refusal::NoCredentials { profile: None },
+        Refusal::NothingNamed,
+        Refusal::NoSuchBucket { bucket: bucket() },
+        not_allowed(true),
+        not_allowed(false),
+        Refusal::NoCredentials {
+            profile: Some("work".to_owned()),
+        },
+        Refusal::CredentialsFailed { detail: detail() },
+        Refusal::HelperFailed(HelperFailed::sample(
+            "credential_process failed with exit status: 127: its program was not found; \
+             give the full path in your AWS config",
+            false,
+        )),
+        Refusal::Expired,
+        Refusal::Rejected { detail: detail() },
+        Refusal::Unreachable {
+            endpoint: None,
+            detail: "failed to lookup address information: Name or service not known".to_owned(),
+        },
+        Refusal::Unreachable {
+            endpoint: minio(),
+            detail: "Connection refused (os error 111) (still failing after 3 retries)".to_owned(),
+        },
+        Refusal::WrongRegion,
+        Refusal::BadEndpoint,
+        Refusal::BadName {
+            bucket: "arn:aws:s3:::my-bucket".to_owned(),
+            detail: "Invalid ARN: Unrecognized format: arn:aws:s3:::my-bucket (type: my-bucket)"
+                .to_owned(),
+        },
+        Refusal::OtherEndpoint {
+            was: minio(),
+            now: None,
+        },
+        Refusal::OtherEndpoint {
+            was: None,
+            now: minio(),
+        },
+        Refusal::Other {
+            bucket: bucket(),
+            detail: detail(),
+        },
+    ];
+    let kinds: std::collections::BTreeSet<usize> = all.iter().map(index_of).collect();
+    assert!(kinds.into_iter().eq(0..14));
+    all
+}
+
+/// How many refusals [`Attempted::refuse`] can give.
+pub fn count_of_refusals() -> usize {
+    refusals_to_open().len()
+}
+
+/// Fails to compile when `Refusal` gains a variant; add it to
+/// [`refusals_to_open`] too.
+fn index_of(refusal: &Refusal) -> usize {
+    match refusal {
+        Refusal::NothingNamed => 0,
+        Refusal::NoSuchBucket { bucket: _ } => 1,
+        Refusal::NotAllowed { uri: _, signed: _ } => 2,
+        Refusal::NoCredentials { profile: _ } => 3,
+        Refusal::CredentialsFailed { detail: _ } => 4,
+        Refusal::HelperFailed(_) => 5,
+        Refusal::Expired => 6,
+        Refusal::Rejected { detail: _ } => 7,
+        Refusal::Unreachable {
+            endpoint: _,
+            detail: _,
+        } => 8,
+        Refusal::WrongRegion => 9,
+        Refusal::BadEndpoint => 10,
+        Refusal::BadName {
+            bucket: _,
+            detail: _,
+        } => 11,
+        Refusal::OtherEndpoint { was: _, now: _ } => 12,
+        Refusal::Other {
+            bucket: _,
+            detail: _,
+        } => 13,
+    }
+}
+
+/// What the present choice of `start` is, for a test of the core.
+#[cfg(test)]
+pub(crate) fn access(start: &Start) -> Access {
+    start.access().clone()
+}

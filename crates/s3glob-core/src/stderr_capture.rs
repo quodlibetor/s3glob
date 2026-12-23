@@ -47,9 +47,19 @@ pub(crate) fn write(text: &str) {
     to_sink(text);
 }
 
-/// Write one line, adding its newline.
+/// Write one line, adding its newline. A line can quote what others chose, such
+/// as a bucket's name out of the query log, which must not command the terminal:
+/// a control character in it is marked, as a screen's drawing marks one.
 pub fn write_line(line: impl std::fmt::Display) {
-    write(&format!("{line}\n"));
+    let marked = |c: char| {
+        if c.is_control() && c != '\n' && c != '\t' {
+            char::REPLACEMENT_CHARACTER
+        } else {
+            c
+        }
+    };
+    let line: String = line.to_string().chars().map(marked).collect();
+    write(&(line + "\n"));
 }
 
 /// Hold a panic's message, already formatted, if a capture is active.
@@ -200,6 +210,20 @@ mod tests {
         );
         // With no capture, a panic is not held: the hook prints it.
         assert!(!hold_panic("later"));
+    }
+
+    /// What a line quotes doesn't command the terminal, held or not.
+    #[test]
+    fn a_control_character_in_a_line_is_marked() {
+        let bucket = "x\x1b]0;PWN\x07\x1b[31m\u{9b}2Jy\r";
+        let marked = "s3://x\u{fffd}]0;PWN\u{fffd}\u{fffd}[31m\u{fffd}2Jy\u{fffd}: é\tz\n  two\n";
+        sink_to_buffer();
+        crate::message_err!("s3://{bucket}: é\tz\n  two");
+        assert_eq!(sink_contents(), marked);
+        begin();
+        crate::progressln!("s3://{bucket}: é\tz\n  two");
+        end();
+        assert_eq!(sink_contents(), marked.repeat(2));
     }
 
     #[test]

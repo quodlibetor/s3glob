@@ -257,6 +257,22 @@ impl Written {
         newest
     }
 
+    /// The last line of each glob of each place, the newest first.
+    fn saved(&self, places: &[Place], most: usize) -> Vec<Saved> {
+        let mut saved: Vec<Saved> = Vec::new();
+        for (place, past) in self.old.iter().chain(&self.current) {
+            let line = Saved {
+                place: places[*place].clone(),
+                access: Some(Access::Usual),
+                past: past.clone(),
+            };
+            saved.retain(|s| s.text() != line.text());
+            saved.insert(0, line);
+        }
+        saved.truncate(most);
+        saved
+    }
+
     fn rotate(&mut self, limit: u64) {
         if self.size > limit {
             self.old = std::mem::take(&mut self.current);
@@ -321,6 +337,8 @@ fn what_is_written_is_read(steps: &[Do]) -> Result<(), TestCaseError> {
         for (p, place) in places.iter().enumerate() {
             prop_assert_eq!(shown(&files, place), written.newest(p, SHOWN), "step {}", i);
         }
+        let (saved, _) = files.saved();
+        prop_assert_eq!(saved, written.saved(&places, SHOWN), "step {}", i);
     }
     Ok(())
 }
@@ -336,6 +354,80 @@ proptest! {
     ) {
         what_is_written_is_read(&steps)?;
     }
+}
+
+proptest! {
+    #![proptest_config(crate::proptest_support::config(256))]
+
+    /// Whatever a damaged or a hostile log has, a search on the start screen
+    /// opens its own bucket and glob, and its endpoint holds no password.
+    #[test]
+    fn prop_a_saved_search_reads_back(
+        lines in prop::collection::vec((
+            "(s3://)?[a/:]{0,4}", "[a/*{ ]{1,4}",
+            prop::option::of("https?://(u:pw@)?[ab](:9)?(/|/x|[?]k=pw)?|ftp://a|a:9|"),
+        ), 1..8),
+    ) {
+        let mut log = Vec::new();
+        for (bucket, glob, endpoint) in &lines {
+            let place = Place { bucket: bucket.clone(), endpoint: endpoint.clone() };
+            let line = LogLine::new(&place, SignIn::Unsigned, past(glob, 1));
+            log.push(b'\n');
+            serde_json::to_writer(&mut log, &line).unwrap();
+        }
+        for row in saved(b"", &log, usize::MAX) {
+            let PatternArg { bucket, glob } = split_pattern(&row.text()).unwrap();
+            prop_assert_eq!(&bucket, &row.place.bucket);
+            prop_assert_eq!(glob.as_ref(), Some(&row.past.glob));
+            let endpoint = row.place.endpoint().unwrap_or_default();
+            prop_assert!(!endpoint.contains("pw"), "{}", endpoint);
+        }
+        // An ordinary line is never one of the skipped.
+        let good = |(bucket, _, endpoint): &&(String, String, Option<String>)| {
+            bucket.chars().all(|c| c == 'a') && !bucket.is_empty() && endpoint.is_none()
+        };
+        let shown = saved(b"", &log, usize::MAX);
+        for (bucket, glob, _) in lines.iter().filter(good) {
+            prop_assert!(shown.iter().any(|s| s.place.bucket == *bucket && s.past.glob == *glob));
+        }
+    }
+}
+
+/// The longest glob that a key gives is shown, and one beyond any use isn't.
+#[test]
+fn a_search_too_long_to_have_been_typed_is_skipped() {
+    let shown = |bucket: usize, glob: usize| {
+        let line = LogLine::new(
+            &place(&"b".repeat(bucket)),
+            SignIn::Unsigned,
+            past(&"g".repeat(glob), 1),
+        );
+        saved(b"", &serde_json::to_vec(&line).unwrap(), usize::MAX).len()
+    };
+    check!(shown(63, 3 * 1024) == 1);
+    check!(shown(63, SAVED_LIMIT - 63) == 1);
+    check!(shown(63, SAVED_LIMIT - 62) == 0);
+    check!(shown(20_000, 1) == 0);
+}
+
+/// The searches of every place are read in a task of the run, by its path.
+#[tokio::test]
+async fn the_searches_of_every_place_are_read() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("queries.jsonl");
+    let files = Files::new(path.clone());
+    for (bucket, glob) in [("b0", "a"), ("b1", "a"), ("b0", "b")] {
+        append(&files, &place(bucket), past(glob, 1));
+    }
+    let run = RunControl::new(ErrorPolicy::KeepGoing);
+    let saved = read_saved(path, &run).await.unwrap();
+    let texts: Vec<String> = saved.iter().map(Saved::text).collect();
+    check!(texts == ["b0/b", "b1/a", "b0/a"]);
+    // It writes nothing: a later version's log is left as it is.
+    let made = crate::download::fake::names(dir.path());
+    check!(made == ["queries.jsonl"]);
+    let none = read_saved(dir.path().join("none/queries.jsonl"), &run);
+    check!(none.await.unwrap().is_empty());
 }
 
 /// From the middle of a line, that line is left out.

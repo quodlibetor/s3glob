@@ -3,6 +3,10 @@
 //! what one step of its loop is, and gets the scenarios and the waits. Time is
 //! tokio's paused clock, and the cache's is [`TestClock`].
 
+mod start;
+
+pub use start::*;
+
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -75,7 +79,8 @@ pub fn connected(
     opts: GlobalOpts,
     log: Option<PathBuf>,
 ) -> Connected {
-    Connected::new(s3.bucket(), arg, opts, log)
+    let access = Access::of(&opts);
+    Connected::new(s3.bucket(), arg, access, opts, log)
 }
 
 /// Listing times the cache and the status line read.

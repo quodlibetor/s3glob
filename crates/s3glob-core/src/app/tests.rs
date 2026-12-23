@@ -9,6 +9,7 @@
 mod download;
 mod marks;
 mod past;
+mod start;
 mod texts;
 
 use std::collections::{BTreeSet, VecDeque};
@@ -1129,6 +1130,7 @@ fn key_row(
             | K::J
             | K::K
             | K::Char
+            | K::E
             | K::Space
             | K::Digit
             | K::ShiftChar
@@ -1174,6 +1176,7 @@ fn key_row(
             | K::Home
             | K::End
             | K::Char
+            | K::E
             | K::Digit
             | K::ShiftChar
             | K::CtrlChar
@@ -1191,7 +1194,7 @@ fn key_row(
         (F::Download, K::Enter) => (F::Download, O::OpenSheet),
         (
             F::Download,
-            K::R | K::D | K::X | K::J | K::K | K::Char | K::Space | K::Digit | K::ShiftChar,
+            K::R | K::D | K::X | K::J | K::K | K::Char | K::E | K::Space | K::Digit | K::ShiftChar,
         ) => (F::Pattern, O::Edited),
         (
             F::Download,
@@ -1256,7 +1259,9 @@ fn key_row(
         (F::History, K::X) => (F::History, O::CancelDownloads),
         (F::Results, K::R | K::X)
         | (F::History, K::Space)
-        | (F::Results | F::History, K::Char | K::Digit | K::ShiftChar) => (F::Pattern, O::Edited),
+        | (F::Results | F::History, K::Char | K::E | K::Digit | K::ShiftChar) => {
+            (F::Pattern, O::Edited)
+        }
         // The pattern box takes a printable key only with no modifier but
         // Shift.
         (F::Results | F::History, K::CtrlChar | K::AltChar)
@@ -1315,6 +1320,7 @@ fn did(focus: Focus, class: KeyClass, panes: Panes, shown: LimitShown, limit_tex
         | KeyClass::Home
         | KeyClass::End
         | KeyClass::Char
+        | KeyClass::E
         | KeyClass::Digit
         | KeyClass::ShiftChar
         | KeyClass::CtrlChar

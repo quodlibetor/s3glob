@@ -448,7 +448,7 @@ pub(crate) fn handle_sheet_key(
 }
 
 /// The move a key makes in a pane with a selection.
-fn selection_move(code: KeyCode) -> Option<Move> {
+pub(super) fn selection_move(code: KeyCode) -> Option<Move> {
     match code {
         KeyCode::Up | KeyCode::Char('k') => Some(Move::Up),
         KeyCode::Down | KeyCode::Char('j') => Some(Move::Down),
@@ -553,7 +553,7 @@ pub(super) fn leaves_box(key: &Key, keymap: Keymap) -> Option<KeyCode> {
 }
 
 /// Whether the cursor is at the end, and no selection has it there.
-fn at_end(text: &LineBox) -> bool {
+pub(super) fn at_end(text: &LineBox) -> bool {
     text.selection().is_empty() && text.cursor() == text.value().chars().count()
 }
 
@@ -594,6 +594,7 @@ key_classes!(
     Q,
     R,
     D,
+    E,
     X,
     J,
     K,
@@ -642,6 +643,7 @@ impl KeyClass {
             KeyClass::Q => plain(KeyCode::Char('q')),
             KeyClass::R => plain(KeyCode::Char('r')),
             KeyClass::D => plain(KeyCode::Char('d')),
+            KeyClass::E => plain(KeyCode::Char('e')),
             KeyClass::X => plain(KeyCode::Char('x')),
             KeyClass::J => plain(KeyCode::Char('j')),
             KeyClass::K => plain(KeyCode::Char('k')),

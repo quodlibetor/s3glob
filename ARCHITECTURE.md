@@ -65,6 +65,9 @@ chain of every connection:
   those credentials have expired since or have lain there for 15 minutes
   (`UNTAKEN_KEPT_FOR`). The client for the bucket's own region has the
   same guard and the same identity cache as the one that asked where the bucket is.
+- **A helper is looked for where the credentials come from**: in the profile that was
+  chosen on the start screen, or in the environment's, unless keys in the environment
+  come before that. The start screen has to know before one runs (below).
 - **A run has a minute** (`HELPER_LIMIT`), since it may ask a person for something. The
   limit is the run's, not the caller's, and is for all of it: a role that is assumed with
   the helper's credentials too. The identity cache's own limit, which starts with each
@@ -92,7 +95,8 @@ The identity cache asks when it has no credentials, when they are about to expir
 if they have no expiry, after 15 minutes.
 
 **The helper has s3glob's stdin**, as the SDK starts it. Before the TUI opens that lets it
-ask in the terminal. A renewal in the open TUI that reads its stdin or the terminal takes
+ask in the terminal, and the start screen gives the terminal back while one runs (*The
+start screen § Connecting, and why it fails*). A renewal in the open TUI that reads its stdin or the terminal takes
 keys that the person types to s3glob, and what it writes to the terminal draws over the
 screen. One that opens a browser, or only fetches, does neither.
 
@@ -3993,10 +3997,9 @@ are the TUI's.
 ### The start screen
 
 What `s3glob tui`, `s3glob gui` and a double-clicked app show when they are given no
-bucket: a box to type one in, and the searches of earlier runs. The screen is designed and
-not built; `Connected` and the closed `driver::Config` are. *Its changes*, at the end, is
-the order. Until then `tui` requires its argument,
-and the GUI says that it was given none.
+bucket: a box to type one in, and the searches of earlier runs. The core's part is built,
+and neither app opens on it yet: `tui` requires its argument, and the GUI says that it was
+given none. *Its changes*, at the end, is what is left.
 
 **With an argument nothing changes**: the TUI connects on the normal screen and prints
 why it can't, and the GUI connects in its window. In a last step the GUI shows this
@@ -4013,20 +4016,20 @@ after it: the box, the list, the attempt to connect, the focus and the words. It
 `poll_input`, `apply` and accessors, and an app drives it as it does a `Driver`.
 
 ```text
-Start::new(StartConfig { opts, log, keymap }, StartViewport) -> Start
-start::Input  = Key { key, held } | Press | Click(start::Target) | Wheel | ScrolledTo
-              | Text(TextAct) | Viewport | Close | Other
-              | Answered | Saved | Profiles | Tick         only poll_input makes these
+Start::new(StartConfig { opts, retrier, log, keymap }, StartViewport) -> Start
+start::Input  = Key { key, held } | Click(start::Target) | Wheel | ScrolledTo
+              | Text(TextAct) | Viewport | TerminalLent | Close | Other
+              | HelperNext | Answered | Saved | Profiles | Tick     only poll_input makes these
 start::Target = Box | SignIn | Change(Previous | Next) | Row(SavedRef)
-start::Flow   = Continue | Copy(String) | Quit | Open(Connected)
+start::Flow   = Continue | Copy(String) | LendTerminal | Quit | Open(Connected) | Fail(String)
 ```
 
 A first text and a first refusal would be two more fields of `StartConfig`.
 
 **`Connected` is the only way on to a `Driver`**, as it is with an argument. Its fields
 are private, and it holds the bucket that answered, with its `Retrier`, the glob, the
-options, which say the access, and the log's path. In a program only
-`connect` makes one; in tests `app::testing` does too. The caller gives `connect` the `Retrier`, and so has its throttling summary
+access, the options and the log's path. In a program only
+`connect` makes one; in tests `app::testing` does too. The program gives the `Retrier`, and so has its throttling summary
 after a failure as well.
 
 - `Connected::into_config` takes the clock and the app's `Keymap`, and gives a
@@ -4068,6 +4071,7 @@ refused, or **Connecting**. Once a bucket is open the screen is gone.
 | the saved searches are read | S16: the list appears. No focus, text or line changes | the same |
 | the profiles are read | S17: they join the choices, but not under `--no-sign-request`. The present one stays, a profile that a row brought and that isn't among them too | the same |
 | the wheel, a resize, a tick | S18: scrolls the list, lays out, counts the seconds. No state, focus or text changes | the same |
+| the attempt comes to a `credential_process`; the terminal is lent | — | S19: *A helper that may ask something*. No text, focus or sign-in changes |
 
 - **An attempt belongs to its state.** `Connecting` holds the attempt's `RunControl`
   and the receiver of its answer, and leaving the state cancels the one and drops the
@@ -4094,12 +4098,12 @@ Choosing, just started:
 
 ```text
 ┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌ Sign in with ────────┐
-┃ ▏                                                    ┃│◂ usual credentials ▸ │
+┃ ▏                                                    ┃│◂    AWS default    ▸ │
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────────────────┘
 ┌ Recent searches · 5 ─────────────────────────────────────────────────────────┐
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
 │  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
-│  logs/2025-12-*/api/**/error-*.json.gz             1,204 matches · ran 5h ago│
+│  logs/2025-12-*/api/**/error-*.json.gz              1204 matches · ran 5h ago│
 │  team-data/exports/**     87 matches · incomplete · ran 1d ago · profile work│
 │  scratch/tmp/*                  3 matches · ran 2d ago · at http://minio:9000│
 │                                                                              │
@@ -4125,19 +4129,19 @@ Choosing, with `logs` typed and then Down, Down:
 
 ```text
 ┌ Bucket, or bucket/glob ──────────────────────────────┐┌ Sign in with ────────┐
-│ logs                                                 ││◂ usual credentials ▸ │
+│ logs                                                 ││◂    AWS default    ▸ │
 └──────────────────────────────────────────────────────┘└──────────────────────┘
 ┏ Recent searches · 5 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 ┃  logs/2026-*/*.gz                                     42 matches · ran 3m ago┃
 ┃> noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials┃
-┃  logs/2025-12-*/api/**/error-*.json.gz             1,204 matches · ran 5h ago┃
+┃  logs/2025-12-*/api/**/error-*.json.gz              1204 matches · ran 5h ago┃
 ┃  team-data/exports/**     87 matches · incomplete · ran 1d ago · profile work┃
 ┃  scratch/tmp/*                  3 matches · ran 2d ago · at http://minio:9000┃
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 ┌ s3glob ──────────────────────────────────────────────────────────────────────┐
 │                                                                              │
 │                                                                              │
-│ ↑↓ j k: move · Enter: open this search · e: edit · Esc: back · q quit        │
+│↑↓ j k: move · Enter or click: open this search · e: edit · Esc: back · q quit│
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -4150,7 +4154,7 @@ Connecting, from that search:
 ┌ Recent searches · 5 ─────────────────────────────────────────────────────────┐
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
 │> noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
-│  logs/2025-12-*/api/**/error-*.json.gz             1,204 matches · ran 5h ago│
+│  logs/2025-12-*/api/**/error-*.json.gz              1204 matches · ran 5h ago│
 │  team-data/exports/**     87 matches · incomplete · ran 1d ago · profile work│
 │  scratch/tmp/*                  3 matches · ran 2d ago · at http://minio:9000│
 └──────────────────────────────────────────────────────────────────────────────┘
@@ -4165,12 +4169,12 @@ Refused, with what was typed kept:
 
 ```text
 ┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌ Sign in with ────────┐
-┃ noaa-goes16/ABI-L1b-RadC/*▏                          ┃│◂ usual credentials ▸ │
+┃ noaa-goes16/ABI-L1b-RadC/*▏                          ┃│◂    AWS default    ▸ │
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────────────────┘
 ┌ Recent searches · 5 ─────────────────────────────────────────────────────────┐
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
 │  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
-│  logs/2025-12-*/api/**/error-*.json.gz             1,204 matches · ran 5h ago│
+│  logs/2025-12-*/api/**/error-*.json.gz              1204 matches · ran 5h ago│
 │  team-data/exports/**     87 matches · incomplete · ran 1d ago · profile work│
 │  scratch/tmp/*                  3 matches · ran 2d ago · at http://minio:9000│
 └──────────────────────────────────────────────────────────────────────────────┘
@@ -4185,7 +4189,7 @@ With `--no-history`, the box alone:
 
 ```text
 ┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌ Sign in with ────────┐
-┃ ▏                                                    ┃│◂ usual credentials ▸ │
+┃ ▏                                                    ┃│◂    AWS default    ▸ │
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────────────────┘
 ┌ s3glob ──────────────────────────────────────────────────────────────────────┐
 │                                                                              │
@@ -4200,7 +4204,7 @@ at the sizes of the pattern box and the Download button:
 ```text
 ╭───────────────────────────────────── s3glob ─────────────────────────── – □ ✕ ─╮
 │ ╔══════════════════════════════════════════════════╗ ╭───────────────────────╮ │
-│ ║ bucket, or bucket/glob                           ║ │ ‹ usual credentials › │ │   choosing: the words
+│ ║ bucket, or bucket/glob                           ║ │ ‹    AWS default    › │ │   choosing: the words
 │ ╚══════════════════════════════════════════════════╝ ╰───────────────────────╯ │   in the box are dim
 │ Recent searches · 5                                                            │
 │ ╭────────────────────────────────────────────────────────────────────────────╮ │
@@ -4222,12 +4226,15 @@ no history   the box, the control and the lines at the foot, with nothing betwee
 open         the bucket's own screen, in the same window
 ```
 
-The hint names what Enter does. While it connects from the box, it is "Esc: stop · Ctrl-C
+The hint names what Enter does, and says "try again" only after a refusal that the same
+text can get past, once something outside s3glob has changed. While it connects from the box, it is "Esc: stop · Ctrl-C
 quit" in the TUI. A row is drawn selected only while the list has the keys, or had them
 when Enter was pressed. The three lines at the foot keep their place when they are empty,
 so nothing moves. The seconds show from the third on, on the screen's one-second tick.
 The TUI drops the empty lines and then the list's rows on a terminal too low for them; a
-glob is cut before the words beside it, as `fitted` has it.
+glob is cut before the words beside it, until it has 20 columns. On the control the hint is
+"←→: change · Enter: open what you type · ↓: recent · Esc: back · q quit", and on a list
+whose selected row is off screen "↑↓ j k: move · Enter e: show selected row · Esc: back · q quit".
 
 #### The box
 
@@ -4283,6 +4290,9 @@ and there are `PAST_SHOWN` at most. A row for each bucket would lose the globs.
   sign-in if it isn't the usual one, then "at <endpoint>" for a store that isn't AWS's.
 - **The box never changes the list.** Enter in the box opens what is typed, whatever rows
   there are.
+- **A search longer than `SAVED_LIMIT`** (4 KiB) isn't shown. A key ends at 1,024 bytes,
+  and a glob picked from one is at most three times as long. Each frame measures what it
+  cuts, so a hostile line would hold up the screen.
 - **A damaged line isn't shown.** `saved` skips one whose text doesn't split back into its
   own bucket and glob: `{"bucket":"a/b","glob":"c"}` would show as `a/b/c` and open
   bucket `a`.
@@ -4307,7 +4317,10 @@ Access = Usual             the SDK's own chain: the environment, AWS_PROFILE or 
        | Unsigned          no credentials: a public bucket
 ```
 
-It starts at `Usual`. The choices are `Usual`, each profile's name in order, and
+It starts at `Usual`, which reads "AWS default", or the name of the profile that
+`AWS_PROFILE` says, unless keys in the environment come before that. That profile is then
+one choice and not two. A name that is too long is cut in its middle, since those that
+begin alike differ at their ends. The choices are `Usual`, each profile's name in order, and
 `Unsigned`, which reads "no credentials". The names come from the SDK's own reader
 (`aws_config::profile::load`), so `AWS_CONFIG_FILE` counts. Until it has read the files,
 and if it can't, there are the two.
@@ -4318,14 +4331,16 @@ and if it can't, there are the two.
   in the app without it. It is one control and not two, since the choices exclude each
   other.
 - `Profile` gives the client that profile's own provider
-  (`ProfileFileCredentialsProvider`). `ConfigLoader::profile_name` alone doesn't do: the
+  (`ProfileFileCredentialsProvider`), which asks for an SSO profile's keys, or a role's,
+  with the TLS client, the region and the FIPS and dual-stack flags of the connection. `ConfigLoader::profile_name` alone doesn't do: the
   chain asks the environment first, so a stale `AWS_ACCESS_KEY_ID` would win over the
   profile that was picked.
 - s3glob never asks for a key, and stores none.
 
 **The options hold for whatever is chosen**, the rest of the command line included:
 `--region`, `--force-path-style`, `--delimiter`. `--no-sign-request` makes `Unsigned` the
-only choice, for a picked row too, as a promise that no credential is sent. There is no
+only choice, for a picked row too, as a promise that no credential is sent. No words then
+name another choice. There is no
 control for the region or the endpoint: S3 names a bucket's region, and an endpoint is
 in the profile (`endpoint_url`) or the environment.
 
@@ -4351,21 +4366,24 @@ The log's `sign_in` (*History across runs*), which every app writes, for an argu
   the variable's profile would be a guess: keys in the environment win over it, and
   `{"profile":…}` means that profile whatever the environment has.
 - A profile's name is written, and nothing out of the profile. It is no secret, and
-  whoever can change the log can change `~/.aws` too. One that is no longer in `~/.aws` is
-  refused as one without credentials.
+  whoever can change the log can change `~/.aws` too. One that isn't in `~/.aws`, an empty
+  name too, is refused as one without credentials, before all else, since the endpoint it
+  had is gone with it.
 - It is not part of the `Place`: an open bucket's history shows all its lines,
   however it was signed in to.
 
 **A row is never connected to where the log says.** The client's endpoint comes from
-the options, the environment and `~/.aws`, as ever. Before anything is sent, `connect`
-settles two things, in this order:
+the options, the environment and `~/.aws`, as ever. Before anything is sent,
+`connect::checked` settles these, in this order:
 
 1. An endpoint is set that the SDK can't use: `BadEndpoint`. The SDK's own resolver
    (`config::endpoint::DefaultResolver`) is asked for it with a plain bucket's name, a
    plain region, and the FIPS and dual-stack flags that are in force, so only the endpoint
    can be at fault. It takes only an `http` or `https` address, so each that passes has a
    `Place`, and "no place" is never compared as if it were AWS.
-2. The row's endpoint isn't the client's, both as `Place` has them: `OtherEndpoint`.
+2. The bucket's name is one that the SDK can't use: `BadName`. The same resolver is asked,
+   with that name.
+3. The row's endpoint isn't the client's, both as `Place` has them: `OtherEndpoint`.
    Neither credentials nor a request go to a host that was read from a file, and the search
    doesn't run on another store's bucket of the same name.
 
@@ -4405,27 +4423,29 @@ its codes below are from S3's list of errors.
 
 **The screen refuses no bucket and glob that the argument would have listed.** A denied
 lead shows that nothing can be listed only if the engine asks for the lead too, and it
-does, first, unless an alternation follows it: for `{alice,bob}/*` it asks for `alice/`
-and for `bob/`. So `AccessDenied` is no refusal when an alternation follows the lead, or
+does, first, unless an alternation or a class follows it: for `{alice,bob}/*` it asks for `alice/`
+and for `bob/`. So `AccessDenied` is no refusal when one of those follows the lead, or
 when the glob doesn't parse. The bucket opens, and its screen says what S3 says, as with
 the argument. The parser's parts tell (`Matcher::asks_for_lead`). The one difference left is a
 network that fails for a while: this screen gives up sooner, and Enter tries again.
 
-`connect::Refusal::of` is the one decider, from the SDK's error to a closed set. `status`
-has the words.
+`connect::Refusal::of` is the one decider, from an SDK error to a closed set; what is
+refused before anything is sent is `checked`'s. `status` has the words.
 
 | `Refusal` | When | The first line | The second line |
 | --- | --- | --- | --- |
-| `NoSuchBucket` | `NoSuchBucket`, `InvalidBucketName` | "There is no bucket named “logz”" | |
-| `NotAllowed` | `AccessDenied`, `AllAccessDisabled`, for a lead that the engine asks for | "You may not list s3://team"; unsigned, "s3://team is not public" | "If you may list part of it, type that part too: team/dir/". Unsigned: "Choose the credentials to use (Tab, then ←→)" |
-| `NoCredentials` | the chain or the profile has none (`CredentialsNotLoaded`) | "No AWS credentials were found" | "Choose a profile, or “no credentials” for a public bucket (Tab, then ←→)" |
-| `CredentialsFailed` | there are some and they can't be loaded (any other `CredentialsError`), an SSO login that has ended among them | "Your AWS credentials could not be loaded" | the detail, and "With SSO, run `aws sso login` first" |
+| `NothingNamed` | the text has no bucket | "Type a bucket, or a bucket and a glob: my-bucket/logs/*.gz" | |
+| `NoSuchBucket` | `NoSuchBucket`, `InvalidBucketName` | "There is no bucket named “logz”" | "Correct the name, then press Enter" |
+| `NotAllowed` | `AccessDenied`, `AllAccessDisabled`, for a lead that the engine asks for | "You may not list s3://team"; unsigned, "s3://team is not public" | "If you may list part of it, type that part too: team/dir/". Unsigned: "Choose the credentials to use (Tab, then ←→)", or under `--no-sign-request` that s3glob was started with it |
+| `NoCredentials` | the chain or the profile has none (`CredentialsNotLoaded`) | "No AWS credentials were found"; of a profile, "~/.aws has no profile “work”, or no credentials in it" | "Choose a profile, or “no credentials” for a public bucket (Tab, then ←→)" |
+| `CredentialsFailed` | there are some and they can't be loaded (any other `CredentialsError`), an SSO login that has ended among them | "Your AWS credentials could not be loaded" | "With SSO, run `aws sso login` first.", then the detail |
+| `HelperFailed` | the profile's `credential_process` gave none | "Could not sign in: " and the guard's own words (*Credentials*), over both lines | |
 | `Expired` | `ExpiredToken`, `TokenRefreshRequired` | "Your AWS credentials have expired" | "Renew them, then press Enter" |
 | `Rejected` | `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `InvalidToken` | "S3 did not accept your credentials" | the detail |
 | `Unreachable` | no answer: no network, no such host, refused, TLS, a time limit | "Could not reach S3", or "Could not reach http://minio:9000" | the detail |
 | `WrongRegion` | `PermanentRedirect`, `AuthorizationHeaderMalformed`, `IllegalLocationConstraintException`, with no region named | "The bucket is in another region" | "Start s3glob with --region" |
 | `BadEndpoint` | the SDK's resolver refuses the endpoint that is set: no address, one with a query, or with FIPS | "The endpoint that is set can't be used" | "Look at AWS_ENDPOINT_URL, and at endpoint_url in ~/.aws/config" |
-| `BadName` | a `ResolveEndpointError` after that: the SDK reads a name as an ARN | "“arn:aws:s3:::my-bucket” is not a bucket s3glob can open" | the detail |
+| `BadName` | the resolver takes the endpoint and refuses the name: the SDK reads it as an ARN | "“arn:aws:s3:::my-bucket” is not a bucket s3glob can open" | the detail |
 | `OtherEndpoint` | a picked row's isn't the present one | "That search was at http://minio:9000, and s3glob now uses AWS" | "Start it with AWS_ENDPOINT_URL set, or choose the profile that has it" |
 | `Other` | anything else, throttling, a clock that is wrong and a panic among them | "Could not open s3://logs" | the detail |
 
@@ -4449,12 +4469,29 @@ never takes the connection is given up at the SDK's time limit for connecting, b
 persistence/056. One that takes it and then says nothing has no limit: the seconds show,
 and Esc stops it.
 
-**Helper programs.** A profile's `credential_process` runs in every command, by
-persistence/057, as it does in the AWS CLI. An app opened from Finder has the `PATH` of
+**Helper programs.** A profile's `credential_process` runs in every command, as it does in
+the AWS CLI. An app opened from Finder has the `PATH` of
 `launchd` (`/usr/bin:/bin:/usr/sbin:/sbin`), so a helper named without its directory
-isn't found. s3glob doesn't run a login shell to learn the `PATH`: that starts whatever
-the person's shell does, and can hang. `CredentialsFailed` then says "Give
-credential_process its full path in ~/.aws/config". An SSO profile needs no program.
+isn't found, and the guard's words say to give its full path. s3glob doesn't run a login
+shell to learn the `PATH`: that starts whatever
+the person's shell does, and can hang. An SSO profile needs no program.
+
+**A helper that may ask something.** One can ask for a code, in the terminal or by a
+dialog, and has a minute. So the attempt stops before the first request that could run it
+(S19), and only when the credentials come from a profile that has one:
+
+- **In a window** it goes on at once. From the third second the second line says "Waiting
+  for the profile's credential_process, which may ask you for something".
+- **In a terminal the helper reads the keys that s3glob reads**, and what it writes draws
+  over the screen. So `Flow::LendTerminal` asks the app to put the terminal back as it was
+  and to stop reading it, and `Input::TerminalLent` lets the helper run. The normal screen
+  says "Connecting to s3://b: running the profile's credential_process, which may ask you
+  for something. Ctrl-C quits." Esc is the helper's meanwhile. The terminal stays lent until the attempt
+  is over: the SDK runs the helper within the first request, and doesn't say when it has
+  ended. Then the screen, or the bucket's own, takes the terminal again.
+- **A helper that is given up still runs, and still reads.** Nothing stops its process, so
+  the terminal can't be taken back: `Flow::Fail` ends the app with the reason, as with an
+  argument.
 
 #### What holds it
 
@@ -4470,37 +4507,38 @@ credential_process its full path in ~/.aws/config". An SSO profile needs no prog
 
 | Invariant | Test | The fault it catches |
 | --- | --- | --- |
-| Every state has an answer to every event | `start_table_is_exhaustive`: S1 to S18 over each state, focus and `KeyClass` | an Enter that starts a second attempt; a pasted `q` that quits while it connects |
-| A stopped attempt never opens a bucket, and sends nothing more | `a_stopped_attempt_is_over`: Esc at each await of the attempt, over a fake S3; its run drains and no request follows | an attempt that is detached and not cancelled |
-| A `Driver` starts only from a bucket that answered, with its own glob and listings. For an argument, one whose `HEAD` was refused but named a region has answered | type: `Connected`, and `Config` that only the core makes; `what_is_picked_is_what_opens` compares bucket, glob, options and access | a pick that opens with the text typed before it |
-| What the box does is what the argument does | `the_box_takes_what_the_argument_takes`: one table of texts through both | a second parser |
-| A row's text reads back as its bucket and glob | the same property test as the log's, with buckets and globs of any characters | a glob that starts with `/`; a bucket that holds one |
-| Nothing is sent to an endpoint out of the log | `a_saved_endpoint_is_only_compared`: a fake S3 at the present endpoint and one at the row's; neither hears of it. Over each source of the present one: `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3`, a profile's `endpoint_url` and its `s3` section, and with `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS` | the row's endpoint given to the client; a comparison after the `HEAD`; an address with no host compared as AWS |
-| `Unsigned` sends no credential, and `--no-sign-request` holds for a picked row | `no_credentials_means_none`: no `Authorization` header, with keys in the environment: for a row that has a profile under the option, and for a line without `sign_in` picked with "no credentials" chosen, also after a row that says `usual` was picked and refused | a pick that overrules the option; an old line read as `Usual`, or as the row before it |
-| A picked profile is the one used | `a_profile_wins_over_the_environment` | `profile_name` alone |
+| Every key has an answer in every state | `start_key_table_is_exhaustive`: each focus, list and `KeyClass`; `nothing_else_acts_while_it_connects`: each key, click and text from each focus | an Enter that starts a second attempt; a pasted `q` that quits while it connects |
+| A stopped attempt never opens a bucket, and sends nothing more | type: `Connecting` holds the attempt's run and its answer; `nothing_else_acts_while_it_connects`: Esc drops the attempt | an attempt that is detached and not cancelled |
+| A `Driver` starts only from a bucket that answered, with its own glob and listings. For an argument, one whose `HEAD` was refused but named a region has answered | type: `Connected`, and `Config` that only the core makes; `what_is_picked_is_what_opens` compares bucket, glob and access | a pick that opens with the text typed before it |
+| What the box does is what the argument does | `the_box_takes_what_the_argument_takes`: texts through both | a second parser |
+| A row's text reads back as its bucket and glob, and its endpoint is one that `Place::of` gives | `prop_a_saved_search_reads_back`: damaged buckets, globs and endpoints | a glob that starts with `/`; a bucket that holds one; a password on the screen |
+| Nothing is sent to an endpoint out of the log | `a_saved_endpoint_is_only_compared`: an S3 at the present endpoint and one at the row's, over each source of the present one | the row's endpoint given to the client; a comparison after the `HEAD` |
+| `Unsigned` sends no credential, and `--no-sign-request` holds for a picked row | `a_profile_wins_over_the_environment`, with keys in the environment; `a_row_never_signs_against_a_choice` | a pick that overrules the option; an old line read as `Usual`, or as the row before it |
+| A picked profile is the one used, an SSO profile too | `a_profile_wins_over_the_environment` | `profile_name` alone |
 | The log holds no secret; old and new lines are read by old and new programs | `a_line_holds_only_its_fields`, `a_line_of_either_age_reads` | a field that is required |
-| The list is the newest line of each search | `prop_the_log_is_the_newest_line_of_each_query`, asked for all places too | another bucket's line that hides one |
-| Every error the SDK gives has its reason | `each_refusal_has_its_reason`: canned answers for each code above, `HEAD`'s and the listing's; no credentials; a dead port; an endpoint with no host, one with a query and an ARN as the name. It asserts that the words hold neither `Error {` nor a header, nor the password that each endpoint has | the 404 for an unknown key read as no bucket; an ARN blamed on the endpoint |
-| It refuses nothing that the argument would have listed | `what_the_argument_lists_opens`: a fake S3 that allows one prefix, and a table of globs with alternations, classes and wildcards. Each that the engine finds a match for opens | a probe of the lead alone |
+| The list is the newest line of each search | `prop_the_log_is_the_newest_line_of_each_query`, for all places too | another bucket's line that hides one |
+| Every error the SDK gives has its reason | `each_refusal_has_its_reason`: an S3 that answers each code; `each_failure_to_ask_has_its_reason`: no credentials, helpers, a dead port, endpoints and names that the SDK refuses. The words hold no debug text, and no endpoint's password | the 404 for an unknown key read as no bucket; an ARN blamed on the endpoint |
+| It refuses nothing that the argument would have listed | `prop_a_denied_lead_is_the_end_of_it`: the engine over a store that denies the lead, for globs of every part; `what_the_argument_lists_opens` | a probe of the lead alone |
 | A refusal loses nothing typed | `a_refusal_keeps_the_text`, its undo and the sign-in included | a box made anew |
-| Both apps show the same | the cases of `app::agreement` gain the start screen's, the hint while it connects from the box among them; the TUI's fit 80 by 24 (`the_start_screen_fits_80_columns`, every refusal included) | words of an app's own |
-| The TUI enters and restores the terminal once, over both screens | `tests/tui_pty.rs`: no argument, a signal while it connects to a port that never answers; and a pick that opens | a terminal left raw |
-| Every way out works before there is a `Driver` | the GUI's `every_way_out_leaves_whole_files_and_the_log` gains the two states | a close that waits for an attempt |
+| A helper runs only once it has the terminal | type: the attempt awaits `HelperGate`; `a_helper_waits_for_the_terminal` | keys split between two readers |
+| The words name only keys that act, and fit 80 columns | `the_words_fit_80_columns_and_name_keys_that_act`: each state's hints, and every refusal | a hint for a list with no row |
+
+The cases that turn on the environment or `~/.aws` run `checked` in a process of their
+own, which has a home and an environment of the test's and nothing of the person's.
 
 #### Its changes
 
 Smallest first. Each builds, passes the gate, and brings the sections it makes false up to
-date. They rest on three others: persistence/056, by which `platform_tls` honours the time
-limit for connecting; persistence/057, which turns on the SDK's `credential_process`; and
-the GUI's text boxes.
+date.
 
-1. `app::start`, with `query_log::saved`, `Access::Profile`, `checked`, `Refusal` and its
-   words, the endpoint given to the client, and its scenarios in `app::testing`. After the
-   text boxes' core commit: `Keymap`, `TextAct`, and the `LineBox`'s selection and undo.
-2. The TUI: `pattern` is optional, `tui::start` draws and loops. *TUI* and the README.
-3. The GUI, after its text box: `shell::State::Start`, over the loop, the `list::List`,
-   the `text_box` and the key routing that `Screen` has. `NO_BUCKET` goes.
-4. The GUI: an argument that can't be connected to lands on the start screen, by a first
+1. The TUI: `pattern` is optional, `tui::start` draws and loops. *TUI* and the README.
+   `tests/tui_pty.rs` gains no argument, a signal while it connects, a pick that opens, and
+   a helper that reads the terminal.
+2. The GUI, after its text box: `shell::State::Start`, over the loop, the `list::List`,
+   the `text_box` and the key routing that `Screen` has. `NO_BUCKET` goes. The cases of
+   `app::agreement` gain the start screen's, and `every_way_out_leaves_whole_files_and_the_log`
+   its two states.
+3. The GUI: an argument that can't be connected to lands on the start screen, by a first
    text and a first refusal in `StartConfig`. `shell::State::Failed` goes.
 
 Left out: filtering the list by what is typed, which can come later; a way back to the
@@ -6864,7 +6902,7 @@ exactly the fields above, built field by field. The core gains `serde_json` and
   SDK's own chain, `AWS_PROFILE` included; `"none"`, no credentials; or
   `{"profile":"work"}`, that profile. It never says which credentials the chain found.
   **A line without it, or with a value that the reader doesn't know, doesn't say, and is
-  shown all the same**: `None`, which isn't `"usual"`. It is no part of the `Place`, so
+  shown all the same** if it is good JSON, as every line has to be: `None`, which isn't `"usual"`. It is no part of the `Place`, so
   an app shows its bucket's lines however they were signed in to.
 - `at` is when the run ended or was replaced, by the session's clock, in whole
   seconds. It only gives the words their age; one in the future reads "just now".
@@ -6969,7 +7007,7 @@ it is too big, then writes what is queued, one call at a time, each in
 | --- | --- |
 | Whether there is a log, and where | `query_log::path`, from `GlobalOpts::history` and the environment |
 | Whose lines an app shows | `Place::of`, and equality |
-| What the log says | `query_log::newest` |
+| What the log says | `query_log::last_lines`, for `newest` and `saved` |
 | Whether a run is written | `session::history`'s one function that sends to the queue, which H2, H5, H6 and H14 call |
 
 | Invariant | Enforced by |
@@ -8932,7 +8970,8 @@ holds a bounded buffer of the last `CAPTURE_LINES` lines:
 `std::eprintln`, `std::eprint`, `std::println` and `std::print`, and
 `dbg_macro` is denied. Every line of text the crate writes to stderr goes
 through `stderr_capture`; progress bars draw directly and are hidden
-under `tui`. `setup_logging`'s report of a bad logging directive and `message_err!`
+under `tui`. Its `write_line` marks each control character with `�`, since a line can
+quote what others chose: a bucket's name out of the query log, or a server's words. `setup_logging`'s report of a bad logging directive and `message_err!`
 use its `write_line`. The CLI writes its results with `writeln!` on a
 locked stdout, so no production code needs an exception. The prints left
 in test diagnostics (rstest's `#[trace]`, debug prints in
@@ -9413,6 +9452,9 @@ core*), here `app::…`, and its `stop`, the stop signals; what needs the termin
   deadline, the stale-size mark), with fields private to
   this module and read-only accessors. `Input`, with `Selected`, `Target`,
   `Viewport` and `RowRef`, is what it is told, and its `Flow` what it answers.
+- `app::start`: `Start`, the screen before there is a bucket: its box, its sign-in
+  control, its list and its attempt to connect; `poll_input`, `next_input` and `apply`,
+  as a `Driver` has them, over an `Input` and a `Flow` of its own.
 - `app::status`: the deciders and wording of the status line, the
   results title and the history's entries, `status::age`, `current_hints`, and
   `Fit`, the app's measure of a line.
@@ -9481,8 +9523,10 @@ Elsewhere in the core:
   `Recorder` a `RunningQuery` carries. Its fields are private to it, and
   its only mutators are `History::begin`, `History::keep`, `History::adopt` and
   the `Recorder`.
-- `query_log`: `LogLine`, `Place`, `SignIn`, `newest`, `path`, and the task that reads the
-  log and writes to it.
+- `query_log`: `LogLine`, `Place`, `SignIn`, `newest`, `saved` with `Saved`, `path`, and
+  the task that reads the log and writes to it.
+- `connect`: `connect` and `checked`, which make a `Connected`; `Access`; and `Refusal`,
+  why a bucket didn't open.
 - `stderr_capture` (crate level, since `main`'s hook, `setup_logging` and
   `progress` use it): the held-output buffer.
 

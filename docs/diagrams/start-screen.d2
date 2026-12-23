@@ -15,6 +15,7 @@ start: "app::start::Start" {
   choosing -> connecting: "Enter in the box;\na row picked, by Enter or a click"
   connecting -> choosing: "refused"
   connecting -> choosing: "Esc"
+  connecting -> connecting: "a credential_process is next:\nin the TUI, the terminal is lent first"
 }
 
 query_log: "query_log\nevery bucket's searches, which each Driver adds to;\na line's endpoint is only compared" {shape: cylinder}

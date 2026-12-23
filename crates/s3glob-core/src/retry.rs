@@ -108,6 +108,11 @@ impl<E> RetryError<E> {
         &self.source
     }
 
+    /// Whether S3 answered, and asking again wouldn't change what it said.
+    pub(crate) fn was_refused(&self) -> bool {
+        self.exhausted.is_none() && matches!(*self.source, SdkError::ServiceError(_))
+    }
+
     fn after_retries(&self) -> String {
         match self.exhausted {
             Some(Class::Throttling { .. }) => {
@@ -235,6 +240,18 @@ impl Retrier {
                 }),
             }),
         }
+    }
+
+    /// One of its own with these settings, but at most `most` retries.
+    pub(crate) fn with_retries_at_most(&self, most: u32) -> Self {
+        let Inner {
+            max_retries,
+            max_backoff,
+            ceiling,
+            permits: _,
+            state: _,
+        } = &*self.inner;
+        Retrier::new(*ceiling, most.min(*max_retries), *max_backoff)
     }
 
     /// Run `op` (one S3 request) until it succeeds, fails with an error

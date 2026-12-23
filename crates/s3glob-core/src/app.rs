@@ -8,7 +8,8 @@
 //! what it and a click do, [`line_edit`] the text boxes, [`limit`] the limit
 //! control's number, [`sheet`] what a download will take, [`downloads`] the
 //! ones started, [`marks`] the marked files, [`scroll`] a list's window, and
-//! [`status`] the words. Nothing here names a toolkit or counts in pixels or
+//! [`status`] the words. [`start`] is the screen before there is a bucket,
+//! which hands over what a driver starts from. Nothing here names a toolkit or counts in pixels or
 //! cells: an app says how wide a text is through [`status::Fit`].
 
 pub mod downloads;
@@ -20,6 +21,7 @@ pub mod line_edit;
 pub mod marks;
 pub mod scroll;
 pub mod sheet;
+pub mod start;
 pub mod state;
 pub mod status;
 #[cfg(any(test, feature = "test-support"))]

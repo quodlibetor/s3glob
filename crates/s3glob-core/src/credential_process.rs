@@ -17,14 +17,14 @@ use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{
     ProvideCredentials, Result as ProviderResult, SharedCredentialsProvider, future,
 };
-use aws_runtime::env_config::file::EnvConfigFiles;
 use aws_sdk_s3::config::IdentityCache;
-use aws_types::os_shim_internal::{Env, Fs};
+use aws_types::os_shim_internal::Env;
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 use tracing::debug;
 
+use crate::connect::Access;
 use crate::run_control::{ErrorPolicy, Lost, RunControl};
 use crate::spawn::spawn_until_cancelled;
 
@@ -43,21 +43,79 @@ const FAILURE_ANSWERS_FOR: Duration = Duration::from_secs(1);
 /// cache keeps those that name no expiry.
 const UNTAKEN_KEPT_FOR: Duration = Duration::from_secs(15 * 60);
 
-/// `config`, with credentials that quote no helper, and run it once at a time.
-/// One without any, as under `--no-sign-request`, is returned as it is.
-pub(crate) async fn guard(config: SdkConfig) -> SdkConfig {
-    if config.credentials_provider().is_none() {
-        return config;
-    }
-    // Files that can't be read are the SDK's to report.
-    let profiles =
-        aws_config::profile::load(&Fs::real(), &Env::real(), &EnvConfigFiles::default(), None)
-            .await
-            .ok();
-    guard_for(config, profiles.is_some_and(|all| names_a_helper(&all)))
+/// Whether credentials come from a program that s3glob starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Helper {
+    Yes,
+    No,
 }
 
-fn guard_for(config: SdkConfig, helper: bool) -> SdkConfig {
+/// Why the profile's `credential_process` gave no credentials, in words that
+/// quote nothing it printed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HelperFailed {
+    words: String,
+    still_runs: bool,
+}
+
+impl HelperFailed {
+    /// Whether it was given up: nothing stops its process then.
+    pub(crate) fn still_runs(&self) -> bool {
+        self.still_runs
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn sample(words: &str, still_runs: bool) -> Self {
+        HelperFailed {
+            words: words.to_owned(),
+            still_runs,
+        }
+    }
+}
+
+impl fmt::Display for HelperFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.words)
+    }
+}
+
+impl Error for HelperFailed {}
+
+/// `config`, with credentials that quote no helper, and run it once at a time.
+/// One without any, as under `--no-sign-request`, is returned as it is.
+/// `profiles` are those of `access`.
+pub(crate) fn guard(
+    config: SdkConfig,
+    access: &Access,
+    profiles: Option<&ProfileSet>,
+) -> (SdkConfig, Helper) {
+    let asks_profile = match access {
+        Access::Usual => !has_keys(&Env::real()),
+        Access::Profile(_) => true,
+        Access::Unsigned => false,
+    };
+    let helper = if asks_profile && profiles.is_some_and(names_a_helper) {
+        Helper::Yes
+    } else {
+        Helper::No
+    };
+    (guard_for(config, helper), helper)
+}
+
+/// Whether the environment has the keys that the SDK's chain takes before any
+/// profile's.
+fn has_keys(env: &Env) -> bool {
+    let set = |name| env.get(name).is_ok_and(|value| !value.trim().is_empty());
+    set("AWS_ACCESS_KEY_ID") && (set("AWS_SECRET_ACCESS_KEY") || set("SECRET_ACCESS_KEY"))
+}
+
+/// The profile that `AWS_PROFILE` names, if the chain comes to it.
+pub(crate) fn usual_profile(env: &Env) -> Option<String> {
+    let name = env.get("AWS_PROFILE").ok()?;
+    (!name.is_empty() && !has_keys(env)).then_some(name)
+}
+
+fn guard_for(config: SdkConfig, helper: Helper) -> SdkConfig {
     let Some(inner) = config.credentials_provider() else {
         return config;
     };
@@ -65,7 +123,7 @@ fn guard_for(config: SdkConfig, helper: bool) -> SdkConfig {
     let builder = config.into_builder();
     // Only with a helper: the SDK's limit is what ends the wait for a machine
     // role's address where nothing answers there.
-    if !helper {
+    if helper == Helper::No {
         return builder
             .credentials_provider(SharedCredentialsProvider::new(unquoted))
             .build();
@@ -109,7 +167,10 @@ impl Unquoted {
             .provide_credentials()
             .await
             .map_err(|err| match helper_failure(&err) {
-                Some(words) => CredentialsError::provider_error(words),
+                Some(words) => CredentialsError::provider_error(HelperFailed {
+                    words,
+                    still_runs: false,
+                }),
                 None => err,
             })
     }
@@ -258,10 +319,13 @@ async fn run_helper(inner: &Unquoted, renews: bool) -> Result<Credentials, Failu
         answer = timeout(HELPER_LIMIT, inner.credentials()).await;
     }
     let given_up = |_| {
-        Err(CredentialsError::provider_error(format!(
-            "the profile's credential_process, and any role it is for, gave no credentials \
-             within {HELPER_LIMIT:?}"
-        )))
+        Err(CredentialsError::provider_error(HelperFailed {
+            words: format!(
+                "the profile's credential_process, and any role it is for, gave no credentials \
+                 within {HELPER_LIMIT:?}"
+            ),
+            still_runs: true,
+        }))
     };
     answer
         .unwrap_or_else(given_up)
@@ -320,13 +384,14 @@ mod tests {
     use assert_fs::TempDir;
     use assert2::check;
     use aws_config::profile::ProfileFileCredentialsProvider;
-    use aws_runtime::env_config::file::EnvConfigFileKind;
+    use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
     use aws_sdk_s3::Client;
     use aws_sdk_s3::config::retry::RetryConfig;
     use aws_sdk_s3::config::{BehaviorVersion, Region};
     use aws_sdk_s3::error::DisplayErrorContext;
     use aws_smithy_types::DateTime;
     use aws_smithy_types::date_time::Format;
+    use aws_types::os_shim_internal::Fs;
     use futures::future::join_all;
     use rstest::rstest;
 
@@ -359,7 +424,7 @@ mod tests {
     }
 
     async fn client(runs: &Path, script: &str) -> Client {
-        Client::new(&guard_for(config(runs, script).await, true))
+        Client::new(&guard_for(config(runs, script).await, Helper::Yes))
     }
 
     async fn one_run(runs: &Path, script: &str) -> OneRun {
@@ -517,6 +582,19 @@ mod tests {
         let before = std::time::Instant::now();
         drop(runtime);
         check!(before.elapsed() < Duration::from_secs(3));
+    }
+
+    /// `AWS_PROFILE` is named only where the chain comes to it.
+    #[test]
+    fn the_usual_profile_is_the_one_that_is_used() {
+        let named = |vars: &[(&str, &str)]| usual_profile(&Env::from_slice(vars));
+        let profile = ("AWS_PROFILE", "work");
+        let keys = [("AWS_ACCESS_KEY_ID", "k"), ("AWS_SECRET_ACCESS_KEY", "s")];
+        assert_eq!(named(&[profile]).as_deref(), Some("work"));
+        assert_eq!(named(&[profile, keys[0]]).as_deref(), Some("work"));
+        assert_eq!(named(&[profile, keys[0], keys[1]]), None);
+        assert_eq!(named(&[("AWS_PROFILE", "")]), None);
+        assert_eq!(named(&[]), None);
     }
 
     #[tokio::test]

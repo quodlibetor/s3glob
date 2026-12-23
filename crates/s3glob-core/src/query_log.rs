@@ -2,8 +2,9 @@
 //! read when they start (ARCHITECTURE.md § TUI § History § *History across
 //! runs*).
 //!
-//! [`LogLine`] is what a line holds, and [`Place`] whose it is. [`newest`] is
-//! the one decider for what the log says. [`Files`] makes every call on the
+//! [`LogLine`] is what a line holds, and [`Place`] whose it is. [`last_lines`]
+//! is the one decider for what the log says: [`newest`] of one place, and
+//! [`saved`] of all, for the start screen. [`Files`] makes every call on the
 //! files, and only the task that [`start`] spawns uses it, on the blocking
 //! pool: a disk that doesn't answer holds up nothing else.
 //!
@@ -25,7 +26,7 @@ use url::Url;
 
 use crate::connect::Access;
 use crate::listing::BucketIdentity;
-use crate::options::GlobalOpts;
+use crate::options::{GlobalOpts, PatternArg, split_pattern};
 use crate::run_control::{ErrorPolicy, Lost, RunControl};
 use crate::session::Clock;
 use crate::session::history::{Ended, Log, Partial, Past, RanAt};
@@ -42,11 +43,19 @@ const READ_LIMIT: u64 = 8 << 20;
 /// every input.
 const PAST_SHOWN: usize = 1000;
 
+/// The longest search, in bytes, that the start screen shows. A key ends at
+/// 1,024, and a glob that was picked from one has three for each character that
+/// it escapes, which leaves a bucket's name and the choices of a typed glob as
+/// much again. Each frame measures what it cuts, so a longer one, which only a
+/// damaged or a hostile log has, would hold up the screen.
+const SAVED_LIMIT: usize = 4096;
+
 /// Whose queries an app shows: the bucket's name, and its endpoint's scheme,
 /// host and port, `None` for AWS's own. An endpoint can hold a password, in
 /// its user information, path or query string, so the only one ever written
-/// comes from [`Place::of`]; one read back is only compared with it.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// comes from [`Place::of`]. One read back is only compared with that, and
+/// shown on the start screen if it is what [`Place::of`] would give.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(Debug))]
 pub(crate) struct Place {
     bucket: String,
@@ -73,6 +82,11 @@ impl Place {
             bucket: name.clone(),
             endpoint,
         })
+    }
+
+    /// `None` is AWS's own.
+    pub(crate) fn endpoint(&self) -> Option<&str> {
+        self.endpoint.as_deref()
     }
 }
 
@@ -116,7 +130,16 @@ impl SignIn {
     fn of(access: Access) -> Self {
         match access {
             Access::Usual => SignIn::Usual,
+            Access::Profile(name) => SignIn::Profile(name),
             Access::Unsigned => SignIn::Unsigned,
+        }
+    }
+
+    fn into_access(self) -> Access {
+        match self {
+            SignIn::Usual => Access::Usual,
+            SignIn::Profile(name) => Access::Profile(name),
+            SignIn::Unsigned => Access::Unsigned,
         }
     }
 }
@@ -177,6 +200,35 @@ impl LogLine {
         (!line.glob.is_empty()).then_some(line)
     }
 
+    /// Whether it is of a search that can be opened by its text. A damaged
+    /// line's could name another bucket than its own, and an endpoint that
+    /// [`Place::of`] never gives could hold a password.
+    fn reads_back(&self) -> bool {
+        let Place { bucket, endpoint } = &self.place;
+        if bucket.len() + self.glob.len() > SAVED_LIMIT {
+            return false;
+        }
+        let of_itself = Place::of(&BucketIdentity {
+            name: bucket.clone(),
+            region: None,
+            endpoint: endpoint.clone(),
+        });
+        let text = text_of(&self.place, &self.glob);
+        of_itself.as_ref() == Some(&self.place)
+            && split_pattern(&text).is_ok_and(|named| {
+                let PatternArg { bucket, glob } = named;
+                bucket == self.place.bucket && glob.as_ref() == Some(&self.glob)
+            })
+    }
+
+    fn into_saved(self) -> Saved {
+        Saved {
+            place: self.place.clone(),
+            access: self.sign_in.clone().map(SignIn::into_access),
+            past: self.into_past(),
+        }
+    }
+
     fn into_past(self) -> Past {
         let LogLine {
             at,
@@ -200,9 +252,58 @@ impl LogLine {
 }
 
 /// What the log says of `place`: the last line of each glob, the newest
-/// first, and at most `most` of them. Other places' lines go before anything
-/// is counted, or they would hide this one's or use up `most`.
+/// first, and at most `most` of them.
 fn newest(place: &Place, old: &[u8], current: &[u8], most: usize) -> Vec<Past> {
+    last_lines(old, current, |line| line.place == *place)
+        .take(most)
+        .map(LogLine::into_past)
+        .collect()
+}
+
+/// A search that an earlier app ran, in any bucket.
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) struct Saved {
+    pub(crate) place: Place,
+    /// `None` when its line doesn't say.
+    pub(crate) access: Option<Access>,
+    pub(crate) past: Past,
+}
+
+impl Saved {
+    /// The text that names it, as a person would type it.
+    pub(crate) fn text(&self) -> String {
+        text_of(&self.place, &self.past.glob)
+    }
+}
+
+fn text_of(place: &Place, glob: &str) -> String {
+    format!("{}/{glob}", place.bucket)
+}
+
+/// What the log says of every place: the last line of each search, the newest
+/// first, and at most `most` of them.
+fn saved(old: &[u8], current: &[u8], most: usize) -> Vec<Saved> {
+    last_lines(old, current, LogLine::reads_back)
+        .take(most)
+        .map(LogLine::into_saved)
+        .collect()
+}
+
+/// As [`saved`], of a log's text.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn saved_in(log: &str) -> Vec<Saved> {
+    saved(b"", log.as_bytes(), PAST_SHOWN)
+}
+
+/// The last line of each glob of a place, of those that `shown` keeps, the
+/// newest first. The others go before anything is counted, or they would hide
+/// these or use up the caller's limit.
+fn last_lines<'a>(
+    old: &'a [u8],
+    current: &'a [u8],
+    shown: impl Fn(&LogLine) -> bool + 'a,
+) -> impl Iterator<Item = LogLine> + 'a {
     let lines = [old, current]
         .into_iter()
         .flat_map(|file| file.split(|&b| b == b'\n'));
@@ -210,11 +311,8 @@ fn newest(place: &Place, old: &[u8], current: &[u8], most: usize) -> Vec<Past> {
     lines
         .rev()
         .filter_map(LogLine::read)
-        .filter(|line| line.place == *place)
-        .filter(|line| seen.insert(line.glob.clone()))
-        .take(most)
-        .map(LogLine::into_past)
-        .collect()
+        .filter(move |line| shown(line))
+        .filter(move |line| seen.insert((line.place.clone(), line.glob.clone())))
 }
 
 /// The person's own log, or `None` when it is turned off or the system names
@@ -271,6 +369,13 @@ struct Failure {
     error: io::Error,
 }
 
+impl Failure {
+    fn tell(&self) {
+        let Failure { file, error } = self;
+        debug!("the query log {} can't be used: {error}", file.display());
+    }
+}
+
 impl Files {
     fn new(log: PathBuf) -> Self {
         Files {
@@ -292,6 +397,18 @@ impl Files {
     /// log comes first: a rotation in between then gives the same lines
     /// twice, where the other order would miss them all.
     fn read_with(&self, place: &Place, between: impl FnOnce()) -> (Vec<Past>, Vec<Failure>) {
+        let (old, current, failed) = self.texts(between);
+        (newest(place, &old, &current, self.shown), failed)
+    }
+
+    /// What the files say of every place, and each that couldn't be read.
+    fn saved(&self) -> (Vec<Saved>, Vec<Failure>) {
+        let (old, current, failed) = self.texts(|| {});
+        (saved(&old, &current, self.shown), failed)
+    }
+
+    /// The old file and the log, doing `between` once the first is read.
+    fn texts(&self, between: impl FnOnce()) -> (Vec<u8>, Vec<u8>, Vec<Failure>) {
         let mut failed = Vec::new();
         let mut read = |file: &Path| {
             read_end(file, self.read_limit).unwrap_or_else(|error| {
@@ -305,7 +422,7 @@ impl Files {
         let current = read(&self.log);
         between();
         let old = read(&self.old);
-        (newest(place, &old, &current, self.shown), failed)
+        (old, current, failed)
     }
 
     /// Put the log in the old file's place, if it is too big. With the lock
@@ -420,6 +537,22 @@ fn create(options: &mut OpenOptions, file: &Path) -> Result<File, Failure> {
     .map_err(failure(file))
 }
 
+/// Read the searches of every place from the log at `path`, in a task of `run`.
+/// It writes nothing. Must be called inside a tokio runtime.
+pub(crate) fn read_saved(path: PathBuf, run: &RunControl) -> oneshot::Receiver<Vec<Saved>> {
+    let (read, saved) = oneshot::channel();
+    let token = run.root_token().clone();
+    let files = Files::new(path);
+    let work = async move {
+        let (saved, failed) = run_blocking(&token, Lost::Query, move || files.saved()).await;
+        failed.iter().for_each(Failure::tell);
+        // The app may have ended.
+        let _ = read.send(saved);
+    };
+    let _task = spawn_until_cancelled(run.root_token(), Lost::Query, work);
+    saved
+}
+
 /// The task that reads the log, then writes to it.
 pub(crate) struct QueryLog {
     /// What the log held for the app's place. It never comes from a disk that
@@ -460,10 +593,10 @@ async fn keep(
 ) {
     let mut said = false;
     // A warning would greet each quit on a home that can't be written to.
-    let mut say = |Failure { file, error }: Failure| {
+    let mut say = |failure: Failure| {
         if !said {
             said = true;
-            debug!("the query log {} can't be used: {error}", file.display());
+            failure.tell();
         }
     };
     let (past, failed) = {

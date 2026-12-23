@@ -443,7 +443,7 @@ fn main() {
 async fn run_daemon(
     opts: &Opts,
     socket: &std::path::Path,
-    bucket: &String,
+    bucket: &str,
     retrier: &mut Option<retry::Retrier>,
 ) -> Result<()> {
     let retrier = retrier.insert(new_retrier(&opts.global)?);

@@ -20,7 +20,16 @@ use super::limit::{LimitBox, NotALimit};
 use super::marks::MarkRefusal;
 use super::sheet::{self, PlannedSet, set_words};
 use super::state::{App, LimitShown};
+use crate::session::history::RanAt;
 use crate::session::{Ended, HistoryEntry, ListedAt, Partial, RunState};
+
+mod start;
+
+pub(crate) use start::refusal_line;
+pub use start::{
+    SIGN_IN, START_BOX, lent_words, no_searches, search_words, searches_title, sign_in_words,
+    start_hints, start_message,
+};
 
 /// How an app measures and draws text.
 pub trait Fit {
@@ -263,13 +272,7 @@ pub fn history_state(
             format!("{mark}{matches} · {incomplete} · {age}")
         }
         RunState::Past { ended, ran_at } => {
-            let ran = ago(ran_at.ago(now));
-            match ended {
-                Ended::Complete => format!("{mark}{matches} · ran {ran}"),
-                Ended::Incomplete(Partial::Cancelled | Partial::Failed) => {
-                    format!("{mark}{matches} · {incomplete} · ran {ran}")
-                }
-            }
+            format!("{mark}{matches} · {}", past_words(ended, ran_at, now))
         }
     };
     // Task 007 words each variant here, at the end of the line.
@@ -753,6 +756,36 @@ fn first_line(words: &str, fit: &dyn Fit, width: usize) -> String {
     line + HIDDEN
 }
 
+/// `name` in `width`, what doesn't fit cut out of its middle: names that begin
+/// alike differ at their ends.
+fn middle_cut(name: &str, fit: &dyn Fit, width: usize) -> String {
+    if fit.width(name) <= width {
+        return name.to_owned();
+    }
+    let symbols = fit.symbols(name);
+    let (mut from, mut to) = (0, symbols.len());
+    let joined = |from: usize, to: usize| {
+        let (start, end) = (symbols[..from].concat(), symbols[to..].concat());
+        format!("{start}{HIDDEN}{end}")
+    };
+    let mut cut = joined(from, to);
+    // The end has the odd one.
+    while from < to {
+        let at_end = symbols.len() - to <= from;
+        let (next_from, next_to) = if at_end {
+            (from, to - 1)
+        } else {
+            (from + 1, to)
+        };
+        let longer = joined(next_from, next_to);
+        if fit.width(&longer) > width {
+            break;
+        }
+        (from, to, cut) = (next_from, next_to, longer);
+    }
+    cut
+}
+
 fn news_words(news: &News) -> Said {
     match news {
         News::Live {
@@ -915,6 +948,17 @@ pub fn current_hints(app: &App) -> &'static [input::Hint] {
                 HasMarks::Yes
             },
         ),
+    }
+}
+
+/// How a query of an earlier app ended, and when.
+fn past_words(ended: Ended, ran_at: RanAt, now: ListedAt) -> String {
+    let ran = ago(ran_at.ago(now));
+    match ended {
+        Ended::Complete => format!("ran {ran}"),
+        Ended::Incomplete(Partial::Cancelled | Partial::Failed) => {
+            format!("{} · ran {ran}", state_word(RowsState::Incomplete))
+        }
     }
 }
 

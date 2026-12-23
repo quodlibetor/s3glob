@@ -105,6 +105,8 @@ pub struct S3GlobMatcher {
     part_res: Vec<String>,
     entity: EntityMatcher,
     lead: LiteralLead,
+    /// See [`Self::asks_for_lead`].
+    asks_for_lead: bool,
     max_parallelism: usize,
     min_prefixes: usize,
     max_prefixes: NonZeroUsize,
@@ -215,6 +217,7 @@ impl S3GlobMatcher {
         }
 
         let lead = LiteralLead::of(&parts);
+        let asks_for_lead = lead::asks_for_lead(&parts);
         let mut new_parts: Vec<glob::Glob> = Vec::new();
         for part in parts {
             if let Some(last) = new_parts.last_mut() {
@@ -243,6 +246,7 @@ impl S3GlobMatcher {
             part_res,
             entity,
             lead,
+            asks_for_lead,
             max_parallelism: 500,
             min_prefixes: DESIRED_MIN_PREFIXES,
             max_prefixes: DEFAULT_MAX_PREFIXES,
@@ -261,6 +265,13 @@ impl S3GlobMatcher {
     /// The text every match starts with, up to the pattern's first glob.
     pub fn literal_lead(&self) -> &LiteralLead {
         &self.lead
+    }
+
+    /// Whether the first listing is of the literal lead itself, so that one
+    /// who may not list that finds nothing. After an alternation it is of
+    /// longer texts: `alice/` and `bob/` for `{alice,bob}/*`.
+    pub(crate) fn asks_for_lead(&self) -> bool {
+        self.asks_for_lead
     }
 
     /// True if `key`, a key or a common prefix, matches this pattern.
