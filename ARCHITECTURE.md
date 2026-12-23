@@ -4410,7 +4410,8 @@ log that has all three gives its words and its sign-in. The row that ran last is
 and there are `PAST_SHOWN` at most. A row for each bucket would lose the globs.
 
 - The words are the history's (`status`: "42 matches · incomplete · ran 1d ago"), then the
-  sign-in if it isn't the usual one, then "at <endpoint>" for a store that isn't AWS's.
+  sign-in if the line has `none` or a profile, then "at <endpoint>" for a store that isn't
+  AWS's.
 - **The box never changes the list.** Enter in the box opens what is typed, whatever rows
   there are.
 - **A search longer than `SAVED_LIMIT`** (4 KiB) isn't shown. A key ends at 1,024 bytes,
@@ -4482,12 +4483,15 @@ The log's `sign_in` (*History across runs*), which every app writes, for an argu
   had chosen "no credentials", and to leave the control alone would use what an earlier row
   had put there. A value that this program doesn't know reads the same, and the line still
   shows.
-- **`usual` says that nothing was chosen**, and not which credentials that came to. A run
-  with `AWS_PROFILE` set writes it too. Picked in an app that was started without the
-  variable, it uses what that app's own chain finds, which may be nothing or another
-  account; then the bucket opens or refuses, and the control has the profiles. To write
-  the variable's profile would be a guess: keys in the environment win over it, and
-  `{"profile":…}` means that profile whatever the environment has.
+- **A run under `AWS_PROFILE` names that profile**, unless keys in the environment come
+  before it, as the control does (`credential_process::usual_profile`). Picked in an app
+  that was started without the variable, the row uses that profile. A profile that gives
+  no credentials of its own leaves the run to the rest of the chain, an instance role say;
+  its row is then refused, and the control has the other choices.
+- **`usual` is the SDK's own chain with no profile chosen for it**, and not which
+  credentials that came to. Picked, it uses what that app's own chain finds, which may be
+  nothing or another account; then the bucket opens or refuses, and the control has the
+  profiles.
 - A profile's name is written, and nothing out of the profile. It is no secret, and
   whoever can change the log can change `~/.aws` too. One that isn't in `~/.aws`, an empty
   name too, is refused as one without credentials, before all else, since the endpoint it
@@ -7098,9 +7102,11 @@ exactly the fields above, built field by field. The core gains `serde_json` and
 - **There is no version number.** A field's meaning never changes; a new meaning
   gets a new name. A reader ignores fields it doesn't know, and skips a line it
   can't read, one with an empty glob and one whose `end` it doesn't know.
-- `sign_in` is what was chosen to sign the requests with: `"usual"`, nothing, so the
-  SDK's own chain, `AWS_PROFILE` included; `"none"`, no credentials; or
-  `{"profile":"work"}`, that profile. It never says which credentials the chain found.
+- `sign_in` is what was chosen to sign the requests with: `"usual"`, the SDK's own chain
+  with no profile chosen; `"none"`, no credentials; or `{"profile":"work"}`, that profile,
+  picked on the start screen or named by `AWS_PROFILE`. A run under `AWS_PROFILE` still
+  signs with the SDK's own chain; only its line names the profile. It never says which
+  credentials the chain found.
   **A line without it, or with a value that the reader doesn't know, doesn't say, and is
   shown all the same** if it is good JSON, as every line has to be: `None`, which isn't `"usual"`. It is no part of the `Place`, so
   an app shows its bucket's lines however they were signed in to.
@@ -7208,6 +7214,7 @@ it is too big, then writes what is queued, one call at a time, each in
 | Whether there is a log, and where | `query_log::path`, from `GlobalOpts::history` and the environment |
 | Whose lines an app shows | `Place::of`, and equality |
 | What the log says | `query_log::last_lines`, for `newest` and `saved` |
+| What a line says of its sign-in | `SignIn::of`, with `credential_process::usual_profile` |
 | Whether a run is written | `session::history`'s one function that sends to the queue, which H2, H5, H6 and H14 call |
 
 | Invariant | Enforced by |
@@ -7222,6 +7229,7 @@ it is too big, then writes what is queued, one call at a time, each in
 **Tests**, each at the lowest layer that sees its rule:
 
 - In `query_log`: `a_line_holds_only_its_fields`, which compares the line's text;
+  `a_line_names_the_profile_that_was_chosen`, each access in each environment;
   `a_line_of_either_age_reads`, lines without `sign_in` and with values it doesn't
   know, and new lines through a copy of the `LogLine` without it; and
   `the_log_is_where_the_system_keeps_state`, a table over each system, whose name is an
@@ -7249,6 +7257,8 @@ it is too big, then writes what is queued, one call at a time, each in
   end before it returns, since a runtime waits for its blocking threads.
 - In `tests/tui_pty.rs`, `a_killed_tui_leaves_its_history_to_the_next`: a query
   completes, SIGKILL once its line is in the file, and the next start shows it.
+  `a_run_under_aws_profile_names_it`: the built program's line has the profile, and
+  the start screen's row says it.
 
 **What keeps tests off the person's log:**
 

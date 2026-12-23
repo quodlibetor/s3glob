@@ -19,12 +19,14 @@ use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use aws_types::os_shim_internal::Env;
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
 use url::Url;
 
 use crate::connect::Access;
+use crate::credential_process;
 use crate::listing::BucketIdentity;
 use crate::options::{GlobalOpts, PatternArg, split_pattern};
 use crate::run_control::{ErrorPolicy, Lost, RunControl};
@@ -113,9 +115,8 @@ struct LogLine {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(Debug))]
 enum SignIn {
-    /// Nothing was chosen in s3glob, so it was the SDK's own chain. With
-    /// `AWS_PROFILE` set too: keys in the environment win over that, so it
-    /// doesn't say which credentials were used.
+    /// The SDK's own chain, with no profile chosen for it: `AWS_PROFILE` names
+    /// none, or keys in the environment come before it.
     #[serde(rename = "usual")]
     Usual,
     /// No credentials.
@@ -127,9 +128,15 @@ enum SignIn {
 }
 
 impl SignIn {
-    fn of(access: Access) -> Self {
+    /// What the line of a search that signs as `access` says, in the
+    /// environment `env`. Under the usual credentials, the profile that
+    /// `AWS_PROFILE` chose is named: a row picked later then uses it, whatever
+    /// that app's environment has.
+    fn of(access: Access, env: &Env) -> Self {
         match access {
-            Access::Usual => SignIn::Usual,
+            Access::Usual => {
+                credential_process::usual_profile(env).map_or(SignIn::Usual, SignIn::Profile)
+            }
             Access::Profile(name) => SignIn::Profile(name),
             Access::Unsigned => SignIn::Unsigned,
         }
@@ -573,7 +580,7 @@ pub(crate) fn start(
     let (queue, queued) = mpsc::unbounded_channel();
     let (read, past) = oneshot::channel();
     let run = RunControl::new(ErrorPolicy::KeepGoing);
-    let sign_in = SignIn::of(access);
+    let sign_in = SignIn::of(access, &Env::real());
     let work = keep(Files::new(path), place, sign_in, run.clone(), read, queued);
     // Nothing reads this run's losses: the panic itself is reported.
     let _task = spawn_until_cancelled(run.root_token(), Lost::Query, work);

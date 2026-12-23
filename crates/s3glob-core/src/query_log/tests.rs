@@ -77,12 +77,12 @@ fn a_line_holds_only_its_fields() {
     for (ended, sign_in, says) in [
         (
             Ended::Complete,
-            SignIn::of(Access::Usual),
+            SignIn::of(Access::Usual, &Env::from_slice(&[])),
             r#""complete","sign_in":"usual""#,
         ),
         (
             Ended::Incomplete(Partial::Cancelled),
-            SignIn::of(Access::Unsigned),
+            SignIn::of(Access::Unsigned, &Env::from_slice(&[])),
             r#""cancelled","sign_in":"none""#,
         ),
         (
@@ -107,6 +107,27 @@ fn a_line_holds_only_its_fields() {
     }
     for no_host in ["minio:9000", "not a url", ""] {
         check!(place_of("logs", Some(no_host)) == None, "{no_host:?}");
+    }
+}
+
+#[test]
+fn a_line_names_the_profile_that_was_chosen() {
+    let profile = ("AWS_PROFILE", "work");
+    let keys = [("AWS_ACCESS_KEY_ID", "k"), ("AWS_SECRET_ACCESS_KEY", "s")];
+    let bare: &[(&str, &str)] = &[];
+    let named: &[(&str, &str)] = &[profile];
+    let keyed: &[(&str, &str)] = &[profile, keys[0], keys[1]];
+    let profile_of = |name: &str| SignIn::Profile(name.to_owned());
+    let picked = || Access::Profile("home".to_owned());
+    for (vars, usual) in [
+        (bare, SignIn::Usual),
+        (named, profile_of("work")),
+        (keyed, SignIn::Usual),
+    ] {
+        let says = |access| SignIn::of(access, &Env::from_slice(vars));
+        check!(says(Access::Usual) == usual, "{vars:?}");
+        check!(says(Access::Unsigned) == SignIn::Unsigned, "{vars:?}");
+        check!(says(picked()) == profile_of("home"), "{vars:?}");
     }
 }
 

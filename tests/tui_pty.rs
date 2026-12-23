@@ -232,6 +232,18 @@ impl Tui {
 
     /// Start it with these arguments.
     fn spawn(terminal: &Pty, stdin: Stdio, home: &Path, endpoint: &str, args: &[&str]) -> Self {
+        Self::spawn_with(terminal, stdin, home, endpoint, args, &[])
+    }
+
+    /// Start it with these arguments, and `env` in its environment too.
+    fn spawn_with(
+        terminal: &Pty,
+        stdin: Stdio,
+        home: &Path,
+        endpoint: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Self {
         // Not `env!`: CI runs these from an archive, where the path differs.
         let mut command = Command::new(assert_cmd::cargo::cargo_bin("s3glob"));
         command
@@ -244,6 +256,7 @@ impl Tui {
             .env("AWS_EC2_METADATA_DISABLED", "true")
             .env("AWS_REGION", "us-east-1")
             .env("TUI_PANEL_SELECT_CLIPBOARD", "none")
+            .envs(env.iter().copied())
             .stdin(stdin)
             .stdout(terminal.stdio())
             .stderr(terminal.stdio());
@@ -581,6 +594,39 @@ fn a_killed_tui_leaves_its_history_to_the_next() {
         let mut tui = Tui::at_home(&mut terminal, home.path(), endpoint, &["bucket"]);
         tui.read_until(&mut terminal, ran);
         assert!(tui.output.contains("a*"), "{:?}", tui.output);
+    });
+}
+
+/// The home has a profile, which the environment chooses.
+#[test]
+fn a_run_under_aws_profile_names_it() {
+    let home = TempDir::new().unwrap();
+    std::fs::create_dir(home.path().join(".aws")).unwrap();
+    let config = "[profile work]\naws_access_key_id = test\naws_secret_access_key = test\n";
+    std::fs::write(home.path().join(".aws/config"), config).unwrap();
+    let log = state_in(home.path()).join("queries.jsonl");
+    with_bucket(|endpoint| {
+        let mut terminal = Pty::open();
+        let stdin = terminal.stdio();
+        let env = [("AWS_PROFILE", "work")];
+        let args = ["bucket/a*"];
+        let mut tui = Tui::spawn_with(&terminal, stdin, home.path(), endpoint, &args, &env);
+        tui.read_until(&mut terminal, KEYBOARD_QUERY);
+        terminal.master.write_all(KEYBOARD_REPLY).unwrap();
+        tui.read_until(&mut terminal, "a-key");
+        // Ctrl-C, which waits for the log.
+        terminal.master.write_all(b"\x03").unwrap();
+        let status = tui.end(Some(&mut terminal), DEADLINE);
+        assert_eq!(status.code(), Some(0), "{:?}", tui.output);
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains(r#""sign_in":{"profile":"work"}"#),
+            "{logged:?}"
+        );
+
+        let mut terminal = Pty::open();
+        let mut tui = Tui::at_home(&mut terminal, home.path(), endpoint, &[]);
+        tui.read_until(&mut terminal, "profile work");
     });
 }
 
