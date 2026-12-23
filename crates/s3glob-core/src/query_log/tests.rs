@@ -46,7 +46,7 @@ fn files(dir: &TempDir, limit: u64) -> Files {
 }
 
 fn append(files: &Files, place: &Place, past: Past) {
-    let added = files.append(&LogLine::new(place, past));
+    let added = files.append(&LogLine::new(place, SignIn::Usual, past));
     check!(added.map_err(|f| f.error.to_string()) == Ok(()));
 }
 
@@ -69,29 +69,98 @@ fn a_line_holds_only_its_fields() {
         ran_at: ran_at(1_798_128_132),
         ..past("2026-*/*.gz", 42)
     };
-    let text = serde_json::to_string(&LogLine::new(&minio, run.clone())).unwrap();
+    let text = serde_json::to_string(&LogLine::new(&minio, SignIn::Usual, run.clone())).unwrap();
     check!(
-        text == r#"{"at":"2026-12-24T16:02:12Z","bucket":"logs","endpoint":"http://minio:9000","glob":"2026-*/*.gz","matches":42,"end":"complete"}"#
+        text == r#"{"at":"2026-12-24T16:02:12Z","bucket":"logs","endpoint":"http://minio:9000","glob":"2026-*/*.gz","matches":42,"end":"complete","sign_in":"usual"}"#
     );
-    for (ended, end) in [
-        (Ended::Complete, "complete"),
-        (Ended::Incomplete(Partial::Cancelled), "cancelled"),
-        (Ended::Incomplete(Partial::Failed), "failed"),
+    let work = SignIn::Profile("work".to_owned());
+    for (ended, sign_in, says) in [
+        (
+            Ended::Complete,
+            SignIn::of(Access::Usual),
+            r#""complete","sign_in":"usual""#,
+        ),
+        (
+            Ended::Incomplete(Partial::Cancelled),
+            SignIn::of(Access::Unsigned),
+            r#""cancelled","sign_in":"none""#,
+        ),
+        (
+            Ended::Incomplete(Partial::Failed),
+            work,
+            r#""failed","sign_in":{"profile":"work"}"#,
+        ),
     ] {
         let run = Past {
             ended,
             ..run.clone()
         };
-        let text = serde_json::to_string(&LogLine::new(&place("logs"), run.clone())).unwrap();
+        let line = LogLine::new(&place("logs"), sign_in.clone(), run.clone());
+        let text = serde_json::to_string(&line).unwrap();
         check!(
             text == format!(
-                r#"{{"at":"2026-12-24T16:02:12Z","bucket":"logs","glob":"2026-*/*.gz","matches":42,"end":"{end}"}}"#
+                r#"{{"at":"2026-12-24T16:02:12Z","bucket":"logs","glob":"2026-*/*.gz","matches":42,"end":{says}}}"#
             )
         );
         check!(newest(&place("logs"), b"", text.as_bytes(), 1) == [run]);
+        check!(LogLine::read(text.as_bytes()).unwrap().sign_in == Some(sign_in));
     }
     for no_host in ["minio:9000", "not a url", ""] {
         check!(place_of("logs", Some(no_host)) == None, "{no_host:?}");
+    }
+}
+
+/// Several versions of s3glob can share a log. The history shows every line,
+/// whatever it says of the sign-in, or if it doesn't.
+#[test]
+fn a_line_of_either_age_reads() {
+    const OLD: &str = r#"{"at":"2026-12-24T16:02:12Z","bucket":"logs","endpoint":"http://minio:9000","glob":"a/*","matches":42,"end":"failed"}"#;
+    let minio = place_of("logs", Some("http://minio:9000")).unwrap();
+    let run = Past {
+        ended: Ended::Incomplete(Partial::Failed),
+        ran_at: ran_at(1_798_128_132),
+        ..past("a/*", 42)
+    };
+    let shows = |line: &str| {
+        check!(
+            newest(&minio, b"", line.as_bytes(), 1) == std::slice::from_ref(&run),
+            "{line}"
+        );
+        LogLine::read(line.as_bytes()).unwrap().sign_in
+    };
+    check!(shows(OLD) == None);
+    for unknown in [
+        r#""keychain""#,
+        r#""Usual""#,
+        r#"{"sso":"work"}"#,
+        r#"{"profile":"work","role":"admin"}"#,
+        r#"{"profile":7}"#,
+        r#"["none"]"#,
+        "null",
+    ] {
+        let line = OLD.replace('}', &format!(r#","sign_in":{unknown}}}"#));
+        check!(shows(&line) == None, "{line}");
+    }
+
+    /// `LogLine` as it was before it had `sign_in`.
+    #[derive(Serialize, Deserialize)]
+    struct Older {
+        #[serde(with = "rfc3339")]
+        at: RanAt,
+        #[serde(flatten)]
+        place: Place,
+        glob: String,
+        matches: usize,
+        end: End,
+    }
+    for sign_in in [
+        SignIn::Usual,
+        SignIn::Unsigned,
+        SignIn::Profile("work".to_owned()),
+    ] {
+        let new = serde_json::to_string(&LogLine::new(&minio, sign_in, run.clone())).unwrap();
+        let read: Older = serde_json::from_str(&new).unwrap();
+        check!(serde_json::to_string(&read).unwrap() == OLD, "{new}");
     }
 }
 
@@ -221,7 +290,7 @@ fn what_is_written_is_read(steps: &[Do]) -> Result<(), TestCaseError> {
                 written.current.push((*p, past));
             }
             Do::Torn(g, at) => {
-                let line = LogLine::new(&places[0], past(&format!("g{g}"), i + 1));
+                let line = LogLine::new(&places[0], SignIn::Usual, past(&format!("g{g}"), i + 1));
                 let line = serde_json::to_vec(&line).unwrap();
                 raw(b"\n");
                 raw(&line[..at.index(line.len())]);
@@ -325,7 +394,8 @@ fn appends_and_a_rotation_lose_nothing() {
 #[test]
 fn a_log_is_rotated_once() {
     let dir = TempDir::new().unwrap();
-    let files = files(&dir, 100);
+    // One line is smaller, and two are larger.
+    let files = files(&dir, 150);
     let here = place("b");
     let fill = |globs: [&str; 2]| globs.map(|glob| append(&files, &here, past(glob, 1)));
     let globs = || -> Vec<String> { shown(&files, &here).into_iter().map(|p| p.glob).collect() };

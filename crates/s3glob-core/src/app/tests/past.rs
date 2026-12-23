@@ -135,7 +135,7 @@ async fn ending_logs_the_query_still_listing() {
     second.await;
     let written = lines(&log);
     assert_eq!(written.len(), 1, "{written:?}");
-    let says = format!(r#""glob":"p/**","matches":{PARK_AT},"end":"cancelled""#);
+    let says = format!(r#""glob":"p/**","matches":{PARK_AT},"end":"cancelled","sign_in":"none""#);
     assert!(written[0].contains(&says), "{written:?}");
     first.await;
     drop(h);

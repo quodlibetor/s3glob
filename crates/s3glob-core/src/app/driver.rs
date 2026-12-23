@@ -34,6 +34,7 @@ use super::sheet::{self, About, BoxHolds, Opener, Sheet, SheetSettings, StartReq
 use super::state::{App, BoxId};
 use crate::bucket::Bucket;
 use crate::cache::Cache;
+use crate::connect::Access;
 use crate::download::CommonDir;
 use crate::glob_matcher::{GlobOptions, LiteralLead, PrefixResult, pattern_for_match};
 use crate::listing::PageSource;
@@ -999,6 +1000,8 @@ pub struct Config<S> {
     pub(crate) glob: String,
     pub(crate) glob_options: GlobOptions,
     pub(crate) error_policy: ErrorPolicy,
+    /// How `objects` signs its requests, for the query log.
+    pub(crate) access: Access,
     /// The query log, `query_log::path`; `None` keeps no history across runs.
     pub(crate) log: Option<PathBuf>,
     /// Whose keys edit the texts.
@@ -1171,6 +1174,7 @@ impl<S: PageSource> Driver<S> {
             glob,
             glob_options,
             error_policy,
+            access,
             log,
             keymap,
         } = config;
@@ -1186,7 +1190,7 @@ impl<S: PageSource> Driver<S> {
         let place = Place::of(cache.identity());
         let (past, log) = match log.zip(place) {
             Some((path, place)) => {
-                let (log, task) = query_log::start(path, place, cache.clock());
+                let (log, task) = query_log::start(path, place, access, cache.clock());
                 session.log_to(log);
                 let QueryLog { past, run } = task;
                 (Some(past), Some(run))

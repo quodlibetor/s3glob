@@ -531,6 +531,8 @@ fn a_killed_tui_leaves_its_history_to_the_next() {
             tui.output.push_str(&String::from_utf8_lossy(&read));
         }
         assert!(!tui.output.contains(ran), "{:?}", tui.output);
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains(r#""sign_in":"usual""#), "{logged:?}");
         tui.signal(Signal::KILL);
         assert_eq!(
             tui.end(None, DEADLINE).signal(),

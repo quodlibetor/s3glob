@@ -4026,7 +4026,7 @@ A first text and a first refusal would be two more fields of `StartConfig`.
 
 **`Connected` is the only way on to a `Driver`**, as it is with an argument. Its fields
 are private, and it holds the bucket that answered, with its `Retrier`, the glob, the
-options, the log's path and, once the log has a use for it, the access. In a program only
+options, which say the access, and the log's path. In a program only
 `connect` makes one; in tests `app::testing` does too. The caller gives `connect` the `Retrier`, and so has its throttling summary
 after a failure as well.
 
@@ -4332,8 +4332,7 @@ in the profile (`endpoint_url`) or the environment.
 
 #### What a picked row connects with
 
-`LogLine` gains one field, `sign_in`, which every app writes, for an argument too. It is
-read as an `Option<Access>`.
+The log's `sign_in` (*History across runs*), which every app writes, for an argument too.
 
 ```text
 {"at":"…","bucket":"noaa-goes16","glob":"ABI*/*","matches":24,"end":"complete","sign_in":"none"}
@@ -4346,7 +4345,12 @@ read as an `Option<Access>`.
   had chosen "no credentials", and to leave the control alone would use what an earlier row
   had put there. A value that this program doesn't know reads the same, and the line still
   shows.
-- **An older program ignores the field** and shows the line as ever.
+- **`usual` says that nothing was chosen**, and not which credentials that came to. A run
+  with `AWS_PROFILE` set writes it too. Picked in an app that was started without the
+  variable, it uses what that app's own chain finds, which may be nothing or another
+  account; then the bucket opens or refuses, and the control has the profiles. To write
+  the variable's profile would be a guess: keys in the environment win over it, and
+  `{"profile":…}` means that profile whatever the environment has.
 - A profile's name is written, and nothing out of the profile. It is no secret, and
   whoever can change the log can change `~/.aws` too. One that is no longer in `~/.aws` is
   refused as one without credentials.
@@ -4475,7 +4479,7 @@ credential_process its full path in ~/.aws/config". An SSO profile needs no prog
 | Nothing is sent to an endpoint out of the log | `a_saved_endpoint_is_only_compared`: a fake S3 at the present endpoint and one at the row's; neither hears of it. Over each source of the present one: `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3`, a profile's `endpoint_url` and its `s3` section, and with `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS` | the row's endpoint given to the client; a comparison after the `HEAD`; an address with no host compared as AWS |
 | `Unsigned` sends no credential, and `--no-sign-request` holds for a picked row | `no_credentials_means_none`: no `Authorization` header, with keys in the environment: for a row that has a profile under the option, and for a line without `sign_in` picked with "no credentials" chosen, also after a row that says `usual` was picked and refused | a pick that overrules the option; an old line read as `Usual`, or as the row before it |
 | A picked profile is the one used | `a_profile_wins_over_the_environment` | `profile_name` alone |
-| The log holds no secret; old and new lines are read by old and new programs | `a_line_holds_only_its_fields`, with `sign_in`; `a_line_of_either_age_reads`: lines without it, with each value and with an unknown one, and new ones through a copy of the `LogLine` before it | a field that is required |
+| The log holds no secret; old and new lines are read by old and new programs | `a_line_holds_only_its_fields`, `a_line_of_either_age_reads` | a field that is required |
 | The list is the newest line of each search | `prop_the_log_is_the_newest_line_of_each_query`, asked for all places too | another bucket's line that hides one |
 | Every error the SDK gives has its reason | `each_refusal_has_its_reason`: canned answers for each code above, `HEAD`'s and the listing's; no credentials; a dead port; an endpoint with no host, one with a query and an ARN as the name. It asserts that the words hold neither `Error {` nor a header, nor the password that each endpoint has | the 404 for an unknown key read as no bucket; an ARN blamed on the endpoint |
 | It refuses nothing that the argument would have listed | `what_the_argument_lists_opens`: a fake S3 that allows one prefix, and a table of globs with alternations, classes and wildcards. Each that the engine finds a match for opens | a probe of the lead alone |
@@ -4491,16 +4495,13 @@ date. They rest on three others: persistence/056, by which `platform_tls` honour
 limit for connecting; persistence/057, which turns on the SDK's `credential_process`; and
 the GUI's text boxes.
 
-1. The query log: `sign_in`, and `saved`; `Access::Profile`, and the access in
-   `Connected` and `Config`. *History across runs* says today that the
-   credentials aren't stored.
-2. `app::start`, with `checked`, `Refusal` and its words, the endpoint given to the
-   client, and its scenarios in `app::testing`. After the text boxes' core commit:
-   `Keymap`, `TextAct`, and the `LineBox`'s selection and undo.
-3. The TUI: `pattern` is optional, `tui::start` draws and loops. *TUI* and the README.
-4. The GUI, after its text box: `shell::State::Start`, over the loop, the `list::List`,
+1. `app::start`, with `query_log::saved`, `Access::Profile`, `checked`, `Refusal` and its
+   words, the endpoint given to the client, and its scenarios in `app::testing`. After the
+   text boxes' core commit: `Keymap`, `TextAct`, and the `LineBox`'s selection and undo.
+2. The TUI: `pattern` is optional, `tui::start` draws and loops. *TUI* and the README.
+3. The GUI, after its text box: `shell::State::Start`, over the loop, the `list::List`,
    the `text_box` and the key routing that `Screen` has. `NO_BUCKET` goes.
-5. The GUI: an argument that can't be connected to lands on the start screen, by a first
+4. The GUI: an argument that can't be connected to lands on the start screen, by a first
    text and a first refusal in `StartConfig`. `shell::State::Failed` goes.
 
 Left out: filtering the list by what is typed, which can come later; a way back to the
@@ -6787,7 +6788,7 @@ picked from a result is that result's key; no other key, and no size or listing.
 `dl` and the daemon neither read nor write it.
 
 ```text
-{"at":"2026-12-22T16:02:12Z","bucket":"logs","endpoint":"http://minio:9000","glob":"2026-*/*.gz","matches":42,"end":"complete"}
+{"at":"2026-12-22T16:02:12Z","bucket":"logs","endpoint":"http://minio:9000","glob":"2026-*/*.gz","matches":42,"end":"complete","sign_in":"usual"}
 ```
 
 **A stored query is an entry of `session::history` that no run has touched.**
@@ -6842,6 +6843,12 @@ exactly the fields above, built field by field. The core gains `serde_json` and
 - **There is no version number.** A field's meaning never changes; a new meaning
   gets a new name. A reader ignores fields it doesn't know, and skips a line it
   can't read, one with an empty glob and one whose `end` it doesn't know.
+- `sign_in` is what was chosen to sign the requests with: `"usual"`, nothing, so the
+  SDK's own chain, `AWS_PROFILE` included; `"none"`, no credentials; or
+  `{"profile":"work"}`, that profile. It never says which credentials the chain found.
+  **A line without it, or with a value that the reader doesn't know, doesn't say, and is
+  shown all the same**: `None`, which isn't `"usual"`. It is no part of the `Place`, so
+  an app shows its bucket's lines however they were signed in to.
 - `at` is when the run ended or was replaced, by the session's clock, in whole
   seconds. It only gives the words their age; one in the future reads "just now".
   **Which line is newer is its place in the log**, so a clock that steps back
@@ -6905,7 +6912,7 @@ The only one ever written comes from `Place::of(&BucketIdentity)`; one read back
 is only compared with it. So a user name, a password, or a token in the endpoint's
 path or query string reaches neither the file nor a log line. The cost: two stores behind one host that differ only by path share the
 history of a bucket name they both have. With an endpoint that doesn't parse there
-is no history across runs. The region and the credentials are not stored.
+is no history across runs. The region is not stored, and of the credentials only `sign_in`.
 **Nor are the delimiter and `cross_delim`, though they change what a glob
 matches.** A past entry says what its run found, which stays true, and running it
 is like typing it, under the options now in force. As part of the key they would
@@ -6952,16 +6959,18 @@ it is too big, then writes what is queued, one call at a time, each in
 | --- | --- |
 | Once closed, a glob has a line from this app exactly when some run of it here added a match to its entry (H4) before the close, the bound and a failed write aside | H13 and H14; `prop_a_restart_shows_what_was_logged` |
 | A glob has one entry, and a past one is below all that have run | `adopt` and `begin` look the glob up under the lock; `None < Some`; the same property |
-| The log holds no key, size, listing or credential, beyond a glob's own text | type: `LogLine`'s fields, and `Place`, whose fields are private; `a_line_holds_only_its_fields`, on an endpoint with a user name, a password, a path and a query string |
+| The log holds no key, size, listing or credential, beyond a glob's own text and a profile's name | type: `LogLine`'s fields, `SignIn`, and `Place`, whose fields are private; `a_line_holds_only_its_fields`, on an endpoint with a user name, a password, a path and a query string |
 | No app loses another's line but to the bound | one write call for each append, and rotation's two checks; `appends_and_a_rotation_lose_nothing`, `a_log_is_rotated_once` |
 | No call on the log is made by the app's thread or an async worker | `query_log`'s file functions are private to it, and its task calls them in `run_blocking`; `a_log_that_hangs_delays_nothing` |
 | No test or tape reaches the person's log | below |
 
 **Tests**, each at the lowest layer that sees its rule:
 
-- In `query_log`: `a_line_holds_only_its_fields`, which compares the line's text,
-  and `the_log_is_where_the_system_keeps_state`, a table over each system, whose
-  name is an argument.
+- In `query_log`: `a_line_holds_only_its_fields`, which compares the line's text;
+  `a_line_of_either_age_reads`, lines without `sign_in` and with values it doesn't
+  know, and new lines through a copy of the `LogLine` without it; and
+  `the_log_is_where_the_system_keeps_state`, a table over each system, whose name is an
+  argument.
 - `prop_the_log_is_the_newest_line_of_each_query`: steps of an append, a torn
   tail, an unreadable line, a rotation, and a read with a rotation between its two
   files, for two `Place`s, on real files with a small limit, against an oracle that
@@ -9451,7 +9460,7 @@ Elsewhere in the core:
   `Recorder` a `RunningQuery` carries. Its fields are private to it, and
   its only mutators are `History::begin`, `History::keep`, `History::adopt` and
   the `Recorder`.
-- `query_log`: `LogLine`, `Place`, `newest`, `path`, and the task that reads the
+- `query_log`: `LogLine`, `Place`, `SignIn`, `newest`, `path`, and the task that reads the
   log and writes to it.
 - `stderr_capture` (crate level, since `main`'s hook, `setup_logging` and
   `progress` use it): the held-output buffer.

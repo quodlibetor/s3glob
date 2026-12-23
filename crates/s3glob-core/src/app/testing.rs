@@ -22,7 +22,7 @@ use super::sheet::{self, Field, StartRefusal};
 use super::state::{App, Focus, LimitShown};
 use super::status::Fit;
 use crate::cache::Cache;
-use crate::connect::Connected;
+use crate::connect::{Access, Connected};
 use crate::download::fake::{FakeS3, names, object};
 use crate::glob_matcher::{GlobOptions, PrefixResult};
 use crate::listing::fake::FakeKeyspace;
@@ -56,6 +56,8 @@ pub fn config<S>(
         glob: glob.to_owned(),
         glob_options,
         error_policy,
+        // The fake asks for no credentials.
+        access: Access::Unsigned,
         log,
         keymap: Keymap::Terminal,
     }

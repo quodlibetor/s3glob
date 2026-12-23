@@ -74,8 +74,9 @@ results clears every mark. Downloading leaves them marked.
 The history starts with the queries you ran on the same bucket before, newest
 first, below the ones of this session. Enter puts one in the pattern box and `r`
 runs it, which asks S3 again: what a query found isn't stored. Each query that
-matched something is, with its bucket, endpoint, time and match count, and a query
-you picked from a result holds that file's key. They are in
+matched something is, with its bucket, endpoint, time and match count, and whether
+you gave `--no-sign-request`, but never a credential. A query you picked from a
+result holds that file's key. They are in
 `s3glob/queries.jsonl`, under `$XDG_STATE_HOME`, or else `~/.local/state` on Linux,
 `~/Library/Application Support` on macOS and `%LOCALAPPDATA%` on Windows. Delete
 the file, and `queries.old.jsonl` beside it, to forget them. To neither show nor

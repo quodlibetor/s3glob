@@ -62,6 +62,7 @@ impl Connected {
             glob: glob.unwrap_or_default(),
             glob_options: opts.glob_options(),
             error_policy: opts.error_policy(),
+            access: Access::of(&opts),
             log,
             keymap,
         }
@@ -83,7 +84,7 @@ pub async fn connect(
 
 /// Which credentials requests are signed with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Access {
+pub(crate) enum Access {
     /// The SDK's own chain: the environment, the profile, and on.
     Usual,
     /// None: a public bucket.
@@ -244,16 +245,14 @@ mod tests {
 
     #[test]
     fn an_app_starts_with_what_was_asked_for() {
-        let GuiOpts { pattern, global } = GuiOpts::parse_from([
-            "s3glob-gui",
-            "s3://bkt/a/*",
-            "--max-parallelism=7",
-            "--delimiter=:",
-            "--fail-fast",
-        ]);
-        let arg = split_pattern(&pattern.unwrap()).unwrap();
-        let bucket = FakeS3::default().bucket();
-        let connected = Connected::new(bucket, arg, global, Some(PathBuf::from("a-log")));
+        let connected = |more: &[&str]| {
+            let args = ["s3glob-gui", "s3://bkt/a/*"].iter().chain(more);
+            let GuiOpts { pattern, global } = GuiOpts::parse_from(args);
+            let arg = split_pattern(&pattern.unwrap()).unwrap();
+            let log = Some(PathBuf::from("a-log"));
+            Connected::new(FakeS3::default().bucket(), arg, global, log)
+                .into_config(Arc::new(WallClock), Keymap::Mac)
+        };
         let Config {
             cache,
             bucket,
@@ -262,14 +261,17 @@ mod tests {
             glob,
             glob_options,
             error_policy,
+            access,
             log,
             keymap,
-        } = connected.into_config(Arc::new(WallClock), Keymap::Mac);
+        } = connected(&["--max-parallelism=7", "--delimiter=:", "--fail-fast"]);
         assert_eq!((bucket.as_str(), glob.as_str()), ("bkt", "a/*"));
         assert_eq!(cache.identity(), objects.identity());
         assert_eq!((max_parallelism, glob_options.delimiter), (7, ':'));
         assert_eq!(error_policy, ErrorPolicy::FailFast);
+        assert_eq!(access, Access::Usual);
         assert_eq!(log, Some(PathBuf::from("a-log")));
         assert_eq!(keymap, Keymap::Mac);
+        assert_eq!(connected(&["--no-sign-request"]).access, Access::Unsigned);
     }
 }

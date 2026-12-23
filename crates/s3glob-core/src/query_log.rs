@@ -18,11 +18,12 @@ use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
 use url::Url;
 
+use crate::connect::Access;
 use crate::listing::BucketIdentity;
 use crate::options::GlobalOpts;
 use crate::run_control::{ErrorPolicy, Lost, RunControl};
@@ -86,6 +87,43 @@ struct LogLine {
     glob: String,
     matches: usize,
     end: End,
+    /// `None` when the line doesn't say: an older s3glob wrote it, or a later
+    /// one a value that this one doesn't know. It doesn't mean the usual
+    /// credentials. Every line written says.
+    #[serde(default, deserialize_with = "sign_in_if_known")]
+    sign_in: Option<SignIn>,
+}
+
+/// What was chosen to sign the requests with, not what that came to: no
+/// credential is written, and of `~/.aws` at most a profile's name.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Debug))]
+enum SignIn {
+    /// Nothing was chosen in s3glob, so it was the SDK's own chain. With
+    /// `AWS_PROFILE` set too: keys in the environment win over that, so it
+    /// doesn't say which credentials were used.
+    #[serde(rename = "usual")]
+    Usual,
+    /// No credentials.
+    #[serde(rename = "none")]
+    Unsigned,
+    /// The profile of `~/.aws` with this name.
+    #[serde(rename = "profile")]
+    Profile(String),
+}
+
+impl SignIn {
+    fn of(access: Access) -> Self {
+        match access {
+            Access::Usual => SignIn::Usual,
+            Access::Unsigned => SignIn::Unsigned,
+        }
+    }
+}
+
+fn sign_in_if_known<'de, D: Deserializer<'de>>(from: D) -> Result<Option<SignIn>, D::Error> {
+    let said = serde_json::Value::deserialize(from)?;
+    Ok(SignIn::deserialize(said).ok())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -112,7 +150,7 @@ mod rfc3339 {
 }
 
 impl LogLine {
-    fn new(place: &Place, past: Past) -> Self {
+    fn new(place: &Place, sign_in: SignIn, past: Past) -> Self {
         let Past {
             glob,
             matches,
@@ -129,6 +167,7 @@ impl LogLine {
                 Ended::Incomplete(Partial::Cancelled) => End::Cancelled,
                 Ended::Incomplete(Partial::Failed) => End::Failed,
             },
+            sign_in: Some(sign_in),
         }
     }
 
@@ -145,6 +184,7 @@ impl LogLine {
             glob,
             matches,
             end,
+            sign_in: _,
         } = self;
         Past {
             glob,
@@ -389,13 +429,19 @@ pub(crate) struct QueryLog {
     pub(crate) run: RunControl,
 }
 
-/// Start the task on the log at `path`, for the queries of `place`. Must be
-/// called inside a tokio runtime.
-pub(crate) fn start(path: PathBuf, place: Place, clock: Arc<dyn Clock>) -> (Log, QueryLog) {
+/// Start the task on the log at `path`, for the queries of `place`, whose
+/// requests are signed with `access`. Must be called inside a tokio runtime.
+pub(crate) fn start(
+    path: PathBuf,
+    place: Place,
+    access: Access,
+    clock: Arc<dyn Clock>,
+) -> (Log, QueryLog) {
     let (queue, queued) = mpsc::unbounded_channel();
     let (read, past) = oneshot::channel();
     let run = RunControl::new(ErrorPolicy::KeepGoing);
-    let work = keep(Files::new(path), place, run.clone(), read, queued);
+    let sign_in = SignIn::of(access);
+    let work = keep(Files::new(path), place, sign_in, run.clone(), read, queued);
     // Nothing reads this run's losses: the panic itself is reported.
     let _task = spawn_until_cancelled(run.root_token(), Lost::Query, work);
     run.seal();
@@ -407,6 +453,7 @@ pub(crate) fn start(path: PathBuf, place: Place, clock: Arc<dyn Clock>) -> (Log,
 async fn keep(
     files: Files,
     place: Place,
+    sign_in: SignIn,
     run: RunControl,
     read: oneshot::Sender<Vec<Past>>,
     mut queued: mpsc::UnboundedReceiver<Past>,
@@ -432,7 +479,8 @@ async fn keep(
     };
     rotated.unwrap_or_else(&mut say);
     while let Some(past) = queued.recv().await {
-        let (files, line) = (files.clone(), LogLine::new(&place, past));
+        let line = LogLine::new(&place, sign_in.clone(), past);
+        let files = files.clone();
         let added = run_blocking(run.root_token(), Lost::Query, move || files.append(&line)).await;
         added.unwrap_or_else(&mut say);
     }
