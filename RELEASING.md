@@ -98,7 +98,7 @@ git push origin vX.Y.Z
    ```
 
    It changes the subject for every workflow of this repository that logs in this way.
-   Only the release does.
+   Only the release does, and *Try signing for Windows*.
 4. Give the app a federated credential. Choose the scenario *Other issuer*, not *GitHub
    Actions*, which can't make this subject. A mistake here only shows when a release logs in.
    - Issuer: `https://token.actions.githubusercontent.com`
@@ -117,13 +117,20 @@ git push origin vX.Y.Z
    | `AZURE_SIGNING_ACCOUNT` | the signing account's name |
    | `AZURE_SIGNING_PROFILE` | the certificate profile's name |
 
-6. Set `SIGN_RELEASES` to `windows`, or to `all`, and release a prerelease first:
-   `cargo release rc --execute`.
+6. Try it without a release, with the test profile. Tag a commit that has the workflow, on any
+   branch:
 
-With the test profile that release never publishes: it stops at the check of the signatures,
-whose log shows each file's signature and why Windows doesn't trust it. If the reason is
-only the test certificate, all the rest works. Its version and tag are taken by then, so
-change `AZURE_SIGNING_PROFILE` to the real profile, or turn signing off, and re-run all jobs.
+   ```sh
+   git tag vtry-windows && git push origin vtry-windows
+   ```
+
+   *Try signing for Windows* signs whatever `SIGN_RELEASES` is. Its log shows each file's signature,
+   and the files are an artifact of the run. Windows doesn't trust the test profile's.
+7. Set `AZURE_SIGNING_PROFILE` to the real profile, and try again with another tag, such as
+   `vtry-windows-2`. The run now says that Windows trusts every file.
+8. Set `SIGN_RELEASES` to `windows`, or to `all`.
+
+A release with the test profile never publishes: it stops at the check of the signatures.
 
 ### Setting up macOS
 
@@ -162,7 +169,7 @@ change `AZURE_SIGNING_PROFILE` to the real profile, or turn signing off, and re-
    ```
 
 5. Set `SIGN_RELEASES` to `macos`, or to `all`, and try it without a release. Tag a commit that
-   has the workflow, on any branch. The tag has to start with `vtry-`, which is no version, and
+   has the workflow, on any branch. The tag has to start with `vtry-mac`, which is no version, and
    so starts no release:
 
    ```sh

@@ -1,5 +1,5 @@
 # The disk image with the Mac app, signed while the repository variable
-# SIGN_RELEASES is `macos` or `all`: see RELEASING.md. Push a tag `vtry-…` to try the
+# SIGN_RELEASES is `macos` or `all`: see RELEASING.md. Push a tag `vtry-mac…` to try the
 # signing without a release: the image is then an artifact of the run. The release
 # calls it as `local-artifacts-jobs` in dist-workspace.toml says.
 name: Package for macOS
@@ -9,7 +9,7 @@ on:
   # Works from any branch, where a run by hand needs this file on the default one.
   # Not a version, which would start a release.
   push:
-    tags: ['vtry-*']
+    tags: ['vtry-mac*']
   workflow_call:
     inputs:
       # dist gives it to every job of ours. packages.yml, which releases nothing, doesn't.
