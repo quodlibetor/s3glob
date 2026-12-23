@@ -16,6 +16,8 @@ mod clipboard;
 mod display;
 mod draw;
 mod fit;
+#[cfg(unix)]
+mod keeper;
 mod keys;
 mod list;
 mod page;

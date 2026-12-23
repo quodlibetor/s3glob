@@ -4620,9 +4620,21 @@ dialog, and has a minute. So the attempt stops before the first request that cou
   `s3glob-gui` leaves it (`terminal::leave`): its input becomes `/dev/null`, and it gives up
   its controlling terminal (`TIOCNOTTY`). What it starts inherits both. A helper that reads its
   input gets its end at once, and one that opens `/dev/tty` an error, where it would else take
-  the shell's keys, or, in a background job, be stopped until its minute is over. The app stays
-  in the shell's job: Ctrl-C there and a closed terminal end it as before. A process that leads
-  its session, as in `xterm -e s3glob-gui`, keeps the terminal, which no shell reads.
+  the shell's keys, or, in a background job, be stopped until its minute is over. A process that
+  leads its session, as in `xterm -e s3glob-gui`, keeps the terminal, which no shell reads.
+  The app stays in the shell's job, so Ctrl-C there and a closed terminal end it. **On Linux**
+  the system tells the whole job in the foreground. **On macOS** it tells only the processes of
+  the job that have the terminal, so before the app leaves it, it forks one that keeps it
+  (`keeper::Keeper`), and that does nothing but wait. A SIGINT, SIGQUIT or SIGHUP ends the
+  keeper, and a thread of the app raises the same on the app. So there:
+  - The terminal's first Ctrl-C is the only one that the app hears. `END_WITHIN` bounds the
+    end that it asks for.
+  - Ctrl-Z stops neither: the app hasn't the terminal, and the keeper ignores it.
+  - Any other end of the keeper's is not the app's: `kill %1` sends each its own SIGTERM, and a
+    second one would end the app before it has cleaned up. A SIGINT sent to the whole job by
+    a program does count twice, as two of them do in *Ending*.
+  - The keeper ends with the app, however that ends: it waits on a pipe that only the app holds.
+
   On Windows `s3glob gui` gives the window an empty input. `s3glob-gui` itself has no console
   there, so a helper gets one of its own.
 - **In a terminal the helper reads the keys that s3glob reads**, and what it writes draws
@@ -4701,6 +4713,7 @@ dialog, and has a minute. So the attempt stops before the first request that cou
 | An argument is opened at once, and stays in the box with what refuses it | `an_argument_is_opened_at_once`, `an_argument_that_cannot_be_opened_is_kept_with_the_reason` | a window that only says an error |
 | Every way out of a window's start screen is at once, whatever it waits for | `every_way_out_of_the_start_screen_is_at_once` | a close that waits for a helper |
 | A window's helper has neither the shell's input nor its terminal, and the app stays in the shell's job | `a_program_that_asks_finds_no_terminal_and_the_shell_keeps_the_app`, on a real one | a helper that waits for a key of the shell's; a `setsid`, which Ctrl-C would no longer reach |
+| On macOS a signal of the terminal's reaches the app by its keeper, which ends when the app does and is never stopped | `keeper::tests`, on every unix; that it is told there and the app is not, only the test above, on a Mac | a keeper that outlives a killed app; a pipe that a helper holds |
 | The words name only keys that act, and fit 80 columns | `the_words_fit_80_columns_and_name_keys_that_act`: each state's hints, and every refusal | a hint for a list with no row |
 
 The cases that turn on the environment or `~/.aws` run `checked` in a process of their
