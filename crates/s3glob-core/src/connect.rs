@@ -243,16 +243,40 @@ pub(crate) fn usual_profile() -> Option<String> {
     credential_process::usual_profile(&Env::real())
 }
 
-/// The names of the profiles of `~/.aws`, in order. None if it can't be read.
+/// The names of the profiles of `~/.aws`, in no order. None if it can't be read.
 pub(crate) async fn profile_names() -> Vec<String> {
     let profiles = load_profiles(None).await;
-    let mut names: Vec<String> = profiles
-        .iter()
-        .flat_map(ProfileSet::profiles)
-        .map(str::to_owned)
-        .collect();
-    names.sort();
-    names
+    let names = profiles.iter().flat_map(ProfileSet::profiles);
+    names.map(str::to_owned).collect()
+}
+
+/// What the sign-in control offers, in order, `present` among it: the usual
+/// credentials, the profiles in alphabetical order without regard to case, and
+/// none. The profile that the usual ones are, `usual`, is one choice, by
+/// whichever name it was taken. `present` counts among the profiles too when it
+/// is one that `~/.aws` doesn't have, as a picked search can bring.
+pub(crate) fn access_choices(
+    usual: Option<&str>,
+    names: &[String],
+    present: &Access,
+    unsigned_only: bool,
+) -> Vec<Access> {
+    if unsigned_only {
+        return vec![Access::Unsigned];
+    }
+    let first = match present {
+        Access::Profile(name) if Some(name.as_str()) == usual => present.clone(),
+        Access::Profile(_) | Access::Usual | Access::Unsigned => Access::Usual,
+    };
+    let names = names.iter().map(String::as_str).chain(present.profile());
+    let mut names: Vec<&str> = names.filter(|name| Some(*name) != usual).collect();
+    names.sort_by_cached_key(|name| (name.to_lowercase(), *name));
+    names.dedup();
+    let profiles = names
+        .into_iter()
+        .map(|name| Access::Profile(name.to_owned()));
+    let choices = std::iter::once(first).chain(profiles);
+    choices.chain([Access::Unsigned]).collect()
 }
 
 /// The client that the options ask for, in the region that the bucket is in.

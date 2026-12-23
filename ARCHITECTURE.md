@@ -4532,8 +4532,8 @@ Access = Usual             the SDK's own chain: the environment, AWS_PROFILE or 
 It starts at `Usual`, which reads "AWS default", or the name of the profile that
 `AWS_PROFILE` says, unless keys in the environment come before that. That profile is then
 one choice and not two. A name that is too long is cut in its middle, since those that
-begin alike differ at their ends. The choices are `Usual`, each profile's name in order, and
-`Unsigned`, which reads "no credentials". The names come from the SDK's own reader
+begin alike differ at their ends. The choices are `Usual`, each profile's name in
+alphabetical order without regard to case, and `Unsigned`, which reads "no credentials". The names come from the SDK's own reader
 (`aws_config::profile::load`), so `AWS_CONFIG_FILE` counts. Until it has read the files,
 and if it can't, there are the two.
 

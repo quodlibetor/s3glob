@@ -789,27 +789,14 @@ impl Start {
         self.sources.usual_profile.as_deref()
     }
 
-    /// What the control goes through. A profile that a row brought and that
-    /// isn't in `~/.aws` is there while it is the present one. The profile that
-    /// the usual credentials are is one choice, by whichever name it was taken.
+    /// What the control goes through.
     fn choices(&self) -> Vec<Access> {
-        if self.unsigned_only {
-            return vec![Access::Unsigned];
-        }
-        let usual = self.usual_profile();
-        let first = match &self.access {
-            Access::Profile(name) if Some(name.as_str()) == usual => self.access.clone(),
-            Access::Profile(_) | Access::Usual | Access::Unsigned => Access::Usual,
-        };
-        let others = self.profiles.iter();
-        let others = others.filter(|name| Some(name.as_str()) != usual);
-        let profiles = others.cloned().map(Access::Profile);
-        let mut all: Vec<Access> = std::iter::once(first).chain(profiles).collect();
-        if self.access != Access::Unsigned && !all.contains(&self.access) {
-            all.push(self.access.clone());
-        }
-        all.push(Access::Unsigned);
-        all
+        connect::access_choices(
+            self.usual_profile(),
+            &self.profiles,
+            &self.access,
+            self.unsigned_only,
+        )
     }
 
     fn height(&self) -> Height {

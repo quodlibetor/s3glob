@@ -10,6 +10,7 @@ use assert_fs::TempDir;
 use assert2::check;
 use clap::Parser as _;
 use parking_lot::Mutex;
+use proptest::prelude::*;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
@@ -77,6 +78,64 @@ const ASKS: [&str; 5] = [
     "TEST_RETRIES",
     "TEST_SETTINGS",
 ];
+
+/// The words that [`access_choices`] are, with the profiles by name.
+fn choices(usual: Option<&str>, names: &[&str], present: &Access) -> Vec<String> {
+    let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+    let choices = access_choices(usual, &names, present, false);
+    let word = |access| match access {
+        Access::Usual => "(usual)".to_owned(),
+        Access::Profile(name) => name,
+        Access::Unsigned => "(none)".to_owned(),
+    };
+    choices.into_iter().map(word).collect()
+}
+
+#[test]
+fn the_choices_are_in_alphabetical_order() {
+    let named = |name: &str| Access::Profile(name.to_owned());
+    let sorted = ["(usual)", "Alpha", "alpha", "Backup", "work", "(none)"];
+    for names in [
+        ["work", "Backup", "alpha", "Alpha"],
+        ["Alpha", "alpha", "Backup", "work"],
+        ["alpha", "Alpha", "work", "Backup"],
+    ] {
+        for present in [Access::Usual, Access::Unsigned, named("Backup")] {
+            check!(choices(None, &names, &present) == sorted, "{names:?}");
+        }
+        // The usual one is first by either name, and once.
+        let without = ["(usual)", "Alpha", "alpha", "Backup", "(none)"];
+        check!(choices(Some("work"), &names, &Access::Usual) == without);
+        let by_name = ["work", "Alpha", "alpha", "Backup", "(none)"];
+        check!(choices(Some("work"), &names, &named("work")) == by_name);
+    }
+    // One that `~/.aws` doesn't have is in its place.
+    let brought = ["(usual)", "Backup", "minio", "work", "(none)"];
+    check!(choices(None, &["work", "Backup"], &named("minio")) == brought);
+    let names = ["work".to_owned()];
+    let unsigned = access_choices(Some("work"), &names, &Access::Unsigned, true);
+    check!(unsigned == [Access::Unsigned]);
+}
+
+proptest! {
+    /// Whatever the names are, the present choice is listed, and none twice.
+    #[test]
+    fn prop_the_present_choice_is_listed(
+        usual in proptest::option::of("[abAB]{1,2}"),
+        names in proptest::collection::vec("[abAB]{1,2}", 0..6),
+        present in prop_oneof![
+            Just(Access::Usual),
+            Just(Access::Unsigned),
+            "[abAB]{1,2}".prop_map(Access::Profile),
+        ],
+    ) {
+        let choices = access_choices(usual.as_deref(), &names, &present, false);
+        let times = |access: &Access| choices.iter().filter(|it| *it == access).count();
+        prop_assert_eq!(times(&present), 1);
+        prop_assert!(choices.iter().all(|access| times(access) == 1));
+        prop_assert_eq!(choices.last(), Some(&Access::Unsigned));
+    }
+}
 
 fn endpoint(word: &str) -> Endpoint {
     match word {
