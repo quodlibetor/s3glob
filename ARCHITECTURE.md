@@ -8,7 +8,8 @@ them to `ls` or `dl`.
 - `main` parses options and reads results from the matcher's channel. The
   options every command takes are `GlobalOpts`
   (`crates/s3glob-core/src/options.rs`), and `connect_bucket`
-  (`crates/s3glob-core/src/connect.rs`) builds the S3 client from them.
+  (`crates/s3glob-core/src/connect.rs`) builds the S3 client from them (see
+  *Credentials*).
 - `S3GlobMatcher` (`crates/s3glob-core/src/glob_matcher.rs`) does discovery:
   it walks the glob part by part and turns it into a set of prefixes, using
   `find_prefixes` and, at `**`, `expand_recursive_frontier`. It then fans
@@ -39,6 +40,61 @@ them to `ls` or `dl`.
   See *TUI*.
 - The shared app core: what the TUI and the GUI both run on, and the
   crates that keep it free of terminal types. See *The shared app core*.
+
+### Credentials
+
+The SDK's own chain finds them: the environment, the profile, a web identity, a
+container's or a machine's role. `--no-sign-request` leaves the chain out, so nothing
+in it is read or run.
+
+**A profile's `credential_process` is a program that prints credentials.** The SDK
+runs it, by `sh -c` or `cmd.exe /C`, and no other program is started. It is trusted
+to run, as the AWS CLI trusts it, but what it prints is a secret.
+`credential_process::guard` (`crates/s3glob-core/src/credential_process.rs`) wraps the
+chain of every connection:
+
+- **Nothing that it printed is shown.** The SDK's error quotes its stderr. `helper_failure`
+  puts words of s3glob's in its place, which keep only the exit status or the name of
+  a missing field. It knows the error by its text, for every connection, whether or not
+  a helper was found in the profile, and leaves any other provider's as it is. The SDK
+  also logs that error itself, so `logging` drops every event of `aws_config` that has
+  an `error` field, whatever filter is asked for.
+- **At most one run is in flight for a connection, and it is the guard's** (`OneRun`), in
+  a task of its own. A caller that goes away, as a query does that the next key replaces,
+  doesn't end it. Whoever asks next joins it, or takes the answer that it left, unless
+  those credentials have expired since or have lain there for 15 minutes
+  (`UNTAKEN_KEPT_FOR`). The client for the bucket's own region has the
+  same guard and the same identity cache as the one that asked where the bucket is.
+- **A run has a minute** (`HELPER_LIMIT`), since it may ask a person for something. The
+  limit is the run's, not the caller's, and is for all of it: a role that is assumed with
+  the helper's credentials too. The identity cache's own limit, which starts with each
+  caller, is set past it. For a profile with no helper there is no `OneRun`, and the
+  SDK's shorter limit holds.
+- **A renewal that fails is run once more**, a second later (`AGAIN_AFTER`), and only then
+  counts: a failed request for credentials isn't retried, so each would be an object
+  lost. A first run that fails counts at once, since a person is waiting at the prompt.
+  So does one that is given up at its limit: the SDK doesn't stop its process, and
+  another would run beside it.
+- **A failure answers those who ask within the second after it** (`FAILURE_ANSWERS_FOR`).
+  The identity cache lets those who waited through one by one, once the run has ended,
+  and each would start another. Who asks later starts a new run.
+- Nothing waits for a run to end: not Ctrl-C, not quitting, and not the runtime, which
+  drops the task. The helper's process then runs on.
+
+| The guard has | Asked for credentials, it |
+| --- | --- |
+| nothing, or a failure of a second ago or more | starts a run |
+| a run in flight | joins it; if its task panics, fails, and the next to ask starts a run |
+| an answer that nobody has taken | gives it, and has nothing; if it has expired or is 15 minutes old, starts a run |
+| a failure of less than a second ago | gives that |
+
+The identity cache asks when it has no credentials, when they are about to expire, and,
+if they have no expiry, after 15 minutes.
+
+**The helper has s3glob's stdin**, as the SDK starts it. Before the TUI opens that lets it
+ask in the terminal. A renewal in the open TUI that reads its stdin or the terminal takes
+keys that the person types to s3glob, and what it writes to the terminal draws over the
+screen. One that opens a browser, or only fetches, does neither.
 
 ## Glob semantics
 

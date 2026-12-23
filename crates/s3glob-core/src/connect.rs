@@ -16,7 +16,7 @@ use crate::app::line_edit::Keymap;
 use crate::cache::Cache;
 use crate::options::{GlobalOpts, PatternArg};
 use crate::session::Clock;
-use crate::{bucket, platform_tls, retry};
+use crate::{bucket, credential_process, platform_tls, retry};
 
 /// What an app starts from: a bucket that answered, or that refused and named
 /// its region, and the glob and options it was asked for with. The one way to a
@@ -157,7 +157,7 @@ async fn create_s3_client(
     if platform_tls_enabled() {
         config = config.http_client(platform_tls::build());
     }
-    let config = config.load().await;
+    let config = credential_process::guard(config.load().await).await;
     let (client, endpoint) = build_s3_client(&config, opts.force_path_style);
 
     let res = retrier
@@ -174,13 +174,12 @@ async fn create_s3_client(
             .ok_or_else(|| anyhow!(err).context("failed to extract bucket region"))?,
     };
 
-    let region = Region::new(bucket_region);
-
-    let mut config = access.give(aws_config::defaults(BehaviorVersion::latest()).region(region));
-    if platform_tls_enabled() {
-        config = config.http_client(platform_tls::build());
-    }
-    let config = config.load().await;
+    // The same credentials, so that a `credential_process`, which may ask the
+    // person for something, runs once.
+    let config = config
+        .into_builder()
+        .region(Region::new(bucket_region))
+        .build();
     Ok(build_s3_client(&config, opts.force_path_style))
 }
 

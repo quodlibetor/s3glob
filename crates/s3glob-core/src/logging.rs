@@ -2,6 +2,11 @@
 
 use std::io::IsTerminal as _;
 
+use tracing::Metadata;
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
+
 use crate::stderr_capture;
 
 pub fn setup_logging(directive: Option<&str>) {
@@ -34,5 +39,16 @@ pub fn setup_logging(directive: Option<&str>) {
         .with_ansi(use_ansi)
         .with_env_filter(env_filter)
         .with_writer(stderr_capture::Writer)
+        .finish()
+        .with(filter_fn(|event| !quotes_a_helper(event)))
         .try_init();
+}
+
+/// Whether the line may hold what a `credential_process` printed, which can be
+/// a secret, and so is never logged, whatever the filter asks for. The SDK logs
+/// a failed provider's error whole; s3glob's own error says what failed.
+fn quotes_a_helper(line: &Metadata<'_>) -> bool {
+    line.is_event()
+        && line.target().starts_with("aws_config")
+        && line.fields().field("error").is_some()
 }

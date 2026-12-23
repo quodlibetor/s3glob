@@ -217,13 +217,17 @@ impl Tui {
             .env("TERM", "xterm-256color")
             .env("AWS_ENDPOINT_URL", endpoint)
             .env("AWS_EC2_METADATA_DISABLED", "true")
-            .env("AWS_ACCESS_KEY_ID", "test")
-            .env("AWS_SECRET_ACCESS_KEY", "test")
             .env("AWS_REGION", "us-east-1")
             .env("TUI_PANEL_SELECT_CLIPBOARD", "none")
             .stdin(stdin)
             .stdout(terminal.stdio())
             .stderr(terminal.stdio());
+        // They would come before the credentials of a home that has a profile.
+        if !home.join(".aws").exists() {
+            command
+                .env("AWS_ACCESS_KEY_ID", "test")
+                .env("AWS_SECRET_ACCESS_KEY", "test");
+        }
         // Without it an instrumented binary writes its coverage to the
         // working directory.
         if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
@@ -537,5 +541,46 @@ fn a_killed_tui_leaves_its_history_to_the_next() {
         let mut tui = Tui::at_home(&mut terminal, home.path(), endpoint, &["bucket"]);
         tui.read_until(&mut terminal, ran);
         assert!(tui.output.contains("a*"), "{:?}", tui.output);
+    });
+}
+
+/// The credentials are renewed at the first listing, by a program that hangs:
+/// each key replaces the query that waits for it.
+#[test]
+fn keys_typed_during_a_renewal_run_one_helper_and_quitting_does_not_wait() {
+    let home = TempDir::new().unwrap();
+    let (runs, helper) = (home.path().join("runs"), home.path().join("helper"));
+    let ran = || std::fs::read_to_string(&runs).map_or(0, |runs| runs.lines().count());
+    std::fs::write(
+        &helper,
+        format!(
+            r#"echo ran >> {0}
+[ $(wc -l < {0}) = 1 ] || exec sleep 5
+echo '{{"Version": 1, "AccessKeyId": "A", "SecretAccessKey": "s", "Expiration": "2020-01-01T00:00:00Z"}}'
+"#,
+            runs.display()
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir(home.path().join(".aws")).unwrap();
+    let config = format!("[default]\ncredential_process = sh {}\n", helper.display());
+    std::fs::write(home.path().join(".aws/config"), config).unwrap();
+    with_bucket(|endpoint| {
+        let mut terminal = Pty::open();
+        let mut tui = Tui::at_home(&mut terminal, home.path(), endpoint, &["bucket/a*"]);
+        let deadline = Instant::now() + DEADLINE;
+        while ran() < 2 {
+            assert!(Instant::now() < deadline, "no renewal: {:?}", tui.output);
+            thread::sleep(Duration::from_millis(5));
+        }
+        for key in [b"b", b"c", b"d"] {
+            terminal.master.write_all(key).unwrap();
+            // Until its query has started: there is nothing to see that by.
+            thread::sleep(Duration::from_millis(300));
+        }
+        assert_eq!(ran(), 2);
+        terminal.master.write_all(b"\x03").unwrap();
+        let status = tui.end(Some(&mut terminal), Duration::from_secs(3));
+        assert_eq!(status.code(), Some(0), "{:?}", tui.output);
     });
 }

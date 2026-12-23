@@ -100,6 +100,11 @@ over SSH without X forwarding. If a copy doesn't arrive:
 - In tmux, OSC 52 needs `set -g allow-passthrough on` where s3glob runs. When you
   SSH from inside a local tmux, that tmux needs `set -g set-clipboard on`.
 
+s3glob finds your AWS credentials as the AWS CLI does: in the environment, in
+`~/.aws` (SSO included), or from the machine's role. If your profile has a
+`credential_process`, s3glob runs that program, which has a minute to answer, and
+never shows what it prints. `--no-sign-request` uses no credentials.
+
 TLS certificates are verified using your OS's trust settings (via `rustls-platform-verifier`).
 To use the AWS SDK's built-in verifier instead, set `S3GLOB_PLATFORM_TLS=false`.
 

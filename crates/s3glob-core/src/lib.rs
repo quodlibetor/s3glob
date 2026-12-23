@@ -14,6 +14,7 @@ pub mod bucket;
 pub mod cache;
 pub mod columns;
 pub mod connect;
+mod credential_process;
 pub mod download;
 pub mod glob_matcher;
 pub mod listing;
