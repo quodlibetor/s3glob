@@ -28,7 +28,7 @@ use super::input::{
 use super::key::Key;
 use super::limit::LimitBox;
 use super::marks::{ListId, Mark, MarkRefusal, MarkedList, Marking, Marks, Source, can_mark};
-use super::scroll::{Move, Scroll, Wheel};
+use super::scroll::{Height, Move, Scroll, Wheel};
 use super::sheet::{self, About, BoxHolds, Opener, Sheet, SheetSettings, StartRequest};
 use super::state::App;
 use crate::bucket::Bucket;
@@ -427,6 +427,9 @@ impl<'a> ResultsRow<'a> {
 pub struct Viewport {
     pub results: usize,
     pub history: usize,
+    /// Whether a pane says how many items are below it, on a line that takes
+    /// the last item's place.
+    pub count_line: bool,
 }
 
 /// Whether the app holds text that is selected on the screen. The app drops
@@ -688,13 +691,18 @@ impl QueryView {
         }
     }
 
-    /// A pane's capacity in items.
-    fn height(&self, pane: Pane) -> usize {
-        let Viewport { results, history } = self.viewport;
-        match pane {
+    /// What a pane has room for.
+    fn height(&self, pane: Pane) -> Height {
+        let Viewport {
+            results,
+            history,
+            count_line,
+        } = self.viewport;
+        let items = match pane {
             Pane::Results => results,
             Pane::History => history,
-        }
+        };
+        Height { items, count_line }
     }
 
     /// Record the panes' heights, and re-follow the selections with them.
@@ -773,7 +781,7 @@ impl QueryView {
 
     /// Change a pane's scroll by `change`, given its scroll, its length and
     /// its height.
-    fn scroll_pane(&mut self, pane: Pane, change: impl Fn(Scroll, usize, usize) -> Scroll) {
+    fn scroll_pane(&mut self, pane: Pane, change: impl Fn(Scroll, usize, Height) -> Scroll) {
         let height = self.height(pane);
         match pane {
             Pane::Results => match (&mut self.marked_list, &mut self.rows) {
@@ -824,11 +832,10 @@ impl QueryView {
         self.scroll_pane(pane, Scroll::show);
     }
 
-    /// Scroll a pane by the wheel, which leaves the selection where it is.
-    fn wheel(&mut self, pane: Pane, wheel: Wheel) {
-        self.scroll_pane(pane, |scroll, len, height| {
-            scroll.scrolled(wheel, len, height)
-        });
+    /// Move a pane's window by `change`, which leaves the selection where it
+    /// is.
+    fn move_window(&mut self, pane: Pane, change: impl Fn(Scroll, usize, Height) -> Scroll) {
+        self.scroll_pane(pane, change);
         // The refusal is about the selected row, and Tab, which its words
         // name, would now only show that.
         if self.results_scroll().off_screen() {
@@ -1017,6 +1024,13 @@ pub enum Input {
     Wheel {
         pane: Pane,
         wheel: Wheel,
+    },
+    /// The app's own list of a pane was scrolled. It shows `whole` items from
+    /// `first` on with nothing cut off.
+    ScrolledTo {
+        pane: Pane,
+        first: usize,
+        whole: usize,
     },
     /// The panes' heights changed.
     Viewport(Viewport),
@@ -1318,7 +1332,18 @@ impl<S: PageSource> Driver<S> {
             Input::Click(target) => return self.on_click(target),
             Input::Wheel { pane, wheel } => {
                 if self.app.takes_mouse() {
-                    self.app.view.wheel(pane, wheel);
+                    let view = &mut self.app.view;
+                    view.move_window(pane, |scroll, len, height| {
+                        scroll.scrolled(wheel, len, height)
+                    });
+                }
+            }
+            Input::ScrolledTo { pane, first, whole } => {
+                if self.app.takes_mouse() {
+                    let view = &mut self.app.view;
+                    view.move_window(pane, |scroll, len, height| {
+                        scroll.scrolled_to(first, whole, len, height)
+                    });
                 }
             }
             Input::Viewport(viewport) => self.app.view.set_viewport(viewport),

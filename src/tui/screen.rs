@@ -335,5 +335,6 @@ fn viewport(size: Size) -> Viewport {
     Viewport {
         results: pane_height(size, Pane::Results),
         history: pane_height(size, Pane::History),
+        count_line: true,
     }
 }

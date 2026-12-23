@@ -16,24 +16,30 @@
 //! The limit control is there while the core shows it, and the open download
 //! sheet is drawn in the results' place. A control with the keyboard has a
 //! coloured edge with a ring around it.
+//!
+//! Each pane's items are in a gpui list, which makes only those in view. What a
+//! click is on is said here, by the element that takes it.
 
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
     AnyElement, App as Gpui, BoxShadow, Div, ElementId, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, Pixels, Role, SharedString, Size, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Text, Toggled, Window, WindowTextSystem, canvas,
-    div, fill, font, point, px, size,
+    IntoElement as _, ListSizingBehavior, MouseButton, ParentElement as _, Pixels, Role,
+    SharedString, Size, Stateful, StatefulInteractiveElement as _, Styled as _, Text, Toggled,
+    UniformListScrollHandle, Window, WindowTextSystem, canvas, div, fill, font, point, px, size,
+    uniform_list,
 };
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::{ActiveTheme as _, Theme};
 use s3glob::app::downloads;
-use s3glob::app::driver::{HistoryItem, ResultsRow};
+use s3glob::app::driver::{HistoryItem, ResultsRow, RowRef, Target};
 use s3glob::app::input::Pane;
 use s3glob::app::line_edit::LineBox;
 use s3glob::app::sheet::{self, Field, Sheet};
 use s3glob::app::state::{App, Focus};
 use s3glob::app::status::{self, LimitWords, Said, StatusWords, Tone};
-use s3glob::columns::{MatchColumns, decimal_format, match_columns, object_columns};
+use s3glob::columns::{decimal_format, match_columns, object_columns};
 use s3glob::session::ListedAt;
 
 use crate::fit::{Measure, cursor_byte, drawn};
@@ -41,6 +47,22 @@ use crate::screen::{Part, Room};
 
 /// Told the size that a part was drawn with, when it is another one.
 pub type Drew = Rc<dyn Fn(Part, Size<Pixels>, &mut Window, &mut Gpui)>;
+
+/// Told what a click is on.
+pub type Clicked = Rc<dyn Fn(Target, &mut Window, &mut Gpui)>;
+
+/// The state again, for the items that a list makes once it knows its size.
+pub type ReadApp = Rc<dyn for<'a> Fn(&'a Gpui) -> &'a App>;
+
+/// What the drawn parts reach of the screen that they are in.
+pub struct Hooks {
+    pub app: ReadApp,
+    pub drew: Drew,
+    pub clicked: Clicked,
+    /// Where each pane's list is scrolled to.
+    pub results: UniformListScrollHandle,
+    pub history: UniformListScrollHandle,
+}
 
 const WORDS_SIZE: Pixels = px(13.);
 /// Of titles, labels and what is said beside something larger.
@@ -62,6 +84,8 @@ const LABEL_WIDTH: Pixels = px(72.);
 const VALUE_INSET: Pixels = px(9.);
 /// Between a pane's edge and what is in it.
 const INSET: Pixels = px(10.);
+/// What a list's items keep free on the right, where the scrollbar lies.
+const BAR_INSET: Pixels = px(18.);
 /// Of a result's columns, and what is between them.
 const MARK_WIDTH: Pixels = px(7.);
 const DATE_WIDTH: Pixels = px(160.);
@@ -70,17 +94,19 @@ const COLUMN_GAP: Pixels = px(12.);
 /// What a result's key is left before a column is dropped for it.
 const LEAST_KEY_WIDTH: Pixels = px(160.);
 
-/// The height of an item of `pane`.
-fn item_height(pane: Pane) -> Pixels {
-    match pane {
+/// The height of an item of `pane` in a window of this scale: a whole number of
+/// device pixels, as gpui would make it, so that a list's length is its items'.
+pub fn item_height(pane: Pane, scale: f32) -> Pixels {
+    let height = match pane {
         Pane::Results => RESULT_HEIGHT,
         Pane::History => ENTRY_HEIGHT,
-    }
+    };
+    (height * scale).round() / scale
 }
 
 /// How many whole items of `pane` a height has room for: the one decider.
-pub fn items_in(pane: Pane, height: Pixels) -> usize {
-    whole(height, item_height(pane))
+pub fn items_in(pane: Pane, height: Pixels, scale: f32) -> usize {
+    whole(height, item_height(pane, scale))
 }
 
 /// How many times `each` goes into `height`.
@@ -89,7 +115,7 @@ pub fn items_in(pane: Pane, height: Pixels) -> usize {
     clippy::cast_sign_loss,
     reason = "a negative count becomes 0, and a window's height is far below 2^24"
 )]
-fn whole(height: Pixels, each: Pixels) -> usize {
+pub fn whole(height: Pixels, each: Pixels) -> usize {
     (height / each).floor() as usize
 }
 
@@ -105,7 +131,7 @@ impl Columns {
     /// Those that a pane of this width has room for: the one decider. The key
     /// is the last to give way.
     fn in_width(width: Pixels) -> Self {
-        let key = width - 2. * INSET - MARK_WIDTH - COLUMN_GAP;
+        let key = width - INSET - BAR_INSET - MARK_WIDTH - COLUMN_GAP;
         let beside_size = key - SIZE_WIDTH - COLUMN_GAP;
         if beside_size - DATE_WIDTH - COLUMN_GAP >= LEAST_KEY_WIDTH {
             Columns::DateAndSize
@@ -170,7 +196,9 @@ impl Colors {
 /// room there was in the last frame.
 pub struct Look {
     room: Room,
-    drew: Drew,
+    hooks: Hooks,
+    /// The theme's, for a system that hides its scrollbars, or always shown.
+    scrollbars: ScrollbarMode,
     text_system: Rc<WindowTextSystem>,
     words: SharedString,
     keys: SharedString,
@@ -178,11 +206,16 @@ pub struct Look {
 }
 
 impl Look {
-    pub fn new(room: Room, drew: Drew, window: &Window, cx: &Gpui) -> Self {
+    pub fn new(room: Room, hooks: Hooks, window: &Window, cx: &Gpui) -> Self {
         let theme = cx.theme();
         Look {
             room,
-            drew,
+            hooks,
+            scrollbars: if cx.should_auto_hide_scrollbars() {
+                theme.scrollbar_mode
+            } else {
+                ScrollbarMode::Always
+            },
             text_system: window.text_system().clone(),
             words: theme.font_family.clone(),
             keys: theme.mono_font_family.clone(),
@@ -216,10 +249,11 @@ impl Look {
     /// Fills its parent, and tells when that is another size than in the last
     /// frame.
     fn measured(&self, part: Part) -> impl gpui::IntoElement {
-        let (drew, last) = (Rc::clone(&self.drew), self.room.of(part));
+        let (drew, last) = (Rc::clone(&self.hooks.drew), self.room.of(part));
+        let scale = self.room.scale();
         canvas(
             move |bounds, window, cx| {
-                if bounds.size != last {
+                if bounds.size != last || window.scale_factor() != scale {
                     drew(part, bounds.size, window, cx);
                 }
             },
@@ -229,10 +263,21 @@ impl Look {
         .inset_0()
     }
 
+    /// Let a click on `element` be one on `target`.
+    fn clicked(&self, element: Stateful<Div>, target: Target) -> Stateful<Div> {
+        let clicked = Rc::clone(&self.hooks.clicked);
+        element.on_click(move |_, window, cx| {
+            // What it lies on is not clicked too.
+            cx.stop_propagation();
+            clicked(target, window, cx);
+        })
+    }
+
     /// The edge of a control or a pane, with a ring while it is `focused`.
     fn framed(&self, id: &'static str, role: Role, focused: bool) -> Stateful<Div> {
         let frame = div()
             .id(id)
+            .debug_selector(|| id.to_owned())
             .role(role)
             .rounded(px(6.))
             .border_1()
@@ -279,8 +324,9 @@ fn has_keys(element: Stateful<Div>, focused: bool) -> Stateful<Div> {
 }
 
 /// The whole window, `now` being what listings' ages are counted to.
-pub fn screen(app: &App, now: ListedAt, look: &Look) -> Div {
+pub fn screen(app: &App, now: ListedAt, look: &Rc<Look>) -> Div {
     div()
+        .relative()
         .size_full()
         .flex()
         .flex_col()
@@ -309,11 +355,17 @@ pub fn screen(app: &App, now: ListedAt, look: &Look) -> Div {
                 .gap(px(10.))
                 .child(match app.sheet() {
                     Some(sheet) => sheet_pane(app, sheet, look),
-                    None => results(app, look),
+                    None => results(app, now, look),
                 })
                 .child(history(app, now, look)),
         )
         .child(status_lines(app, now, look))
+}
+
+/// Over the whole window while the mouse does nothing: whatever is under it has
+/// no click, no wheel and no scrollbar.
+pub fn cover() -> Div {
+    div().absolute().inset_0().occlude()
 }
 
 fn pattern(app: &App, look: &Look) -> impl gpui::IntoElement {
@@ -327,17 +379,19 @@ fn pattern(app: &App, look: &Look) -> impl gpui::IntoElement {
         .gap(px(4.))
         .child(look.aside("pattern-label", "Pattern"))
         .child(
-            text_box("pattern", "Pattern", app.pattern(), focused, false, look).child(
-                // A long name gives way to the glob, but for the `/` that
-                // tells the two apart. The status area has all of it.
-                div()
-                    .flex()
-                    .flex_none()
-                    .max_w(gpui::relative(0.5))
-                    .text_color(look.colors.dim)
-                    .child(look.line("bucket", bucket))
-                    .child(div().flex_none().child(text("bucket-end", "/"))),
-            ),
+            text_box("pattern", "Pattern", app.pattern(), focused, false, look)
+                .on_press(Target::Pattern, look)
+                .child(
+                    // A long name gives way to the glob, but for the `/` that
+                    // tells the two apart. The status area has all of it.
+                    div()
+                        .flex()
+                        .flex_none()
+                        .max_w(gpui::relative(0.5))
+                        .text_color(look.colors.dim)
+                        .child(look.line("bucket", bucket))
+                        .child(div().flex_none().child(text("bucket-end", "/"))),
+                ),
         )
 }
 
@@ -362,14 +416,18 @@ fn limit(app: &App, look: &Look) -> Option<impl gpui::IntoElement> {
                     .child(look.aside("limit-label", &label).flex_none())
                     .child(look.aside("limit-found", note.words).text_color(note_color)),
             )
-            .child(text_box("limit", label, limit.text(), focused, false, look)),
+            .child(
+                text_box("limit", label, limit.text(), focused, false, look)
+                    .on_press(Target::Limit, look),
+            ),
     )
 }
 
 fn download(app: &App, look: &Look) -> impl gpui::IntoElement {
     let focused = app.has_keys(Focus::Download);
     let button = look.framed("download", Role::Button, focused);
-    let button = has_keys(button, focused)
+    let button = look
+        .clicked(has_keys(button, focused), Target::Download)
         .aria_label("Download")
         .flex()
         .flex_none()
@@ -422,6 +480,16 @@ struct TextBox {
 }
 
 impl TextBox {
+    /// Let a press on it, before the release, be a click on `target`.
+    fn on_press(self, target: Target, look: &Look) -> Self {
+        let TextBox { frame, text } = self;
+        let clicked = Rc::clone(&look.hooks.clicked);
+        let frame = frame.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            clicked(target, window, cx);
+        });
+        TextBox { frame, text }
+    }
+
     fn child(self, before: impl gpui::IntoElement) -> Self {
         TextBox {
             frame: self.frame.child(before),
@@ -514,12 +582,71 @@ fn pane(
     (frame, body)
 }
 
-/// How many of a pane's items are below its window.
-fn more(words: String, height: Pixels, look: &Look) -> Div {
-    look.aside("more", words)
-        .h(height)
-        .px(INSET)
-        .line_height(height)
+/// The items of `pane`, `len` of them: those in view, and a scrollbar while
+/// there are more.
+fn list(pane: Pane, len: usize, now: ListedAt, look: &Rc<Look>) -> Div {
+    let (id, bar, handle) = match pane {
+        Pane::Results => ("results-list", "results-bar", &look.hooks.results),
+        Pane::History => ("history-list", "history-bar", &look.hooks.history),
+    };
+    let items = {
+        let look = Rc::clone(look);
+        move |shown: Range<usize>, _: &mut Window, cx: &mut Gpui| {
+            let app = (look.hooks.app)(cx);
+            let item = |index| match pane {
+                Pane::Results => result(app, index, &look),
+                Pane::History => entry(app, index, now, &look),
+            };
+            shown.filter_map(item).collect::<Vec<_>>()
+        }
+    };
+    let (thumb, held) = (look.colors.edge, look.colors.dim);
+    div()
+        .absolute()
+        .inset_0()
+        .child(
+            uniform_list(id, len, items)
+                .track_scroll(handle)
+                .with_sizing_behavior(ListSizingBehavior::Auto)
+                .debug_selector(|| id.to_owned())
+                .absolute()
+                .inset_0(),
+        )
+        .child(
+            div().absolute().inset_0().child(
+                Scrollbar::vertical(handle)
+                    .id(bar)
+                    .mode(look.scrollbars)
+                    .styles(|styles| {
+                        styles
+                            .thumb(|style| style.bg(thumb).radius(px(3.)))
+                            .thumb_hover(|style| style.bg(held).radius(px(4.)))
+                            .thumb_active(|style| style.bg(held).radius(px(4.)))
+                    }),
+            ),
+        )
+}
+
+/// An item of a pane's list. It is `row`'s wherever that moves to, so a press
+/// on it and a release on what has taken its place are no click.
+fn item(pane: Pane, row: RowRef, index: usize, selected: bool, look: &Look) -> Stateful<Div> {
+    let item = div()
+        // The derived `Debug` has every field, so no two rows share an id.
+        .id(SharedString::from(format!("{row:?}")))
+        .role(Role::ListItem)
+        .aria_selected(selected)
+        .debug_selector(|| match pane {
+            Pane::Results => format!("result-{index}"),
+            Pane::History => format!("entry-{index}"),
+        })
+        .w_full()
+        .h(item_height(pane, look.room.scale()));
+    let item = look.clicked(item, Target::Row(row));
+    if selected {
+        item.bg(look.colors.selected)
+    } else {
+        item
+    }
 }
 
 /// A pane that says why it has no items. What is wider than it is wrapped.
@@ -541,76 +668,39 @@ fn empty(said: &[Said], look: &Look) -> Div {
         .children(lines)
 }
 
-/// The rows, as `ls` shows them, after their marks; dim while they are an
-/// earlier query's. The window comes from their scroll; the rows below it are
-/// counted on the last line.
-fn results(app: &App, look: &Look) -> Stateful<Div> {
+/// The rows, or why there are none.
+fn results(app: &App, now: ListedAt, look: &Rc<Look>) -> Stateful<Div> {
     let view = app.view();
-    let (title, old) = status::results_title(app);
+    let (title, _) = status::results_title(app);
     let focused = app.has_keys(Focus::Results);
     let marks = status::marks_words(view.marks().total());
     let (frame, body) = pane("results", &title, marks, focused, look);
     let frame = has_keys(frame, focused).flex_1();
     let body = body.child(look.measured(Part::Results));
-    if let Some(said) = status::instead_of_rows(app) {
-        return frame.child(body.child(empty(&said, look)));
-    }
-    let scroll = view.results_scroll();
-    let height = items_in(Pane::Results, look.room.of(Part::Results).height);
-    let window = scroll.window(view.results_len(), height);
-    let sizes = decimal_format();
-    let shown = Columns::in_width(look.room.of(Part::Results).width);
-    let rows = window.items().filter_map(|i| {
-        let row = view.results_row(i)?;
-        let columns = match row {
-            ResultsRow::Match(item) => match_columns(item, sizes),
-            ResultsRow::Marked(mark) => object_columns(mark.object(), sizes),
-        };
-        let marked = view.marks().contains(row.key());
-        let selected = focused && i == scroll.selected();
-        let drawing = Drawing {
-            marked,
-            selected,
-            old,
-        };
-        Some(result(i, columns, shown, drawing, look))
-    });
-    frame.child(
-        body.child(
-            div()
+    frame.child(match status::instead_of_rows(app) {
+        Some(said) => body.child(empty(&said, look)),
+        None => body.child(
+            list(Pane::Results, view.results_len(), now, look)
                 .font_family(look.keys.clone())
-                .text_size(KEY_SIZE)
-                .children(rows),
-        )
-        .children(
-            (window.more > 0)
-                .then(|| more(format!("… and {} more", window.more), RESULT_HEIGHT, look)),
+                .text_size(KEY_SIZE),
         ),
-    )
+    })
 }
 
-/// What a result is besides its columns.
-struct Drawing {
-    marked: bool,
-    selected: bool,
-    /// An earlier query's.
-    old: bool,
-}
-
-fn result(
-    index: usize,
-    columns: MatchColumns<'_>,
-    shown: Columns,
-    drawing: Drawing,
-    look: &Look,
-) -> Stateful<Div> {
-    let MatchColumns { date, size, key } = columns;
-    let Drawing {
-        marked,
-        selected,
-        old,
-    } = drawing;
-    let (with_date, with_size) = match shown {
+/// A row, as `ls` shows it, after its mark; dim while it is an earlier query's.
+fn result(app: &App, index: usize, look: &Look) -> Option<Stateful<Div>> {
+    let view = app.view();
+    let row = view.results_row(index)?;
+    let named = view.row_ref(Pane::Results, index)?;
+    let sizes = decimal_format();
+    let columns = match row {
+        ResultsRow::Match(item) => match_columns(item, sizes),
+        ResultsRow::Marked(mark) => object_columns(mark.object(), sizes),
+    };
+    let marked = view.marks().contains(row.key());
+    let selected = app.has_keys(Focus::Results) && index == view.results_scroll().selected();
+    let (_, old) = status::results_title(app);
+    let (with_date, with_size) = match Columns::in_width(look.room.of(Part::Results).width) {
         Columns::DateAndSize => (true, true),
         Columns::Size => (false, true),
         Columns::None => (false, false),
@@ -622,10 +712,22 @@ fn result(
         look.colors.dim
     };
     let key_color = if old { beside } else { look.colors.text };
-    let row = div()
-        .id(("result", index))
-        .role(Role::ListItem)
-        .aria_selected(selected)
+    // From the pane's edge, so that the small dot is no small thing to hit.
+    let mark = div()
+        .id("mark")
+        .debug_selector(|| format!("mark-{index}"))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_end()
+        .h_full()
+        .w(INSET + MARK_WIDTH)
+        .child(div().size(MARK_WIDTH).rounded_full().bg(if marked {
+            look.colors.accent
+        } else {
+            gpui::transparent_black()
+        }));
+    let row = item(Pane::Results, named, index, selected, look)
         .aria_toggled(if marked {
             Toggled::True
         } else {
@@ -633,45 +735,28 @@ fn result(
         })
         .flex()
         .items_center()
-        .h(RESULT_HEIGHT)
-        .px(INSET)
+        .pr(BAR_INSET)
         .gap(COLUMN_GAP)
-        .child(
-            div()
-                .flex_none()
-                .size(MARK_WIDTH)
-                .rounded_full()
-                .bg(if marked {
-                    look.colors.accent
-                } else {
-                    gpui::transparent_black()
-                }),
-        )
+        .child(look.clicked(mark, Target::Mark(named)))
         .children(with_date.then(|| {
-            look.line("date", date.unwrap_or_default())
+            look.line("date", columns.date.unwrap_or_default())
                 .flex_none()
                 .w(DATE_WIDTH)
                 .text_color(beside)
         }))
         .children(with_size.then(|| {
-            look.line("size", size)
+            look.line("size", columns.size)
                 .flex_none()
                 .w(SIZE_WIDTH)
                 .text_right()
                 .text_color(beside)
         }))
-        .child(look.line("key", key).flex_1().text_color(key_color));
-    if selected {
-        row.bg(look.colors.selected)
-    } else {
-        row
-    }
+        .child(look.line("key", columns.key).flex_1().text_color(key_color));
+    Some(row)
 }
 
-/// The marked files' entry, then the session's history, newest first; the
-/// entries below the window are counted on the last line.
-fn history(app: &App, now: ListedAt, look: &Look) -> Stateful<Div> {
-    let view = app.view();
+/// The marked files' entry, then the session's history, newest first.
+fn history(app: &App, now: ListedAt, look: &Rc<Look>) -> Stateful<Div> {
     let focused = app.has_keys(Focus::History);
     let (frame, body) = pane("history", "History", None, focused, look);
     let frame = has_keys(frame, focused)
@@ -679,61 +764,52 @@ fn history(app: &App, now: ListedAt, look: &Look) -> Stateful<Div> {
         .w(gpui::relative(0.32))
         .max_w(px(380.));
     let body = body.child(look.measured(Part::History));
-    if view.history_len() == 0 {
-        return frame.child(body.child(empty(&[status::no_queries()], look)));
-    }
-    let scroll = view.history_scroll();
-    let height = items_in(Pane::History, look.room.of(Part::History).height);
-    let window = scroll.window(view.history_len(), height);
+    frame.child(match app.view().history_len() {
+        0 => body.child(empty(&[status::no_queries()], look)),
+        len => body.child(list(Pane::History, len, now, look)),
+    })
+}
+
+fn entry(app: &App, index: usize, now: ListedAt, look: &Look) -> Option<Stateful<Div>> {
+    let view = app.view();
+    let item_at = view.history_item(index)?;
+    let named = view.row_ref(Pane::History, index)?;
+    let selected = app.has_keys(Focus::History) && index == view.history_scroll().selected();
     let measure = look.small();
-    let inset = 2 * f32::from(INSET) as usize;
+    let inset = f32::from(INSET + BAR_INSET) as usize;
     let width = look.width(Part::History).saturating_sub(inset);
-    let entries = window.items().filter_map(|i| {
-        let item = view.history_item(i)?;
-        let download = downloads::of_entry(view.downloads(), &item.download_of());
-        let download = download.as_ref();
-        // The marked files' line is words, and a query's a glob.
-        let (first, state) = match item {
-            HistoryItem::Marked => (
-                look.line("glob", status::marked_words(view.marks().total())),
-                status::marked_state(download, &measure, width),
-            ),
-            HistoryItem::Query(entry) => (
-                look.line("glob", entry.glob())
-                    .font_family(look.keys.clone()),
-                status::history_state(entry, download, now, &measure, width),
-            ),
-        };
-        let selected = focused && i == scroll.selected();
-        let entry = div()
-            .id(("entry", i))
-            .role(Role::ListItem)
-            .aria_selected(selected)
-            .flex()
-            .flex_col()
-            .justify_center()
-            .h(ENTRY_HEIGHT)
-            .px(INSET)
-            .child(first)
-            // Its indent is for the terminal, whose mark stands in it.
-            .child(
-                look.aside("state", state.trim_start())
-                    .text_color(if selected {
-                        look.colors.text
-                    } else {
-                        look.colors
-                            .of(status::entry_tone(download), look.colors.dim)
-                    }),
-            );
-        Some(if selected {
-            entry.bg(look.colors.selected)
-        } else {
-            entry
-        })
-    });
-    frame.child(body.child(div().children(entries)).children(
-        (window.more > 0).then(|| more(format!("… and {} older", window.more), ENTRY_HEIGHT, look)),
-    ))
+    let download = downloads::of_entry(view.downloads(), &item_at.download_of());
+    let download = download.as_ref();
+    // The marked files' line is words, and a query's a glob.
+    let (first, state) = match item_at {
+        HistoryItem::Marked => (
+            look.line("glob", status::marked_words(view.marks().total())),
+            status::marked_state(download, &measure, width),
+        ),
+        HistoryItem::Query(entry) => (
+            look.line("glob", entry.glob())
+                .font_family(look.keys.clone()),
+            status::history_state(entry, download, now, &measure, width),
+        ),
+    };
+    let entry = item(Pane::History, named, index, selected, look)
+        .flex()
+        .flex_col()
+        .justify_center()
+        .pl(INSET)
+        .pr(BAR_INSET)
+        .child(first)
+        // Its indent is for the terminal, whose mark stands in it.
+        .child(
+            look.aside("state", state.trim_start())
+                .text_color(if selected {
+                    look.colors.text
+                } else {
+                    look.colors
+                        .of(status::entry_tone(download), look.colors.dim)
+                }),
+        );
+    Some(entry)
 }
 
 /// An empty strip that goes when the height is needed.
@@ -950,6 +1026,7 @@ fn status_lines(app: &App, now: ListedAt, look: &Look) -> impl gpui::IntoElement
     };
     div()
         .id("status")
+        .debug_selector(|| "status".to_owned())
         .role(Role::Status)
         .flex()
         .flex_col()
@@ -1037,10 +1114,10 @@ mod tests {
     fn the_key_is_the_last_column_to_give_way() {
         for (width, want) in [
             (700., Columns::DateAndSize),
-            (447., Columns::DateAndSize),
-            (446., Columns::Size),
-            (275., Columns::Size),
-            (274., Columns::None),
+            (455., Columns::DateAndSize),
+            (454., Columns::Size),
+            (283., Columns::Size),
+            (282., Columns::None),
             (0., Columns::None),
         ] {
             assert_eq!(Columns::in_width(px(width)), want, "{width}");

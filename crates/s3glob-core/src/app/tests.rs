@@ -64,6 +64,7 @@ impl<S: PageSource> Drive for Harness<S> {
         let viewport = Viewport {
             results: 27,
             history: 13,
+            count_line: true,
         };
         Harness {
             driver: Driver::new(fixture.cache.clone(), config, viewport),
@@ -1572,7 +1573,9 @@ fn finished_cases(status: &TerminalStatus) -> Vec<Case> {
 fn input_cases(input: &Input) -> Vec<Case> {
     match input {
         Input::Key { .. } => key_outcomes().into_iter().flat_map(key_cases).collect(),
-        Input::Press | Input::Click(_) | Input::Wheel { .. } => vec![Case::Mouse],
+        Input::Press | Input::Click(_) | Input::Wheel { .. } | Input::ScrolledTo { .. } => {
+            vec![Case::Mouse]
+        }
         Input::Viewport(_) => vec![Case::Viewport],
         Input::Other => vec![Case::Other],
         Input::Deadline => vec![Case::DeadlineSamePattern, Case::DeadlineOtherPattern],
@@ -1606,6 +1609,11 @@ fn sample_inputs() -> Vec<Input> {
         Input::Wheel {
             pane: Pane::Results,
             wheel: Wheel::Down(1),
+        },
+        Input::ScrolledTo {
+            pane: Pane::Results,
+            first: 1,
+            whole: 1,
         },
         Input::Viewport(Viewport::default()),
         Input::Other,

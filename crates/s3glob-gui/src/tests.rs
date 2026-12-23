@@ -15,8 +15,9 @@ use clap::Parser as _;
 use futures::FutureExt as _;
 use futures::channel::oneshot;
 use gpui::{
-    AppContext as _, Entity, KeyDownEvent, Keystroke, OperatingSystem, PlatformInfo, PlatformInput,
-    PlatformTarget, TestAppContext, VisualContext as _, VisualTestContext, px, size,
+    AppContext as _, Bounds, Entity, KeyDownEvent, Keystroke, OperatingSystem, Pixels,
+    PlatformInfo, PlatformInput, PlatformTarget, TestAppContext, VisualContext as _,
+    VisualTestContext, px, size,
 };
 use gpui_component::Root;
 use s3glob::app::driver::{Config, Driver, Input};
@@ -37,6 +38,8 @@ use tokio::runtime::{Handle, Runtime};
 use crate::keys::tests::stroke_of;
 use crate::screen::{Feed, Screen};
 use crate::shell::{Connected, Host, Quit, Shell};
+
+mod mouse;
 
 // ---------------------------------------------------------------------
 // What is on the screen
@@ -791,25 +794,28 @@ async fn the_viewport_is_what_the_panes_have_room_for() {
     let mut h = Harness::listing(&keys, "a/*").await;
     h.focus_on(Focus::Results).await;
     let mut seen = Vec::new();
-    for height in [1080., 500., 320., 900.] {
-        h.act(|cx, _| cx.simulate_resize(size(px(900.), px(height))));
+    for (scale, height) in [(1.25, 1080.), (2., 500.), (1.5, 320.), (1., 900.)] {
+        h.act(|cx, _| {
+            cx.simulate_scale_factor_change(scale);
+            cx.simulate_resize(size(px(900.), px(height)));
+        });
         let viewport = h.act(|cx, screen| screen.update(cx, |screen, _| screen.viewport()));
-        let rows = |lines: &[String]| -> Vec<String> {
-            let rows = lines.iter().filter_map(|line| line.split_once("  0B  "));
-            rows.map(|(_, key)| key.to_owned()).collect()
-        };
         h.press(KeyCode::Home).await;
-        let lines = h.lines();
-        let shown = rows(&lines).len();
-        // The last line counts the rows below.
-        assert_eq!(shown + 1, viewport.results, "at {height}");
-        assert!(lines.contains(&format!("… and {} more", 200 - shown)));
+        let pane = h.at("results-list");
+        let bottom = |row: Bounds<Pixels>| row.bottom() - pane.bottom();
+        let rows = viewport.results;
+        let last = bottom(h.at(&format!("result-{}", rows - 1)));
+        assert!(last < px(0.01), "{last:?} at {height}");
+        let next = h.find(&format!("result-{rows}"));
+        assert!(
+            next.is_none_or(|row| bottom(row) > px(0.)),
+            "at {height} by {scale}"
+        );
         h.press(KeyCode::PageDown).await;
         let selected = h.app().view().results_scroll().selected();
-        assert_eq!(selected, shown, "a page, at {height}");
-        let selected = format!("a/{selected:03}");
-        assert!(rows(&h.lines()).contains(&selected), "at {height}");
-        seen.push(viewport.results);
+        assert_eq!(selected, rows - 1, "a page, at {height}");
+        assert!(h.pane("results").iter().any(|line| line.starts_with("> ")));
+        seen.push(rows);
     }
     assert!(seen[0] > seen[1] && seen[1] > seen[2] && seen[2] < seen[3]);
 }

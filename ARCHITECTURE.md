@@ -3724,7 +3724,10 @@ Input = Key { key: Key, selected: Selected }       a key press
       | Press                                      the left button went down anywhere
       | Click(Target)                              a control or a row was clicked
       | Wheel { pane, wheel }                      the window moves by items, the selection stays
-      | Viewport { results, history }              how many rows the panes hold
+      | ScrolledTo { pane, first, whole }          the app has moved the window to start at an item,
+                                                   and shows so many whole
+      | Viewport { results, history, count_line }  how many rows the panes hold, and whether
+                                                   "… and N more" takes one of them
       | Other                                      an app event with no meaning here
       | Deadline | Finished | Past | Progress | Query | StreamEnded | Tick
 Selected = Nothing | InPane
@@ -3757,7 +3760,7 @@ among its arguments.
   takes away first (E2). The app owns that selection, and drops it itself.
 - `Press` ends a question and a refused mark, wherever the left button went down
   (*The mouse*). The other buttons send nothing.
-- `Click`, `Wheel` and `Press` do nothing while the sheet is open.
+- `Click`, `Wheel`, `ScrolledTo` and `Press` do nothing while the sheet is open.
   `App::takes_mouse()` is that rule: `apply` asks it, and so does an app before it
   starts a selection of its own, as the TUI must (M19).
 - **A row is named by a `RowRef`**, which `App` hands out with each row and an
@@ -3771,6 +3774,8 @@ among its arguments.
   turns a line into a `RowRef` when the button is released, after
   `Selection::check` has dropped a click whose line changed, so M12 stays its own
   rule.
+- `Wheel` is a step that the core takes, and `ScrolledTo` a place where the app's
+  own list already is.
 - `Scroll::select` follows the clicked row. In the TUI every clicked row is in
   the window, so nothing moves; the GUI's last row can be shown in part.
 - After every input, `Other` included, `apply` refreshes the history from the
@@ -3950,7 +3955,8 @@ a tokio timer in it, so it is polled with a runtime entered. Stop signals, the
   end, on gpui's test platform, which needs no display. The accessibility tree of
   a frame is what the tests read, so a screen reader gets what they assert.
   Colours, fonts and what a box's text looks like are not in it: those are for
-  the eye.
+  the eye. A click or a wheel is gpui's own event, at where an element was drawn.
+  A property test drives a list's pixels and a real `Driver` together.
 
 ### Deciders and invariants
 
@@ -3966,6 +3972,10 @@ a tokio timer in it, so it is polled with a runtime entered. Stop signals, the
 | Which of a result's columns the GUI's pane has room for | `draw::Columns::in_width` |
 | How any text but a box's is drawn in the GUI | `draw::text`, by `fit::drawn` |
 | Whether the mouse does anything now | `App::takes_mouse` |
+| Where a window goes that the app has moved | `Scroll::scrolled_to` |
+| Where a GUI list is in pixels, and which items it shows whole | `list::Shape` |
+| When the core hears where a GUI list is | `list::Panes` |
+| How high a GUI list's items are | `draw::item_height` |
 | Which row a click means, and whether it is still there | `App`, which makes each `RowRef` and resolves it |
 | Which core event comes first | `Driver::poll_input` |
 | Whether a text changed | `Applied`, from `LineBox::apply` |
@@ -3989,6 +3999,10 @@ a tokio timer in it, so it is polled with a runtime entered. Stop signals, the
 | The close button and a Mac's menu Quit end the GUI the same way | `the_window_goes_to_the_screen_once_it_is_connected`, `a_macs_menu_quits_as_closing_the_window_does` |
 | What must be seen in the GUI stands out from its ground, in both themes | `everything_that_must_be_seen_stands_out_in_both_themes` |
 | The core pages by the rows the GUI draws, at any size of the window | `the_viewport_is_what_the_panes_have_room_for` |
+| A GUI list and the core agree on the first item; a second input moves nothing; the last row can be reached by scrolling and by End | `a_list_in_pixels_and_the_cores_items_agree`, for a pane of any height at several scales |
+| Nothing but a person moves a list that agrees with the core | the same property |
+| A row is on screen only when all of it is in view | the same property, and `scroll_follow_matches_the_brute_force_window`; `a_key_shows_a_cut_row_before_it_acts` and `a_key_shows_a_cut_entry_before_it_acts` |
+| A GUI frame makes only the rows in view | `only_the_rows_in_view_are_drawn`, with 100,000 |
 | Closing the GUI's window leaves no unfinished file | `closing_the_window_stops_a_download_and_leaves_no_partial_file` |
 
 ### In the GUI
@@ -3996,7 +4010,7 @@ a tokio timer in it, so it is polled with a runtime entered. Stop signals, the
 The window connects first, off the main thread, and says that it does. A failure
 is shown in the window, in the lines the command line prints for it
 (`messaging::error_lines`). Once connected it holds a `Screen`: the `Driver`, the
-loop, and the room each pane had in the last frame.
+loop, the two lists, and the room each pane had in the last frame.
 
 **It shows what the TUI shows, arranged the same, in the core's words.** Words are in
 the system's proportional font, and keys, globs and paths in its fixed one. The
@@ -4038,28 +4052,70 @@ make it smaller still: a result then drops its date and its size before its key
 has less than 160 pixels, and the sheet gives up its paths, then the height of its
 fields and the directory under To, before its words. A pane tells how big it was drawn, and `draw::items_in`
 is the one decider for how many items that holds. When that number changes the core
-gets a `Viewport`, after the frame. The last item gives way to "… and N more".
+gets a `Viewport`, after the frame.
+
+**Clicks.** Each control and each row is a gpui element that sends the `Target` it
+is. A text box acts on the press, as it does in the TUI, and the rest on a release
+over the same element. A list's items are keyed by `RowRef`, so a press on one row
+and a release on the one that took its place is no click (M12). A row is as wide
+as its pane, and its mark takes clicks from the pane's edge. The
+left button sends `Press` first, wherever it goes down. While
+`App::takes_mouse()` is false, a cover over the whole window takes what the mouse
+does.
+
+**Scrolling.** The core owns the scroll position in items, and a pane's `list::List`
+owns only the pixels: it wraps the position of a gpui `uniform_list`, which makes
+only the items in view. `Viewport` counts whole rows, and `count_line` is false:
+the scrollbar says there is more. So End selects the same row in both apps, and
+PageUp moves by the pane's rows less one. `list::Panes` is the one sequence that
+keeps the lists and the core in step: `apply` for an input, `hear` before a frame
+and `drew` after it.
+
+- **"First" is the first item shown whole**, not the first one visible. In a pane
+  of 10.5 rows over 100 items, End gives the core offset 90; the list then ends
+  half a row into item 89, and 90 is its first whole one. Comparing with 89 would
+  scroll again after every input, and would put the last row out of reach.
+- gpui moves the list itself on a wheel, a trackpad or the scrollbar. `hear`
+  notices before the next input and before the next frame, and sends
+  `ScrolledTo { first, whole }`. While the core takes no mouse, the list goes
+  back instead.
+- **A selected row that is cut is off screen**, by `whole` (*Results and history
+  scrolling*). So nothing pulls at a list that was left within that row, and a key
+  that acts on the row only shows it. An edge less than a pixel out counts as in
+  view.
+- After an input, `Shape::following` moves the list as little as shows all of the
+  core's window, unless it starts at the core's offset already, and no further than
+  the list's end. Then it moves as little as shows the whole selected row, unless
+  that row is off screen. So a click on a row that lacks two pixels at the foot
+  moves the list by two pixels, and not by a row.
+- gpui moves a list that is at its end when its pane grows. `drew` takes that as
+  it is, and the core keeps its offset, so the old size gives the old view. Once
+  items arrive below, that offset would be another view. Then the core is told
+  where the list is, with `ScrolledTo`.
+- The core is also told when it has the selected row off screen and the list shows
+  all of it, as after a resize too small to change `Viewport`.
+- An item's height is a whole number of device pixels (`draw::item_height`), which
+  is what gpui would round it to. At a scale of 1.25, 22 pixels would be drawn as
+  22.4, and the pane would hold fewer rows than the core was told.
 
 **Ending.** The close button, `Flow::Quit` and, on macOS, Quit in the app's menu
 (Cmd-Q) do the same: `Screen::end`. The close is refused, the downloads stop, keys
-are ignored, and the app quits when `stop_downloads`' future ends. Before there is
+and clicks are ignored, and the app quits when `stop_downloads`' future ends. Before there is
 a `Screen` nothing has to stop, and the app quits at once. So the close button
 doesn't ask, as `q` does while a download runs. A stop signal, Quit in a Mac's
 Dock and the session ending wait for nothing yet: they can leave an unfinished
 file and lose the query log's last line.
 
-It has no mouse, no clipboard and no input method yet, and *Its first commits*
-says what brings them.
+It has no clipboard and no input method yet, and a click in a text box only
+focuses it. *Its first commits* says what brings them.
 
 ### What the GUI adds
 
 What the later parts of the GUI add to the core, each together with its caller.
 
 ```text
-Input    += ScrolledTo { pane, first }             the window now starts at an item
-          | Edited { text_box, text, cursor }      what a widget made of a text
+Input    += Edited { text_box, text, cursor }      what a widget made of a text
 Selected += InBox(Range)                           a range of the focused text box
-Viewport += count_line                             whether "… and N more" takes a row
 Flow     += Unused                                 no table row is for the key
 ```
 
@@ -4121,31 +4177,6 @@ though nobody selected it.
 Where the core did not take what the widget holds, the write that follows puts
 the core's text back.
 
-#### Scrolling
-
-**The core still owns the scroll position in items, and the list owns only the
-pixels.** `Viewport` counts whole rows, and `count_line` is false: a scrollbar
-and the title say there is more. So End selects the same row in both apps, and
-PageUp moves by the pane's rows less one.
-
-- **"First" is the first item shown whole**, not the first one visible. In a pane
-  of 10.5 rows over 100 items, End gives the core offset 90; the list then ends
-  half a row into item 89, and 90 is its first whole one. Comparing with 89 would
-  scroll again after every input, and would put the last row out of reach.
-- After a wheel, trackpad or scrollbar move the app sends `ScrolledTo { first }`.
-  `Scroll::scrolled_to` sets the offset and leaves the selection where it is, as
-  a wheel does in the TUI (*The mouse § The wheel*); `scrolled` calls it too.
-- After any other input the app scrolls the list to the core's offset, unless
-  that is its first whole item already or the list is at its end and can't
-  go further, as when the pane grew. Then it scrolls as little as shows the whole
-  selected row, or not at all while the wheel has left that row off screen
-  (`Scroll::off_screen`). Moves the app makes itself are not reported.
-- `scroll_follow_matches_the_brute_force_window` gains a list in pixels with a
-  pane of any fractional height, which it drives by these rules: a second input
-  moves nothing, and the last row can be reached by scrolling and by End.
-- A pane's elements are keyed by `RowRef`, so a press on one row and a release on
-  the one that took its place is no click (M12).
-
 #### Large results and the other ways out
 
 A frame waits for the longest single piece of work, and discovery can send a
@@ -4188,7 +4219,6 @@ chords are the system's (`keys::is_systems`).
 | Whether a key is the widget's | `App::types_in_widget`, then `Flow::Unused` |
 | What the platform's copy key copies | `input::copies` |
 | What an edit made in a widget does | `Driver::apply`, by the table above |
-| Where the window goes when something other than a key scrolls it | `Scroll::scrolled_to` |
 | Which program `s3glob gui` runs | `gui::program`, in the root package |
 
 | Invariant | Enforced by |
@@ -4221,7 +4251,7 @@ lines to a file or its own view. Neither changes `app`.
 
 #### Its first commits
 
-The first is in; the others are to come. Each adds to the core only what it
+The first and the third are in; the others are to come. Each adds to the core only what it
 calls. The one that first makes a second
 `Driver` gives each `Driver` an id and puts it in `RowRef`, so a click on a row
 of the last bucket names nothing in the new one.
@@ -4434,7 +4464,7 @@ control*).
 | any other printable character, with no modifier but Shift | `History` | `Pattern` | as in the results, so `Edited` |
 | any other key | `History` | unchanged | `Nothing` |
 
-**In a pane with height, no key acts on a selected row that is off screen.** The wheel moves the
+**No key acts on a selected row that is off screen.** The wheel moves the
 window and leaves the selection (*The mouse § The wheel*), so the row can be
 anywhere. A key that acts on it then only brings it back into the window, and
 the next press does what the key does. A key that moves the selection does so at
@@ -6979,7 +7009,7 @@ entries. Each keeps a `Scroll`:
 
 ```text
 Scroll = { selected: usize, offset: usize, keeps: Keeps }   index of the selection; first index shown
-Keeps  = Selection | Window                   what stays in view when the list or the height changes
+Keeps  = Selection | Window { cut }           what stays in view when the list or the height changes
 Window = { offset: usize, shown: usize, more: usize }
 Move   = Up | Down | PageUp | PageDown | Home | End
 ```
@@ -7000,8 +7030,10 @@ index (*History § Selection*).
 
 **A pane keeps its selection in view until the wheel takes the window away
 from it.** In a pane with height and items, `keeps` is `Window` exactly while
-the selected item is outside the window, and only the wheel can put it there.
-With no height or no items it is `Selection`. While it is `Selection`, `follow`
+the selected item is outside the window, and only the wheel, or the GUI's
+scrollbar, can put it there.
+With no items it is `Selection`, and so it is
+with no height, but in a window left cut (below). While it is `Selection`, `follow`
 moves the window as little as shows the selection; while it is `Window`,
 `follow` leaves the window where it is. `keeps` is private to
 `app::scroll`, so a `Scroll` is made only there, and each function that returns
@@ -7018,19 +7050,31 @@ alternative, handing `follow` the old length and height, needs every caller to
 keep them, and for the history a change to the marks has already changed the
 length by then.
 
+**An item is on screen only when all of it is in view**, at the top and at the
+foot alike. An app whose list stops within an item says so in `ScrolledTo`:
+`first` is the first whole item and `whole` how many there are from it. With
+fewer than there is room for, the window was left *cut*: its last item is not on
+screen. `cut` is part of `Window`, since it matters only while the selection is off
+screen: when the selection is to stay in view, the app shows the whole of it.
+What the core has shown counts as on screen until something scrolls, even in a
+pane lower than an item. There a scroll always leaves the selection off screen, the
+next key shows it, and the one after acts. The TUI's cells hold whole rows, so
+its windows are never cut.
+
 **`Scroll::follow(self, len, height) -> Scroll` is the one decider for
 the visible window**, and `Scroll::window(self, len, height) -> Window`
 reads it: `window` follows first, then counts. `height` is the pane's
 capacity in items: inner rows for the results, inner rows divided by two
 (an entry's two lines, rounded down) for the history. The rule:
 
-- The *capacity* at an offset `o` is `height − 1` when `height ≥ 2` and
-  more than `height` items lie at or after `o` (the last row is spent on
-  the "… and N more" line), and `height` otherwise.
+- The *capacity* at an offset `o` is `height − 1` when `height ≥ 2`, the
+  `Viewport`'s `count_line` is true, and more than `height` items lie at or
+  after `o` (the last row is spent on the "… and N more" line), and
+  `height` otherwise. In the TUI `count_line` is always true.
 - `selected` is clamped to `len − 1` (0 when empty).
 - While `keeps` is `Window`, the offset stays, or becomes `len − 1` when the
-  list has shrunk past it. The rest is for `Selection`, and for a `height` of 0,
-  where no window is left to keep.
+  list has shrunk past it. The rest is for `Selection`, and for a `height` of 0
+  whose window was not left cut, where no window is left to keep.
 - If `selected < offset`, the offset becomes `selected`. If `selected`
   is at or past `offset + capacity(offset)`, the offset becomes the
   smallest `o` with `selected < o + capacity(o)`. Otherwise the offset
@@ -7063,8 +7107,8 @@ Who calls them:
 
 - `apply` calls `moved` for a `Move` key (row 30), `show` for a `Show`
   (row 30a) and for a download's start (D1), `scrolled` for the
-  wheel (*The mouse § The wheel*), and `select` for a click on a row, and
-  stores the result;
+  wheel (*The mouse § The wheel*), `scrolled_to` for `ScrolledTo`, and `select`
+  for a click on a row, and stores the result;
   calls `follow` for both panes on a resize (row 25), for the results
   after rows arrive (row 13), and for the history after each snapshot
   refresh. It stores what `follow` returns, so the
@@ -7104,7 +7148,7 @@ Who calls them:
   grows.
 
 **Pane heights.** `apply` needs the panes' heights for paging and
-following, in items: `Viewport { results, history }`, which `Driver::new`
+following, in items: `Viewport { results, history, count_line }`, which `Driver::new`
 takes and a resize (row 25) updates. The mouse needs their places and widths.
 All come from the terminal's size, which `Screen` stores. `render::layout(Rect,
 LimitShown) -> Areas` is the one decider for the screen's geometry;
@@ -7354,8 +7398,9 @@ history.
 offset: `w` is `Up(n)` or `Down(n)`, the offset moves by `n` items and
 stops at 0 and at the smallest offset that shows the last item. A pane that
 grew can already be past that one; there `Down` moves nothing, since the
-last item shows, and `Up` moves by `n`. `selected` stays, and `keeps` says
-whether it is still shown (*Results and history scrolling*). `n` is 3 rows: 3
+last item shows, and `Up` moves by `n`. `Scroll::scrolled_to(first, whole)`, for
+an app's own list, sets the offset, to the last item at most. `selected` stays,
+and `keeps` says whether it is still shown (*Results and history scrolling*). `n` is 3 rows: 3
 matches, or 1 history entry of two rows.
 
 The wheel doesn't write the history's `HistorySelected`. The refresh after
@@ -7746,7 +7791,7 @@ process-global; its tests rely on nextest's one process per test.
 | In a pane with height, the selection is inside the window unless the wheel left it outside, and "… N more" counts only items below the window | type: `Scroll`'s `keeps` is private to `app::scroll`, where every function that returns a `Scroll` sets it from whether the selection is shown, and `follow` keeps a shown one shown; `scroll_follow_matches_the_brute_force_window`, a property test of all of them against an oracle that tries every offset and has no `keeps` |
 | The wheel never changes what is selected | `scrolled` returns the `selected` it was given, clamped to the list, and `QueryView::wheel` writes nothing else; the same property, and `the_wheel_scrolls_the_pane_under_the_pointer` |
 | A window the wheel moved stays until the wheel, a key that moves the selection or acts on it, a click on a row, a download's start (the history) or other rows move it, the list shrinks past it, the pane has no height, or the selected row comes back into the window, after which it is followed | `follow` under `Keeps::Window`; `the_window_stays_where_the_wheel_left_it` |
-| In a pane with height, no key acts on a selected row that is off screen, but for Enter on the sheet's "selected row", whose key the sheet shows | `KeyOutcome::needs_row`, an exhaustive `match` that `handle_key` asks last, for every outcome; `key_table_is_exhaustive` over `OffScreen` in both panes, `a_key_shows_an_off_screen_row_before_it_acts` |
+| No key acts on a selected row that is off screen, but for Enter on the sheet's "selected row", whose key the sheet shows | `KeyOutcome::needs_row`, an exhaustive `match` that `handle_key` asks last, for every outcome; `key_table_is_exhaustive` over `OffScreen` in both panes, `a_key_shows_an_off_screen_row_before_it_acts` |
 | Arriving rows keep a visible selected row visible, and on its line, except once: when the count line first appears under a view that showed the last row, the window moves down one so the selection stays above it | `Rows::items` is private and only appended to while its owner is unchanged; row 13 follows the scroll after the append and stores it, so a move starts from the drawn window. `arriving_rows_keep_the_selected_row_in_place` checks both: a mid-list selection keeps its line exactly, and the bottom case shifts by exactly one with the selection still visible, then Up moves the highlight one line with the content unchanged |
 | Only Space, a click in the mark column and a confirmed clear remove a mark | `Marks`' fields are private to `app::marks`, and `QueryView::mark` and E1 are the only callers that remove; `a_mark_outlives_its_search`, `a_marked_download_lives_on_the_marked_entry` |
 | Only an object can be marked | type: `Marks::add` takes the `&S3Object` that `marks::can_mark` returns; `mark_table_is_exhaustive` |
@@ -8229,9 +8274,12 @@ In `s3glob-gui`, whose `main` starts the runtime and gpui:
 - `shell`: `Shell`, the window, which connects and then holds a `Screen` or says
   why not, and a Mac's menu; `Host`, the runtime and how the app quits; and
   `Entered`, a future polled with tokio's runtime entered.
-- `screen`: `Screen`, the `Driver` with its loop, the keys, the ending and the
-  `Room` of each `Part` as last drawn.
-- `draw`: draws an `App` and tells the room; `items_in`, `Columns` and `Colors`.
+- `screen`: `Screen`, the `Driver` with its loop, the keys, the clicks, the ending
+  and the `Room` of each `Part` as last drawn.
+- `list`: `Panes`, which keeps the two lists and the core in step; `List`, a pane's
+  list in pixels; and `Shape`, the rules for them.
+- `draw`: draws an `App`, and tells the room and what a click is on; `items_in`,
+  `item_height`, `Columns` and `Colors`.
   It reads state only.
 - `keys`: `is_systems`, and `key`, gpui's keystrokes to `Key`s.
 - `fit`: `drawn`, how any text is drawn; `cursor_byte`; and `Measure`, the GUI's

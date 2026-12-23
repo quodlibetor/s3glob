@@ -55,6 +55,7 @@ async fn past_queries_show_below_this_runs_and_run_again() {
         h.feed(Input::Viewport(Viewport {
             results: 10,
             history: 3,
+            count_line: true,
         }));
         let mut want = vec!["bar/*", "foo/*"];
         if kind != PhaseKind::Idle {

@@ -125,8 +125,8 @@ brew install quodlibetor/tap/s3glob
 #### The desktop app
 
 `s3glob gui my-bucket` shows what `s3glob tui` shows, in a window, and takes
-the same keys. It can't do everything yet: the mouse does nothing in it, and
-there is no copying or pasting. It runs a second program, `s3glob-gui`, that no
+the same keys, clicks and wheel. It can't do everything yet: there is no copying
+or pasting. It runs a second program, `s3glob-gui`, that no
 package holds yet, so build it yourself and put it beside `s3glob` or on your
 PATH:
 

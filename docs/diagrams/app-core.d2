@@ -27,4 +27,4 @@ core: "s3glob-core (library, crate name s3glob)\ntui-input without its terminal 
 cli.gui_cmd -> gui: "starts the program\n(no crate edge)" {style.stroke-dash: 4}
 cli.commands -> core.engine
 cli.tui <-> core.app: "in: Key, Press, Click(Target),\nWheel, Viewport, Other\nout: &App, Flow"
-gui.app <-> core.app: "in: Key, Viewport\nout: &App, Flow"
+gui.app <-> core.app: "in: Key, Press, Click(Target),\nScrolledTo, Viewport\nout: &App, Flow"

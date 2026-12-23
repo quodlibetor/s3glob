@@ -1,6 +1,6 @@
 //! The window of a connected bucket: the core's [`Driver`], the loop that
-//! gives it its own inputs, and the keys (ARCHITECTURE.md § *The shared app
-//! core* § *In the GUI*). What it looks like is `draw`'s.
+//! gives it its own inputs, the keys and the mouse (ARCHITECTURE.md § *The
+//! shared app core* § *In the GUI*). What it looks like is `draw`'s.
 
 use std::future::poll_fn;
 use std::rc::Rc;
@@ -9,8 +9,9 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, FocusHandle, InteractiveElement as _, IntoElement, Keystroke, Pixels, Render, Role,
-    Size, StatefulInteractiveElement as _, Subscription, Task, Window,
+    Context, FocusHandle, InteractiveElement as _, IntoElement, Keystroke, MouseButton,
+    MouseDownEvent, ParentElement as _, Pixels, Render, Role, Size,
+    StatefulInteractiveElement as _, Subscription, Task, Window,
 };
 use s3glob::app::driver::{Config, Driver, Flow, Input, Selected, Viewport};
 use s3glob::app::input::Pane;
@@ -21,6 +22,7 @@ use s3glob::session::Clock;
 use crate::draw;
 use crate::fit::drawn;
 use crate::keys;
+use crate::list::{Panes, Shape};
 use crate::shell::{Entered, Host};
 
 /// The longest that inputs are applied before a frame may be drawn.
@@ -38,8 +40,10 @@ pub enum Part {
 }
 
 /// The room inside each part, as last drawn.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Room {
+    /// The window's device pixels for one of its own.
+    scale: f32,
     results: Size<Pixels>,
     history: Size<Pixels>,
     status: Size<Pixels>,
@@ -47,6 +51,20 @@ pub struct Room {
 }
 
 impl Room {
+    pub fn new(scale: f32) -> Self {
+        Room {
+            scale,
+            results: Size::default(),
+            history: Size::default(),
+            status: Size::default(),
+            preview: Size::default(),
+        }
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
     pub fn of(&self, part: Part) -> Size<Pixels> {
         match part {
             Part::Results => self.results,
@@ -56,7 +74,8 @@ impl Room {
         }
     }
 
-    fn set(&mut self, part: Part, size: Size<Pixels>) {
+    pub fn set(&mut self, part: Part, size: Size<Pixels>, scale: f32) {
+        self.scale = scale;
         *match part {
             Part::Results => &mut self.results,
             Part::History => &mut self.history,
@@ -65,10 +84,32 @@ impl Room {
         } = size;
     }
 
-    fn viewport(&self) -> Viewport {
+    pub fn viewport(&self) -> Viewport {
+        let Room {
+            scale,
+            results,
+            history,
+            status: _,
+            preview: _,
+        } = *self;
         Viewport {
-            results: draw::items_in(Pane::Results, self.results.height),
-            history: draw::items_in(Pane::History, self.history.height),
+            results: draw::items_in(Pane::Results, results.height, scale),
+            history: draw::items_in(Pane::History, history.height, scale),
+            // A scrollbar says that there are more.
+            count_line: false,
+        }
+    }
+
+    /// The sizes of the list of `pane`, which has `len` items.
+    pub fn shape(&self, pane: Pane, len: usize) -> Shape {
+        let part = match pane {
+            Pane::Results => Part::Results,
+            Pane::History => Part::History,
+        };
+        Shape {
+            item: draw::item_height(pane, self.scale),
+            height: self.of(part).height,
+            len,
         }
     }
 }
@@ -80,7 +121,8 @@ pub struct Screen<S: PageSource> {
     /// Its runtime is entered to make the driver and around each `apply`. A
     /// poll needs none.
     host: Host,
-    room: Room,
+    /// The room of the last frame, and where the lists are in it.
+    panes: Panes,
     /// Has the keys, so a screen reader follows the core's focus inside it.
     focus: FocusHandle,
     /// Set once the app is to end: it waits for the downloads to stop.
@@ -110,7 +152,7 @@ impl<S: PageSource + 'static> Screen<S> {
         cx: &mut Context<Self>,
     ) -> Self {
         window.set_window_title(&drawn(&format!("s3://{} · s3glob", config.bucket)));
-        let room = Room::default();
+        let room = Room::new(window.scale_factor());
         let driver = {
             let _entered = host.runtime.enter();
             Driver::new(cache, config, room.viewport())
@@ -138,7 +180,7 @@ impl<S: PageSource + 'static> Screen<S> {
             driver,
             clock,
             host,
-            room,
+            panes: Panes::new(room),
             focus,
             ending: None,
             _loop: match feed {
@@ -197,7 +239,7 @@ impl<S: PageSource + 'static> Screen<S> {
     pub fn send(&mut self, input: Input, window: &mut Window, cx: &mut Context<Self>) {
         let flow = {
             let _entered = self.host.runtime.enter();
-            self.driver.apply(input)
+            self.panes.apply(&mut self.driver, input)
         };
         cx.notify();
         match flow {
@@ -206,11 +248,26 @@ impl<S: PageSource + 'static> Screen<S> {
         }
     }
 
-    fn on_key(&mut self, stroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+    /// Send what a person does with the mouse or the keyboard.
+    fn send_by_hand(&mut self, input: Input, window: &mut Window, cx: &mut Context<Self>) {
         // Nothing may start a download while they are being stopped.
-        if self.ending.is_some() {
-            return;
+        if self.ending.is_none() {
+            self.send(input, window, cx);
         }
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button == MouseButton::Left {
+            self.send_by_hand(Input::Press, window, cx);
+        }
+    }
+
+    fn on_key(&mut self, stroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = keys::key(stroke, cx.platform_info().os) else {
             return;
         };
@@ -220,11 +277,9 @@ impl<S: PageSource + 'static> Screen<S> {
             return;
         }
         let selected = Selected::Nothing;
-        self.send(Input::Key { key, selected }, window, cx);
+        self.send_by_hand(Input::Key { key, selected }, window, cx);
     }
 
-    /// `part` was drawn `size` big. The core hears of it when a pane has room
-    /// for another number of items.
     fn drew(
         &mut self,
         part: Part,
@@ -232,12 +287,9 @@ impl<S: PageSource + 'static> Screen<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let before = self.room.viewport();
-        self.room.set(part, size);
-        let now = self.room.viewport();
-        if now != before {
-            self.send(Input::Viewport(now), window, cx);
-        }
+        let _entered = self.host.runtime.enter();
+        self.panes
+            .drew(&mut self.driver, part, size, window.scale_factor());
         // A new width cuts the words elsewhere.
         cx.notify();
     }
@@ -263,6 +315,19 @@ impl<S: PageSource + 'static> Screen<S> {
 
 impl<S: PageSource + 'static> Render for Screen<S> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        {
+            let _entered = self.host.runtime.enter();
+            self.panes.hear(&mut self.driver);
+        }
+        let this = cx.weak_entity();
+        let clicked: draw::Clicked = Rc::new(move |target, window, cx| {
+            // An error is that the window is gone.
+            let _ = this.update(cx, |this, cx| {
+                this.send_by_hand(Input::Click(target), window, cx);
+            });
+        });
+        let this = cx.entity();
+        let app: draw::ReadApp = Rc::new(move |cx| this.read(cx).driver.app());
         let this = cx.weak_entity();
         let drew: draw::Drew = Rc::new(move |part, size, window, cx| {
             // After the frame: a screen can't change while it is drawn.
@@ -271,9 +336,21 @@ impl<S: PageSource + 'static> Render for Screen<S> {
                 let _ = this.update(cx, |this, cx| this.drew(part, size, window, cx));
             });
         });
-        let look = draw::Look::new(self.room, drew, window, cx);
-        draw::screen(self.driver.app(), self.clock.now(), &look)
+        let hooks = draw::Hooks {
+            app,
+            drew,
+            clicked,
+            results: self.panes.handle(Pane::Results).clone(),
+            history: self.panes.handle(Pane::History).clone(),
+        };
+        let look = Rc::new(draw::Look::new(self.panes.room(), hooks, window, cx));
+        let app = self.driver.app();
+        draw::screen(app, self.clock.now(), &look)
             .id("screen")
+            // Before any click, which comes with the release or from an
+            // element's own handler.
+            .capture_any_mouse_down(cx.listener(Self::on_mouse_down))
+            .children((!app.takes_mouse()).then(draw::cover))
             .role(Role::Application)
             .track_focus(&self.focus)
     }
@@ -290,6 +367,6 @@ impl<S: PageSource> Screen<S> {
     }
 
     pub(crate) fn viewport(&self) -> Viewport {
-        self.room.viewport()
+        self.panes.room().viewport()
     }
 }

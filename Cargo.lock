@@ -7410,6 +7410,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui_platform",
+ "proptest",
  "s3glob-core",
  "serde_json",
  "tokio",

@@ -7,7 +7,8 @@
 //! [`Scroll::window`] reads it for drawing, [`Scroll::moved`] applies a
 //! key's move and [`Scroll::select`] a click's before showing the result,
 //! and [`Scroll::scrolled`] turns the wheel, which moves the window and
-//! never the selection. Heights are in items, not rows.
+//! never the selection. [`Scroll::scrolled_to`] does so for an app whose own
+//! list has moved. Heights are in items, not rows.
 
 /// The selection's index and the first index shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,8 +25,20 @@ pub struct Scroll {
 enum Keeps {
     /// The selection stays in the window.
     Selection,
-    /// The window stays where the wheel left it, the selection outside.
-    Window,
+    /// The window stays where the wheel left it, the selection outside. When it
+    /// is `cut`, an app's own list was left within an item, so that it shows
+    /// one whole item fewer than there is room for.
+    Window { cut: bool },
+}
+
+/// What a pane has room for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Height {
+    /// How many whole items.
+    pub(crate) items: usize,
+    /// Whether "… and N more" takes the place of the last one while there are
+    /// items below it.
+    pub(crate) count_line: bool,
 }
 
 /// What to draw: `shown` items from `offset`, then, when `more > 0`, a line
@@ -82,35 +95,38 @@ impl Scroll {
     /// Clamp the selection into `len` items, and keep it in a window of
     /// `height` items if it was in the window. If the wheel had left it
     /// outside, the window stays.
-    pub(crate) fn follow(self, len: usize, height: usize) -> Scroll {
+    pub(crate) fn follow(self, len: usize, height: Height) -> Scroll {
         match (self.keeps, len.checked_sub(1)) {
-            (Keeps::Window, Some(last)) if height > 0 => {
-                Scroll::at(self.selected.min(last), self.offset.min(last), len, height)
+            (Keeps::Window { cut }, Some(last)) if height.items > 0 || cut => {
+                let (selected, offset) = (self.selected.min(last), self.offset.min(last));
+                Scroll::at(selected, offset, len, height, cut)
             }
-            (Keeps::Window | Keeps::Selection, _) => self.show(len, height),
+            (Keeps::Window { .. } | Keeps::Selection, _) => self.show(len, height),
         }
     }
 
     /// As [`Self::follow`], once the selected item is at `selected`.
-    pub(crate) fn follow_at(self, selected: usize, len: usize, height: usize) -> Scroll {
+    pub(crate) fn follow_at(self, selected: usize, len: usize, height: Height) -> Scroll {
         Scroll { selected, ..self }.follow(len, height)
     }
 
-    /// Whether the wheel has left the selection outside the window.
+    /// Whether the wheel has left the selection outside the window, or cut.
     pub fn off_screen(self) -> bool {
-        self.keeps == Keeps::Window
+        matches!(self.keeps, Keeps::Window { .. })
     }
 
-    /// `selected` and `offset` as they are. `height` is not 0.
-    fn at(selected: usize, offset: usize, len: usize, height: usize) -> Scroll {
-        let shown = offset..offset + capacity(len, height, offset);
+    /// `selected` and `offset` as they are, in a pane that was left `cut` or
+    /// has room for an item.
+    fn at(selected: usize, offset: usize, len: usize, height: Height, cut: bool) -> Scroll {
+        let whole = capacity(len, height, offset).saturating_sub(usize::from(cut));
+        let shown = offset..offset + whole;
         Scroll {
             selected,
             offset,
             keeps: if shown.contains(&selected) {
                 Keeps::Selection
             } else {
-                Keeps::Window
+                Keeps::Window { cut }
             },
         }
     }
@@ -118,12 +134,12 @@ impl Scroll {
     /// Clamp the selection into `len` items and move the offset as little
     /// as brings the selection inside a window of `height` items, wherever
     /// the wheel had left it.
-    pub(crate) fn show(self, len: usize, height: usize) -> Scroll {
+    pub(crate) fn show(self, len: usize, height: Height) -> Scroll {
         let Some(last) = len.checked_sub(1) else {
             return Scroll::TOP;
         };
         let selected = self.selected.min(last);
-        if height == 0 {
+        if height.items == 0 {
             return Scroll {
                 selected,
                 offset: selected,
@@ -133,9 +149,9 @@ impl Scroll {
         let offset = if selected < self.offset {
             selected
         } else if selected >= self.offset + capacity(len, height, self.offset) {
-            // A capacity is at most `height`, so no offset below this shows
+            // A capacity is at most `items`, so no offset below this shows
             // the selection; `selected` itself always does.
-            let from = (selected + 1).saturating_sub(height).max(self.offset);
+            let from = (selected + 1).saturating_sub(height.items).max(self.offset);
             (from..=selected)
                 .find(|&o| selected < o + capacity(len, height, o))
                 .unwrap_or(selected)
@@ -149,8 +165,13 @@ impl Scroll {
         }
     }
 
-    /// The window to draw for `len` items in `height`.
-    pub fn window(self, len: usize, height: usize) -> Window {
+    /// The window to draw for `len` items in a pane of `items` that has a
+    /// count line.
+    pub fn window(self, len: usize, items: usize) -> Window {
+        let height = Height {
+            items,
+            count_line: true,
+        };
         let Scroll {
             selected: _,
             offset,
@@ -165,11 +186,11 @@ impl Scroll {
     }
 
     /// Apply `step` to the selection, saturating at the ends, and show it.
-    pub(crate) fn moved(self, step: Move, len: usize, height: usize) -> Scroll {
+    pub(crate) fn moved(self, step: Move, len: usize, height: Height) -> Scroll {
         let Some(last) = len.checked_sub(1) else {
             return Scroll::TOP;
         };
-        let page = height.saturating_sub(1).max(1);
+        let page = height.items.saturating_sub(1).max(1);
         let selected = self.selected.min(last);
         let selected = match step {
             Move::Up => selected.saturating_sub(1),
@@ -184,7 +205,7 @@ impl Scroll {
 
     /// Select the item at `index` and show it: in the window, the offset
     /// stays; outside it, the window moves as little as shows the item.
-    pub(crate) fn select(self, index: usize, len: usize, height: usize) -> Scroll {
+    pub(crate) fn select(self, index: usize, len: usize, height: Height) -> Scroll {
         Scroll {
             selected: index,
             ..self
@@ -194,28 +215,52 @@ impl Scroll {
 
     /// Move the window by the wheel, as far as the first item or the last
     /// one. The selection stays.
-    pub(crate) fn scrolled(self, wheel: Wheel, len: usize, height: usize) -> Scroll {
+    pub(crate) fn scrolled(self, wheel: Wheel, len: usize, height: Height) -> Scroll {
         let now = self.follow(len, height);
-        if len == 0 || height == 0 {
+        if len == 0 || height.items == 0 {
             return now;
         }
         let offset = match wheel {
             Wheel::Up(n) => now.offset.saturating_sub(n),
             // The smallest offset that shows the last item; a pane that grew
             // can be past it, and stays there.
-            Wheel::Down(n) => (now.offset + n).min(now.offset.max(len.saturating_sub(height))),
+            Wheel::Down(n) => {
+                (now.offset + n).min(now.offset.max(len.saturating_sub(height.items)))
+            }
         };
-        Scroll::at(now.selected, offset, len, height)
+        Scroll::at(now.selected, offset, len, height, false)
+    }
+
+    /// An app's own list now starts at the item `first`, or at the last one,
+    /// and shows `whole` items from there with nothing cut off. The selection
+    /// stays.
+    pub(crate) fn scrolled_to(
+        self,
+        first: usize,
+        whole: usize,
+        len: usize,
+        height: Height,
+    ) -> Scroll {
+        let now = self.follow(len, height);
+        let Some(last) = len.checked_sub(1) else {
+            return now;
+        };
+        let offset = first.min(last);
+        let room = capacity(len, height, offset).min(len - offset);
+        // In a pane lower than an item, every one is cut.
+        let cut = whole < room || room == 0;
+        Scroll::at(now.selected, offset, len, height, cut)
     }
 }
 
 /// How many items fit from `offset`: one row goes to the "… and N more"
-/// line when more than `height` items lie at or after it.
-fn capacity(len: usize, height: usize, offset: usize) -> usize {
-    if height >= 2 && len.saturating_sub(offset) > height {
-        height - 1
+/// line, if the pane has one, when more than `items` lie at or after it.
+fn capacity(len: usize, height: Height, offset: usize) -> usize {
+    let Height { items, count_line } = height;
+    if count_line && items >= 2 && len.saturating_sub(offset) > items {
+        items - 1
     } else {
-        height
+        items
     }
 }
 
@@ -228,24 +273,38 @@ mod tests {
     use super::*;
 
     /// Whether `selected` is drawn from offset `o`, by the window's own
-    /// definition written out: the rows from `o` until the "more" line.
-    fn shows(len: usize, height: usize, o: usize, selected: usize) -> bool {
+    /// definition written out: the rows from `o` until the "more" line, if
+    /// there is to be one.
+    fn shows(len: usize, height: Height, o: usize, selected: usize) -> bool {
         let rest = len - o;
-        let rows = if height >= 2 && rest > height {
-            height - 1
+        let rows = if height.count_line && height.items >= 2 && rest > height.items {
+            height.items - 1
         } else {
-            height.min(rest)
+            height.items.min(rest)
         };
         o <= selected && selected < o + rows
     }
 
+    /// Whether the selection is outside the window: with one that is `cut`, its
+    /// last item is outside too.
+    fn off(len: usize, height: Height, scroll: Scroll, cut: bool) -> bool {
+        let Scroll {
+            selected,
+            offset,
+            keeps: _,
+        } = scroll;
+        let shown = (0..len).filter(|&i| shows(len, height, offset, i));
+        let whole = shown.count().saturating_sub(usize::from(cut));
+        len > 0 && (height.items > 0 || cut) && !(offset..offset + whole).contains(&selected)
+    }
+
     /// The offset that shows `selected` nearest to `previous`, by trying
     /// every offset.
-    fn oracle_offset(len: usize, height: usize, previous: usize, selected: usize) -> usize {
+    fn oracle_offset(len: usize, height: Height, previous: usize, selected: usize) -> usize {
         if len == 0 {
             return 0;
         }
-        if height == 0 {
+        if height.items == 0 {
             return selected;
         }
         (0..len)
@@ -254,13 +313,13 @@ mod tests {
             .unwrap()
     }
 
-    fn oracle_selected(step: Move, selected: usize, len: usize, height: usize) -> usize {
+    fn oracle_selected(step: Move, selected: usize, len: usize, height: Height) -> usize {
         if len == 0 {
             return 0;
         }
         let last = len - 1;
         let selected = selected.min(last);
-        let page = std::cmp::max(1, height.saturating_sub(1));
+        let page = std::cmp::max(1, height.items.saturating_sub(1));
         match step {
             Move::Up => selected.saturating_sub(1),
             Move::Down => std::cmp::min(selected + 1, last),
@@ -273,8 +332,8 @@ mod tests {
 
     /// The window after the wheel, by trying every offset: up to the first
     /// that shows the last item, or to `previous` when that is past it.
-    fn oracle_wheel(len: usize, height: usize, previous: usize, wheel: Wheel) -> usize {
-        if len == 0 || height == 0 {
+    fn oracle_wheel(len: usize, height: Height, previous: usize, wheel: Wheel) -> usize {
+        if len == 0 || height.items == 0 {
             return previous;
         }
         let end = (0..len).find(|&o| shows(len, height, o, len - 1)).unwrap();
@@ -294,6 +353,9 @@ mod tests {
     enum Step {
         Key(Move),
         Wheel(Wheel),
+        /// The app's own list scrolled to an item, and whether it stopped
+        /// within one.
+        To(usize, bool),
         /// A click on a shown item.
         Click(prop::sample::Index),
         /// A key that only shows the selection, or a download's start.
@@ -318,6 +380,7 @@ mod tests {
             4 => moves.prop_map(Step::Key),
             2 => (0usize..6).prop_map(|n| Step::Wheel(Wheel::Up(n))),
             2 => (0usize..6).prop_map(|n| Step::Wheel(Wheel::Down(n))),
+            3 => (0usize..45, any::<bool>()).prop_map(|(first, cut)| Step::To(first, cut)),
             1 => any::<prop::sample::Index>().prop_map(Step::Click),
             1 => Just(Step::Show),
             2 => (0usize..40).prop_map(Step::Len),
@@ -343,10 +406,13 @@ mod tests {
         let seen = Seen::default();
         proptest!(crate::proptest_support::config(256), |(
             mut len in 0usize..40,
-            mut height in 0usize..10,
+            (items, count_line) in (0usize..10, any::<bool>()),
             start in (0usize..45, 0usize..45),
             steps in prop::collection::vec(step_strategy(), 0..20),
         )| {
+            let mut height = Height { items, count_line };
+            // The last scroll left the window within an item.
+            let mut cut = false;
             let mut scroll = Scroll { selected: start.0, offset: start.1, keeps: Keeps::Selection }
                 .follow(len, height);
             let selected = if len == 0 { 0 } else { start.0.min(len - 1) };
@@ -355,10 +421,10 @@ mod tests {
             prop_assert_eq!(scroll.offset, first);
             for step in steps {
                 let previous = scroll;
-                let outside =
-                    len > 0 && height > 0 && !shows(len, height, previous.offset, previous.selected);
-                let follows = |len: usize, height: usize, selected: usize| {
-                    if outside && len > 0 && height > 0 {
+                let items = height.items;
+                let outside = off(len, height, previous, cut);
+                let follows = |len: usize, height: Height, selected: usize| {
+                    if outside && len > 0 && (height.items > 0 || cut) {
                         previous.offset.min(len - 1)
                     } else {
                         oracle_offset(len, height, previous.offset, selected)
@@ -374,13 +440,23 @@ mod tests {
                     }
                     Step::Wheel(wheel) => {
                         scroll = previous.scrolled(wheel, len, height);
+                        cut &= items == 0;
                         let offset = oracle_wheel(len, height, previous.offset, wheel);
+                        prop_assert_eq!(scroll.offset, offset);
+                        prop_assert_eq!(scroll.selected, previous.selected);
+                    }
+                    Step::To(first, within) => {
+                        let offset = first.min(len.saturating_sub(1));
+                        let room = (offset..len).filter(|&i| shows(len, height, offset, i));
+                        let whole = room.count().saturating_sub(usize::from(within));
+                        scroll = previous.scrolled_to(first, whole, len, height);
+                        cut = len > 0 && (within || items == 0);
                         prop_assert_eq!(scroll.offset, offset);
                         prop_assert_eq!(scroll.selected, previous.selected);
                     }
                     Step::Click(index) => {
                         // Any item: an app may name one it no longer shows.
-                        if len == 0 || height == 0 {
+                        if len == 0 || items == 0 {
                             continue;
                         }
                         let clicked = index.index(len);
@@ -406,7 +482,7 @@ mod tests {
                                 previous.selected
                             }
                             Step::Height(to) => {
-                                height = to;
+                                height.items = to;
                                 scroll = previous.follow(len, height);
                                 previous.selected
                             }
@@ -414,7 +490,11 @@ mod tests {
                                 scroll = previous.follow_at(to, len, height);
                                 to
                             }
-                            Step::Key(_) | Step::Wheel(_) | Step::Click(_) | Step::Show => {
+                            Step::Key(_)
+                            | Step::Wheel(_)
+                            | Step::To(_, _)
+                            | Step::Click(_)
+                            | Step::Show => {
                                 unreachable!("matched above")
                             }
                         };
@@ -432,15 +512,19 @@ mod tests {
                     }
                 }
                 prop_assert_eq!(scroll.follow(len, height), scroll);
-                let w = scroll.window(len, height);
-                prop_assert_eq!(w.offset, scroll.offset);
-                prop_assert!(w.shown <= height);
-                prop_assert_eq!(w.more, len - w.offset.min(len) - w.shown);
-                let outside =
-                    len > 0 && height > 0 && !shows(len, height, scroll.offset, scroll.selected);
+                let items = height.items;
+                // Once the selection is shown, nothing is left as it was.
+                cut &= scroll.off_screen();
+                let outside = off(len, height, scroll, cut);
                 prop_assert_eq!(scroll.off_screen(), outside);
-                if len > 0 && height > 0 {
-                    prop_assert_eq!(w.items().contains(&scroll.selected), !outside);
+                if height.count_line && !cut {
+                    let w = scroll.window(len, items);
+                    prop_assert_eq!(w.offset, scroll.offset);
+                    prop_assert!(w.shown <= items);
+                    prop_assert_eq!(w.more, len - w.offset.min(len) - w.shown);
+                    if len > 0 && items > 0 {
+                        prop_assert_eq!(w.items().contains(&scroll.selected), !outside);
+                    }
                 }
             }
         });

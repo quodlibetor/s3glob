@@ -14,6 +14,7 @@ mod display;
 mod draw;
 mod fit;
 mod keys;
+mod list;
 mod screen;
 mod shell;
 #[cfg(test)]

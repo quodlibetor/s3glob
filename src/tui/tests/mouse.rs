@@ -430,6 +430,7 @@ async fn a_click_on_a_row_that_is_gone_does_nothing() {
     h.screen.driver_mut().apply(I::Viewport(Viewport {
         results: 1,
         history: 1,
+        count_line: true,
     }));
     h.press(KeyCode::Char('d')).await;
     assert!(!h.app().takes_mouse());

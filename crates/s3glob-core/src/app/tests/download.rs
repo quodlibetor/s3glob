@@ -840,6 +840,54 @@ fn a_destination_is_a_path_with_the_home_directory_expanded() {
     }
 }
 
+/// A list that is moved in pixels tells the core afterwards, so it is refused
+/// here as well as by whatever covers the list.
+#[tokio::test(start_paused = true)]
+async fn a_list_can_be_scrolled_to_a_row_but_not_under_the_sheet() {
+    let mut h = Harness::listing(&["a/1", "a/2", "a/3", "a/4"], "a/*").await;
+    h.feed(Input::Viewport(Viewport {
+        results: 2,
+        history: 2,
+        count_line: false,
+    }));
+    let pane = Pane::Results;
+    for (first, offset) in [(1, 1), (9, 3)] {
+        h.feed(Input::ScrolledTo {
+            pane,
+            first,
+            whole: 2,
+        });
+        let scroll = h.app().view().scroll(pane);
+        assert_eq!((scroll.offset(), scroll.selected()), (offset, 0));
+    }
+    // Row 1 is the second of the two that there is room for, and its foot is
+    // cut off. A tick doesn't make it whole.
+    h.focus_on(Focus::Results).await;
+    h.press(KeyCode::Down).await;
+    for (whole, off) in [(2, false), (1, true)] {
+        h.feed(Input::ScrolledTo {
+            pane,
+            first: 0,
+            whole,
+        });
+        h.feed(Input::Tick);
+        let scroll = h.app().view().scroll(pane);
+        assert_eq!((scroll.selected(), scroll.off_screen()), (1, off));
+    }
+    h.feed(Input::ScrolledTo {
+        pane,
+        first: 3,
+        whole: 1,
+    });
+    h.open_sheet().await;
+    h.feed(Input::ScrolledTo {
+        pane,
+        first: 0,
+        whole: 2,
+    });
+    assert_eq!(h.app().view().scroll(pane).offset(), 3);
+}
+
 /// The words change with the listing and the choice doesn't.
 #[tokio::test(start_paused = true)]
 async fn a_listing_that_ends_under_the_sheet_keeps_the_choice() {
@@ -1483,6 +1531,7 @@ async fn only_the_listed_strings_start_a_download() {
                 h.feed(Input::Viewport(Viewport {
                     results: 2,
                     history: 1,
+                    count_line: true,
                 }));
                 h.feed(Input::Wheel {
                     pane: Pane::Results,
