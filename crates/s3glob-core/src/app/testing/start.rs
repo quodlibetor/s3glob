@@ -1,6 +1,8 @@
 //! A start screen under test: the log and the profiles are given as they would
 //! be read, and each attempt to connect ends as the test says.
 
+use std::path::PathBuf;
+
 use tokio::sync::{mpsc, oneshot};
 
 use super::super::line_edit::Keymap;
@@ -74,6 +76,13 @@ pub fn start(
     (start, probe)
 }
 
+/// One that opens `argument`, with no history.
+pub fn start_given(argument: &str, keymap: Keymap, viewport: StartViewport) -> (Start, StartProbe) {
+    let (mut start, probe) = start(false, false, keymap, viewport);
+    start.open_first(argument.to_owned());
+    (start, probe)
+}
+
 impl StartProbe {
     /// The log and `~/.aws` are read: the screen has this log's searches, and
     /// these profiles.
@@ -100,6 +109,11 @@ impl StartProbe {
 impl Attempted {
     /// The bucket answers.
     pub fn answer(self, opts: GlobalOpts) {
+        self.answer_with_log(opts, None);
+    }
+
+    /// As [`Self::answer`], for an app whose query log this is.
+    pub fn answer_with_log(self, opts: GlobalOpts, log: Option<PathBuf>) {
         let Attempted {
             wanted,
             gate: _,
@@ -111,7 +125,7 @@ impl Attempted {
             was_at: _,
         } = wanted;
         let bucket = FakeS3::default().bucket();
-        let _ = answer.send(Ok(Connected::new(bucket, arg, access, opts, None)));
+        let _ = answer.send(Ok(Connected::new(bucket, arg, access, opts, log)));
     }
 
     /// It ends with the refusal at `index` of [`refusals_to_open`].

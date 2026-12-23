@@ -1,5 +1,5 @@
-//! The start screen: what an app shows when it is given no bucket
-//! (ARCHITECTURE.md § The start screen).
+//! The start screen: where a bucket is chosen and opened, in the TUI when it is
+//! given none, and in a window always (ARCHITECTURE.md § The start screen).
 //!
 //! [`Start`] is the whole screen, as a `Driver` is of the one after it: an app
 //! polls [`Start::poll_input`], gives [`Start::apply`] what that and the person
@@ -43,6 +43,9 @@ pub struct StartConfig {
     /// Whose keys edit the text. `Terminal` also says that the app runs in one,
     /// which a `credential_process` that asks for something then needs.
     pub keymap: Keymap,
+    /// A text that is opened at once, as if it had been typed and entered: an
+    /// argument.
+    pub first: Option<String>,
 }
 
 /// How much of the list an app shows.
@@ -411,6 +414,7 @@ impl Start {
             retrier,
             log,
             keymap,
+            first,
         } = config;
         let tasks = Tasks::new();
         let saved = log.clone().map(|log| query_log::read_saved(log, &tasks.0));
@@ -432,10 +436,21 @@ impl Start {
             connect: Box::new(connect),
         };
         let start = Self::over(sources, unsigned_only, keymap, viewport);
-        Start {
+        let mut start = Start {
             _readings: Some(tasks),
             ..start
+        };
+        if let Some(first) = first {
+            start.open_first(first);
         }
+        start
+    }
+
+    /// Open `text` as if it had been typed and entered. Must be called inside a
+    /// tokio runtime.
+    pub(crate) fn open_first(&mut self, text: String) {
+        self.text.replace(text);
+        self.open(None);
     }
 
     pub(crate) fn over(

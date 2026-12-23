@@ -1,6 +1,6 @@
-//! The window. With no bucket it holds the [`StartScreen`]. Given one, it
-//! connects to it off the main thread, and shows what the command line would
-//! print when it can't. Once a bucket is open it holds the [`Screen`].
+//! The window. It holds the [`StartScreen`], which opens the bucket that the
+//! app was given at once, or lets the person choose one. Once a bucket is open
+//! it holds the [`Screen`].
 
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -9,21 +9,19 @@ use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 
 use gpui::{
-    App, AppContext as _, Context, Entity, FontWeight, IntoElement, KeyBinding, Menu, MenuItem,
-    ParentElement as _, Render, Styled as _, Subscription, Task, Window, actions, div, px,
+    App, AppContext as _, Context, Entity, IntoElement, KeyBinding, Menu, MenuItem,
+    ParentElement as _, Render, Styled as _, Subscription, Task, Window, actions, div,
 };
-use gpui_component::{ActiveTheme as _, Theme};
+use gpui_component::Theme;
 use s3glob::app::start::{Start, StartConfig, StartViewport};
 use s3glob::bucket::Bucket;
-use s3glob::connect::{self, Connected};
-use s3glob::messaging::error_lines;
-use s3glob::options::{GlobalOpts, split_pattern};
+use s3glob::connect::Connected;
+use s3glob::options::GlobalOpts;
 use s3glob::retry::Retrier;
 use s3glob::session::{Clock, WallClock};
 use s3glob::stop::StopSignal;
 use tokio::runtime::Handle;
 
-use crate::draw::text;
 use crate::keys::keymap;
 use crate::page::{self, Feed};
 use crate::screen::Screen;
@@ -100,36 +98,14 @@ fn open(connected: Connected, host: Host, window: &mut Window, cx: &mut Context<
     State::Open(cx.new(|cx| Screen::new(config, clock, host, Feed::Loop, window, cx)))
 }
 
-/// Connect to the bucket that `pattern` names, or say why not, in the lines
-/// the command line prints.
-async fn connect(
-    pattern: String,
-    opts: GlobalOpts,
-    retrier: Retrier,
-    log: Option<PathBuf>,
-) -> Result<Connected, Vec<String>> {
-    let arg = split_pattern(&pattern).map_err(|err| error_lines(&err))?;
-    let connected = connect::connect(opts, arg, log, &retrier).await;
-    connected.map_err(|err| {
-        // Throttling explains a slow or failed connection.
-        let throttled = retrier.summary();
-        throttled.into_iter().chain(error_lines(&err)).collect()
-    })
-}
-
 enum State {
     Start(Entity<StartScreen>),
-    Connecting(String),
-    /// The lines that say why there is nothing to show.
-    Failed(Vec<String>),
     Open(Entity<Screen<Bucket>>),
 }
 
 pub struct Shell {
     state: State,
     host: Host,
-    /// To the bucket that it was given, if it was.
-    _connecting: Option<Task<()>>,
     /// Waits for a stop signal.
     _stopping: Task<()>,
     _subscriptions: [Subscription; 1],
@@ -161,11 +137,6 @@ impl Shell {
             opts,
             retrier,
         } = asked;
-        if let Some(pattern) = pattern {
-            let to = pattern.clone();
-            let connected = connect(pattern, opts, retrier, log);
-            return Self::over(&to, connected, stopped, host, window, cx);
-        }
         let start = {
             let _entered = host.runtime.enter();
             let config = StartConfig {
@@ -173,13 +144,15 @@ impl Shell {
                 retrier,
                 log,
                 keymap: keymap(cx.platform_info().os),
+                first: pattern,
             };
             Start::new(config, StartViewport::default())
         };
         Self::choosing(start, Arc::new(WallClock), stopped, host, window, cx)
     }
 
-    /// The window on the start screen, and after.
+    /// The window on this start screen, and after. Once `stopped` is ready the
+    /// app ends without a question.
     pub(crate) fn choosing(
         start: Start,
         clock: Arc<dyn Clock>,
@@ -201,57 +174,13 @@ impl Shell {
             });
         };
         let of_screen = host.clone();
-        Self::holding(stopped, host, window, cx, |window, cx| {
-            let start =
-                cx.new(|cx| StartScreen::new(start, clock, of_screen, Box::new(open), window, cx));
-            (State::Start(start), None)
-        })
-    }
-
-    /// The window while `connected`, the bucket that `to` names, is awaited,
-    /// and after.
-    pub(crate) fn over(
-        to: &str,
-        connected: impl Future<Output = Result<Connected, Vec<String>>> + Send + 'static,
-        stopped: impl Future<Output = StopSignal> + 'static,
-        host: Host,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        // Reading the credentials can block, so not on the main thread.
-        let connected = cx.background_spawn(Entered::new(host.runtime.clone(), connected));
-        let of_screen = host.clone();
-        let connecting = cx.spawn_in(window, async move |this, cx| {
-            let connected = connected.await;
-            // An error is that the window has closed.
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.state = match connected {
-                    Ok(connected) => open(connected, of_screen, window, cx),
-                    Err(lines) => State::Failed(lines),
-                };
-                cx.notify();
-            });
-        });
-        let to = format!("Connecting to {to}…");
-        Self::holding(stopped, host, window, cx, |_, _| {
-            (State::Connecting(to), Some(connecting))
-        })
-    }
-
-    /// The window with what `first` makes in it. Once `stopped` is ready the app
-    /// ends without a question.
-    fn holding(
-        stopped: impl Future<Output = StopSignal> + 'static,
-        host: Host,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        first: impl FnOnce(&mut Window, &mut Context<Self>) -> (State, Option<Task<()>>),
-    ) -> Self {
+        let start =
+            cx.new(|cx| StartScreen::new(start, clock, of_screen, Box::new(open), window, cx));
         let stopping = cx.spawn_in(window, async move |this, cx| {
             let signal = stopped.await;
             // An error is that the window has closed, and the app is ending.
             let _ = this.update_in(cx, |this, window, cx| match &this.state {
-                State::Start(_) | State::Connecting(_) | State::Failed(_) => {
+                State::Start(_) => {
                     this.host.exit(Exit::Stopped(signal), cx);
                 }
                 State::Open(screen) => {
@@ -261,20 +190,12 @@ impl Shell {
                 }
             });
         });
-        // A screen's own takes its place.
-        let at_close = host.clone();
-        window.on_window_should_close(cx, move |_, cx| {
-            at_close.exit(Exit::Quit, cx);
-            false
-        });
         if cx.platform_info().is_mac() {
             Self::add_menu(window, cx);
         }
-        let (state, connecting) = first(window, cx);
         Shell {
-            state,
+            state: State::Start(start),
             host,
-            _connecting: connecting,
             _stopping: stopping,
             _subscriptions: [cx.observe_window_appearance(window, |_, window, cx| {
                 Theme::sync_system_appearance(Some(window), cx);
@@ -330,44 +251,17 @@ impl Shell {
     fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
         match &self.state {
             State::Start(screen) => page::close(&screen.downgrade(), window, cx),
-            State::Connecting(_) | State::Failed(_) => self.host.exit(Exit::Quit, cx),
             State::Open(screen) => page::close(&screen.downgrade(), window, cx),
         }
     }
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let page = div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .p_6()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .font_family(theme.font_family.clone())
-            .text_size(px(14.));
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let page = div().size_full();
         match &self.state {
-            State::Connecting(words) => page
-                .text_color(theme.muted_foreground)
-                .child(text("connecting", words)),
-            State::Start(screen) => div().size_full().child(screen.clone()),
-            State::Open(screen) => div().size_full().child(screen.clone()),
-            State::Failed(lines) => {
-                page.child(div().flex().flex_col().gap_1().max_w(px(720.)).children(
-                    lines.iter().enumerate().map(|(i, line)| {
-                        let line = text(("failed", i), line);
-                        match i {
-                            0 => div().font_weight(FontWeight::SEMIBOLD).child(line),
-                            _ => div().text_color(theme.muted_foreground).child(line),
-                        }
-                    }),
-                ))
-            }
+            State::Start(screen) => page.child(screen.clone()),
+            State::Open(screen) => page.child(screen.clone()),
         }
     }
 }
@@ -378,7 +272,7 @@ impl Shell {
     pub(crate) fn start_screen(&self) -> Option<Entity<StartScreen>> {
         match &self.state {
             State::Start(screen) => Some(screen.clone()),
-            State::Connecting(_) | State::Failed(_) | State::Open(_) => None,
+            State::Open(_) => None,
         }
     }
 }

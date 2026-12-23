@@ -25,7 +25,8 @@ driver: "app::driver::Driver\nthe bucket's own screen; the only one"
 ended: "the app ends" {shape: oval}
 
 program -> start.choosing: "no argument"
-program -> connected: "an argument: connect, as before"
+program -> connected: "an argument, in the TUI:\nconnect on the normal screen"
+program -> start.connecting: "an argument, in the GUI"
 query_log -> start.choosing: "rows"
 start.connecting <-> connect: "a task"
 connect -> connected: "it answered"

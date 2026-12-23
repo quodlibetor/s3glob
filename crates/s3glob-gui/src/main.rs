@@ -1,8 +1,8 @@
 //! The program that `s3glob gui` starts: a window on one bucket, over the app
 //! core that the TUI runs on too (ARCHITECTURE.md § *The shared app core*).
 //!
-//! [`shell`] is the window. It holds [`start`], where a bucket is chosen, or
-//! connects to the one it was given, and then holds [`screen`], that bucket.
+//! [`shell`] is the window. It holds [`start`], where a bucket is chosen and
+//! opened, and then [`screen`], that bucket.
 //! [`page`] is what the two do alike: the loop, and the keys, which [`keys`]
 //! translates. [`draw`] draws the core's state, and [`fit`] measures text for
 //! it. [`text_box`] is where a person types, points and composes, and

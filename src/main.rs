@@ -495,6 +495,8 @@ async fn run_tui(
             tui::Opens::Bucket(connected.into_config(clock, Keymap::Terminal))
         }
         None => tui::Opens::Start(StartConfig {
+            // The terminal prints why an argument can't be opened.
+            first: None,
             opts,
             retrier: retrier.clone(),
             log,

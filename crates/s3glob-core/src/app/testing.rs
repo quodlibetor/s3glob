@@ -26,14 +26,13 @@ use super::sheet::{self, Field, StartRefusal};
 use super::state::{App, Focus, LimitShown};
 use super::status::Fit;
 use crate::cache::Cache;
-use crate::connect::{Access, Connected};
+use crate::connect::Access;
 use crate::download::fake::{FakeS3, names, object};
 use crate::glob_matcher::{GlobOptions, PrefixResult};
 use crate::listing::fake::FakeKeyspace;
 use crate::listing::parked::Parked;
 use crate::listing::{PageRequest, PageSource};
 use crate::object::S3Object;
-use crate::options::{GlobalOpts, PatternArg};
 use crate::run_control::ErrorPolicy;
 use crate::session::{Clock, ListedAt, QueryEvent, RunState};
 
@@ -70,17 +69,6 @@ pub fn config<S>(
 /// `config` with the keys of an app in a window; [`config`] gives a terminal's.
 pub fn with_keymap<S>(config: Config<S>, keymap: Keymap) -> Config<S> {
     Config { keymap, ..config }
-}
-
-/// `s3` as the bucket that `arg` names, once it has answered.
-pub fn connected(
-    s3: &FakeS3,
-    arg: PatternArg,
-    opts: GlobalOpts,
-    log: Option<PathBuf>,
-) -> Connected {
-    let access = Access::of(&opts);
-    Connected::new(s3.bucket(), arg, access, opts, log)
 }
 
 /// Listing times the cache and the status line read.

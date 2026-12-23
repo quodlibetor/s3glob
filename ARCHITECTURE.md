@@ -4002,9 +4002,13 @@ What `s3glob tui`, `s3glob gui` and a double-clicked app show when they are give
 bucket: a box to type one in, and the searches of earlier runs. *Its changes*, at the end, is
 what is left.
 
-**With an argument nothing changes**: the TUI connects on the normal screen and prints
-why it can't, and the GUI connects in its window. In a last step the GUI shows this
-screen when it can't connect, with the argument in the box and the reason.
+**With an argument the TUI is as before**: it connects on the normal screen and prints why it
+can't. **The GUI opens its argument on this screen**, as if it had been typed and Enter pressed
+(`StartConfig::first`). So it is in the box while the window connects, Esc stops that, and what
+refuses it leaves it there with the reason. There is one way to connect in a window, with this
+screen's three retries and its reasons, and no page that only says an error. An argument with
+no bucket in it (`/x`) is one that names nothing. A flag that can't be read, or whose value
+can't be used, ends the program with its message before there is a window.
 
 ![The start screen's states, and what it hands over](docs/diagrams/start-screen.svg)
 
@@ -4017,7 +4021,7 @@ after it: the box, the list, the attempt to connect, the focus and the words. It
 `poll_input`, `apply` and accessors, and an app drives it as it does a `Driver`.
 
 ```text
-Start::new(StartConfig { opts, retrier, log, keymap }, StartViewport) -> Start
+Start::new(StartConfig { opts, retrier, log, keymap, first }, StartViewport) -> Start
 start::Input  = Key { key, held } | Click(start::Target) | Wheel | ScrolledTo
               | Text(TextAct) | Viewport | TerminalLent | Close | Other
               | HelperNext | Answered | Saved | Profiles | Tick     only poll_input makes these
@@ -4025,7 +4029,7 @@ start::Target = Box | SignIn | Change(Previous | Next) | Row(SavedRef)
 start::Flow   = Continue | Copy(String) | LendTerminal | Quit | Open(Connected) | Fail(String)
 ```
 
-A first text and a first refusal would be two more fields of `StartConfig`.
+`first` is a text to open at once, the GUI's argument; the TUI gives none.
 
 **`Connected` is the only way on to a `Driver`**, as it is with an argument. Its fields
 are private, and it holds the bucket that answered, with its `Retrier`, the glob, the
@@ -4554,7 +4558,7 @@ dialog, and has a minute. So the attempt stops before the first request that cou
 
 | Rule | Decider |
 | --- | --- |
-| Whether an app starts here | each program: its argument is absent |
+| Whether an app starts here | the TUI: its argument is absent; a window always does |
 | What a key or a click does | `start::handle_key`, `Start::apply` |
 | What has the keys, what they type, what Copy takes | `Start::has_keys`, `types_in_box`, `copied` |
 | How many rows a window's list has room for | `draw::start::Room::rows` |
@@ -4585,6 +4589,7 @@ dialog, and has a minute. So the attempt stops before the first request that cou
 | A click is on what is drawn in its cell, a list that the wheel turned too | `tui::start`'s `layout`, for drawing and the mouse; `a_click_is_on_what_is_drawn_there`, `the_wheel_turns_the_list_under_the_pointer` | a row opened by a press alone |
 | In a window, what is typed, composed, pasted and clicked is the core's, and nothing reaches the box while it connects | `the_box_is_the_apps_text_box`, `what_is_composed_is_what_opens`, `nothing_reaches_the_box_while_a_bucket_is_being_opened`, `a_click_is_on_what_is_under_the_pointer_here` | a box whose `Content` types while it connects; a composition that a click drops |
 | A held key acts only on the screen that it was pressed on, but under X11, where gpui can't tell a repeat | `a_held_key_stays_with_the_screen_it_was_pressed_on` | an Enter that runs the open bucket's search again and again |
+| An argument is opened at once, and stays in the box with what refuses it | `an_argument_is_opened_at_once`, `an_argument_that_cannot_be_opened_is_kept_with_the_reason` | a window that only says an error |
 | Every way out of a window's start screen is at once, whatever it waits for | `every_way_out_of_the_start_screen_is_at_once` | a close that waits for a helper |
 | A window's helper has neither the shell's input nor its terminal, and the app stays in the shell's job | `a_program_that_asks_finds_no_terminal_and_the_shell_keeps_the_app`, on a real one | a helper that waits for a key of the shell's; a `setsid`, which Ctrl-C would no longer reach |
 | The words name only keys that act, and fit 80 columns | `the_words_fit_80_columns_and_name_keys_that_act`: each state's hints, and every refusal | a hint for a list with no row |
@@ -4597,9 +4602,7 @@ own, which has a home and an environment of the test's and nothing of the person
 Smallest first. Each builds, passes the gate, and brings the sections it makes false up to
 date.
 
-1. The GUI: an argument that can't be connected to lands on the start screen, by a first
-   text and a first refusal in `StartConfig`. `shell::State::Failed` goes.
-2. The start screen's cases in `app::agreement`, with that module (*What the GUI adds § Its
+1. The start screen's cases in `app::agreement`, with that module (*What the GUI adds § Its
    first commits*).
 
 Left out: filtering the list by what is typed, which can come later; a way back to the
@@ -4701,10 +4704,8 @@ login`'s sessions, whose feature adds crates.
 
 ### In the GUI
 
-With no bucket the window holds a `StartScreen`: the core's `Start`, its list and its box
-(*The start screen*). Given one, it connects first, off the main thread, and says that it does. A
-failure is shown in the window, in the lines the command line prints for it
-(`messaging::error_lines`). Once a bucket is open the same window holds a `Screen`: the `Driver`,
+The window starts on a `StartScreen`: the core's `Start`, its list and its box (*The start
+screen*). Given a bucket, it opens that at once. Once a bucket is open the same window holds a `Screen`: the `Driver`,
 the two lists, and the room each pane had in the last frame.
 
 **What both do alike is `page`'s**: the loop, where a keystroke goes, what a press ends, the
@@ -4808,10 +4809,10 @@ quits. That is within `STOP_WAIT`, with the unfinished files removed and the que
 log's last line written. Before there is a `Screen` there is nothing to stop, and the app quits
 at once, a `credential_process` that runs or not.
 
-| Way out | The start screen, connecting, or failed | No download runs | One runs, and neither has asked | One runs, and `q` or closing has asked | Already ending |
+| Way out | The start screen | No download runs | One runs, and neither has asked | One runs, and `q` or closing has asked | Already ending |
 | --- | --- | --- | --- | --- | --- |
 | Closing: the window's button, Alt-F4, a Mac's Cmd-W and Cmd-Q | quits, 0 | ends, 0 | asks | ends, 0 | nothing more |
-| `q`, where it is a command | on the start screen quits, 0; elsewhere no key does anything | ends, 0 | asks | ends, 0 | nothing more |
+| `q`, where it is a command | quits, 0 | ends, 0 | asks | ends, 0 | nothing more |
 | `y` | — | as ever | as ever | if closing asked: ends, 0. If `q` did: as ever | nothing more |
 | `n`, Esc | — | as ever | as ever | withdraws the question, and does nothing else | nothing more |
 | The first SIGINT, SIGTERM or SIGHUP | exits 1 | ends, 1 | ends, 1 | ends, 1 | nothing more; the status is that of what ended it |
@@ -9573,9 +9574,8 @@ In `tui`, `tui` itself owning the terminal, the panic hook and the event loop:
 
 In `s3glob-gui`, whose `main` starts the runtime and gpui:
 
-- `shell`: `Shell`, the window, which holds a `StartScreen`, or connects, and then holds a
-  `Screen` or says why not, takes the stop signal, and a Mac's menus; `Host`, the runtime and how the
-  process ends, for an `Exit`; and `Entered`, a future polled with tokio's runtime entered.
+- `shell`: `Shell`, the window, which holds a `StartScreen` and then a
+  `Screen`, takes the stop signal, and a Mac's menus; `Host`, the runtime and how the process ends, for an `Exit`; and `Entered`, a future polled with tokio's runtime entered.
 - `page`: what every screen of the window does alike: `Page`, the trait that one implements,
   its loop, the keys and `route`, `settle`, the clipboard's commands and `close`.
 - `screen`: `Screen`, the page of an open bucket: the `Driver`, the clicks, the ending

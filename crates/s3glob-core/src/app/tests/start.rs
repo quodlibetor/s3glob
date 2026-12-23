@@ -386,6 +386,31 @@ async fn the_box_takes_what_the_argument_takes() {
     }
 }
 
+/// An argument is opened at once, as what is typed is, and what refuses it
+/// leaves it in the box.
+#[tokio::test(start_paused = true)]
+async fn an_argument_is_opened_at_once() {
+    for text in ["b", "s3://b/a*/{b,c}", "arn:aws:s3:::b"] {
+        let (mut start, mut probe) = start_given(text, Keymap::Linux, VIEWPORT);
+        check!(start.is_connecting() && start.text().value() == text);
+        let attempt = probe.attempted().unwrap();
+        let arg = split_pattern(text).unwrap();
+        check!(attempt.wanted.arg == arg && attempt.wanted.was_at == None);
+        attempt.refuse(2);
+        let answered = answer(&mut start).await;
+        start.apply(answered);
+        check!(start.text().value() == text && start.has_keys(StartFocus::Box));
+        check!(says(&start)[0].starts_with("There is no bucket named"));
+        press(&mut start, KeyClass::Enter);
+        check!(probe.attempted().unwrap().wanted.arg == arg);
+    }
+    for text in ["", "/x"] {
+        let (start, mut probe) = start_given(text, Keymap::Linux, VIEWPORT);
+        check!(probe.attempted().is_none() && start.text().value() == text);
+        check!(says(&start)[0].starts_with("Type a bucket,"), "{text:?}");
+    }
+}
+
 fn opts(more: &[&str]) -> crate::options::GlobalOpts {
     GuiOpts::parse_from(["s3glob-gui"].iter().chain(more)).global
 }

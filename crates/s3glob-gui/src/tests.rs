@@ -24,17 +24,18 @@ use gpui_component::Root;
 use s3glob::app::driver::{CLOSES_AFTER, Config, Driver, Input};
 use s3glob::app::key::{Key, KeyCode, Modifiers};
 use s3glob::app::sheet::Field;
+use s3glob::app::start::StartViewport;
 use s3glob::app::state::Focus;
 use s3glob::app::testing::{
-    self, Drive, Fixture, PARK_AT, Step, files, glob_options, input_name, park_late_p,
+    self, Drive, Fixture, PARK_AT, StartProbe, Step, files, glob_options, input_name, park_late_p,
 };
 use s3glob::cache::Cache;
-use s3glob::connect::{Connected, new_retrier};
+use s3glob::connect::new_retrier;
 use s3glob::download::fake::{Disk, DiskFault, FakeS3, names};
 use s3glob::listing::PageSource;
 use s3glob::listing::fake::FakeKeyspace;
 use s3glob::listing::parked::Parked;
-use s3glob::options::{GuiOpts, PatternArg};
+use s3glob::options::GuiOpts;
 use s3glob::run_control::ErrorPolicy;
 use s3glob::session::{Clock, WallClock};
 use s3glob::stop::StopSignal;
@@ -348,27 +349,48 @@ impl<S: PageSource + 'static> Drive for Harness<S> {
     }
 }
 
-/// What each failure before a connection says is what the command line prints
-/// for it.
-#[gpui::test]
-fn a_window_that_cannot_connect_says_why(cx: &mut TestAppContext) {
+/// The argument stays in the box, with why it can't be opened, and the person
+/// can go on from there. Nothing is sent for any of these.
+#[test]
+fn an_argument_that_cannot_be_opened_is_kept_with_the_reason() {
     let runtime = Runtime::new().unwrap();
-    let (host, _exits) = host(runtime.handle().clone());
-    cx.update(gpui_component::init);
-    let GuiOpts { pattern, global } = GuiOpts::parse_from(["s3glob-gui", "/x"]);
-    let asked = Asked {
-        pattern,
-        retrier: new_retrier(&global).unwrap(),
-        opts: global,
-    };
-    let (_root, cx) = cx.add_window_view(|window, cx| {
-        let shell = cx.new(|cx| Shell::new(asked, None, pending(), host, window, cx));
-        Root::new(shell, window, cx)
-    });
-    read_aloud(cx);
-    let want =
-        "Error: pattern must have a <bucket>/<pattern> format, with an optional s3:// prefix";
-    assert_eq!(Seen::of(cx).lines(), [want]);
+    for (argument, reason) in [
+        (
+            "/x",
+            "Type a bucket, or a bucket and a glob: my-bucket/logs/*.gz",
+        ),
+        (
+            "",
+            "Type a bucket, or a bucket and a glob: my-bucket/logs/*.gz",
+        ),
+        (
+            "arn:aws:s3:::b/a*",
+            "“arn:aws:s3:::b” is not a bucket s3glob can open",
+        ),
+    ] {
+        let GuiOpts { pattern, global } =
+            GuiOpts::parse_from(["s3glob-gui", "--no-sign-request", argument]);
+        let asked = Asked {
+            pattern,
+            retrier: new_retrier(&global).unwrap(),
+            opts: global,
+        };
+        let (host, exits) = host(runtime.handle().clone());
+        let mut cx = TestAppContext::single();
+        cx.executor().allow_parking();
+        cx.update(gpui_component::init);
+        let window = cx.add_window(|window, cx| {
+            let shell = cx.new(|cx| Shell::new(asked, None, pending(), host, window, cx));
+            Root::new(shell, window, cx)
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), &cx);
+        read_aloud(&mut cx);
+        see(&mut cx, reason);
+        let seen = Seen::of(&mut cx);
+        assert_eq!(seen.lines()[0], format!("[{argument}]"));
+        assert_eq!(seen.focused(), "bucket");
+        assert_eq!(exits.all(), []);
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1267,11 +1289,12 @@ async fn a_download_runs_to_its_end_by_the_keys_alone() {
     assert_eq!(files(dir.path()), ["held-1", "whole-1"]);
 }
 
-/// A window whose bucket answers when the test says so.
+/// A window that was given the bucket `bkt`, which answers when the test says
+/// so.
 struct Shelled {
     cx: VisualTestContext,
     exits: Exits,
-    answer: oneshot::Sender<Result<Connected, Vec<String>>>,
+    probe: StartProbe,
 }
 
 fn connecting(os: OperatingSystem) -> Shelled {
@@ -1283,21 +1306,26 @@ fn connecting_until(
     os: OperatingSystem,
     stopped: impl Future<Output = StopSignal> + 'static,
 ) -> Shelled {
-    let (answer, answered) = oneshot::channel();
+    let (start, probe) = testing::start_given("bkt", keymap(os), StartViewport::default());
     let (host, exits) = host(Handle::current());
     let mut cx = TestAppContext::single();
     cx.executor().allow_parking();
     on(&mut cx, os);
     cx.update(gpui_component::init);
-    let connected = answered.map(|answer| answer.expect("the test answers"));
     let window = cx.add_window(|window, cx| {
-        let shell = cx.new(|cx| Shell::over("bkt", connected, stopped, host, window, cx));
+        let clock = Arc::new(WallClock);
+        let shell = cx.new(|cx| Shell::choosing(start, clock, stopped, host, window, cx));
         Root::new(shell, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), &cx);
     read_aloud(&mut cx);
-    assert_eq!(Seen::of(&mut cx).lines(), ["Connecting to bkt…"]);
-    Shelled { cx, exits, answer }
+    let lines = Seen::of(&mut cx).lines();
+    assert!(lines.contains(&"[bkt]".to_owned()), "{lines:?}");
+    assert!(
+        lines.contains(&"Connecting to s3://bkt…".to_owned()),
+        "{lines:?}"
+    );
+    Shelled { cx, exits, probe }
 }
 
 impl Shelled {
@@ -1305,13 +1333,10 @@ impl Shelled {
         let Shelled {
             mut cx,
             exits,
-            answer,
+            mut probe,
         } = self;
-        let bucket = "bkt".to_owned();
-        let arg = PatternArg { bucket, glob: None };
         let opts = GuiOpts::parse_from(["s3glob-gui"]).global;
-        let connected = testing::connected(&FakeS3::default(), arg, opts, log);
-        assert!(answer.send(Ok(connected)).is_ok());
+        probe.attempted().unwrap().answer_with_log(opts, log);
         wait_for(&mut cx, "Type a glob to list s3://bkt/").await;
         (cx, exits)
     }
@@ -1358,11 +1383,11 @@ async fn a_stop_signal_ends_the_app_and_is_its_reason() {
         let (signal, came) = oneshot::channel();
         let stopped = came.map(|signal| signal.expect("the test sends one"));
         let window = connecting_until(OperatingSystem::Linux, stopped);
-        let (mut cx, exits, _answer) = if connects {
+        let (mut cx, exits, _attempt) = if connects {
             let (cx, exits) = window.connect(None).await;
             (cx, exits, None)
         } else {
-            (window.cx, window.exits, Some(window.answer))
+            (window.cx, window.exits, Some(window.probe))
         };
         assert_eq!(exits.all(), []);
         signal.send(StopSignal::Hangup).unwrap();
