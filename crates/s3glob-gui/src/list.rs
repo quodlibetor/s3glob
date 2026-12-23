@@ -1,7 +1,7 @@
-//! Where a pane's list is scrolled to. The core owns that in whole items
-//! (`Scroll`); a [`List`] has the pixels, which gpui's list, the wheel and the
-//! scrollbar move by themselves. [`Panes`] keeps the two in step
-//! (ARCHITECTURE.md § *In the GUI*, *Scrolling*).
+//! Where a list is scrolled to. The core owns that in whole items (`Scroll`);
+//! a [`List`] has the pixels, which gpui's list, the wheel and the scrollbar
+//! move by themselves, and keeps the two in step (ARCHITECTURE.md § *In the
+//! GUI*, *Scrolling*). [`Panes`] has the two lists of an open bucket.
 
 use std::ops::Range;
 
@@ -101,9 +101,20 @@ fn count(items: f64) -> usize {
 /// list to hundredths of a pixel.
 const ROUNDING: Pixels = px(0.02);
 
-/// The scrolling of one pane's list.
+/// What the core has of one list.
+pub trait Scrolls {
+    /// Where it is scrolled to, and its sizes as last drawn.
+    fn position(&self) -> (Scroll, Shape);
+    /// Whether a person may scroll it now.
+    fn takes_mouse(&self) -> bool;
+    /// It was scrolled, and shows `whole` items from `first` on.
+    fn scrolled_to(&mut self, first: usize, whole: usize);
+}
+
+/// The scrolling of one list, by [`Self::hear`] before every input and every
+/// frame, and [`Self::follow`] after an input and after a new size.
 #[derive(Default)]
-struct List {
+pub struct List {
     handle: UniformListScrollHandle,
     /// Where the top is as far as the core knows: it differs from the handle's
     /// once a wheel or the scrollbar has moved the list.
@@ -123,6 +134,81 @@ impl List {
             handle.set_offset(point(px(0.), -top));
         }
         self.known = top;
+    }
+
+    /// For gpui's list and its scrollbar.
+    pub fn handle(&self) -> &UniformListScrollHandle {
+        &self.handle
+    }
+
+    /// Tell the core if a person has scrolled the list, so that nothing acts
+    /// on, or shows, an older position.
+    pub fn hear(&mut self, core: &mut impl Scrolls) {
+        if (self.top() - self.known).abs() < ROUNDING {
+            self.known = self.top();
+        } else if core.takes_mouse() {
+            self.tell(core);
+        } else {
+            self.put(self.known);
+        }
+    }
+
+    /// Tell the core where the list is.
+    fn tell(&mut self, core: &mut impl Scrolls) {
+        let (_, shape) = core.position();
+        self.put(shape.clamped(self.top()));
+        let whole = shape.whole(self.known);
+        self.followed = (whole.start, shape.len);
+        core.scrolled_to(whole.start, whole.len());
+    }
+
+    /// Bring the list to where the core is.
+    pub fn follow(&mut self, core: &mut impl Scrolls) {
+        let (scroll, shape) = core.position();
+        // At its end the list may be short of the core's first item. Once
+        // more items come, going there would move it under the pointer.
+        let grew = self.followed.0 == scroll.offset() && self.followed.1 < shape.len;
+        if grew && !shape.agrees(self.top(), scroll) {
+            // Under the sheet it is told later, as `followed` stays.
+            if core.takes_mouse() {
+                self.tell(core);
+            }
+            return;
+        }
+        self.put(shape.following(self.top(), scroll));
+        self.followed = (scroll.offset(), shape.len);
+        let shown = shape.whole(self.known).contains(&scroll.selected());
+        if shown && scroll.off_screen() && core.takes_mouse() {
+            self.tell(core);
+        }
+    }
+}
+
+/// The list of `pane` in the core, in this room.
+struct OfPane<'a, S: PageSource> {
+    driver: &'a mut Driver<S>,
+    pane: Pane,
+    room: Room,
+}
+
+impl<S: PageSource + 'static> Scrolls for OfPane<'_, S> {
+    fn position(&self) -> (Scroll, Shape) {
+        let view = self.driver.app().view();
+        let len = match self.pane {
+            Pane::Results => view.results_len(),
+            Pane::History => view.history_len(),
+        };
+        (view.scroll(self.pane), self.room.shape(self.pane, len))
+    }
+
+    fn takes_mouse(&self) -> bool {
+        self.driver.app().takes_mouse()
+    }
+
+    fn scrolled_to(&mut self, first: usize, whole: usize) {
+        let pane = self.pane;
+        // It never quits.
+        let _: Flow = self.driver.apply(Input::ScrolledTo { pane, first, whole });
     }
 }
 
@@ -149,8 +235,8 @@ impl Panes {
     /// For gpui's list and its scrollbar.
     pub fn handle(&self, pane: Pane) -> &UniformListScrollHandle {
         match pane {
-            Pane::Results => &self.results.handle,
-            Pane::History => &self.history.handle,
+            Pane::Results => self.results.handle(),
+            Pane::History => self.history.handle(),
         }
     }
 
@@ -161,16 +247,6 @@ impl Panes {
         }
     }
 
-    /// Where `pane` is scrolled to in the core, and the sizes of its list.
-    fn position<S: PageSource>(&self, pane: Pane, driver: &Driver<S>) -> (Scroll, Shape) {
-        let view = driver.app().view();
-        let len = match pane {
-            Pane::Results => view.results_len(),
-            Pane::History => view.history_len(),
-        };
-        (view.scroll(pane), self.room.shape(pane, len))
-    }
-
     /// Apply `input`, and bring the lists to where the core is then.
     pub fn apply<S: PageSource + 'static>(&mut self, driver: &mut Driver<S>, input: Input) -> Flow {
         self.hear(driver);
@@ -179,59 +255,18 @@ impl Panes {
         flow
     }
 
-    /// Tell the core of each list that a person has scrolled. It comes before
-    /// every other input and every frame, so nothing acts on, or shows, an
-    /// older position.
+    /// [`List::hear`] of both.
     pub fn hear<S: PageSource + 'static>(&mut self, driver: &mut Driver<S>) {
         for pane in [Pane::Results, Pane::History] {
-            let list = self.list(pane);
-            if (list.top() - list.known).abs() < ROUNDING {
-                list.known = list.top();
-                continue;
-            }
-            if driver.app().takes_mouse() {
-                self.tell(pane, driver);
-            } else {
-                list.put(list.known);
-            }
+            let room = self.room;
+            self.list(pane).hear(&mut OfPane { driver, pane, room });
         }
-    }
-
-    /// Tell the core where the list of `pane` is.
-    fn tell<S: PageSource + 'static>(&mut self, pane: Pane, driver: &mut Driver<S>) {
-        let (_, shape) = self.position(pane, driver);
-        let list = self.list(pane);
-        list.put(shape.clamped(list.top()));
-        let whole = shape.whole(list.known);
-        list.followed = (whole.start, shape.len);
-        // It never quits.
-        let _: Flow = driver.apply(Input::ScrolledTo {
-            pane,
-            first: whole.start,
-            whole: whole.len(),
-        });
     }
 
     fn follow<S: PageSource + 'static>(&mut self, driver: &mut Driver<S>) {
         for pane in [Pane::Results, Pane::History] {
-            let (scroll, shape) = self.position(pane, driver);
-            let list = self.list(pane);
-            // At its end the list may be short of the core's first item. Once
-            // more items come, going there would move it under the pointer.
-            let grew = list.followed.0 == scroll.offset() && list.followed.1 < shape.len;
-            if grew && !shape.agrees(list.top(), scroll) {
-                // Under the sheet it is told later, as `followed` stays.
-                if driver.app().takes_mouse() {
-                    self.tell(pane, driver);
-                }
-                continue;
-            }
-            list.put(shape.following(list.top(), scroll));
-            list.followed = (scroll.offset(), shape.len);
-            let shown = shape.whole(list.known).contains(&scroll.selected());
-            if shown && scroll.off_screen() && driver.app().takes_mouse() {
-                self.tell(pane, driver);
-            }
+            let room = self.room;
+            self.list(pane).follow(&mut OfPane { driver, pane, room });
         }
     }
 

@@ -43,7 +43,8 @@ use tokio::runtime::{Handle, Runtime};
 
 use crate::keys::keymap;
 use crate::keys::tests::stroke_of;
-use crate::screen::{Feed, Screen};
+use crate::page::Feed;
+use crate::screen::Screen;
 use crate::shell::{Close, Exit, Hide, Host, Minimize, Quit, Shell};
 
 mod menu;

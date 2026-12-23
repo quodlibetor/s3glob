@@ -199,11 +199,8 @@ impl Colors {
     }
 }
 
-/// What every part is drawn with: the theme's colours and fonts, and how much
-/// room there was in the last frame.
-pub struct Look {
-    room: Room,
-    hooks: Hooks,
+/// What a screen is drawn with, whichever it is: the theme's colours and fonts.
+pub struct Paint {
     /// The theme's, for a system that hides its scrollbars, or always shown.
     scrollbars: ScrollbarMode,
     text_system: Rc<WindowTextSystem>,
@@ -212,12 +209,18 @@ pub struct Look {
     colors: Colors,
 }
 
-impl Look {
-    pub fn new(room: Room, hooks: Hooks, window: &Window, cx: &Gpui) -> Self {
+/// What every part of an open bucket's screen is drawn with: how much room there
+/// was in the last frame, too.
+pub struct Look {
+    paint: Paint,
+    room: Room,
+    hooks: Hooks,
+}
+
+impl Paint {
+    pub fn new(window: &Window, cx: &Gpui) -> Self {
         let theme = cx.theme();
-        Look {
-            room,
-            hooks,
+        Paint {
             scrollbars: if cx.should_auto_hide_scrollbars() {
                 theme.scrollbar_mode
             } else {
@@ -243,43 +246,6 @@ impl Look {
         }
     }
 
-    /// The width of `part` in whole pixels, for the words that must fit it.
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a window's width is no less than 0 and far below 2^24"
-    )]
-    fn width(&self, part: Part) -> usize {
-        f32::from(self.room.of(part).width) as usize
-    }
-
-    /// Fills its parent, and tells when that is another size than in the last
-    /// frame.
-    fn measured(&self, part: Part) -> impl gpui::IntoElement {
-        let (drew, last) = (Rc::clone(&self.hooks.drew), self.room.of(part));
-        let scale = self.room.scale();
-        canvas(
-            move |bounds, window, cx| {
-                if bounds.size != last || window.scale_factor() != scale {
-                    drew(part, bounds.size, window, cx);
-                }
-            },
-            |_, (), _, _| {},
-        )
-        .absolute()
-        .inset_0()
-    }
-
-    /// Let a click on `element` be one on `target`.
-    fn clicked(&self, element: Stateful<Div>, target: Target) -> Stateful<Div> {
-        let clicked = Rc::clone(&self.hooks.clicked);
-        element.on_click(move |_, window, cx| {
-            // What it lies on is not clicked too.
-            cx.stop_propagation();
-            clicked(target, window, cx);
-        })
-    }
-
     /// The edge of a control or a pane, with a ring while it is `focused`.
     fn framed(&self, id: &'static str, role: Role, focused: bool) -> Stateful<Div> {
         let frame = div()
@@ -300,6 +266,41 @@ impl Look {
         frame.border_color(self.colors.accent).shadow(vec![ring])
     }
 
+    /// How a text box looks inside its frame.
+    fn box_style(&self) -> Style {
+        Style {
+            measure: Measure {
+                text_system: self.text_system.clone(),
+                font: font(self.keys.clone()),
+                size: KEY_SIZE,
+            },
+            text: self.colors.text,
+            caret: self.colors.accent,
+            selected: self.colors.selected,
+            left_selected: self.colors.left_selected,
+            padding: px(8.),
+            above: false,
+        }
+    }
+
+    /// A text box's frame, for its `TextBox::element`.
+    fn box_frame(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        text: &LineBox,
+        focused: bool,
+    ) -> Stateful<Div> {
+        // No font here, or the box's menu would have it.
+        has_keys(self.framed(id, Role::TextInput, focused), focused)
+            .aria_label(label)
+            .aria_value(drawn(text.value()))
+            .w_full()
+            .h(BOX_HEIGHT)
+            .max_h_full()
+            .overflow_hidden()
+    }
+
     /// A line of words, cut with `…` where it doesn't fit.
     fn line(&self, id: impl Into<ElementId>, words: impl AsRef<str>) -> Div {
         div().min_w_0().truncate().child(text(id, words))
@@ -311,6 +312,78 @@ impl Look {
             .text_size(SMALL_SIZE)
             .text_color(self.colors.dim)
     }
+}
+
+impl Look {
+    pub fn new(room: Room, hooks: Hooks, window: &Window, cx: &Gpui) -> Self {
+        Look {
+            paint: Paint::new(window, cx),
+            room,
+            hooks,
+        }
+    }
+
+    /// The width of `part`, for the words that must fit it.
+    fn width(&self, part: Part) -> usize {
+        pixels(self.room.of(part).width)
+    }
+
+    /// Fills its parent, and tells when that is another size than in the last
+    /// frame.
+    fn measured(&self, part: Part) -> impl gpui::IntoElement {
+        let drew = Rc::clone(&self.hooks.drew);
+        measured(
+            self.room.of(part),
+            self.room.scale(),
+            move |size, window, cx| drew(part, size, window, cx),
+        )
+    }
+
+    /// Let a click on `element` be one on `target`.
+    fn clicked(&self, element: Stateful<Div>, target: Target) -> Stateful<Div> {
+        let clicked = Rc::clone(&self.hooks.clicked);
+        on_click(element, move |window, cx| clicked(target, window, cx))
+    }
+}
+
+/// A width in whole pixels, for the words that must fit it.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a window's width is no less than 0 and far below 2^24"
+)]
+fn pixels(width: Pixels) -> usize {
+    f32::from(width) as usize
+}
+
+/// Fills its parent, and tells when that is another size than `last`, which it
+/// had in the last frame at `scale`.
+fn measured(
+    last: Size<Pixels>,
+    scale: f32,
+    drew: impl Fn(Size<Pixels>, &mut Window, &mut Gpui) + 'static,
+) -> impl gpui::IntoElement {
+    canvas(
+        move |bounds, window, cx| {
+            if bounds.size != last || window.scale_factor() != scale {
+                drew(bounds.size, window, cx);
+            }
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// Do this on a click on `element`, and on nothing that it lies on.
+fn on_click(
+    element: Stateful<Div>,
+    clicked: impl Fn(&mut Window, &mut Gpui) + 'static,
+) -> Stateful<Div> {
+    element.on_click(move |_, window, cx| {
+        cx.stop_propagation();
+        clicked(window, cx);
+    })
 }
 
 /// Every text but a box's is made here: a key, a glob, a path or an error can
@@ -330,8 +403,8 @@ fn has_keys(element: Stateful<Div>, focused: bool) -> Stateful<Div> {
     }
 }
 
-/// The whole window, `now` being what listings' ages are counted to.
-pub fn screen(app: &App, now: ListedAt, look: &Rc<Look>) -> Div {
+/// What a screen's parts are in, one above the other.
+fn whole_window(paint: &Paint) -> Div {
     div()
         .relative()
         .size_full()
@@ -339,11 +412,16 @@ pub fn screen(app: &App, now: ListedAt, look: &Rc<Look>) -> Div {
         .flex_col()
         .gap(px(10.))
         .p(px(12.))
-        .bg(look.colors.background)
-        .text_color(look.colors.text)
-        .font_family(look.words.clone())
+        .bg(paint.colors.background)
+        .text_color(paint.colors.text)
+        .font_family(paint.words.clone())
         .text_size(WORDS_SIZE)
         .line_height(px(18.))
+}
+
+/// The whole window, `now` being what listings' ages are counted to.
+pub fn screen(app: &App, now: ListedAt, look: &Rc<Look>) -> Div {
+    whole_window(&look.paint)
         .child(
             div()
                 .flex()
@@ -383,10 +461,10 @@ fn pattern(app: &App, look: &Look) -> impl gpui::IntoElement {
         .flex()
         .flex_none()
         .max_w(gpui::relative(0.5))
-        .text_color(look.colors.dim)
-        .font_family(look.keys.clone())
+        .text_color(look.paint.colors.dim)
+        .font_family(look.paint.keys.clone())
         .text_size(KEY_SIZE)
-        .child(look.line("bucket", format!("s3://{}", app.bucket())))
+        .child(look.paint.line("bucket", format!("s3://{}", app.bucket())))
         .child(div().flex_none().child(text("bucket-end", "/")))
         .into_any_element();
     div()
@@ -395,7 +473,7 @@ fn pattern(app: &App, look: &Look) -> impl gpui::IntoElement {
         .flex_1()
         .min_w_0()
         .gap(px(4.))
-        .child(look.aside("pattern-label", "Pattern"))
+        .child(look.paint.aside("pattern-label", "Pattern"))
         .child(text_box(
             BoxId::Pattern,
             "Pattern",
@@ -410,7 +488,7 @@ fn pattern(app: &App, look: &Look) -> impl gpui::IntoElement {
 fn limit(app: &App, look: &Look) -> Option<impl gpui::IntoElement> {
     let limit = app.limit_box()?;
     let LimitWords { label, note } = status::limit_words(limit);
-    let note_color = look.colors.of(note.tone, look.colors.dim);
+    let note_color = look.paint.colors.of(note.tone, look.paint.colors.dim);
     let focused = app.has_keys(Focus::Limit);
     Some(
         div()
@@ -424,8 +502,12 @@ fn limit(app: &App, look: &Look) -> Option<impl gpui::IntoElement> {
                     .flex()
                     .justify_between()
                     .gap(px(8.))
-                    .child(look.aside("limit-label", &label).flex_none())
-                    .child(look.aside("limit-found", note.words).text_color(note_color)),
+                    .child(look.paint.aside("limit-label", &label).flex_none())
+                    .child(
+                        look.paint
+                            .aside("limit-found", note.words)
+                            .text_color(note_color),
+                    ),
             )
             .child(text_box(
                 BoxId::Limit,
@@ -440,7 +522,7 @@ fn limit(app: &App, look: &Look) -> Option<impl gpui::IntoElement> {
 
 fn download(app: &App, look: &Look) -> impl gpui::IntoElement {
     let focused = app.has_keys(Focus::Download);
-    let button = look.framed("download", Role::Button, focused);
+    let button = look.paint.framed("download", Role::Button, focused);
     let button = look
         .clicked(has_keys(button, focused), Target::Download)
         .aria_label("Download")
@@ -476,27 +558,12 @@ fn text_box(
         BoxId::To => "to",
     };
     let style = Style {
-        measure: Measure {
-            text_system: look.text_system.clone(),
-            font: font(look.keys.clone()),
-            size: KEY_SIZE,
-        },
-        text: look.colors.text,
-        caret: look.colors.accent,
-        selected: look.colors.selected,
-        left_selected: look.colors.left_selected,
-        padding: px(8.),
         // The sheet's cover is under it: the one thing that the mouse reaches.
         above: id == BoxId::To,
+        ..look.paint.box_style()
     };
-    has_keys(look.framed(name, Role::TextInput, focused), focused)
-        .aria_label(label)
-        .aria_value(drawn(text.value()))
-        .w_full()
-        .h(BOX_HEIGHT)
-        .max_h_full()
-        .overflow_hidden()
-        // No font here, or the box's menu would have it.
+    look.paint
+        .box_frame(name, label, text, focused)
         .child(TextBox::element(text_boxes.get(id), style, before, focus))
 }
 
@@ -506,10 +573,10 @@ fn pane(
     title: &str,
     aside: Option<String>,
     focused: bool,
-    look: &Look,
+    paint: &Paint,
 ) -> (Stateful<Div>, Div) {
     let title = drawn(title.trim());
-    let frame = look
+    let frame = paint
         .framed(id, Role::Group, focused)
         .aria_label(title.clone())
         .flex()
@@ -526,14 +593,15 @@ fn pane(
                 .h(px(30.))
                 .px(INSET)
                 .border_b_1()
-                .border_color(look.colors.divider)
+                .border_color(paint.colors.divider)
                 .text_size(SMALL_SIZE)
                 .child(
-                    look.line("title", title)
+                    paint
+                        .line("title", title)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(look.colors.text),
+                        .text_color(paint.colors.text),
                 )
-                .children(aside.map(|words| look.aside("aside", words).flex_none())),
+                .children(aside.map(|words| paint.aside("aside", words).flex_none())),
         );
     let body = div().relative().flex_1().min_h_0().my(px(4.));
     (frame, body)
@@ -557,7 +625,19 @@ fn list(pane: Pane, len: usize, now: ListedAt, look: &Rc<Look>) -> Div {
             shown.filter_map(item).collect::<Vec<_>>()
         }
     };
-    let (thumb, held) = (look.colors.edge, look.colors.dim);
+    scrolled(id, bar, len, handle, items, &look.paint)
+}
+
+/// Fills its parent with a list, `items` being those in view, and a scrollbar.
+fn scrolled(
+    id: &'static str,
+    bar: &'static str,
+    len: usize,
+    handle: &UniformListScrollHandle,
+    items: impl Fn(Range<usize>, &mut Window, &mut Gpui) -> Vec<Stateful<Div>> + 'static,
+    paint: &Paint,
+) -> Div {
+    let (thumb, held) = (paint.colors.edge, paint.colors.dim);
     div()
         .absolute()
         .inset_0()
@@ -573,7 +653,7 @@ fn list(pane: Pane, len: usize, now: ListedAt, look: &Rc<Look>) -> Div {
             div().absolute().inset_0().child(
                 Scrollbar::vertical(handle)
                     .id(bar)
-                    .mode(look.scrollbars)
+                    .mode(paint.scrollbars)
                     .styles(|styles| {
                         styles
                             .thumb(|style| style.bg(thumb).radius(px(3.)))
@@ -600,19 +680,19 @@ fn item(pane: Pane, row: RowRef, index: usize, selected: bool, look: &Look) -> S
         .h(item_height(pane, look.room.scale()));
     let item = look.clicked(item, Target::Row(row));
     if selected {
-        item.bg(look.colors.selected)
+        item.bg(look.paint.colors.selected)
     } else {
         item
     }
 }
 
 /// A pane that says why it has no items. What is wider than it is wrapped.
-fn empty(said: &[Said], look: &Look) -> Div {
+fn empty(said: &[Said], paint: &Paint) -> Div {
     let lines = said.iter().enumerate().map(|(i, said)| {
         div()
             .w_full()
             .text_center()
-            .text_color(look.colors.of(said.tone, look.colors.dim))
+            .text_color(paint.colors.of(said.tone, paint.colors.dim))
             .child(text(("empty", i), &said.words))
     });
     div()
@@ -631,14 +711,14 @@ fn results(app: &App, now: ListedAt, look: &Rc<Look>) -> Stateful<Div> {
     let (title, _) = status::results_title(app);
     let focused = app.has_keys(Focus::Results);
     let marks = status::marks_words(view.marks().total());
-    let (frame, body) = pane("results", &title, marks, focused, look);
+    let (frame, body) = pane("results", &title, marks, focused, &look.paint);
     let frame = has_keys(frame, focused).flex_1();
     let body = body.child(look.measured(Part::Results));
     frame.child(match status::instead_of_rows(app) {
-        Some(said) => body.child(empty(&said, look)),
+        Some(said) => body.child(empty(&said, &look.paint)),
         None => body.child(
             list(Pane::Results, view.results_len(), now, look)
-                .font_family(look.keys.clone())
+                .font_family(look.paint.keys.clone())
                 .text_size(KEY_SIZE),
         ),
     })
@@ -664,11 +744,11 @@ fn result(app: &App, index: usize, look: &Look) -> Option<Stateful<Div>> {
     };
     // Dim words can't be read on the selected row's ground.
     let beside = if selected {
-        look.colors.text
+        look.paint.colors.text
     } else {
-        look.colors.dim
+        look.paint.colors.dim
     };
-    let key_color = if old { beside } else { look.colors.text };
+    let key_color = if old { beside } else { look.paint.colors.text };
     // From the pane's edge, so that the small dot is no small thing to hit.
     let mark = div()
         .id("mark")
@@ -680,7 +760,7 @@ fn result(app: &App, index: usize, look: &Look) -> Option<Stateful<Div>> {
         .h_full()
         .w(INSET + MARK_WIDTH)
         .child(div().size(MARK_WIDTH).rounded_full().bg(if marked {
-            look.colors.accent
+            look.paint.colors.accent
         } else {
             gpui::transparent_black()
         }));
@@ -696,33 +776,40 @@ fn result(app: &App, index: usize, look: &Look) -> Option<Stateful<Div>> {
         .gap(COLUMN_GAP)
         .child(look.clicked(mark, Target::Mark(named)))
         .children(with_date.then(|| {
-            look.line("date", columns.date.unwrap_or_default())
+            look.paint
+                .line("date", columns.date.unwrap_or_default())
                 .flex_none()
                 .w(DATE_WIDTH)
                 .text_color(beside)
         }))
         .children(with_size.then(|| {
-            look.line("size", columns.size)
+            look.paint
+                .line("size", columns.size)
                 .flex_none()
                 .w(SIZE_WIDTH)
                 .text_right()
                 .text_color(beside)
         }))
-        .child(look.line("key", columns.key).flex_1().text_color(key_color));
+        .child(
+            look.paint
+                .line("key", columns.key)
+                .flex_1()
+                .text_color(key_color),
+        );
     Some(row)
 }
 
 /// The marked files' entry, then the session's history, newest first.
 fn history(app: &App, now: ListedAt, look: &Rc<Look>) -> Stateful<Div> {
     let focused = app.has_keys(Focus::History);
-    let (frame, body) = pane("history", "History", None, focused, look);
+    let (frame, body) = pane("history", "History", None, focused, &look.paint);
     let frame = has_keys(frame, focused)
         .flex_none()
         .w(gpui::relative(0.32))
         .max_w(px(380.));
     let body = body.child(look.measured(Part::History));
     frame.child(match app.view().history_len() {
-        0 => body.child(empty(&[status::no_queries()], look)),
+        0 => body.child(empty(&[status::no_queries()], &look.paint)),
         len => body.child(list(Pane::History, len, now, look)),
     })
 }
@@ -732,7 +819,7 @@ fn entry(app: &App, index: usize, now: ListedAt, look: &Look) -> Option<Stateful
     let item_at = view.history_item(index)?;
     let named = view.row_ref(Pane::History, index)?;
     let selected = app.has_keys(Focus::History) && index == view.history_scroll().selected();
-    let measure = look.small();
+    let measure = look.paint.small();
     let inset = f32::from(INSET + BAR_INSET) as usize;
     let width = look.width(Part::History).saturating_sub(inset);
     let download = downloads::of_entry(view.downloads(), &item_at.download_of());
@@ -740,12 +827,14 @@ fn entry(app: &App, index: usize, now: ListedAt, look: &Look) -> Option<Stateful
     // The marked files' line is words, and a query's a glob.
     let (first, state) = match item_at {
         HistoryItem::Marked => (
-            look.line("glob", status::marked_words(view.marks().total())),
+            look.paint
+                .line("glob", status::marked_words(view.marks().total())),
             status::marked_state(download, &measure, width),
         ),
         HistoryItem::Query(entry) => (
-            look.line("glob", entry.glob())
-                .font_family(look.keys.clone()),
+            look.paint
+                .line("glob", entry.glob())
+                .font_family(look.paint.keys.clone()),
             status::history_state(entry, download, now, &measure, width),
         ),
     };
@@ -758,12 +847,14 @@ fn entry(app: &App, index: usize, now: ListedAt, look: &Look) -> Option<Stateful
         .child(first)
         // Its indent is for the terminal, whose mark stands in it.
         .child(
-            look.aside("state", state.trim_start())
+            look.paint
+                .aside("state", state.trim_start())
                 .text_color(if selected {
-                    look.colors.text
+                    look.paint.colors.text
                 } else {
-                    look.colors
-                        .of(status::entry_tone(download), look.colors.dim)
+                    look.paint
+                        .colors
+                        .of(status::entry_tone(download), look.paint.colors.dim)
                 }),
         );
     Some(entry)
@@ -782,7 +873,7 @@ fn directory(sheet: &Sheet, look: &Look) -> Option<Div> {
     let around = (before + f32::from(INSET)).ceil() as usize;
     let lines = status::last_lines(
         &directory.to_string_lossy(),
-        &look.small_in(&look.keys),
+        &look.paint.small_in(&look.paint.keys),
         look.width(Part::Results).saturating_sub(around),
         status::DIRECTORY_LINES,
     );
@@ -792,8 +883,8 @@ fn directory(sheet: &Sheet, look: &Look) -> Option<Div> {
             .min_h_0()
             .overflow_hidden()
             .pl(px(before))
-            .font_family(look.keys.clone())
-            .children(lines.map(|(i, line)| look.aside(("directory", i), line))),
+            .font_family(look.paint.keys.clone())
+            .children(lines.map(|(i, line)| look.paint.aside(("directory", i), line))),
     )
 }
 
@@ -802,7 +893,7 @@ fn directory(sheet: &Sheet, look: &Look) -> Option<Div> {
 fn sheet_pane(app: &App, sheet: &Sheet, look: &Look) -> Stateful<Div> {
     let view = app.view();
     let marks = status::marks_words(view.marks().total());
-    let (frame, body) = pane("sheet", "Download", marks, true, look);
+    let (frame, body) = pane("sheet", "Download", marks, true, &look.paint);
     let plan = sheet::plan(sheet, view);
     let said = match &plan {
         Ok(plan) => status::plan_words(plan.total(), plan.set(), plan.elsewhere()),
@@ -822,18 +913,18 @@ fn sheet_pane(app: &App, sheet: &Sheet, look: &Look) -> Stateful<Div> {
     let preview = plan.as_ref().ok().map(|plan| plan.preview(room));
     let (paths, unseen) = preview.map_or_else(Default::default, |list| (list.lines, list.more));
     let paths = paths.into_iter().enumerate().map(|(i, line)| {
-        let words = look.aside(("path", i), format!("→ {}", line.words()));
-        let words = words.h(PREVIEW_HEIGHT).font_family(look.keys.clone());
+        let words = look.paint.aside(("path", i), format!("→ {}", line.words()));
+        let words = words.h(PREVIEW_HEIGHT).font_family(look.paint.keys.clone());
         if line.keeps_end() {
             words.text_ellipsis_start()
         } else {
-            words.text_color(look.colors.alert)
+            words.text_color(look.paint.colors.alert)
         }
     });
     let said_color = if plan.is_ok() {
-        look.colors.text
+        look.paint.colors.text
     } else {
-        look.colors.alert
+        look.paint.colors.alert
     };
     // With too little height the paths go first, and then the fields and the
     // spaces shrink, so that the plan's words are the last to be cut.
@@ -856,7 +947,7 @@ fn sheet_pane(app: &App, sheet: &Sheet, look: &Look) -> Stateful<Div> {
                 .flex_none()
                 .px(INSET)
                 .debug_selector(|| "overwrites".to_owned())
-                .text_color(look.colors.dim)
+                .text_color(look.paint.colors.dim)
                 .child(text("overwrites", sheet::OVERWRITES))
         }))
         .child(space(6.))
@@ -871,7 +962,8 @@ fn sheet_pane(app: &App, sheet: &Sheet, look: &Look) -> Stateful<Div> {
                 .child(look.measured(Part::Preview))
                 .children(paths)
                 .children(unseen.map(|unseen| {
-                    look.aside("unseen", format!("… and {unseen} more"))
+                    look.paint
+                        .aside("unseen", format!("… and {unseen} more"))
                         .h(PREVIEW_HEIGHT)
                 })),
         );
@@ -906,15 +998,15 @@ fn sheet_field(app: &App, sheet: &Sheet, field: Field, look: &Look) -> Stateful<
                 .flex_none()
                 .w(LABEL_WIDTH)
                 .text_color(if focused {
-                    look.colors.text
+                    look.paint.colors.text
                 } else {
-                    look.colors.dim
+                    look.paint.colors.dim
                 })
                 .child(Text::new_inaccessible(field.label().into())),
         );
     let row = if focused {
         row.font_weight(FontWeight::SEMIBOLD)
-            .bg(look.colors.selected)
+            .bg(look.paint.colors.selected)
     } else {
         row
     };
@@ -944,7 +1036,7 @@ fn sheet_field(app: &App, sheet: &Sheet, field: Field, look: &Look) -> Stateful<
         .pl(VALUE_INSET)
         .gap(px(6.))
         .children(changes.then(|| arrow("previous", "‹")))
-        .child(look.line("value", words))
+        .child(look.paint.line("value", words))
         .children(changes.then(|| arrow("next", "›")));
     row.child(value)
 }
@@ -954,23 +1046,27 @@ fn sheet_field(app: &App, sheet: &Sheet, field: Field, look: &Look) -> Stateful<
 fn status_lines(app: &App, now: ListedAt, look: &Look) -> impl gpui::IntoElement {
     let view = app.view();
     let line = status::line(app, now);
-    let StatusWords { left, right } = status::words(&line, &look.small(), look.width(Part::Status));
-    let color = look.colors.of(left.tone, look.colors.text);
+    let StatusWords { left, right } =
+        status::words(&line, &look.paint.small(), look.width(Part::Status));
+    let color = look.paint.colors.of(left.tone, look.paint.colors.text);
     let weight = match left.tone {
         Tone::Question => FontWeight::SEMIBOLD,
         Tone::Plain | Tone::Alert => FontWeight::NORMAL,
     };
-    let left = look.line("said", left.words).flex_1();
+    let left = look.paint.line("said", left.words).flex_1();
     let left = left.font_weight(weight).text_color(color);
     let right = right.into_iter().enumerate().map(|(i, said)| {
-        let color = look.colors.of(said.tone, look.colors.dim);
-        look.aside(("beside", i), said.words).text_color(color)
+        let color = look.paint.colors.of(said.tone, look.paint.colors.dim);
+        look.paint
+            .aside(("beside", i), said.words)
+            .text_color(color)
     });
     let hints = match view.mark_refused() {
         Some(refusal) => look
+            .paint
             .line("hints", status::mark_refusal_words(refusal))
             .text_size(SMALL_SIZE)
-            .text_color(look.colors.alert),
+            .text_color(look.paint.colors.alert),
         None => {
             // Ctrl-C is no quit here.
             let words: Vec<&str> = status::current_hints(app)
@@ -978,7 +1074,7 @@ fn status_lines(app: &App, now: ListedAt, look: &Look) -> impl gpui::IntoElement
                 .filter(|hint| !hint.is_ctrl_c())
                 .map(|hint| hint.words)
                 .collect();
-            look.aside("hints", words.join(" · "))
+            look.paint.aside("hints", words.join(" · "))
         }
     };
     div()
@@ -989,7 +1085,10 @@ fn status_lines(app: &App, now: ListedAt, look: &Look) -> impl gpui::IntoElement
         .flex_col()
         .flex_none()
         .gap(px(2.))
-        .child(look.aside("bucket-name", format!("s3://{}", app.bucket())))
+        .child(
+            look.paint
+                .aside("bucket-name", format!("s3://{}", app.bucket())),
+        )
         .child(
             div()
                 .relative()

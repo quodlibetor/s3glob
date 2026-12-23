@@ -22,7 +22,8 @@ use tokio::runtime::Handle;
 
 use crate::draw::text;
 use crate::keys::keymap;
-use crate::screen::{Feed, Screen};
+use crate::page::{self, Feed};
+use crate::screen::Screen;
 
 /// What a window started with no bucket says.
 const NO_BUCKET: &str = "Error: no bucket given: start it as `s3glob gui <bucket>[/<glob>]`";
@@ -259,7 +260,7 @@ impl Shell {
     fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
         match &self.state {
             State::Connecting(_) | State::Failed(_) => self.host.exit(Exit::Quit, cx),
-            State::Open(screen) => Screen::close(&screen.downgrade(), window, cx),
+            State::Open(screen) => page::close(&screen.downgrade(), window, cx),
         }
     }
 }

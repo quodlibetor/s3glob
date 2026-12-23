@@ -4617,7 +4617,7 @@ login`'s sessions, whose feature adds crates.
 | Whether the mouse does anything now | `App::takes_mouse` |
 | Where a window goes that the app has moved | `Scroll::scrolled_to` |
 | Where a GUI list is in pixels, and which items it shows whole | `list::Shape` |
-| When the core hears where a GUI list is | `list::Panes` |
+| When the core hears where a GUI list is | `list::List`, which `list::Panes` calls in order |
 | How high a GUI list's items are | `draw::item_height` |
 | Whether the app may end now or must ask first, and whether closing again is an answer yet | `Driver::quit_or_ask`, for `q` and `Close` |
 | Whether a held key's repeat does anything | `Driver::apply`, for what `Held` says |
@@ -4674,8 +4674,8 @@ and keeps its `/`.
 
 **Every key is the core's, but for the system's own chords and what types in a text
 box.** gpui's keystroke interceptor stops each key before any widget's binding gets it.
-A listener on the screen's element (`Screen::on_key_down`) still hears it, as the first
-on the path to the focus, and does what `Screen::route` says: most keys go to `apply` as
+A listener on the screen's element (`page::on_key_down`) still hears it, as the first
+on the path to the focus, and does what `page::route` says: most keys go to `apply` as
 a `Key`. It is the listener that acts because only there does gpui say whether a key is
 held. What types is let through to the platform, which composes it and gives the text
 back (*Typing and composing*). A chord that `keys::is_systems` names is let through, or
@@ -4779,7 +4779,7 @@ log's last line written. Before there is a `Screen` there is nothing to stop.
 - **Asking brings the window forward**, since a minimised one can be closed from a
   dock or a task bar. A Wayland compositor decides: it may only mark the window,
   and those on wlroots, sway among them, refuse one that lacks the focus.
-- **A held Cmd-Q, Cmd-W or, on Windows, Alt-F4 closes once.** `Screen` takes these
+- **A held Cmd-Q, Cmd-W or, on Windows, Alt-F4 closes once.** `page::route` takes these
   chords itself (`keys::closes`), since a bound action doesn't say that its key is
   held. A Linux compositor takes Alt-F4 for itself: if it repeats it, and the first
   repeat comes after `CLOSES_AFTER`, that closes the app.
@@ -4860,17 +4860,17 @@ Out     = Press                                      it was pressed, so it wants
 
 - `types` is false in the limit, whose digits are the core's keys because `q`
   is a command there. Then the box accepts no text from the platform.
-- `Screen` turns `Out` into `Input::Text`, `Click(Target)` or a clipboard act. It is
+- `page` turns `Out` into `Input::Text`, `Click(Target)` or a clipboard act. It is
   the only caller.
-- **`Screen` settles before a key, before a press, and when the window loses the keys,
+- **`page` settles before a key, before a press, and when the window loses the keys,
   and never while it handles an `Out`.** The box is being updated then, and gpui
-  panics on a second update. `read` reads the `Screen`, so that isn't being updated
+  panics on a second update. `read` reads the `page`, so that isn't being updated
   either. The first two are plain callbacks: the listener for keys, and one of the
   window's for a press, before any element hears of it. (Not the root's own: under the
   sheet's cover that hears nothing.) The third, `observe_window_activation`, runs inside
-  an update of the `Screen`, so it defers the call until after that. Closing the window
+  an update of the `page`, so it defers the call until after that. Closing the window
   settles too, or the answer to its question would go to the input method. `settle`
-  returns what there is to tell, and `Screen` then applies it.
+  returns what there is to tell, and `page` then applies it.
 - No gpui input-method type, no `tui-input` type, no drag and no undo history shows
   outside. Out of the core come `LineBox::value`, `anchor`, `cursor` and `selection`.
 
@@ -4889,18 +4889,18 @@ see an `impl` of gpui's `EntityInputHandler`, but no such type takes input witho
 `handle_input`. `tui-input` is held by the lints of *Line editing*.
 
 **What replacing it takes**, with the toolkit's `Input` as the example. `text_box`
-is rewritten, and `clippy.toml`'s reasons with it. `Screen`, `draw`, the core and the
+is rewritten, and `clippy.toml`'s reasons with it. `page`, `draw`, the core and the
 behaviour tests stay. The new box has a copy of the text, and all that keeps it in
 step goes inside `text_box`:
 
 | What it has to do | Where the interface has room for it |
 | --- | --- |
-| Give the core an edit and a selection before the key, press or click that follows them | `settle`, which `Screen` calls first each time, returns a list |
+| Give the core an edit and a selection before the key, press or click that follows them | `settle`, which `page` calls first each time, returns a list |
 | Take the core's text, cursor and selection after each input | `read`, at each frame. It writes only what differs, and never while composing |
 | Not report its own writes | compare with `read` before `tell` |
 | Keep its focus where the core's is | `Content::has_keys`; it owns its focus handle and takes `element`'s as the way back |
-| Leave every key but typing to the core | nothing to do: `Screen` stops them before its bindings |
-| Leave undo and the clipboard to `Screen` | its menu tells `Do`. The toolkit's own Cut empties the clipboard with nothing selected |
+| Leave every key but typing to the core | nothing to do: `page` stops them before its bindings |
+| Leave undo and the clipboard to `page` | its menu tells `Do`. The toolkit's own Cut empties the clipboard with nothing selected |
 | Show a text it can't hold (`\n`, `\r`, `\t`) | draw that text itself, read only. This is a loss no interface mends |
 
 `settle` and a `Replace` with a range are there for our box too, so it pays nothing
@@ -4908,7 +4908,7 @@ for the table.
 
 #### Typing and composing
 
-**One function decides where a keystroke goes**, `Screen::route`. Both places of *In
+**One function decides where a keystroke goes**, `page::route`. Both places of *In
 the GUI* that hear of a key ask it: the interceptor, only to stop the key or let it
 through, and then the listener, which does what the route says. Were both to act, each
 key would count twice. The first row that fits is it:
@@ -4958,7 +4958,7 @@ macOS and Windows, and so would macOS's accents on a held key.
 | Composing | text | Not composing; one `Replace` |
 | Composing | the platform unmarks it, as gpui does at a press on macOS and Linux | Not composing; `Replace` with what there is |
 | Composing | the route is `Core`, `Clip`, `Palette`, `OpenMenu` or `Close`; the window is closed; a press anywhere, with either button | Ending; `settle` gives `Replace` with what there is. Then the key or press acts |
-| Composing | the window loses the keys | on Linux gpui cancels it first. Elsewhere `Screen` hears of it and settles, as above |
+| Composing | the window loses the keys | on Linux gpui cancels it first. Elsewhere `page` hears of it and settles, as above |
 | Not composing | `settle` | nothing, and it stays so. Ending would keep the input method off for as long as an arrow is held |
 | Composing | the box is no longer shown | dropped |
 | Ending | text or a composition from the platform | nothing: it is the one that has just been settled |
@@ -5328,7 +5328,7 @@ X11, whether a composition that a key ended is typed twice.
 | Rule | Decider |
 | --- | --- |
 | Which key is which edit, for which system | `line_edit::EDITS` and `request(&Key, Keymap)` |
-| Where a keystroke goes | `Screen::route`, a closed enum |
+| Where a keystroke goes | `page::route`, a closed enum |
 | Whether a key is the platform's to type | `App::types_in_box` |
 | What a word is, and where a move by word stops | `line_edit::word_at`, `line_edit::word_stop` |
 | What goes to the clipboard | `App::copied` for a copy or a cut, `Applied::Killed` for `C-k` |
@@ -5450,7 +5450,7 @@ All but the fifth are in. Each adds to the core only what it calls.
    settings, its CI job, and the gpui half of the `Cargo.lock` test.
 2. The text boxes, in two: the core's `Keymap`, `Edit`, selection, undo,
    `Input::Text`, `Target::To` and `Flow::Copy`, with the terminal's three new rows;
-   then `text_box`, `Screen::route`, the clipboard, the menu and the lints.
+   then `text_box`, `page::route`, the clipboard, the menu and the lints.
 3. Scrolling and clicks: `ScrolledTo`, `count_line`, elements keyed by `RowRef`.
 4. Ending: `Close`, the stop signals, the quit hook, a Mac's menu.
 5. `app::agreement`, run by both apps, and `KeyClass`'s Super class.
@@ -9525,10 +9525,12 @@ In `s3glob-gui`, whose `main` starts the runtime and gpui:
 - `shell`: `Shell`, the window, which connects and then holds a `Screen` or says
   why not, takes the stop signal, and a Mac's menus; `Host`, the runtime and how the
   process ends, for an `Exit`; and `Entered`, a future polled with tokio's runtime entered.
-- `screen`: `Screen`, the `Driver` with its loop, the keys and `route`, the clicks, the ending
+- `page`: what every screen of the window does alike: `Page`, the trait that one implements,
+  its loop, the keys and `route`, `settle`, the clipboard's commands and `close`.
+- `screen`: `Screen`, the page of an open bucket: the `Driver`, the clicks, the ending
   and the `Room` of each `Part` as last drawn.
-- `list`: `Panes`, which keeps the two lists and the core in step; `List`, a pane's
-  list in pixels; and `Shape`, the rules for them.
+- `list`: `List`, a list in pixels, which it keeps in step with the core; `Scrolls`, what
+  the core has of one; `Panes`, the two of an open bucket; and `Shape`, the rules for them.
 - `draw`: draws an `App`, and tells the room and what a click is on; `items_in`,
   `item_height`, `Columns` and `Colors`.
   It reads state only.

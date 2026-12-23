@@ -546,7 +546,7 @@ async fn the_mouse_does_nothing_once_the_app_ends() {
     // The window stays until the end is reached, which takes the loop.
     let at = cx.debug_bounds("entry-0").unwrap().center();
     cx.update(|native, cx| {
-        Screen::close(&window.screen.downgrade(), native, cx);
+        crate::page::close(&window.screen.downgrade(), native, cx);
         let (button, click_count, position) = (LEFT, 1, at);
         let down = MouseDownEvent {
             button,
