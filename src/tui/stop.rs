@@ -2,9 +2,12 @@
 //! process to stop, or a terminal input that ended.
 //!
 //! [`Stops`] is where they come from: one stream, which the event loop polls
-//! ahead of its other inputs.
+//! ahead of its other inputs. The signals are the core's,
+//! [`s3glob::stop::StopSignals`].
 
 use std::fmt;
+
+use s3glob::stop::StopSignal;
 
 pub(super) use sources::Stops;
 
@@ -20,28 +23,12 @@ pub(crate) enum Stop {
     InputEnded,
 }
 
-/// A signal that asks the process to stop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(unix),
-    allow(dead_code, reason = "only the unix sources and the tests make one")
-)]
-pub(crate) enum StopSignal {
-    /// The terminal closed.
-    Hangup,
-    /// Sent by another process: in raw mode Ctrl-C is a key.
-    Interrupt,
-    Terminate,
-}
-
 impl fmt::Display for Stop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Stop::Signal(StopSignal::Hangup) => "stopped by SIGHUP",
-            Stop::Signal(StopSignal::Interrupt) => "stopped by SIGINT",
-            Stop::Signal(StopSignal::Terminate) => "stopped by SIGTERM",
-            Stop::InputEnded => "the terminal's input ended",
-        })
+        match self {
+            Stop::Signal(signal) => signal.fmt(f),
+            Stop::InputEnded => f.write_str("the terminal's input ended"),
+        }
     }
 }
 
@@ -60,24 +47,19 @@ mod sources {
 
     use futures_util::stream::Stream;
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    use signal_hook::{flag, low_level};
-    use tokio::signal::unix::{Signal, SignalKind, signal};
+    use s3glob::stop::StopSignals;
+    use signal_hook::{consts::SIGHUP, flag};
     use tokio::time::{Interval, MissedTickBehavior, interval};
 
-    use super::{Stop, StopSignal};
+    use super::Stop;
 
     /// How often the terminal's input is checked when nothing else wakes the
     /// loop.
     const CHECK_EVERY: Duration = Duration::from_secs(1);
 
-    /// How long a clean exit may take after a stop signal, in seconds: the
-    /// downloads' `STOP_WAIT`, and as much again.
-    const END_WITHIN: libc::c_uint = 4;
-    const _: () = assert!(END_WITHIN as u64 >= 2 * s3glob::app::driver::STOP_WAIT.as_secs());
-
     /// The process's stop signals and the end of the terminal's input.
     pub(crate) struct Stops {
-        signals: [(StopSignal, Signal); 3],
+        signals: StopSignals,
         input: OwnedFd,
         check: Interval,
         /// SIGHUP still has its default action.
@@ -85,47 +67,21 @@ mod sources {
     }
 
     impl Stops {
-        /// Take over the stop signals. The first one is an item of the
-        /// stream. A SIGINT or SIGTERM after it ends the process at once,
-        /// so one whose thread is blocked (a stopped terminal, a clipboard
-        /// program that never reads) can still be ended. A SIGHUP after it
-        /// does not: when a terminal closes, the shell and the kernel each
-        /// send one, and the second would cut the cleanup short.
+        /// Take over the stop signals, and watch the terminal's input.
         ///
-        /// The first one also starts a clock in the signal's handler, and the
-        /// process that is still there after [`END_WITHIN`] is ended by
-        /// SIGALRM. A closed terminal needs it: crossterm can read the ended
-        /// input for ever on the TUI's own thread, where nothing gets to act
-        /// on the signal, and nobody is left to send a second one.
+        /// The TUI's thread may never read a signal here: crossterm can read
+        /// the input of a closed terminal for ever, a stopped terminal blocks a
+        /// draw, and so does a clipboard program that never reads. Then the
+        /// clock and the second signal of [`StopSignals`] end the process, and
+        /// a closed terminal leaves nobody to send that second one.
         ///
         /// Until [`Self::entered`], SIGHUP ends the process at once: when
         /// the terminal closes under crossterm's keyboard query, the query
         /// never returns, so nothing would read the signal here.
         pub(crate) fn install() -> io::Result<Self> {
-            let asked = Arc::new(AtomicBool::new(false));
             let entering = Arc::new(AtomicBool::new(true));
-            let take = |stop, kind: SignalKind, at_once_if: &Arc<AtomicBool>| {
-                let raw = kind.as_raw_value();
-                // A signal's actions run in the order they were registered:
-                // the other way round, the first would find `asked` set.
-                flag::register_conditional_default(raw, Arc::clone(at_once_if))?;
-                let asked = Arc::clone(&asked);
-                // SAFETY: the action swaps a lock-free atomic and calls
-                // `alarm`, which POSIX lists as safe in a signal handler.
-                unsafe {
-                    low_level::register(raw, move || {
-                        if !asked.swap(true, Ordering::SeqCst) {
-                            libc::alarm(END_WITHIN);
-                        }
-                    })?;
-                }
-                io::Result::Ok((stop, signal(kind)?))
-            };
-            let signals = [
-                take(StopSignal::Hangup, SignalKind::hangup(), &entering)?,
-                take(StopSignal::Interrupt, SignalKind::interrupt(), &asked)?,
-                take(StopSignal::Terminate, SignalKind::terminate(), &asked)?,
-            ];
+            flag::register_conditional_default(SIGHUP, Arc::clone(&entering))?;
+            let signals = StopSignals::install()?;
             let mut check = interval(CHECK_EVERY);
             check.set_missed_tick_behavior(MissedTickBehavior::Delay);
             Ok(Stops {
@@ -146,10 +102,8 @@ mod sources {
         type Item = Stop;
 
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Stop>> {
-            for (stop, signal) in &mut self.signals {
-                if signal.poll_recv(cx).is_ready() {
-                    return Poll::Ready(Some(Stop::Signal(*stop)));
-                }
+            if let Poll::Ready(signal) = self.signals.poll_next(cx) {
+                return Poll::Ready(Some(Stop::Signal(signal)));
             }
             // The clock only wakes this. The check is made on every poll,
             // because crossterm's stream, polled after this one on the same

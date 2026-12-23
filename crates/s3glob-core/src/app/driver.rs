@@ -22,7 +22,7 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 
 use super::downloads::{self, Download, DownloadOf, EntryDownload, SetOf};
 use super::input::{
-    Click, HistoryAt, KeyOutcome, Pane, Panes, Quit, ResultsAt, ResultsShow, Then, declines,
+    Answer, Click, HistoryAt, KeyOutcome, Pane, Panes, Quit, ResultsAt, ResultsShow, Then, answers,
     handle_click, handle_key, handle_sheet_key,
 };
 use super::key::Key;
@@ -337,21 +337,41 @@ impl Rows {
 }
 
 /// What the person was asked. The next press of a key or of the left button
-/// withdraws it; the same key again says yes.
+/// withdraws it; the same act again says yes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Question {
-    /// By `q`, while a download runs: stop it and quit?
-    Quit,
+    /// While a download runs: stop it and quit?
+    Quit(QuitBy),
     /// By Esc in the results: clear all the marks?
     ClearMarks,
 }
+
+/// What asked to end the app, which the question names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuitBy {
+    /// `q`.
+    Key,
+    /// Closing the app's window.
+    Window,
+}
+
+/// A question that is up.
+#[derive(Debug, Clone, Copy)]
+struct Asked {
+    question: Question,
+    since: Instant,
+}
+
+/// How long after a question came up closing the window answers it. A double
+/// click on the close button only asks.
+pub const CLOSES_AFTER: Duration = Duration::from_millis(500);
 
 /// What Esc in the results takes away, the first of these that there is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EscDoes {
     /// It answers [`Question::ClearMarks`].
     Clear,
-    /// `q`'s question, the selected text and a mark's refusal, which every
+    /// The question before quitting, the selected text and a mark's refusal, which every
     /// key press drops: those that there are.
     TakeAway,
     /// Back from the marked list to the search's rows.
@@ -372,7 +392,7 @@ enum IfMarked {
 /// it.
 #[derive(Debug, Clone, Copy)]
 struct Before {
-    asked: Option<Question>,
+    asked: Option<Asked>,
     esc: EscDoes,
 }
 
@@ -493,7 +513,7 @@ pub struct QueryView {
     /// Every download, in start order. An ended one stays, to be shown on
     /// its entry.
     downloads: Vec<Download>,
-    asked: Option<Question>,
+    asked: Option<Asked>,
 }
 
 impl Default for QueryView {
@@ -638,7 +658,14 @@ impl QueryView {
 
     /// The question on the screen.
     pub fn asked(&self) -> Option<Question> {
-        self.asked
+        self.asked.map(|asked| asked.question)
+    }
+
+    fn ask(&mut self, question: Question) {
+        self.asked = Some(Asked {
+            question,
+            since: Instant::now(),
+        });
     }
 
     /// End the later matches of every download that still takes them.
@@ -916,9 +943,9 @@ impl QueryView {
     /// What Esc in the results does now: E1 to E5 of ARCHITECTURE.md § TUI §
     /// Marking files § Keys and clicks.
     pub(crate) fn esc_does(&self, selected: Selected) -> EscDoes {
-        match self.asked {
+        match self.asked() {
             Some(Question::ClearMarks) => EscDoes::Clear,
-            Some(Question::Quit) => EscDoes::TakeAway,
+            Some(Question::Quit(_)) => EscDoes::TakeAway,
             None if selected == Selected::InPane || self.mark_refused.is_some() => {
                 EscDoes::TakeAway
             }
@@ -1009,10 +1036,19 @@ impl Finished {
     }
 }
 
+/// Whether a key press is the repeat of a key that is held down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// The first press, or the app can't tell.
+    No,
+    Yes,
+}
+
 /// What the app did, or the driver waited for.
 pub enum Input {
     Key {
         key: Key,
+        held: Held,
         selected: Selected,
     },
     /// The left button went down, anywhere. It withdraws a question and a
@@ -1034,6 +1070,8 @@ pub enum Input {
     },
     /// The panes' heights changed.
     Viewport(Viewport),
+    /// The person closes the app's window, which stays until the app ends.
+    Close,
     /// An event of the app's that means nothing here.
     Other,
     /// The debounce deadline passed.
@@ -1108,6 +1146,8 @@ pub struct Driver<S: PageSource> {
     /// Polled only while a download runs.
     progress: Interval,
     tick: Interval,
+    /// The last press answered a question, so its repeats do nothing.
+    answered: bool,
     /// Who waits for the next input, when the last poll found none.
     waker: Option<Waker>,
 }
@@ -1166,6 +1206,7 @@ impl<S: PageSource> Driver<S> {
             log,
             progress: every(PROGRESS_EVERY),
             tick: every(TICK),
+            answered: false,
             waker: None,
         };
         // Row 38: the startup glob is issued as Enter would, cursor at its end.
@@ -1244,6 +1285,7 @@ impl<S: PageSource> Driver<S> {
             log: _,
             progress,
             tick,
+            answered: _,
             waker: _,
         } = self;
         if app.view.debounce.poll(cx).is_ready() {
@@ -1294,15 +1336,36 @@ impl<S: PageSource> Driver<S> {
 
     fn apply_input(&mut self, input: Input) -> Flow {
         match input {
-            Input::Key { key, selected } => {
+            Input::Key {
+                key: _,
+                held: Held::Yes,
+                selected: _,
+            } if self.answered || self.app.view.asked.is_some() => {}
+            Input::Key {
+                key,
+                held,
+                selected,
+            } => {
                 let before = Before {
                     asked: self.app.view.asked,
                     esc: self.app.view.esc_does(selected),
                 };
+                if held == Held::No {
+                    self.answered = false;
+                }
                 self.app.view.asked = None;
                 self.app.view.mark_refused = None;
-                if before.asked == Some(Question::Quit) && declines(&key) {
-                    return Flow::Continue;
+                match before.asked.map(|asked| asked.question) {
+                    Some(Question::Quit(by)) => match answers(by, &key) {
+                        Some(Answer::Quit) => return Flow::Quit,
+                        Some(Answer::Stay) => {
+                            self.answered = true;
+                            return Flow::Continue;
+                        }
+                        None => {}
+                    },
+                    // Clearing the marks leaves Esc nothing more to do.
+                    Some(Question::ClearMarks) | None => {}
                 }
                 let App {
                     bucket: _,
@@ -1347,6 +1410,7 @@ impl<S: PageSource> Driver<S> {
                 }
             }
             Input::Viewport(viewport) => self.app.view.set_viewport(viewport),
+            Input::Close => return self.quit_or_ask(QuitBy::Window, self.app.view.asked),
             Input::Other => {}
             Input::Deadline => {
                 self.app.view.debounce.clear();
@@ -1368,7 +1432,7 @@ impl<S: PageSource> Driver<S> {
                 for download in &mut view.downloads {
                     download.drain();
                 }
-                if view.live_downloads() == 0 && view.asked == Some(Question::Quit) {
+                if view.live_downloads() == 0 && matches!(view.asked(), Some(Question::Quit(_))) {
                     view.asked = None;
                 }
             }
@@ -1382,22 +1446,43 @@ impl<S: PageSource> Driver<S> {
         Flow::Continue
     }
 
+    /// Quit, or ask first: while a download runs, unless `asked` is that
+    /// question already, whichever way it was asked. Closing the window says
+    /// nothing to it before [`CLOSES_AFTER`].
+    fn quit_or_ask(&mut self, by: QuitBy, asked: Option<Asked>) -> Flow {
+        if self.app.view.live_downloads() == 0 {
+            return Flow::Quit;
+        }
+        match asked {
+            Some(Asked {
+                question: Question::Quit(_),
+                since,
+            }) => match by {
+                QuitBy::Window if since.elapsed() < CLOSES_AFTER => Flow::Continue,
+                QuitBy::Window | QuitBy::Key => Flow::Quit,
+            },
+            Some(Asked {
+                question: Question::ClearMarks,
+                since: _,
+            })
+            | None => {
+                self.app.view.ask(Question::Quit(by));
+                Flow::Continue
+            }
+        }
+    }
+
     /// Act on what a key, or a click on a control, asks for.
     fn apply_outcome(&mut self, outcome: KeyOutcome, before: Before) -> Flow {
         match outcome {
             KeyOutcome::Quit(Quit::Now) => return Flow::Quit,
-            KeyOutcome::Quit(Quit::Ask) => {
-                if before.asked == Some(Question::Quit) || self.app.view.live_downloads() == 0 {
-                    return Flow::Quit;
-                }
-                self.app.view.asked = Some(Question::Quit);
-            }
+            KeyOutcome::Quit(Quit::Ask) => return self.quit_or_ask(QuitBy::Key, before.asked),
             KeyOutcome::Mark(marking) => self.app.view.mark(marking),
             KeyOutcome::ShowMarked => self.app.view.show_marked(),
             KeyOutcome::Back => match before.esc {
                 EscDoes::Clear => self.app.view.marks.clear(),
                 EscDoes::LeaveList => self.app.view.marked_list = None,
-                EscDoes::Ask => self.app.view.asked = Some(Question::ClearMarks),
+                EscDoes::Ask => self.app.view.ask(Question::ClearMarks),
                 // The press has taken it away already.
                 EscDoes::TakeAway | EscDoes::Nothing => {}
             },

@@ -150,7 +150,11 @@ impl<S: PageSource> Screen<S> {
                 };
                 let selected = self.selected();
                 self.selection = None;
-                self.send(driver::Input::Key { key, selected })
+                self.send(driver::Input::Key {
+                    key,
+                    held: driver::Held::No,
+                    selected,
+                })
             }
             Event::Resize(width, height) => {
                 let size = Size { width, height };

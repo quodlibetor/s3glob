@@ -3,8 +3,9 @@
 //! screen's. [`Harness`] is the core's [`Drive`], so its scenarios are this
 //! app's too, with every key a gpui key event.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::future::pending;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,29 +16,33 @@ use clap::Parser as _;
 use futures::FutureExt as _;
 use futures::channel::oneshot;
 use gpui::{
-    AppContext as _, Bounds, Entity, KeyDownEvent, Keystroke, OperatingSystem, Pixels,
-    PlatformInfo, PlatformInput, PlatformTarget, TestAppContext, VisualContext as _,
-    VisualTestContext, px, size,
+    Action, AppContext as _, Bounds, Entity, KeyDownEvent, Keystroke, OperatingSystem,
+    OwnedMenuItem, Pixels, PlatformInfo, PlatformInput, PlatformTarget, TestAppContext,
+    VisualContext as _, VisualTestContext, px, size,
 };
 use gpui_component::Root;
-use s3glob::app::driver::{Config, Driver, Input};
+use s3glob::app::driver::{CLOSES_AFTER, Config, Driver, Input};
 use s3glob::app::key::{Key, KeyCode, Modifiers};
 use s3glob::app::sheet::Field;
 use s3glob::app::state::Focus;
-use s3glob::app::testing::{Drive, Fixture, Step, files, glob_options, input_name};
+use s3glob::app::testing::{
+    Drive, Fixture, PARK_AT, Step, files, glob_options, input_name, park_late_p,
+};
 use s3glob::cache::Cache;
-use s3glob::download::fake::{FakeS3, names};
+use s3glob::download::fake::{Disk, DiskFault, FakeS3, names};
 use s3glob::listing::PageSource;
 use s3glob::listing::fake::FakeKeyspace;
+use s3glob::listing::parked::Parked;
 use s3glob::options::{GuiOpts, PatternArg};
 use s3glob::run_control::ErrorPolicy;
 use s3glob::session::{Clock, WallClock};
+use s3glob::stop::StopSignal;
 use serde_json::Value;
 use tokio::runtime::{Handle, Runtime};
 
 use crate::keys::tests::stroke_of;
 use crate::screen::{Feed, Screen};
-use crate::shell::{Connected, Host, Quit, Shell};
+use crate::shell::{Close, Connected, Exit, Hide, Host, Minimize, Quit, Shell};
 
 mod mouse;
 
@@ -129,13 +134,23 @@ fn id_of(node: &Value) -> Option<&str> {
 // The harness
 // ---------------------------------------------------------------------
 
-/// What a window has of the program around it, and how often it has ended the
-/// app: gpui's test platform does nothing on `quit`.
-fn host(runtime: Handle) -> (Host, Rc<Cell<usize>>) {
-    let quits = Rc::new(Cell::new(0));
-    let counted = Rc::clone(&quits);
-    let host = Host::new(runtime, move |_| counted.set(counted.get() + 1));
-    (host, quits)
+/// How the app has ended, each time that it did.
+#[derive(Clone, Default)]
+struct Exits(Rc<RefCell<Vec<Exit>>>);
+
+impl Exits {
+    fn all(&self) -> Vec<Exit> {
+        self.0.borrow().clone()
+    }
+}
+
+/// What a window has of the program around it, and what it has ended the app
+/// with: gpui's test platform does nothing on `quit`.
+fn host(runtime: Handle) -> (Host, Exits) {
+    let exits = Exits::default();
+    let seen = exits.clone();
+    let host = Host::new(runtime, move |exit, _| seen.0.borrow_mut().push(exit));
+    (host, exits)
 }
 
 /// A window with a screen in it, whose tasks have not run yet.
@@ -164,10 +179,19 @@ fn open<S: PageSource + 'static>(
 /// The keystroke comes from `os`'s keyboard. Whether the platform was told that
 /// the app has taken it.
 fn takes(cx: &mut VisualTestContext, os: OperatingSystem, keystroke: Keystroke) -> bool {
+    takes_held(cx, os, keystroke, false)
+}
+
+fn takes_held(
+    cx: &mut VisualTestContext,
+    os: OperatingSystem,
+    keystroke: Keystroke,
+    is_held: bool,
+) -> bool {
     on(cx, os);
     let event = PlatformInput::KeyDown(KeyDownEvent {
         keystroke,
-        is_held: false,
+        is_held,
         prefer_character_input: false,
     });
     let result = cx.update(|window, cx| window.dispatch_event(event, cx));
@@ -248,7 +272,7 @@ impl<S: PageSource + 'static> Drive for Harness<S> {
             log: None,
         };
         let clock = Arc::clone(&fixture.clock) as Arc<dyn Clock>;
-        let (host, _quits) = host(Handle::current());
+        let (host, _exits) = host(Handle::current());
         let (mut cx, screen) = open(fixture.cache.clone(), config, clock, host, Feed::ByHand);
         read_aloud(&mut cx);
         cx.run_until_parked();
@@ -320,7 +344,7 @@ impl<S: PageSource + 'static> Drive for Harness<S> {
 #[gpui::test]
 fn a_window_that_cannot_connect_says_why(cx: &mut TestAppContext) {
     let runtime = Runtime::new().unwrap();
-    let (host, _quits) = host(runtime.handle().clone());
+    let (host, _exits) = host(runtime.handle().clone());
     cx.update(gpui_component::init);
     let cases: [(&[&str], &[&str]); 3] = [
         (
@@ -345,7 +369,7 @@ fn a_window_that_cannot_connect_says_why(cx: &mut TestAppContext) {
         let GuiOpts { pattern, global } = GuiOpts::parse_from(args);
         let host = host.clone();
         let (_root, cx) = cx.add_window_view(|window, cx| {
-            let shell = cx.new(|cx| Shell::new(pattern, global, None, host, window, cx));
+            let shell = cx.new(|cx| Shell::new(pattern, global, None, pending(), host, window, cx));
             Root::new(shell, window, cx)
         });
         read_aloud(cx);
@@ -471,6 +495,69 @@ async fn both_questions_are_asked_in_the_status_line_and_withdrawn() {
     h.press(KeyCode::Esc).await;
     h.press(KeyCode::Esc).await;
     assert!(h.marked().is_empty());
+}
+
+/// gpui says of each key press whether the key is held, and the core hears it.
+/// Cmd-Q and Cmd-W ask as the close button does, and their repeats do nothing.
+#[tokio::test(start_paused = true)]
+async fn a_held_key_asks_and_never_answers() {
+    use OperatingSystem::{Linux, Mac, Windows};
+    let cmd = gpui::Modifiers::command();
+    let q = || stroke_of(Key::new(KeyCode::Char('q'), Modifiers::NONE));
+    for (os, stroke, asks) in [
+        (Linux, q(), "q again"),
+        (Mac, chord(cmd, "q"), "close the window again"),
+        (Mac, chord(cmd, "w"), "close the window again"),
+    ] {
+        let name = format!("{} on {os:?}", stroke.unparse(os));
+        let dir = TempDir::new().unwrap();
+        let mut h = Harness::half_saved(dir.path()).await;
+        assert!(h.act(|cx, _| takes(cx, os, stroke.clone())), "{name}");
+        assert!(h.said().contains(asks), "{name}: {}", h.said());
+        for _ in 0..30 {
+            tokio::time::advance(Duration::from_millis(30)).await;
+            let stroke = stroke.clone();
+            assert!(h.act(|cx, _| takes_held(cx, os, stroke, true)), "{name}");
+        }
+        assert!(h.said().contains(asks), "{name}: {}", h.said());
+        h.act(|cx, screen| {
+            screen.read_with(cx, |screen, _| assert!(!screen.is_ending(), "{name}"))
+        });
+        h.act(|cx, _| takes(cx, os, stroke));
+        h.act(|cx, screen| {
+            let ends =
+                cx.windows().is_empty() || screen.read_with(cx, |screen, _| screen.is_ending());
+            assert!(ends, "{name}");
+        });
+    }
+
+    // Windows would send a message to close for each repeat.
+    let dir = TempDir::new().unwrap();
+    let mut h = Harness::half_saved(dir.path()).await;
+    let alt_f4 = || chord(gpui::Modifiers::alt(), "f4");
+    assert!(!h.act(|cx, _| takes(cx, Windows, alt_f4())));
+    assert!(h.act(|cx, _| takes_held(cx, Windows, alt_f4(), true)));
+}
+
+/// A window that is closed from a dock may be minimised or behind another.
+#[tokio::test(start_paused = true)]
+async fn asking_brings_the_window_forward_and_moves_nothing() {
+    let dir = TempDir::new().unwrap();
+    let mut h = Harness::half_saved(dir.path()).await;
+    let is_active = |cx: &mut VisualTestContext| cx.update(|window, _| window.is_window_active());
+    h.act(|cx, _| cx.deactivate_window());
+    let before = h.act(|cx, screen| {
+        assert!(!is_active(cx));
+        screen.read_with(cx, |screen, _| screen.viewport())
+    });
+    h.act(|cx, _| assert!(!cx.simulate_close()));
+    assert!(h.said().contains("close the window again"));
+    // The hints are gone, and their line's room is not.
+    assert_eq!(h.see().lines_in("hints").concat(), "");
+    h.act(|cx, screen| {
+        assert!(is_active(cx));
+        assert_eq!(screen.read_with(cx, |screen, _| screen.viewport()), before);
+    });
 }
 
 #[tokio::test(start_paused = true)]
@@ -868,17 +955,22 @@ async fn a_small_window_keeps_what_matters_most() {
 // ---------------------------------------------------------------------
 
 /// A window whose own loop feeds the driver.
-struct Looped {
+struct Looped<S: PageSource + 'static = FakeKeyspace> {
     cx: VisualTestContext,
-    screen: Entity<Screen<FakeKeyspace>>,
+    screen: Entity<Screen<S>>,
     s3: FakeS3,
-    quits: Rc<Cell<usize>>,
+    exits: Exits,
 }
 
 /// One on `keys`, `glob` being what it starts from.
-fn looped(keys: &FakeKeyspace, glob: &str, runtime: Handle) -> Looped {
+fn looped<S: PageSource + 'static>(
+    keys: S,
+    glob: &str,
+    log: Option<PathBuf>,
+    runtime: Handle,
+) -> Looped<S> {
     let clock: Arc<dyn Clock> = Arc::new(WallClock);
-    let cache = Arc::new(Cache::new(keys.clone(), Arc::clone(&clock)));
+    let cache = Arc::new(Cache::new(keys, Arc::clone(&clock)));
     let s3 = FakeS3::default();
     let config = Config {
         bucket: "bkt".to_owned(),
@@ -887,15 +979,15 @@ fn looped(keys: &FakeKeyspace, glob: &str, runtime: Handle) -> Looped {
         glob: glob.to_owned(),
         glob_options: glob_options(100),
         error_policy: ErrorPolicy::KeepGoing,
-        log: None,
+        log,
     };
-    let (host, quits) = host(runtime);
+    let (host, exits) = host(runtime);
     let (cx, screen) = open(cache, config, clock, host, Feed::Loop);
     Looped {
         cx,
         screen,
         s3,
-        quits,
+        exits,
     }
 }
 
@@ -957,7 +1049,7 @@ const HALF_SAVED: &str = "↓ 1 of 2 files · 9 of 0 B";
 /// Bring a looped window to a half saved download by its keys alone.
 async fn half_saved(dir: &TempDir) -> Looped {
     let keys = pages_of_100(&["d/held-1", "d/whole-1"]);
-    let mut window = looped(&keys, "", Handle::current());
+    let mut window = looped(keys, "", None, Handle::current());
     let cx = &mut window.cx;
     read_aloud(cx);
     write(cx, "d/*");
@@ -966,7 +1058,6 @@ async fn half_saved(dir: &TempDir) -> Looped {
     download_to(cx, dir.path());
     wait_for(cx, HALF_SAVED).await;
     assert_half_saved(dir.path());
-    assert_eq!(window.quits.get(), 0);
     window
 }
 
@@ -981,32 +1072,141 @@ fn wait_outside(what: &str, mut done: impl FnMut() -> bool) {
     panic!("never: {what}");
 }
 
+/// How an app ends in which a download runs and a search still lists.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Way {
+    CloseTwice,
+    CloseThenY,
+    QTwice,
+    Signal,
+    /// The platform ends the app: gpui's quit hook, and nothing else, runs.
+    Platform,
+    /// The same, while the app is ending already.
+    PlatformWhileEnding,
+}
+
+/// Each of them stops the download, removes its unfinished file and has the
+/// search in the query log.
+///
 /// gpui's threads are not a runtime's, as this test's isn't. So the app has to
 /// enter one to make the driver, to apply an input and to wait for the end.
 #[test]
-fn the_window_runs_on_a_thread_that_is_no_runtimes() {
-    let dir = TempDir::new().unwrap();
-    let runtime = Runtime::new().unwrap();
-    let keys = pages_of_100(&["d/held-1", "d/whole-1"]);
-    let mut window = looped(&keys, "d/*", runtime.handle().clone());
+fn every_way_out_leaves_whole_files_and_the_log() {
+    for way in [
+        Way::CloseTwice,
+        Way::CloseThenY,
+        Way::QTwice,
+        Way::Signal,
+        Way::Platform,
+        Way::PlatformWhileEnding,
+    ] {
+        let (dir, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let log = state.path().join("queries.jsonl");
+        let runtime = Runtime::new().unwrap();
+        let mut window = listing_and_half_saved(&dir, &log, runtime.handle());
+        let cx = &mut window.cx;
+
+        let held = matches!(way, Way::Platform | Way::PlatformWhileEnding)
+            .then(|| DiskFault::hold(Disk::Remove, dir.path()));
+        let close = |cx: &mut VisualTestContext| {
+            assert!(
+                !cx.simulate_close(),
+                "{way:?}: closed with a download running"
+            );
+        };
+        let ended = match way {
+            Way::CloseTwice | Way::CloseThenY | Way::PlatformWhileEnding => {
+                close(cx);
+                see(
+                    cx,
+                    "1 download running · close the window again, or y: stop it and quit · Esc or n: stay",
+                );
+                assert_half_saved(dir.path());
+                if way == Way::CloseTwice {
+                    // A real clock: the runtime has threads.
+                    std::thread::sleep(CLOSES_AFTER);
+                    close(cx);
+                } else {
+                    write(cx, "y");
+                }
+                if way == Way::PlatformWhileEnding {
+                    platform_quits(cx, held.as_ref().unwrap(), dir.path());
+                    vec![]
+                } else {
+                    vec![Exit::Quit]
+                }
+            }
+            Way::QTwice => {
+                // Out of the pattern box, where it is text.
+                press(cx, KeyCode::Tab);
+                write(cx, "q");
+                see(cx, "q again: stop it and quit");
+                assert_half_saved(dir.path());
+                write(cx, "q");
+                vec![Exit::Quit]
+            }
+            Way::Signal => {
+                let exit = Exit::Stopped(StopSignal::Terminate);
+                let screen = window.screen.clone();
+                cx.update(|window, cx| {
+                    screen.update(cx, |screen, cx| screen.end(exit, window, cx))
+                });
+                vec![exit]
+            }
+            Way::Platform => {
+                platform_quits(cx, held.as_ref().unwrap(), dir.path());
+                vec![]
+            }
+        };
+        // The platform's own end waits for nothing after the hook.
+        if !ended.is_empty() {
+            wait_outside("the app ends", || {
+                cx.run_until_parked();
+                !window.exits.all().is_empty()
+            });
+            assert!(cx.windows().is_empty(), "{way:?}");
+        }
+        assert_eq!(window.exits.all(), ended, "{way:?}");
+        assert_eq!(files(dir.path()), ["whole-1"], "{way:?}");
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let last = logged.lines().last().unwrap();
+        let says = format!(r#""glob":"p/**","matches":{PARK_AT},"end":"cancelled""#);
+        assert!(last.contains(&says), "{way:?}: {logged}");
+    }
+}
+
+fn see(cx: &mut VisualTestContext, words: &str) {
+    wait_outside(words, || {
+        let lines = Seen::of(cx).lines();
+        lines.iter().any(|line| line.contains(words))
+    });
+}
+
+/// A window with a half saved download, whose pattern box has the focus and a
+/// search that has found [`PARK_AT`] matches and waits for more. Its one line in
+/// `log` is the search before.
+fn listing_and_half_saved(dir: &TempDir, log: &Path, runtime: &Handle) -> Looped<Parked> {
+    let keys = (0..10).map(|i| format!("p/{i}"));
+    let keys = keys.chain(["d/held-1", "d/whole-1"].map(str::to_owned));
+    let (parked, _reached, _release) = Parked::new(&FakeKeyspace::new(keys, 1), park_late_p);
+    let mut window = looped(parked, "d/*", Some(log.to_owned()), runtime.clone());
     let cx = &mut window.cx;
     read_aloud(cx);
-    let see = |cx: &mut VisualTestContext, words: &str| {
-        wait_outside(words, || {
-            let lines = Seen::of(cx).lines();
-            lines.iter().any(|line| line.contains(words))
-        });
-    };
     see(cx, "Results: d/* · 2");
     download_to(cx, dir.path());
     see(cx, HALF_SAVED);
-    assert!(!cx.simulate_close(), "closed with a download running");
-    wait_outside("the window goes", || {
-        cx.run_until_parked();
-        cx.windows().is_empty()
-    });
-    assert_eq!(window.quits.get(), 1);
-    assert_eq!(files(dir.path()), ["whole-1"]);
+    // From the history, where the start has put the focus.
+    press(cx, KeyCode::Tab);
+    for _ in "d/*".chars() {
+        press(cx, KeyCode::Backspace);
+    }
+    write(cx, "p/**");
+    press(cx, KeyCode::Enter);
+    see(cx, &format!("listing · {PARK_AT} matches"));
+    assert_half_saved(dir.path());
+    let logged = std::fs::read_to_string(log).unwrap();
+    assert!(!logged.contains("p/**"), "{logged}");
+    window
 }
 
 /// However much is waiting for the loop, the rest of the app runs between two
@@ -1017,7 +1217,7 @@ fn the_loop_gives_way_while_it_has_more_to_do() {
     const KEYS: usize = 3000;
     let runtime = Runtime::new().unwrap();
     let keys = FakeKeyspace::new((0..KEYS).map(|i| format!("a/{i:05}")), 1);
-    let window = looped(&keys, "a/**", runtime.handle().clone());
+    let window = looped(keys.clone(), "a/**", None, runtime.handle().clone());
     let Looped { mut cx, screen, .. } = window;
     // Nothing of the window runs meanwhile, so all of it is waiting.
     wait_outside("every page is listed", || keys.requests().len() >= KEYS);
@@ -1059,7 +1259,7 @@ fn the_loop_gives_way_while_it_has_more_to_do() {
 /// the search's rows, after the deadline and then after the pages.
 #[tokio::test(start_paused = true)]
 async fn a_poll_left_pending_is_woken() {
-    let mut cx = looped(&pages_of_100(&["a/b"]), "", Handle::current()).cx;
+    let mut cx = looped(pages_of_100(&["a/b"]), "", None, Handle::current()).cx;
     read_aloud(&mut cx);
     write(&mut cx, "a/*");
     cx.run_until_parked();
@@ -1076,62 +1276,44 @@ async fn a_download_runs_to_its_end_by_the_keys_alone() {
     assert_eq!(files(dir.path()), ["held-1", "whole-1"]);
 }
 
-/// The close button does not ask. The window stays until the download has
-/// removed its unfinished file.
-#[tokio::test(start_paused = true)]
-async fn closing_the_window_stops_a_download_and_leaves_no_partial_file() {
-    let dir = TempDir::new().unwrap();
-    let Looped { mut cx, quits, .. } = half_saved(&dir).await;
-    assert!(!cx.simulate_close(), "closed with a download running");
-    assert!(!cx.windows().is_empty());
-    assert_eq!(quits.get(), 0);
-    wait(&mut cx, |cx| cx.windows().is_empty()).await;
-    assert_eq!(quits.get(), 1);
-    assert_eq!(files(dir.path()), ["whole-1"]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn q_asks_while_a_download_runs_and_again_ends_the_app() {
-    let dir = TempDir::new().unwrap();
-    let Looped { mut cx, quits, .. } = half_saved(&dir).await;
-    write(&mut cx, "q");
-    wait_for(&mut cx, "q again: stop it and quit").await;
-    write(&mut cx, "q");
-    wait(&mut cx, |cx| cx.windows().is_empty()).await;
-    assert_eq!(quits.get(), 1);
-    assert_eq!(files(dir.path()), ["whole-1"]);
-}
-
 /// A window whose bucket answers when the test says so.
 struct Shelled {
     cx: VisualTestContext,
-    quits: Rc<Cell<usize>>,
+    exits: Exits,
     answer: oneshot::Sender<Result<Connected, Vec<String>>>,
 }
 
 fn connecting(os: OperatingSystem) -> Shelled {
+    connecting_until(os, pending())
+}
+
+/// One that a signal stops, once `stopped` is ready.
+fn connecting_until(
+    os: OperatingSystem,
+    stopped: impl Future<Output = StopSignal> + 'static,
+) -> Shelled {
     let (answer, answered) = oneshot::channel();
-    let (host, quits) = host(Handle::current());
+    let (host, exits) = host(Handle::current());
     let mut cx = TestAppContext::single();
     cx.executor().allow_parking();
     on(&mut cx, os);
     cx.update(gpui_component::init);
     let connected = answered.map(|answer| answer.expect("the test answers"));
     let window = cx.add_window(|window, cx| {
-        let shell = cx.new(|cx| Shell::over("bkt", connected, host, window, cx));
+        let shell = cx.new(|cx| Shell::over("bkt", connected, stopped, host, window, cx));
         Root::new(shell, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), &cx);
     read_aloud(&mut cx);
     assert_eq!(Seen::of(&mut cx).lines(), ["Connecting to bkt…"]);
-    Shelled { cx, quits, answer }
+    Shelled { cx, exits, answer }
 }
 
 impl Shelled {
-    async fn connect(self, log: Option<PathBuf>) -> (VisualTestContext, Rc<Cell<usize>>) {
+    async fn connect(self, log: Option<PathBuf>) -> (VisualTestContext, Exits) {
         let Shelled {
             mut cx,
-            quits,
+            exits,
             answer,
         } = self;
         let bucket = "bkt".to_owned();
@@ -1143,7 +1325,7 @@ impl Shelled {
         };
         assert!(answer.send(Ok(connected)).is_ok());
         wait_for(&mut cx, "Type a glob to list s3://bkt/").await;
-        (cx, quits)
+        (cx, exits)
     }
 }
 
@@ -1153,17 +1335,38 @@ impl Shelled {
 async fn the_window_goes_to_the_screen_once_it_is_connected() {
     let mut window = connecting(OperatingSystem::Linux);
     assert!(!window.cx.simulate_close());
-    assert_eq!(window.quits.get(), 1);
+    assert_eq!(window.exits.all(), [Exit::Quit]);
     assert!(!window.cx.windows().is_empty());
 
-    let (mut cx, quits) = connecting(OperatingSystem::Linux).connect(None).await;
+    let (mut cx, exits) = connecting(OperatingSystem::Linux).connect(None).await;
     assert_eq!(cx.window_title().as_deref(), Some("s3://bkt · s3glob"));
     write(&mut cx, "a");
     wait_for(&mut cx, "[s3://bkt/a]").await;
     assert!(!cx.simulate_close());
-    assert_eq!(quits.get(), 0, "the screen ends first");
+    assert_eq!(exits.all(), [], "the screen ends first");
     wait(&mut cx, |cx| cx.windows().is_empty()).await;
-    assert_eq!(quits.get(), 1);
+    assert_eq!(exits.all(), [Exit::Quit]);
+}
+
+/// A stop signal ends the app with no question, connected or not, and says
+/// which signal it was.
+#[tokio::test(start_paused = true)]
+async fn a_stop_signal_ends_the_app_and_is_its_reason() {
+    for connects in [false, true] {
+        let (signal, came) = oneshot::channel();
+        let stopped = came.map(|signal| signal.expect("the test sends one"));
+        let window = connecting_until(OperatingSystem::Linux, stopped);
+        let (mut cx, exits, _answer) = if connects {
+            let (cx, exits) = window.connect(None).await;
+            (cx, exits, None)
+        } else {
+            (window.cx, window.exits, Some(window.answer))
+        };
+        assert_eq!(exits.all(), []);
+        signal.send(StopSignal::Hangup).unwrap();
+        wait(&mut cx, |_| !exits.all().is_empty()).await;
+        assert_eq!(exits.all(), [Exit::Stopped(StopSignal::Hangup)]);
+    }
 }
 
 /// The screen shows what earlier runs left in the query log.
@@ -1173,39 +1376,82 @@ async fn the_history_starts_with_the_logs_queries() {
     let log = dir.path().join("queries.jsonl");
     let line = r#"{"at":"2026-01-01T00:00:00Z","bucket":"bucket","glob":"past/*","matches":3,"end":"complete"}"#;
     std::fs::write(&log, format!("{line}\n")).unwrap();
-    let (mut cx, _quits) = connecting(OperatingSystem::Linux).connect(Some(log)).await;
+    let (mut cx, _exits) = connecting(OperatingSystem::Linux).connect(Some(log)).await;
     wait_for(&mut cx, "past/*").await;
 }
 
-/// Cmd-Q, and the item it is the shortcut of, end the app as closing its window
-/// does. Only a Mac has them.
+/// A Mac's menus and their keys. Cmd-Q, Cmd-W and their items do what closing
+/// the window does. gpui's test platform can't hide or minimize, so for those it
+/// is only which key has which item.
 #[tokio::test(start_paused = true)]
-async fn a_macs_menu_quits_as_closing_the_window_does() {
-    let cmd = gpui::Modifiers {
-        platform: true,
-        ..gpui::Modifiers::none()
-    };
-    let menus = |cx: &mut VisualTestContext| -> Vec<String> {
+async fn a_macs_menu_has_what_its_apps_have() {
+    let menus = |cx: &mut VisualTestContext| -> Vec<(String, Vec<String>)> {
         let menus = cx.update(|_, cx| cx.get_menus()).unwrap_or_default();
-        menus.iter().map(|menu| menu.name.to_string()).collect()
+        let name = |item: &OwnedMenuItem| match item {
+            OwnedMenuItem::Action { name, .. } => Some(name.clone()),
+            _ => None,
+        };
+        menus
+            .iter()
+            .map(|menu| {
+                let items = menu.items.iter().filter_map(name).collect();
+                (menu.name.to_string(), items)
+            })
+            .collect()
     };
     let mac = OperatingSystem::Mac;
     let mut window = connecting(mac);
-    assert_eq!(menus(&mut window.cx), ["s3glob"]);
-    takes(&mut window.cx, mac, chord(cmd, "q"));
-    assert_eq!(window.quits.get(), 1);
+    let items = |of: &[&str]| of.iter().map(|&item| item.to_owned()).collect();
+    assert_eq!(
+        menus(&mut window.cx),
+        [
+            ("s3glob".to_owned(), items(&["Hide s3glob", "Quit s3glob"])),
+            ("Window".to_owned(), items(&["Minimize", "Close"])),
+        ]
+    );
+    let keys: [(&dyn Action, &str); 4] =
+        [(&Hide, "h"), (&Quit, "q"), (&Minimize, "m"), (&Close, "w")];
+    for (action, key) in keys {
+        let bound = window
+            .cx
+            .update(|window, _| window.bindings_for_action(action));
+        let strokes: Vec<_> = bound.iter().flat_map(|bound| bound.keystrokes()).collect();
+        assert_eq!(strokes.len(), 1, "{key}");
+        assert_eq!(strokes[0].key(), key);
+        assert_eq!(*strokes[0].modifiers(), gpui::Modifiers::command());
+    }
 
-    for by_key in [true, false] {
-        let (mut cx, quits) = connecting(mac).connect(None).await;
-        if by_key {
-            takes(&mut cx, mac, chord(cmd, "q"));
-        } else {
-            cx.update(|_, cx| cx.defer(|cx| cx.dispatch_action(&Quit)));
+    for key in ["q", "w"] {
+        let cmd = gpui::Modifiers::command();
+        let mut window = connecting(mac);
+        takes(&mut window.cx, mac, chord(cmd, key));
+        assert_eq!(window.exits.all(), [Exit::Quit]);
+        for by_key in [true, false] {
+            let (mut cx, exits) = connecting(mac).connect(None).await;
+            match (by_key, key) {
+                (true, _) => {
+                    takes(&mut cx, mac, chord(cmd, key));
+                }
+                (false, "q") => cx.update(|_, cx| cx.defer(|cx| cx.dispatch_action(&Quit))),
+                (false, _) => cx.update(|_, cx| cx.defer(|cx| cx.dispatch_action(&Close))),
+            }
+            wait(&mut cx, |cx| cx.windows().is_empty()).await;
+            assert_eq!(exits.all(), [Exit::Quit]);
         }
-        wait(&mut cx, |cx| cx.windows().is_empty()).await;
-        assert_eq!(quits.get(), 1);
     }
 
     let mut window = connecting(OperatingSystem::Linux);
     assert!(menus(&mut window.cx).is_empty());
+}
+
+fn platform_quits(cx: &mut VisualTestContext, held: &DiskFault, dir: &Path) {
+    let left = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(400));
+            held.release();
+        });
+        cx.quit();
+        files(dir)
+    });
+    assert_eq!(left, ["whole-1"], "as the hook returned");
 }

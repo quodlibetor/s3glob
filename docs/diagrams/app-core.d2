@@ -12,12 +12,13 @@ cli: "s3glob (root package, binary)\nratatui, crossterm, tui-panel-select" {
 }
 
 gui: "s3glob-gui (binary)\ngpui, gpui-component" {
-  app: "gpui app\nshell: connect, then a screen\nscreen: loop of poll_input, apply, yield\nkeys: keystroke to Key\ndraw: App to elements, and their room"
+  app: "gpui app\nshell: connect, then a screen\nscreen: loop of poll_input, apply, yield;\nending, and the platform's quit hook\nkeys: keystroke to Key\ndraw: App to elements, and their room"
 }
 
 core: "s3glob-core (library, crate name s3glob)\ntui-input without its terminal backend;\nno terminal and no GUI dependency" {
   app: "app\nDriver::poll_input: deadline, finishing,\npast queries, progress, query, tick\nDriver::apply: every rule\nApp: focus, texts, scrolls in items,\nmarks, sheet, downloads, words"
   engine: "engine\nsession, cache, matcher, bucket,\ndownload, GlobalOpts, connect"
+  stop: "stop\nStopSignals: SIGINT, SIGTERM, SIGHUP"
   query_log: "query_log\nthe queries of earlier runs, in one file\nthat every app reads and appends to" {shape: cylinder}
   app -> engine: "query_glob, history,\ndownloads"
   app -> query_log: "start, with Config's path;\nthe past queries come back"
@@ -27,4 +28,6 @@ core: "s3glob-core (library, crate name s3glob)\ntui-input without its terminal 
 cli.gui_cmd -> gui: "starts the program\n(no crate edge)" {style.stroke-dash: 4}
 cli.commands -> core.engine
 cli.tui <-> core.app: "in: Key, Press, Click(Target),\nWheel, Viewport, Other\nout: &App, Flow"
-gui.app <-> core.app: "in: Key, Press, Click(Target),\nScrolledTo, Viewport\nout: &App, Flow"
+gui.app <-> core.app: "in: Key, Press, Click(Target),\nScrolledTo, Viewport, Close\nout: &App, Flow"
+core.stop -> cli.tui: "the first ends it"
+core.stop -> gui.app: "the first ends it"

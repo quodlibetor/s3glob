@@ -9,11 +9,11 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, FocusHandle, InteractiveElement as _, IntoElement, Keystroke, MouseButton,
+    Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement as _, Pixels, Render, Role, Size,
     StatefulInteractiveElement as _, Subscription, Task, Window,
 };
-use s3glob::app::driver::{Config, Driver, Flow, Input, Selected, Viewport};
+use s3glob::app::driver::{Config, Driver, Flow, Held, Input, Selected, Viewport};
 use s3glob::app::input::Pane;
 use s3glob::cache::Cache;
 use s3glob::listing::PageSource;
@@ -21,9 +21,9 @@ use s3glob::session::Clock;
 
 use crate::draw;
 use crate::fit::drawn;
-use crate::keys;
+use crate::keys::{self, Closer};
 use crate::list::{Panes, Shape};
-use crate::shell::{Entered, Host};
+use crate::shell::{Entered, Exit, Host};
 
 /// The longest that inputs are applied before a frame may be drawn.
 const BUDGET: Duration = Duration::from_millis(4);
@@ -130,6 +130,8 @@ pub struct Screen<S: PageSource> {
     /// Feeds the driver's own inputs. `None` in a test that does so itself.
     _loop: Option<Task<()>>,
     _keys: Subscription,
+    /// Stops the downloads when the platform ends the app.
+    _at_quit: Subscription,
 }
 
 /// Who feeds the driver its own inputs.
@@ -161,20 +163,30 @@ impl<S: PageSource + 'static> Screen<S> {
         window.focus(&focus, cx);
 
         let own = window.window_handle();
-        let this = cx.weak_entity();
-        // Before any element's handler and any binding, `Root`'s Tab among
-        // them: every key that isn't the system's is the core's.
+        // Before any binding, `Root`'s Tab among them: every key that isn't the
+        // system's is the core's. `on_key_down` gets it even so, as the first
+        // listener, and only there does gpui say whether the key is held. So the
+        // focus must stay on the screen's element or inside it: a key pressed
+        // while nothing has the focus is lost.
         let keys = cx.intercept_keystrokes(move |event, window, cx| {
-            let systems = keys::is_systems(&event.keystroke, cx.platform_info().os);
-            if window.window_handle() == own && !systems {
-                let _ = this.update(cx, |this, cx| this.on_key(&event.keystroke, window, cx));
+            let (stroke, os) = (&event.keystroke, cx.platform_info().os);
+            let ours =
+                !keys::is_systems(stroke, os) || keys::closes(stroke, os) == Some(Closer::App);
+            if window.window_handle() == own && ours {
                 cx.stop_propagation();
             }
         });
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            // Refused while there is something to end; that closes it.
-            this.update(cx, |this, cx| this.end(window, cx)).is_err()
+            // Refused while there is a screen: ending it closes the window.
+            this.update(cx, |this, cx| this.close(window, cx)).is_err()
+        });
+        let at_quit = cx.on_app_quit(|this, _| {
+            // Here and not in the future, which gpui drops after 200 ms. No
+            // platform bounds the hook itself in less than `STOP_WAIT`.
+            let stopped = this.driver.stop_downloads();
+            this.host.runtime.block_on(stopped);
+            std::future::ready(())
         });
         Screen {
             driver,
@@ -189,6 +201,7 @@ impl<S: PageSource + 'static> Screen<S> {
                 Feed::ByHand => None,
             },
             _keys: keys,
+            _at_quit: at_quit,
         }
     }
 
@@ -244,7 +257,7 @@ impl<S: PageSource + 'static> Screen<S> {
         cx.notify();
         match flow {
             Flow::Continue => {}
-            Flow::Quit => self.end(window, cx),
+            Flow::Quit => self.end(Exit::Quit, window, cx),
         }
     }
 
@@ -267,8 +280,26 @@ impl<S: PageSource + 'static> Screen<S> {
         }
     }
 
-    fn on_key(&mut self, stroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(key) = keys::key(stroke, cx.platform_info().os) else {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let KeyDownEvent {
+            keystroke: stroke,
+            is_held,
+            prefer_character_input: _,
+        } = event;
+        let os = cx.platform_info().os;
+        if let Some(closer) = keys::closes(stroke, os) {
+            match closer {
+                // The system then sends no message to close, either.
+                Closer::App | Closer::System if *is_held => cx.stop_propagation(),
+                Closer::App => self.close(window, cx),
+                Closer::System => {}
+            }
+            return;
+        }
+        if keys::is_systems(stroke, os) {
+            return;
+        }
+        let Some(key) = keys::key(stroke, os) else {
             return;
         };
         // The core quits on it, as a terminal does. In a window it is copy's
@@ -276,8 +307,12 @@ impl<S: PageSource + 'static> Screen<S> {
         if key.is_ctrl_c() {
             return;
         }
-        let selected = Selected::Nothing;
-        self.send_by_hand(Input::Key { key, selected }, window, cx);
+        let key = Input::Key {
+            key,
+            held: if *is_held { Held::Yes } else { Held::No },
+            selected: Selected::Nothing,
+        };
+        self.send_by_hand(key, window, cx);
     }
 
     fn drew(
@@ -294,9 +329,20 @@ impl<S: PageSource + 'static> Screen<S> {
         cx.notify();
     }
 
+    /// The person closes the window: the core ends the app, or asks first,
+    /// which a minimised window or one behind another has to come forward for.
+    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_by_hand(Input::Close, window, cx);
+        if self.driver.app().view().asked().is_some() {
+            cx.activate(true);
+            window.activate_window();
+        }
+    }
+
     /// End the app: stop the downloads, wait until they have removed their
-    /// unfinished files, then close the window and quit.
-    pub fn end(&mut self, window: &Window, cx: &mut Context<Self>) {
+    /// unfinished files, then close the window and exit. Nothing, if it is
+    /// ending already.
+    pub fn end(&mut self, exit: Exit, window: &Window, cx: &mut Context<Self>) {
         if self.ending.is_some() {
             return;
         }
@@ -307,7 +353,7 @@ impl<S: PageSource + 'static> Screen<S> {
             // An error is that the window is gone already.
             let _ = cx.update(|window, cx| {
                 window.remove_window();
-                host.quit(cx);
+                host.exit(exit, cx);
             });
         }));
     }
@@ -350,6 +396,7 @@ impl<S: PageSource + 'static> Render for Screen<S> {
             // Before any click, which comes with the release or from an
             // element's own handler.
             .capture_any_mouse_down(cx.listener(Self::on_mouse_down))
+            .capture_key_down(cx.listener(Self::on_key_down))
             .children((!app.takes_mouse()).then(draw::cover))
             .role(Role::Application)
             .track_focus(&self.focus)
@@ -360,6 +407,10 @@ impl<S: PageSource + 'static> Render for Screen<S> {
 impl<S: PageSource> Screen<S> {
     pub(crate) fn driver_mut(&mut self) -> &mut Driver<S> {
         &mut self.driver
+    }
+
+    pub(crate) fn is_ending(&self) -> bool {
+        self.ending.is_some()
     }
 
     pub(crate) fn driver(&self) -> &Driver<S> {

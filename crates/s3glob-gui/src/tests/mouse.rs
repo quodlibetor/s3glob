@@ -9,7 +9,7 @@ use gpui::{
     Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Point, ScrollDelta, ScrollEvent, point,
 };
 use proptest::prelude::*;
-use s3glob::app::driver::{Selected, Target};
+use s3glob::app::driver::{Held, Selected, Target};
 use s3glob::app::input::Pane;
 use s3glob::app::scroll::Scroll;
 use s3glob::glob_matcher::{PrefixLimit, PrefixResult};
@@ -186,7 +186,15 @@ async fn a_click_is_lost_when_another_item_is_there_at_its_release() {
                 let selected = Selected::Nothing;
                 cx.update(|window, cx| {
                     screen.update(cx, |screen, cx| {
-                        screen.send(Input::Key { key, selected }, window, cx);
+                        screen.send(
+                            Input::Key {
+                                key,
+                                held: Held::No,
+                                selected,
+                            },
+                            window,
+                            cx,
+                        );
                     });
                 });
             }
@@ -442,7 +450,15 @@ async fn the_mouse_does_nothing_under_an_open_sheet() {
             screen.update(cx, |screen, cx| {
                 let key = Key::new(KeyCode::Enter, s3glob::app::key::Modifiers::NONE);
                 let selected = Selected::Nothing;
-                screen.send(Input::Key { key, selected }, window, cx);
+                screen.send(
+                    Input::Key {
+                        key,
+                        held: Held::No,
+                        selected,
+                    },
+                    window,
+                    cx,
+                );
             });
             let wheel = ScrollEvent {
                 position: entries,
@@ -508,7 +524,7 @@ async fn a_pane_that_grows_at_the_end_is_not_a_scroll() {
 /// Closing the window has begun: a click may start nothing more.
 #[tokio::test(start_paused = true)]
 async fn the_mouse_does_nothing_once_the_app_ends() {
-    let mut window = looped(&pages_of_100(&["a/b"]), "a/*", Handle::current());
+    let mut window = looped(pages_of_100(&["a/b"]), "a/*", None, Handle::current());
     let cx = &mut window.cx;
     wait_for_rows(cx, &window.screen, 1).await;
     let click = |cx: &mut VisualTestContext, on| {
@@ -527,7 +543,7 @@ async fn the_mouse_does_nothing_once_the_app_ends() {
     cx.update(|native, cx| {
         window
             .screen
-            .update(cx, |screen, cx| screen.end(native, cx));
+            .update(cx, |screen, cx| screen.close(native, cx));
         let (button, click_count, position) = (LEFT, 1, at);
         let down = MouseDownEvent {
             button,
@@ -658,6 +674,7 @@ impl<'a> Paired<'a> {
     fn key(&mut self, code: KeyCode) {
         self.send(Input::Key {
             key: Key::new(code, s3glob::app::key::Modifiers::NONE),
+            held: Held::No,
             selected: Selected::Nothing,
         });
     }

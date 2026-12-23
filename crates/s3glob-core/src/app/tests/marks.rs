@@ -6,7 +6,7 @@ use assert_fs::TempDir;
 
 use super::*;
 use crate::app::downloads::DownloadOf;
-use crate::app::driver::{EscDoes, Question, Target};
+use crate::app::driver::{EscDoes, Question, QuitBy, Target};
 use crate::app::input::HasMarks;
 use crate::app::marks::{Marks, Source};
 use crate::app::sheet::{About, BoxHolds, Listing, Offer, Opener, StartRefusal, What};
@@ -183,7 +183,9 @@ fn esc_cell(there: There, show: ResultsShow, marks: HasMarks) -> Option<EscDoes>
             Some(EscDoes::Clear)
         }
         (
-            There::Asked(Question::Quit) | There::Text | There::Refused,
+            There::Asked(Question::Quit(QuitBy::Key | QuitBy::Window))
+            | There::Text
+            | There::Refused,
             ResultsShow::Search | ResultsShow::MarkedList,
             _,
         ) => Some(EscDoes::TakeAway),
@@ -197,7 +199,8 @@ fn esc_cell(there: There, show: ResultsShow, marks: HasMarks) -> Option<EscDoes>
 async fn esc_table_is_exhaustive() {
     let dir = TempDir::new().unwrap();
     for there in [
-        There::Asked(Question::Quit),
+        There::Asked(Question::Quit(QuitBy::Key)),
+        There::Asked(Question::Quit(QuitBy::Window)),
         There::Asked(Question::ClearMarks),
         There::Text,
         There::Refused,
@@ -212,7 +215,7 @@ async fn esc_table_is_exhaustive() {
                 let mut h =
                     Harness::sheet_on(&["d/held-1", "d/held-2", "d/p/x"], "d/*", dir.path()).await;
                 h.press(KeyCode::Esc).await;
-                if there == There::Asked(Question::Quit) {
+                if matches!(there, There::Asked(Question::Quit(_))) {
                     h.press(KeyCode::Enter).await;
                     h.start().await;
                 }
@@ -230,8 +233,11 @@ async fn esc_table_is_exhaustive() {
                 let kept = h.app().view().marks().total();
                 h.focus_on(Focus::Results).await;
                 match there {
-                    There::Asked(Question::Quit) => {
+                    There::Asked(Question::Quit(QuitBy::Key)) => {
                         h.press(KeyCode::Char('q')).await;
+                    }
+                    There::Asked(Question::Quit(QuitBy::Window)) => {
+                        h.feed(Input::Close);
                     }
                     There::Asked(Question::ClearMarks) => {
                         h.press(KeyCode::Esc).await;
@@ -251,6 +257,7 @@ async fn esc_table_is_exhaustive() {
                 assert_eq!(does, want, "{case}");
                 h.feed(Input::Key {
                     key: plain(KeyCode::Esc),
+                    held: Held::No,
                     selected,
                 });
                 let view = h.app().view();

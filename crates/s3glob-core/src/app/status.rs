@@ -14,7 +14,7 @@ use std::time::Duration;
 use humansize::{DECIMAL, FixedAt, SizeFormatter};
 
 use super::downloads::{self, DownloadEnd, DownloadOutcome, EntryDownload, News, SetOf};
-use super::driver::{Matched, Outcome, PhaseView, Question, RowsState};
+use super::driver::{Matched, Outcome, PhaseView, Question, QuitBy, RowsState};
 use super::input::{self, HasMarks, LiveDownload, ResultsShow};
 use super::limit::{LimitBox, NotALimit};
 use super::marks::MarkRefusal;
@@ -87,9 +87,10 @@ pub struct StatusLine {
 /// The left side: the query's state, or a download's.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum QueryState {
-    /// `q` was pressed while this many downloads run.
+    /// The app was to end while this many downloads run.
     QuitAsked {
         downloads: usize,
+        by: QuitBy,
     },
     /// Esc was pressed in the results with this many files marked.
     ClearAsked {
@@ -149,8 +150,9 @@ pub fn line(app: &App, now: ListedAt) -> StatusLine {
         .followed()
         .and_then(|of| downloads::of_entry(view.downloads(), &of));
     let state = match (view.asked(), download) {
-        (Some(Question::Quit), _) => QueryState::QuitAsked {
+        (Some(Question::Quit(by)), _) => QueryState::QuitAsked {
             downloads: view.live_downloads(),
+            by,
         },
         (Some(Question::ClearMarks), _) => QueryState::ClearAsked {
             marks: view.marks().total().objects,
@@ -632,13 +634,17 @@ pub fn words(line: &StatusLine, fit: &dyn Fit, width: usize) -> StatusWords {
     } = line;
     let mut tone = Tone::Plain;
     let left = match state {
-        QueryState::QuitAsked { downloads } => {
+        QueryState::QuitAsked { downloads, by } => {
             let (s, them) = match downloads {
                 1 => ("", "it"),
                 _ => ("s", "them"),
             };
+            let again = match by {
+                QuitBy::Key => "q again",
+                QuitBy::Window => "close the window again, or y",
+            };
             let words = format!(
-                "{downloads} download{s} running · q again: stop {them} and quit · Esc or n: stay"
+                "{downloads} download{s} running · {again}: stop {them} and quit · Esc or n: stay"
             );
             return StatusWords::alone(words, Tone::Question);
         }
@@ -886,8 +892,12 @@ pub fn last_lines(text: &str, fit: &dyn Fit, width: usize, most: usize) -> Vec<S
     (0..=symbols.len()).find_map(lines_from).unwrap_or_default()
 }
 
-/// The hints for where the keys go.
+/// The hints for where the keys go. None while a question is up: it names its
+/// own keys, and Esc and typing don't do then what these say.
 pub fn current_hints(app: &App) -> &'static [input::Hint] {
+    if app.view.asked().is_some() {
+        return &[];
+    }
     match &app.sheet {
         Some(sheet) => sheet::hints(
             sheet.field(),
@@ -1064,7 +1074,10 @@ mod tests {
 
     #[test]
     fn the_question_before_quitting_fits_80_columns() {
-        let asked = QueryState::QuitAsked { downloads: 42 };
+        let asked = QueryState::QuitAsked {
+            downloads: 42,
+            by: QuitBy::Key,
+        };
         let (asked, _) = said(asked, Age::NotListed);
         assert!(asked.contains("q again: stop them and quit"), "{asked}");
         assert!(asked.ends_with(" · Esc or n: stay"), "{asked}");

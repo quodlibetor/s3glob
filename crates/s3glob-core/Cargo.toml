@@ -79,6 +79,10 @@ http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 proptest = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+signal-hook.workspace = true
+
 [dev-dependencies]
 assert_fs.workspace = true
 assert2.workspace = true

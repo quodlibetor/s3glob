@@ -38,6 +38,8 @@ futures = "0.3"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server", "client"] }
 url = "2"
+# The version crossterm uses; tokio shares its registry of handlers.
+signal-hook = { version = "0.3", default-features = false }
 
 [workspace.lints.clippy]
 # A lock held across an await blocks every task that wants it until the
@@ -90,10 +92,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 bytes.workspace = true
-libc = "0.2"
 rustix = { version = "1", features = ["event", "fs", "process"] }
-# The version crossterm uses; tokio shares its registry of handlers.
-signal-hook = { version = "0.3", default-features = false }
+signal-hook.workspace = true
 
 [dev-dependencies]
 s3glob-core = { path = "crates/s3glob-core", features = ["test-support"] }

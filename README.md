@@ -60,7 +60,8 @@ will be saved, where, and the first local paths; Enter starts. While a listing
 is still running you can take the matches so far or also those still to come. To
 starts as `.`, and existing files of the same name are overwritten. The query's
 entry in the history shows the progress: `x` there cancels, which keeps the
-files that are complete. `q` asks before it stops a running download.
+files that are complete. `q` asks before it stops a running download, and so does closing the desktop
+app's window.
 
 To pick files one by one, from as many searches as you like, press Space on each
 in the results, or Shift+Up and Shift+Down over a run of them; a click left of

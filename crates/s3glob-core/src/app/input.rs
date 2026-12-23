@@ -6,6 +6,7 @@
 use std::num::NonZeroUsize;
 
 use super::downloads::EntryDownload;
+use super::driver::QuitBy;
 use super::key::{Key, KeyCode, Modifiers};
 use super::limit::LimitBox;
 use super::line_edit::{Applied, LineBox};
@@ -439,10 +440,26 @@ fn selection_move(code: KeyCode) -> Option<Move> {
     }
 }
 
-/// Whether `key` says no to `q`'s question. As text it would become part of
-/// the glob, and the search that this starts ends a download's later matches.
-pub(super) fn declines(key: &Key) -> bool {
-    matches!(key.code, KeyCode::Char('n' | 'N')) && key.modifiers.at_most_shift()
+/// What a key says to the question before quitting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Answer {
+    Quit,
+    Stay,
+}
+
+/// What `key` answers to the question that `by` asked, if it is an answer
+/// wherever the focus is. `q` is one only where it is a command. As text, `n`
+/// would become part of the glob, and the search that this starts ends a
+/// download's later matches; Esc would close an open sheet.
+pub(super) fn answers(by: QuitBy, key: &Key) -> Option<Answer> {
+    let plain = key.modifiers.at_most_shift();
+    match (by, key.code) {
+        (_, KeyCode::Esc) => Some(Answer::Stay),
+        (_, KeyCode::Char('n' | 'N')) if plain => Some(Answer::Stay),
+        // `q` can't be typed in a text box, where the window can be closed.
+        (QuitBy::Window, KeyCode::Char('y' | 'Y')) if plain => Some(Answer::Quit),
+        _ => None,
+    }
 }
 
 /// A printable character with no command where it lands moves focus to the

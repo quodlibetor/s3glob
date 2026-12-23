@@ -3728,6 +3728,7 @@ Input = Key { key: Key, selected: Selected }       a key press
                                                    and shows so many whole
       | Viewport { results, history, count_line }  how many rows the panes hold, and whether
                                                    "… and N more" takes one of them
+      | Close                                      the person closes the app's window
       | Other                                      an app event with no meaning here
       | Deadline | Finished | Past | Progress | Query | StreamEnded | Tick
 Selected = Nothing | InPane
@@ -3753,8 +3754,9 @@ among its arguments.
 - `KeyCode` has the keys the tables name, `Char(char)`, and `Other` for the
   rest. `Modifiers` has Shift, Ctrl, Alt, Super, Meta and Hyper, since the
   line edits match modifiers exactly.
-- A key release or repeat is no `Key`. The TUI's function drops what is not
-  a press, and *A key acts once* is its rule.
+- A key release is no `Key`. The TUI's function drops the repeats that a
+  terminal marks too, and *A key acts once* is its rule. The GUI sends a
+  repeat as a `Key` that is `Held`.
 - `Selected::InPane` says that the app holds a selection of a pane's text (in the
   TUI, a `Selection`), a press or a drag still in progress included, which Esc
   takes away first (E2). The app owns that selection, and drops it itself.
@@ -3778,6 +3780,7 @@ among its arguments.
   own list already is.
 - `Scroll::select` follows the clicked row. In the TUI every clicked row is in
   the window, so nothing moves; the GUI's last row can be shown in part.
+- `Close` asks what `q` asks, and its answer is `Flow` (*Focus, `d`, `x` and `q`*).
 - After every input, `Other` included, `apply` refreshes the history from the
   session, as today.
 
@@ -3921,8 +3924,10 @@ no second thread for app state.
 **Ending.** `stop_downloads` cancels the downloads and closes the query log at
 once, and returns a future
 that owns what it waits for, up to `STOP_WAIT`, so it borrows no `Driver`. It has
-a tokio timer in it, so it is polled with a runtime entered. Stop signals, the
-`Stops` stream and restoring the terminal are the TUI's.
+a tokio timer in it, so it is polled with a runtime entered. The stop signals are
+the core's too, `stop::StopSignals`, since both apps end on them alike (*TUI §
+Ending without a key*). The end of the terminal's input and restoring the terminal
+are the TUI's.
 
 ### Tests
 
@@ -3976,6 +3981,12 @@ a tokio timer in it, so it is polled with a runtime entered. Stop signals, the
 | Where a GUI list is in pixels, and which items it shows whole | `list::Shape` |
 | When the core hears where a GUI list is | `list::Panes` |
 | How high a GUI list's items are | `draw::item_height` |
+| Whether the app may end now or must ask first, and whether closing again is an answer yet | `Driver::quit_or_ask`, for `q` and `Close` |
+| Whether a held key's repeat does anything | `Driver::apply`, for what `Held` says |
+| Whether hints are shown | `status::current_hints` |
+| Which key answers that question, and how | `input::answers` |
+| What a stop signal does to the process | `stop::StopSignals`, for both apps |
+| How the GUI's process ends, and with what status | `main`'s `Host`, from `shell::Exit` |
 | Which row a click means, and whether it is still there | `App`, which makes each `RowRef` and resolves it |
 | Which core event comes first | `Driver::poll_input` |
 | Whether a text changed | `Applied`, from `LineBox::apply` |
@@ -3994,16 +4005,19 @@ a tokio timer in it, so it is polled with a runtime entered. Stop signals, the
 | A stop needs no `Driver`, and cancels before it is awaited | type: the future borrows nothing; `a_stop_cancels_at_once_and_needs_no_driver` |
 | The GUI's loop goes on when the runtime has something, with no key pressed | `a_poll_left_pending_is_woken` |
 | The GUI's loop never keeps the main thread | `the_loop_gives_way_while_it_has_more_to_do` |
-| The GUI enters the runtime wherever something needs it | `the_window_runs_on_a_thread_that_is_no_runtimes` |
+| The GUI enters the runtime wherever something needs it | `every_way_out_leaves_whole_files_and_the_log` |
 | The system's chords reach the system, and no other key does | `the_systems_chords_go_through_and_no_other_key_does` |
-| The close button and a Mac's menu Quit end the GUI the same way | `the_window_goes_to_the_screen_once_it_is_connected`, `a_macs_menu_quits_as_closing_the_window_does` |
+| The close button and a Mac's Quit and Close do the same | `the_window_goes_to_the_screen_once_it_is_connected`, `a_macs_menu_has_what_its_apps_have` |
 | What must be seen in the GUI stands out from its ground, in both themes | `everything_that_must_be_seen_stands_out_in_both_themes` |
 | The core pages by the rows the GUI draws, at any size of the window | `the_viewport_is_what_the_panes_have_room_for` |
 | A GUI list and the core agree on the first item; a second input moves nothing; the last row can be reached by scrolling and by End | `a_list_in_pixels_and_the_cores_items_agree`, for a pane of any height at several scales |
 | Nothing but a person moves a list that agrees with the core | the same property |
 | A row is on screen only when all of it is in view | the same property, and `scroll_follow_matches_the_brute_force_window`; `a_key_shows_a_cut_row_before_it_acts` and `a_key_shows_a_cut_entry_before_it_acts` |
 | A GUI frame makes only the rows in view | `only_the_rows_in_view_are_drawn`, with 100,000 |
-| Closing the GUI's window leaves no unfinished file | `closing_the_window_stops_a_download_and_leaves_no_partial_file` |
+| Every way out of the GUI that the process outlives leaves no unfinished file, and the query log whole, unless a disk outlasts `STOP_WAIT` | `every_way_out_leaves_whole_files_and_the_log` |
+| No question is answered by the act that asked it: a held key, a double click on the close button | `no_question_is_answered_by_the_act_that_asked_it`; from gpui's events `a_held_key_asks_and_never_answers` |
+| While a question is up there are no hints, and the GUI's lists keep their room | `a_question_takes_the_hints_away`, `asking_brings_the_window_forward_and_moves_nothing` |
+| A stop signal reaches the GUI, connected or not, and is the reason it gives | `a_stop_signal_ends_the_app_and_is_its_reason`; what `StopSignals` does to a process, `tests/tui_pty.rs` on the TUI |
 
 ### In the GUI
 
@@ -4020,11 +4034,15 @@ app runs; edges and the selected row's ground are stronger than the theme's own
 window's title, in the status area, and before the glob, where a long name is cut
 and keeps its `/`.
 
-**Every key is the core's, but for the system's own chords.** The app takes each
-through gpui's keystroke interceptor, before any widget's binding, and sends it to
-`apply` as a `Key`. The text boxes are drawn from the core's `LineBox`es, with its
+**Every key is the core's, but for the system's own chords.** gpui's keystroke
+interceptor stops each key before any widget's binding gets it. A listener on the
+screen's element (`Screen::on_key_down`) still hears it, as the first on the path to
+the focus, and sends it to `apply` as a `Key`. It is the listener that acts because
+only there does gpui say whether a key is held. The text boxes are drawn from the core's `LineBox`es, with its
 cursor. A chord that `keys::is_systems` names is neither sent nor stopped, or the
-platform would never hear of it:
+platform would never hear of it, but for the chords that close the window or the app
+(`keys::closes`): the screen takes Cmd-Q and Cmd-W itself, and stops the repeats of a
+held Alt-F4 on Windows.
 
 | System | Its chords |
 | --- | --- |
@@ -4040,8 +4058,8 @@ For the others:
   for the chords that edit a line, which `line_edit::is_edit_key` knows.
 - Ctrl-C does nothing, and its hint, "Ctrl-C quit", is left out
   (`Hint::is_ctrl_c`).
-- The interceptor doesn't tell a held key's repeats from presses. They act as
-  presses, as in a terminal that doesn't mark them.
+- A held key's repeats act as presses, but do nothing while a question is up, nor
+  after the press that answered it (*Focus, `d`, `x` and `q`*).
 
 **The loop** is a task on gpui's main thread. It polls and applies for at most
 4 ms, asks for a frame, and yields by waking itself. Keys call `apply` from their
@@ -4098,13 +4116,53 @@ and `drew` after it.
   is what gpui would round it to. At a scale of 1.25, 22 pixels would be drawn as
   22.4, and the pane would hold fewer rows than the core was told.
 
-**Ending.** The close button, `Flow::Quit` and, on macOS, Quit in the app's menu
-(Cmd-Q) do the same: `Screen::end`. The close is refused, the downloads stop, keys
-and clicks are ignored, and the app quits when `stop_downloads`' future ends. Before there is
-a `Screen` nothing has to stop, and the app quits at once. So the close button
-doesn't ask, as `q` does while a download runs. A stop signal, Quit in a Mac's
-Dock and the session ending wait for nothing yet: they can leave an unfinished
-file and lose the query log's last line.
+**Ending.** To end is `Screen::end`: the downloads stop, keys and clicks are
+ignored, the window stays, and once `stop_downloads`' future is ready the app
+quits. That is within `STOP_WAIT`, with the unfinished files removed and the query
+log's last line written. Before there is a `Screen` there is nothing to stop.
+
+| Way out | Connecting, or failed | No download runs | One runs, and neither has asked | One runs, and `q` or closing has asked | Already ending |
+| --- | --- | --- | --- | --- | --- |
+| Closing: the window's button, Alt-F4, a Mac's Cmd-W and Cmd-Q | quits, 0 | ends, 0 | asks | ends, 0 | nothing more |
+| `q`, where it is a command | no key does anything | ends, 0 | asks | ends, 0 | nothing more |
+| `y` | — | as ever | as ever | if closing asked: ends, 0. If `q` did: as ever | nothing more |
+| `n`, Esc | — | as ever | as ever | withdraws the question, and does nothing else | nothing more |
+| The first SIGINT, SIGTERM or SIGHUP | exits 1 | ends, 1 | ends, 1 | ends, 1 | nothing more; the status is that of what ended it |
+| A SIGINT or SIGTERM after it | the signal's default: ends now | the same | the same | the same | the same |
+| A SIGHUP after it | nothing more | the same | the same | the same | the same |
+| `END_WITHIN` after the first signal | SIGALRM's default: ends now | the same | the same | the same | the same |
+| gpui's quit hook: Quit in a Mac's Dock, logging out of a Mac or Windows | 0 | stops within the hook, 0 | the same | the same | waits within the hook for the rest, 0 |
+| The hook on Linux, where the compositor has gone | 1 | stops within the hook, 1 | the same | the same | waits within the hook for the rest; 1 |
+
+- **Closing asks what `q` asks**, by the same decider (*Focus, `d`, `x` and `q`*),
+  whatever has the keys and with the sheet open too. The close itself is always
+  refused: ending is what takes the window away.
+- **Asking brings the window forward**, since a minimised one can be closed from a
+  dock or a task bar. A Wayland compositor decides: it may only mark the window,
+  and those on wlroots, sway among them, refuse one that lacks the focus.
+- **A held Cmd-Q, Cmd-W or, on Windows, Alt-F4 closes once.** `Screen` takes these
+  chords itself (`keys::closes`), since a bound action doesn't say that its key is
+  held. A Linux compositor takes Alt-F4 for itself: if it repeats it, and the first
+  repeat comes after `CLOSES_AFTER`, that closes the app.
+- **A signal's status and words are the TUI's**: "Error: stopped by SIGTERM" on
+  stderr, and 1. The app exits by `std::process::exit` then, since gpui's `quit`
+  ends a Mac's process with 0. The signals are taken over before the window opens.
+- **A lost compositor is what a closed terminal is to the TUI**: an error that says
+  so, and 1. gpui's loop returns without having been told to quit. A Mac's Dock and
+  the end of a session leave no choice of status: gpui or the system exits with 0.
+- **The quit hook blocks.** gpui drops a hook's future after 200 ms
+  (`SHUTDOWN_TIMEOUT`), but calls the hook itself on the main thread with no
+  limit, so the hook waits for `stop_downloads` before it returns its future. That
+  is `STOP_WAIT` at most, and with no download `LOG_WAIT`. The systems allow it:
+  macOS calls the hook in `applicationWillTerminate:` and Windows in
+  `WM_ENDSESSION`, each of which holds the process until it returns; Windows calls
+  an app hung after 5 s. On Linux nobody waits for the process at all.
+- The hook runs after the app's own quit too. Everything has stopped by then, so it
+  returns at once.
+- `main` never drops the runtime. gpui's threads outlive its loop, and one that
+  still polls the connection would panic on a runtime that is shut down.
+- **A Mac's menu** has Hide (Cmd-H) under the app's name, with Quit, and Minimize
+  (Cmd-M) and Close (Cmd-W) under Window.
 
 It has no clipboard and no input method yet, and a click in a text box only
 focuses it. *Its first commits* says what brings them.
@@ -4177,26 +4235,22 @@ though nobody selected it.
 Where the core did not take what the widget holds, the write that follows puts
 the core's text back.
 
-#### Large results and the other ways out
+#### Large results
 
-A frame waits for the longest single piece of work, and discovery can send a
-million matches at once. So:
+Nothing is built for them. Measured in an optimised build over 1,000 and 1,000,000
+rows: a frame, a key, the open sheet and 1,000 more matches take the same at both,
+since only the rows in view are made. A row takes about 200 bytes. What grows, at
+a million:
 
-- `Config` says the most matches one `Query` input holds: 1,000 for the GUI, no
-  limit for the TUI, which draws once per input and would draw a thousand times.
-- A replaced or ended query's `finish()`, which reads and drops all it had
-  queued, runs as a task, and `finishing` holds its handle. The task belongs to a
-  run of the driver's own, cancelled when the driver is dropped. It can't belong
-  to the query's run, since `finish` waits for that run to drain. A task that ends
-  with no status, having panicked, finishes its query as failed, in the history
-  and in the status line alike. One place sets both: a `Recorder` dropped by the
-  panic would otherwise record `Cancelled` while the status line says failed.
-- Replaced rows are dropped by `run_blocking` in a task of that same run.
+| What | How long the window stands still |
+| --- | --- |
+| Enter in the sheet, which copies and queues every object | a quarter of a second, before a download of many minutes |
+| A million matches in one batch, as discovery can send | up to 300 ms, once, at the end of a listing of a thousand pages |
+| A replaced query's million matches that nobody had read | a quarter of a second. The loop reads far faster than S3 lists, so they don't pile up |
+| Dropping the rows, stopping the download | under 100 ms |
 
-**The other ways out**, the session ending and Quit in a Mac's Dock, reach only
-gpui's quit hook, whose future is cut off after 200 ms. So the hook blocks on
-`stop_downloads` instead. With no download it takes as long as the query log's
-last line, and `LOG_WAIT` at most.
+Splitting the batches, or dropping and queueing in tasks, would each add a
+lifecycle to save a pause that few would see once.
 
 #### What shows that the apps agree
 
@@ -4234,7 +4288,8 @@ is no difference: in both it leaves the selection.
 | Where | TUI | GUI by default |
 | --- | --- | --- |
 | Ctrl-C | quits at once | the platform's own: it copies on Windows and Linux, as Cmd-C does on macOS, and never quits. It copies the text selected in a text box, or else the selected row's key; with neither it does nothing |
-| Closing the window | no such thing; the terminal's end stops downloads | stops the downloads and quits, without asking |
+| Closing the window | no such thing; the terminal's end stops downloads | asks while a download runs, as `q` does |
+| A held key while a question is up | answers it: most terminals send a repeat as a press, and one that tells them apart has its repeats dropped | does nothing. gpui can't tell a repeat under X11, so there it answers too |
 | Selecting result text with the mouse | drag, copied on release | none at first; the copy key, or a right click's menu, copies the row's key |
 | A click in a text box | focuses it | also puts the cursor there; dragging, double click and undo work |
 | Pasting | arrives as keys, line ends included | goes whole into the focused text box, line ends dropped, and never starts anything |
@@ -4251,7 +4306,7 @@ lines to a file or its own view. Neither changes `app`.
 
 #### Its first commits
 
-The first and the third are in; the others are to come. Each adds to the core only what it
+The first, the third and the fourth are in; the others are to come. Each adds to the core only what it
 calls. The one that first makes a second
 `Driver` gives each `Driver` an id and puts it in `RowRef`, so a click on a row
 of the last bucket names nothing in the new one.
@@ -4262,8 +4317,7 @@ of the last bucket names nothing in the new one.
 2. The text boxes: `Selected::InBox`, `types_in_widget`, `Flow::Unused`, `copies`,
    `Edited` and `LineBox::set`.
 3. Scrolling and clicks: `ScrolledTo`, `count_line`, elements keyed by `RowRef`.
-4. Large results and ending: the batch limit, finishing and dropping in tasks,
-   the quit hook.
+4. Ending: `Close`, the stop signals, the quit hook, a Mac's menu.
 5. `app::agreement`, run by both apps, and `KeyClass`'s Super class.
 
 ## TUI
@@ -5238,7 +5292,7 @@ and nothing else words a query's state.
 
 ```text
 StatusLine = { state: QueryState, news: Option<News>, cache_bytes: usize, age: Age }
-QueryState = QuitAsked  { downloads }                 q pressed with downloads live
+QueryState = QuitAsked  { downloads, by }             q pressed, or the window closed, with downloads live
            | ClearAsked { marks }                     Esc pressed in the results with marks
            | Download(EntryDownload)                  history focused, on an entry with one
            | Prompt                                   empty pattern
@@ -5702,8 +5756,8 @@ the query still listing depends on the way out:
 
 | End | The query still listing |
 | --- | --- |
-| `q`; in the TUI Ctrl-C, the first SIGINT, SIGTERM or SIGHUP, the input ending, an error; in the GUI the close button and a Mac's menu Quit | H14 writes it |
-| in the TUI a second signal and the stop signal's clock; in the GUI any signal, Quit in a Mac's Dock, the session ending; in both SIGKILL, a panic, a power cut | lost, with whatever the queue or the system had not yet written |
+| `q`, the first SIGINT, SIGTERM or SIGHUP; in the TUI Ctrl-C, the input ending, an error; in the GUI closing the window, Quit in a Mac's Dock, the session ending | H14 writes it |
+| a second signal, the stop signal's clock, SIGKILL, a panic, a power cut | lost, with whatever the queue or the system had not yet written |
 
 **The file.** `query_log::LogLine` is the boundary: a type of its own with
 exactly the fields above, built field by field. The core gains `serde_json` and
@@ -6617,10 +6671,32 @@ the mouse's left button, or the last download ending, withdraws the
 question. Ctrl-C always quits at once. With no
 download running `q` quits at once.
 
-**`n` answers it, and does nothing else** (`input::declines`). As text it would
+**Closing the GUI's window asks the same question** (`Input::Close`), in words of
+its own: "1 download running · close the window again, or y: stop it and quit · Esc
+or n: stay". `Driver::quit_or_ask` decides for both: with no download, or with the
+question asked already, by either, the app ends. So `q` where it is a command says
+yes to closing's question, and closing says yes to `q`'s. A window can be closed
+with the pattern box or the sheet in use, where `q` is text, so `y` says yes from
+anywhere, but only to the question that names it.
+
+**A question is never answered by the act that asked it.** Two acts go on by
+themselves, and the core stops both:
+
+- *A held key.* `Input::Key` says whether it is a repeat (`Held`). While any
+  question is up a repeat does nothing, Esc's to "clear marks?" included. The press
+  that answers a question is over too: until the next press its repeats do nothing,
+  so a held `n` types nothing and a held Esc closes no sheet.
+- *A double click on the close button.* `Close` says yes only `CLOSES_AFTER`, 500
+  ms, or more after the question came up. Before that it does nothing.
+
+**While a question is up there are no key hints** (`status::current_hints`), in
+either app: the question names its own keys, and Esc and typing don't do what the
+hints would say.
+
+**`n` and Esc say no, and do nothing else** (`input::answers`). As text `n` would
 go into the pattern box, whose glob is then issued, and a download that takes
-later matches would take no more: nothing brings those back. Esc has no other
-use while the question is asked (E2). Every other key does its own work, as
+later matches would take no more: nothing brings those back. Esc would close the
+sheet that is open under closing's question. Every other key does its own work, as
 ever.
 
 **A click on the Download button does what Enter on it does**, from any
@@ -6718,7 +6794,7 @@ query stays current through `Ending`, and its feeds wait for the outcome
 | D8 | `Ended` | `x` on its entry | — | nothing | `Ended` | `x_does_nothing_without_a_live_download` |
 | D9 | `Live`, `Fixed` | anything that happens to a query, its entry's re-run included | — | nothing | unchanged | `a_new_query_leaves_the_download_running`, `matches_so_far_are_the_matches_at_enter` |
 | D10 | `Live`, `Ended` | the entry's re-run ends with no matches, and a later run settles | — | nothing: a kept entry doesn't fold | unchanged | `an_entry_with_a_download_survives_a_rerun_that_matches_nothing` |
-| D11 | `Live` | the TUI ends: quit, a stop signal, the terminal's input ending, the input stream ending or failing, or a draw failing | — | `Driver::stop_downloads` | — | `quitting_stops_downloads_and_leaves_no_partial_file`, `a_stop_during_a_download_leaves_no_partial_file`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file` |
+| D11 | `Live` | the app ends (the GUI's ways are in *In the GUI*): quit, a stop signal, the terminal's input ending, the input stream ending or failing, or a draw failing | — | `Driver::stop_downloads` | — | `quitting_stops_downloads_and_leaves_no_partial_file`, `a_stop_during_a_download_leaves_no_partial_file`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file` |
 | D12 | `Live` | a download task panics | — | `crate::spawn` records its `Lost`; the rest go on | `Live`; then `SomeFailed` at D7 | `a_panicking_download_is_lost_and_the_rest_are_saved` |
 | D13 | `Live`, `Growing` | the current query's `Matches` | — | queues the batch's objects and adds the batch to `total` | unchanged | `all_with_later_matches_saves_what_the_listing_finds_after_the_start` |
 | D14 | `Live`, `Growing` | the current query's `Finished` | — | drops the queue; `SetOf::of_outcome` | `Live`, `Fixed` | the same test for `Whole`; `an_incomplete_listing_never_reports_all`, one case each for a failed request and the prefix limit |
@@ -6831,7 +6907,7 @@ sizes first.
 **The details are on the status line** while the history has focus and
 the selected entry has a download, which is where a start puts the
 person. `status::line` has two states for them, decided before the others:
-`QuitAsked { downloads }`, then `Download(EntryDownload)`. The words are
+`QuitAsked { downloads, by }`, then `Download(EntryDownload)`. The words are
 the count, then the set, then the rest:
 
 | State | Words |
@@ -7667,8 +7743,9 @@ keeps running.
 
 #### Ending without a key
 
-`tui::stop::Stops` is a stream of `Stop`s, the first input of the event
-loop. Any of them ends the loop with an error that names it (row 29a), so
+The signals are the core's `stop::StopSignals`, which the GUI ends on too (*In the
+GUI*). `tui::stop::Stops` adds the end of the terminal's input: it is a stream of
+`Stop`s, the first input of the event loop. Any of them ends the loop with an error that names it (row 29a), so
 the terminal is restored, the downloads are stopped, and `main` exits 1. On
 Windows it never yields.
 
@@ -8211,7 +8288,7 @@ test `Clock` shared by the cache and the driver.
 ### Modules
 
 What the TUI shares with the GUI is in `s3glob-core`'s `app` (*The shared app
-core*), here `app::…`; what needs the terminal is in the binary's `tui`. In
+core*), here `app::…`, and its `stop`, the stop signals; what needs the terminal is in the binary's `tui`. In
 `app`:
 
 - `app::state`: `App`, what is shown: focus, the pattern (a `LineBox`),
@@ -8259,8 +8336,8 @@ In `tui`, `tui` itself owning the terminal, the panic hook and the event loop:
 - `tui::screen`: `Screen`, the `Driver` with the terminal's size, the text
   selection and the clipboard's `Env`; its `Input`, a terminal event, a stop or
   the driver's own; and its `Flow`, the driver's with `Copy`.
-- `tui::stop`: `Stop`, `StopSignal` and `Stops`: the signals and the ended
-  input that end the TUI.
+- `tui::stop`: `Stop` and `Stops`: the core's stop signals and the ended input,
+  which end the TUI.
 - `tui::render`: `layout`, the screen's geometry, `shown`, the panes'
   lines, and `draw`, which draws an `App` and the `TextSelection` over it into a
   frame. It reads state
@@ -8272,8 +8349,8 @@ In `tui`, `tui` itself owning the terminal, the panic hook and the event loop:
 In `s3glob-gui`, whose `main` starts the runtime and gpui:
 
 - `shell`: `Shell`, the window, which connects and then holds a `Screen` or says
-  why not, and a Mac's menu; `Host`, the runtime and how the app quits; and
-  `Entered`, a future polled with tokio's runtime entered.
+  why not, takes the stop signal, and a Mac's menus; `Host`, the runtime and how the
+  process ends, for an `Exit`; and `Entered`, a future polled with tokio's runtime entered.
 - `screen`: `Screen`, the `Driver` with its loop, the keys, the clicks, the ending
   and the `Room` of each `Part` as last drawn.
 - `list`: `Panes`, which keeps the two lists and the core in step; `List`, a pane's

@@ -29,7 +29,7 @@ use super::clipboard;
 use super::keys::tests::event_of;
 use super::render::{TextSelection, draw};
 use super::screen::{Flow, Input, Screen};
-use super::stop::{Stop, StopSignal};
+use super::stop::Stop;
 use crate::listing::fake::FakeKeyspace;
 use crate::listing::parked::Parked;
 use crate::listing::{PageRequest, PageSource};
@@ -44,6 +44,7 @@ use s3glob::app::testing::*;
 use s3glob::glob_matcher::{PrefixLimit, PrefixResult};
 use s3glob::object::S3Object;
 use s3glob::run_control::ErrorPolicy;
+use s3glob::stop::StopSignal;
 
 const WIDTH: u16 = 120;
 

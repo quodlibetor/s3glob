@@ -20,8 +20,10 @@ mod shell;
 #[cfg(test)]
 mod tests;
 
+use std::cell::Cell;
+use std::mem::ManuallyDrop;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::rc::Rc;
 
 use clap::Parser as _;
 use gpui::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
@@ -29,10 +31,11 @@ use gpui_component::{Root, Theme};
 use s3glob::logging::setup_logging;
 use s3glob::messaging::{MESSAGE_LEVEL, error_lines};
 use s3glob::options::{GlobalOpts, GuiOpts};
+use s3glob::stop::StopSignals;
 use s3glob::{message_err, progress};
 use tokio::runtime::Runtime;
 
-use shell::{Host, Shell};
+use shell::{Exit, Host, Shell};
 
 fn main() -> ExitCode {
     let GuiOpts { pattern, global } = GuiOpts::parse();
@@ -43,12 +46,23 @@ fn main() -> ExitCode {
     match run(pattern, global) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            for line in error_lines(&err) {
-                message_err!("{line}");
-            }
+            print(&err);
             ExitCode::FAILURE
         }
     }
+}
+
+fn print(err: &anyhow::Error) {
+    for line in error_lines(err) {
+        message_err!("{line}");
+    }
+}
+
+/// End the process with `err`, now. gpui's `quit` can't: after it the status is
+/// 0 on a Mac, whatever `main` would return.
+fn fail(err: &anyhow::Error) -> ! {
+    print(err);
+    std::process::exit(1)
 }
 
 /// Open the window, and return when the app has quit, unless the platform ends
@@ -58,13 +72,29 @@ fn run(pattern: Option<String>, global: GlobalOpts) -> anyhow::Result<()> {
     display::check(&gpui::GraphicalEnvironment::detect())?;
     // gpui has the main thread, so nothing runs on this one: what needs it
     // enters it.
-    let runtime = Runtime::new()?;
+    //
+    // Never dropped: that waits for a request that is still under way, and the
+    // threads of gpui, which outlive its loop, may be polling the connection.
+    let runtime = ManuallyDrop::new(Runtime::new()?);
+    let mut signals = {
+        let _entered = runtime.enter();
+        StopSignals::install()?
+    };
+    let stopped = async move { signals.next().await };
     #[expect(
         clippy::disallowed_methods,
         reason = "the program itself, whose log is the person's"
     )]
     let log = s3glob::query_log::path(&global);
-    let host = Host::new(runtime.handle().clone(), gpui::App::quit);
+    let quits = Rc::new(Cell::new(false));
+    let quit = Rc::clone(&quits);
+    let host = Host::new(runtime.handle().clone(), move |exit, cx| match exit {
+        Exit::Quit => {
+            quit.set(true);
+            cx.quit();
+        }
+        Exit::Stopped(signal) => fail(&signal.into()),
+    });
     gpui_platform::application().run(move |cx| {
         gpui_component::init(cx);
         let size = size(px(1100.), px(700.));
@@ -80,23 +110,19 @@ fn run(pattern: Option<String>, global: GlobalOpts) -> anyhow::Result<()> {
         };
         let window = cx.open_window(options, |window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
-            let shell = cx.new(|cx| Shell::new(pattern, global, log, host, window, cx));
+            let shell = cx.new(|cx| Shell::new(pattern, global, log, stopped, host, window, cx));
             cx.new(|cx| Root::new(shell, window, cx))
         });
         cx.spawn(async move |cx| match window.await {
             Ok(_) => cx.update(|cx| cx.activate(true)),
-            Err(err) => {
-                for line in error_lines(&err.context("could not open a window")) {
-                    message_err!("{line}");
-                }
-                // Not `quit`, after which the status would be 0: `run` returns
-                // as from an app that was used, or on a Mac not at all.
-                std::process::exit(1);
-            }
+            Err(err) => fail(&err.context("could not open a window")),
         })
         .detach();
     });
-    // Without this tokio waits for a request that is still under way.
-    runtime.shutdown_timeout(Duration::from_millis(1));
+    // gpui's loop ends with no error to see. Elsewhere it ends by itself only
+    // with the person's session.
+    if cfg!(target_os = "linux") && !quits.get() {
+        anyhow::bail!("the display has gone");
+    }
     Ok(())
 }

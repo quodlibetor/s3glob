@@ -6,8 +6,8 @@ use s3glob::app::key::{Key, KeyCode, Modifiers};
 use s3glob::app::line_edit::is_edit_key;
 
 /// Whether `stroke` belongs to `os`: the app neither acts on it nor stops it,
-/// so that the platform can. On a Mac what Cmd-H, Cmd-M and Cmd-W do comes from
-/// menu items, which the app does not have yet.
+/// so that the platform can. On a Mac what Cmd-H, Cmd-M, Cmd-Q and Cmd-W do
+/// comes from the menus' items (`Shell`).
 ///
 /// - Alt-F4 closes the window, and on Windows Alt-Space opens its menu and F10
 ///   the app's.
@@ -35,9 +35,36 @@ pub fn is_systems(stroke: &Keystroke, os: OperatingSystem) -> bool {
     }
 }
 
+/// Who closes the window on a chord that does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closer {
+    App,
+    System,
+}
+
+/// Whether `stroke` closes the window, by the app's own doing or by a message
+/// of `os`'s that follows it.
+///
+/// - On a Mac Cmd-Q and Cmd-W are bound to the menu's items, but a bound action
+///   doesn't say whether its key is held.
+/// - A Linux compositor takes Alt-F4 before any app sees it.
+pub fn closes(stroke: &Keystroke, os: OperatingSystem) -> Option<Closer> {
+    let name = stroke.key.as_str();
+    match os {
+        OperatingSystem::Mac
+            if stroke.modifiers == gpui::Modifiers::command() && matches!(name, "q" | "w") =>
+        {
+            Some(Closer::App)
+        }
+        OperatingSystem::Windows if stroke.modifiers == gpui::Modifiers::alt() && name == "f4" => {
+            Some(Closer::System)
+        }
+        _ => None,
+    }
+}
+
 /// The key that `stroke` presses on `os`. `None` for a modifier tapped alone,
-/// which gpui reports as a keystroke. A held key's repeats are not told apart
-/// from presses, so each is one.
+/// which gpui reports as a keystroke.
 pub fn key(stroke: &Keystroke, os: OperatingSystem) -> Option<Key> {
     let Keystroke {
         modifiers:

@@ -32,6 +32,7 @@ pub mod run_control;
 pub mod session;
 pub mod spawn;
 pub mod stderr_capture;
+pub mod stop;
 
 #[cfg(test)]
 mod tests {

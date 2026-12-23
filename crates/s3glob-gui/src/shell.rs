@@ -19,6 +19,7 @@ use s3glob::connect::{connect_bucket, new_retrier};
 use s3glob::messaging::error_lines;
 use s3glob::options::{GlobalOpts, PatternArg, split_pattern};
 use s3glob::session::{Clock, WallClock};
+use s3glob::stop::StopSignal;
 use tokio::runtime::Handle;
 
 use crate::draw::text;
@@ -27,22 +28,33 @@ use crate::screen::{Feed, Screen};
 /// What a window started with no bucket says.
 const NO_BUCKET: &str = "Error: no bucket given: start it as `s3glob gui <bucket>[/<glob>]`";
 
+/// Why the app ends, which its process's status says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    /// The person said so.
+    Quit,
+    Stopped(StopSignal),
+}
+
+/// Ends the process, with nothing left to stop.
+type End = dyn Fn(Exit, &App);
+
 /// What a window has of the program around it.
 #[derive(Clone)]
 pub struct Host {
     pub runtime: Handle,
-    /// How the app ends.
-    quit: Rc<dyn Fn(&App)>,
+    exit: Rc<End>,
 }
 
 impl Host {
-    pub fn new(runtime: Handle, quit: impl Fn(&App) + 'static) -> Self {
-        let quit = Rc::new(quit);
-        Host { runtime, quit }
+    /// `exit` is an [`End`].
+    pub fn new(runtime: Handle, exit: impl Fn(Exit, &App) + 'static) -> Self {
+        let exit = Rc::new(exit);
+        Host { runtime, exit }
     }
 
-    pub fn quit(&self, cx: &App) {
-        (self.quit)(cx);
+    pub fn exit(&self, exit: Exit, cx: &App) {
+        (self.exit)(exit, cx);
     }
 }
 
@@ -136,14 +148,20 @@ pub struct Shell {
     state: State,
     host: Host,
     _connecting: Task<()>,
+    /// Waits for a stop signal.
+    _stopping: Task<()>,
     _subscriptions: [Subscription; 1],
 }
 
 actions!(
     s3glob,
     [
-        /// End the app as closing the window does.
-        Quit
+        /// Close the window, and so end the app: Cmd-Q's name for it.
+        Quit,
+        /// Close the window, and so end the app: Cmd-W's name for it.
+        Close,
+        Hide,
+        Minimize
     ]
 );
 
@@ -152,19 +170,22 @@ impl Shell {
         pattern: Option<String>,
         opts: GlobalOpts,
         log: Option<PathBuf>,
+        stopped: impl Future<Output = StopSignal> + 'static,
         host: Host,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let to = pattern.clone().unwrap_or_default();
-        Self::over(&to, connect(pattern, opts, log), host, window, cx)
+        let connected = connect(pattern, opts, log);
+        Self::over(&to, connected, stopped, host, window, cx)
     }
 
     /// The window while `connected`, the bucket that `to` names, is awaited,
-    /// and after.
+    /// and after. Once `stopped` is ready the app ends without a question.
     pub(crate) fn over(
         to: &str,
         connected: impl Future<Output = Result<Connected, Vec<String>>> + Send + 'static,
+        stopped: impl Future<Output = StopSignal> + 'static,
         host: Host,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -183,10 +204,24 @@ impl Shell {
                 cx.notify();
             });
         });
+        let stopping = cx.spawn_in(window, async move |this, cx| {
+            let signal = stopped.await;
+            // An error is that the window has closed, and the app is ending.
+            let _ = this.update_in(cx, |this, window, cx| match &this.state {
+                State::Connecting(_) | State::Failed(_) => {
+                    this.host.exit(Exit::Stopped(signal), cx);
+                }
+                State::Open(screen) => {
+                    screen.update(cx, |screen, cx| {
+                        screen.end(Exit::Stopped(signal), window, cx);
+                    });
+                }
+            });
+        });
         // The screen's own takes its place.
         let at_close = host.clone();
         window.on_window_should_close(cx, move |_, cx| {
-            at_close.quit(cx);
+            at_close.exit(Exit::Quit, cx);
             false
         });
         if cx.platform_info().is_mac() {
@@ -196,35 +231,62 @@ impl Shell {
             state: State::Connecting(format!("Connecting to {to}…")),
             host,
             _connecting: connecting,
+            _stopping: stopping,
             _subscriptions: [cx.observe_window_appearance(window, |_, window, cx| {
                 Theme::sync_system_appearance(Some(window), cx);
             })],
         }
     }
 
-    /// The menu that a Mac app has under its name. Without it Cmd-Q does
+    /// The menus of a Mac app. Without them Cmd-Q, Cmd-W, Cmd-H and Cmd-M do
     /// nothing.
     fn add_menu(window: &Window, cx: &mut Context<Self>) {
         let (window, this) = (window.window_handle(), cx.weak_entity());
-        App::on_action(cx, move |_: &Quit, cx: &mut App| {
+        let close = move |cx: &mut App| {
             let this = this.clone();
             // The window may be the one that is passing the action on.
             cx.defer(move |cx| {
                 // An error is that the window is gone, and the app with it.
                 let _ = window.update(cx, |_, window, cx| {
-                    this.update(cx, |this, cx| this.end(window, cx))
+                    this.update(cx, |this, cx| this.close(window, cx))
                 });
             });
+        };
+        App::on_action(cx, {
+            let close = close.clone();
+            move |_: &Quit, cx: &mut App| close(cx)
         });
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-        cx.set_menus([Menu::new("s3glob").items([MenuItem::action("Quit s3glob", Quit)])]);
+        App::on_action(cx, move |_: &Close, cx: &mut App| close(cx));
+        App::on_action(cx, |_: &Hide, cx: &mut App| cx.hide());
+        App::on_action(cx, move |_: &Minimize, cx: &mut App| {
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, _| window.minimize_window());
+            });
+        });
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-w", Close, None),
+            KeyBinding::new("cmd-h", Hide, None),
+            KeyBinding::new("cmd-m", Minimize, None),
+        ]);
+        cx.set_menus([
+            Menu::new("s3glob").items([
+                MenuItem::action("Hide s3glob", Hide),
+                MenuItem::separator(),
+                MenuItem::action("Quit s3glob", Quit),
+            ]),
+            Menu::new("Window").items([
+                MenuItem::action("Minimize", Minimize),
+                MenuItem::action("Close", Close),
+            ]),
+        ]);
     }
 
-    /// End the app, as closing the window does.
-    fn end(&self, window: &Window, cx: &mut Context<Self>) {
+    /// Close the window, as its button does.
+    fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
         match &self.state {
-            State::Connecting(_) | State::Failed(_) => self.host.quit(cx),
-            State::Open(screen) => screen.update(cx, |screen, cx| screen.end(window, cx)),
+            State::Connecting(_) | State::Failed(_) => self.host.exit(Exit::Quit, cx),
+            State::Open(screen) => screen.update(cx, |screen, cx| screen.close(window, cx)),
         }
     }
 }

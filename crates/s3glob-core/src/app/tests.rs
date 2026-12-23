@@ -24,8 +24,8 @@ use tokio::time::Instant;
 
 use super::downloads;
 use super::driver::{
-    Config, DEBOUNCE, Driver, Finished, Flow, HistoryItem, Input, Matched, PhaseView, Selected,
-    Target, Viewport,
+    Config, DEBOUNCE, Driver, Finished, Flow, Held, HistoryItem, Input, Matched, PhaseView,
+    Selected, Target, Viewport,
 };
 use super::input::{
     Hint, HistoryAt, KEY_CLASSES, KeyClass, KeyOutcome, Pane, Panes, Quit, ResultsAt, ResultsShow,
@@ -88,6 +88,7 @@ impl<S: PageSource> Drive for Harness<S> {
     fn send_key(&mut self, key: Key) {
         self.sent.push_back(Input::Key {
             key,
+            held: Held::No,
             selected: Selected::Nothing,
         });
     }
@@ -1480,6 +1481,8 @@ enum Case {
     CancelDownloads,
     Quit,
     QuitAsks,
+    CloseQuits,
+    CloseAsks,
     Viewport,
     Other,
     Mouse,
@@ -1576,6 +1579,7 @@ fn input_cases(input: &Input) -> Vec<Case> {
         Input::Press | Input::Click(_) | Input::Wheel { .. } | Input::ScrolledTo { .. } => {
             vec![Case::Mouse]
         }
+        Input::Close => vec![Case::CloseQuits, Case::CloseAsks],
         Input::Viewport(_) => vec![Case::Viewport],
         Input::Other => vec![Case::Other],
         Input::Deadline => vec![Case::DeadlineSamePattern, Case::DeadlineOtherPattern],
@@ -1602,6 +1606,7 @@ fn sample_inputs() -> Vec<Input> {
     vec![
         Input::Key {
             key: plain(KeyCode::Enter),
+            held: Held::No,
             selected: Selected::Nothing,
         },
         Input::Press,
@@ -1615,6 +1620,7 @@ fn sample_inputs() -> Vec<Input> {
             first: 1,
             whole: 1,
         },
+        Input::Close,
         Input::Viewport(Viewport::default()),
         Input::Other,
         Input::Deadline,
@@ -1918,6 +1924,9 @@ fn classified() -> Vec<(PhaseKind, Case, &'static str)> {
         C::QuitAsks,
         "in the TUI: q_asks_before_stopping_a_download_and_ctrl_c_does_not",
     );
+    for case in [C::CloseQuits, C::CloseAsks] {
+        each(&all, case, "closing_the_window_asks_what_q_asks");
+    }
     each(&all, C::Quit, "ctrl_c_quits_from_the_download_button");
     table
 }
@@ -2509,6 +2518,7 @@ fn a_pending_poll_wakes_for_whatever_apply_set() {
     };
     let key = |code| Input::Key {
         key: Key::new(code, Modifiers::NONE),
+        held: Held::No,
         selected: Selected::Nothing,
     };
     let (mut h, _fake) = {

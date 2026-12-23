@@ -9,7 +9,7 @@ use assert_fs::TempDir;
 
 use super::*;
 use crate::app::downloads::{DownloadEnd, DownloadOutcome, EntryDownload, SetOf};
-use crate::app::driver::STOP_WAIT;
+use crate::app::driver::{CLOSES_AFTER, Question, QuitBy, STOP_WAIT};
 use crate::app::scroll::Wheel;
 use crate::app::sheet::{
     About, Offer, PlannedSet, PreviewLine, Sheet, SheetOutcome, SheetSettings, StartRefusal, What,
@@ -397,6 +397,211 @@ async fn n_and_esc_stay_and_change_nothing() {
         assert_eq!(h.app().focus(), Focus::History);
         assert_eq!(h.download(0).state_name(), "Growing");
     }
+}
+
+/// Closing the app's window beside `q`, by what is asked when it comes: with a
+/// question from either, each says yes. `None` is that the app quits.
+#[tokio::test(start_paused = true)]
+async fn closing_the_window_asks_what_q_asks() {
+    const BY_Q: Question = Question::Quit(QuitBy::Key);
+    const BY_CLOSING: Question = Question::Quit(QuitBy::Window);
+    let key = |c| Input::Key {
+        key: plain(KeyCode::Char(c)),
+        held: Held::No,
+        selected: Selected::Nothing,
+    };
+    for (asked, q, closing) in [
+        (None, Some(BY_Q), Some(BY_CLOSING)),
+        (Some(Question::ClearMarks), Some(BY_Q), Some(BY_CLOSING)),
+        (Some(BY_Q), None, None),
+        (Some(BY_CLOSING), None, None),
+    ] {
+        for (input, want) in [(key('q'), q), (Input::Close, closing)] {
+            let name = format!("{} with {asked:?}", input_name(&input));
+            let dir = TempDir::new().unwrap();
+            let mut h = Harness::half_saved(dir.path()).await;
+            h.mark("d/whole-1").await;
+            match asked {
+                None => {}
+                Some(Question::ClearMarks) => {
+                    h.press(KeyCode::Esc).await;
+                }
+                Some(BY_Q) => {
+                    h.press(KeyCode::Char('q')).await;
+                }
+                Some(BY_CLOSING) => assert_eq!(h.feed(Input::Close), Flow::Continue),
+            }
+            assert_eq!(h.app().view().asked(), asked, "{name}");
+            tokio::time::advance(CLOSES_AFTER).await;
+            let flow = h.feed(input);
+            match want {
+                None => assert_eq!(flow, Flow::Quit, "{name}"),
+                Some(_) => {
+                    assert_eq!(flow, Flow::Continue, "{name}");
+                    assert_eq!(h.app().view().asked(), want, "{name}");
+                    assert_eq!(h.app().view().marks().total().objects, 1, "{name}");
+                }
+            }
+        }
+    }
+
+    // The question goes with the last download, and then there is none to ask.
+    let dir = TempDir::new().unwrap();
+    let mut h = Harness::half_saved(dir.path()).await;
+    h.feed(Input::Close);
+    h.fixture().s3.release.notify_one();
+    h.until_ended().await;
+    assert_eq!(h.app().view().asked(), None);
+    assert_eq!(h.feed(Input::Close), Flow::Quit);
+}
+
+/// The act that asked goes on by itself, and answers nothing: a key held down,
+/// and a double click on the close button.
+#[tokio::test(start_paused = true)]
+async fn no_question_is_answered_by_the_act_that_asked_it() {
+    let press = |code, held| Input::Key {
+        key: plain(code),
+        held,
+        selected: Selected::Nothing,
+    };
+    let (q, n) = (KeyCode::Char('q'), KeyCode::Char('n'));
+    let by_q = Some(Question::Quit(QuitBy::Key));
+    let by_closing = Some(Question::Quit(QuitBy::Window));
+
+    // The key that asked, and any other that is still down.
+    for (asks, asked, repeats) in [
+        (press(q, Held::No), by_q, q),
+        (
+            press(KeyCode::Esc, Held::No),
+            Some(Question::ClearMarks),
+            KeyCode::Esc,
+        ),
+        (Input::Close, by_closing, KeyCode::Char('y')),
+        (Input::Close, by_closing, q),
+        (Input::Close, by_closing, KeyCode::Down),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let mut h = Harness::half_saved(dir.path()).await;
+        h.mark("d/whole-1").await;
+        assert_eq!(h.feed(asks), Flow::Continue);
+        for _ in 0..30 {
+            assert_eq!(h.feed(press(repeats, Held::Yes)), Flow::Continue);
+            assert_eq!(h.app().view().asked(), asked, "held {repeats:?}");
+            tokio::time::advance(Duration::from_millis(30)).await;
+        }
+        assert_eq!(h.app().view().marks().total().objects, 1);
+    }
+
+    // The press that answered: its repeats type nothing, close no sheet and ask
+    // nothing. The next press is as ever.
+    let dir = TempDir::new().unwrap();
+    let mut h = Harness::half_saved(dir.path()).await;
+    h.press(KeyCode::Char('d')).await;
+    for code in [n, KeyCode::Esc] {
+        h.feed(Input::Close);
+        h.feed(press(code, Held::No));
+        h.feed(press(code, Held::Yes));
+        assert_eq!(h.app().view().asked(), None);
+        assert!(h.app().sheet().is_some(), "held {code:?}");
+    }
+    h.feed(press(KeyCode::Esc, Held::No));
+    assert!(h.app().sheet().is_none());
+    // With no question about, a held key does what it does each time.
+    h.focus_on(Focus::Pattern).await;
+    h.feed(press(n, Held::No));
+    h.feed(press(n, Held::Yes));
+    assert_eq!(h.app().pattern().value(), "d/*nn");
+
+    // `q` is another act than closing, and so says yes at once.
+    for (asks, closes_at) in [
+        (Input::Close, CLOSES_AFTER),
+        (press(q, Held::No), CLOSES_AFTER),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let mut h = Harness::half_saved(dir.path()).await;
+        assert_eq!(h.feed(asks), Flow::Continue);
+        let asked = h.app().view().asked();
+        tokio::time::advance(closes_at - Duration::from_millis(1)).await;
+        assert_eq!(h.feed(Input::Close), Flow::Continue);
+        assert_eq!(h.app().view().asked(), asked);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(h.feed(Input::Close), Flow::Quit);
+    }
+    let dir = TempDir::new().unwrap();
+    let mut h = Harness::half_saved(dir.path()).await;
+    h.feed(Input::Close);
+    assert_eq!(h.feed(press(q, Held::No)), Flow::Quit);
+}
+
+/// A question names its own keys, and Esc and typing don't do what the hints
+/// would say.
+#[tokio::test(start_paused = true)]
+async fn a_question_takes_the_hints_away() {
+    let dir = TempDir::new().unwrap();
+    let mut h = Harness::half_saved(dir.path()).await;
+    h.mark("d/whole-1").await;
+    for sheet in [false, true] {
+        if sheet {
+            h.press(KeyCode::Char('d')).await;
+        }
+        let hints = h.hint_line();
+        assert_ne!(hints, "");
+        h.feed(Input::Close);
+        assert_eq!(h.hint_line(), "");
+        h.press(KeyCode::Char('n')).await;
+        assert_eq!(h.hint_line(), hints);
+    }
+    h.press(KeyCode::Esc).await;
+    h.focus_on(Focus::Results).await;
+    h.press(KeyCode::Esc).await;
+    assert_eq!(h.app().view().asked(), Some(Question::ClearMarks));
+    assert_eq!(h.hint_line(), "");
+}
+
+/// A window can be closed with a text in use, where `q` is typed: `y` answers
+/// that question there, `n` and Esc withdraw it, and none of them does what it
+/// does as ever.
+#[tokio::test(start_paused = true)]
+async fn closings_question_is_answered_in_a_text_and_under_the_sheet() {
+    for sheet in [false, true] {
+        for (code, want) in [
+            (KeyCode::Char('y'), Some(Flow::Quit)),
+            (KeyCode::Char('Y'), Some(Flow::Quit)),
+            (KeyCode::Char('n'), Some(Flow::Continue)),
+            (KeyCode::Esc, Some(Flow::Continue)),
+            // Text, here and in the sheet's To.
+            (KeyCode::Char('q'), None),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let mut h = Harness::half_saved(dir.path()).await;
+            h.focus_on(Focus::Pattern).await;
+            if sheet {
+                h.press(KeyCode::Tab).await;
+                h.press(KeyCode::Enter).await;
+                h.press(KeyCode::Down).await;
+            }
+            let text = |h: &Harness<_>| match h.app().sheet() {
+                Some(_) => h.sheet_value(Field::To),
+                None => h.app().pattern().value().to_owned(),
+            };
+            let before = text(&h);
+            assert_eq!(h.feed(Input::Close), Flow::Continue);
+            h.send_key(plain(code));
+            let flow = h.step().await.flow;
+            assert_eq!(flow, want.unwrap_or(Flow::Continue), "{code:?}");
+            assert_eq!(h.app().sheet().is_some(), sheet, "{code:?}");
+            assert_eq!(text(&h) == before, want.is_some(), "{code:?}");
+            assert_eq!(h.app().view().asked(), None, "{code:?}");
+        }
+    }
+
+    // `q`'s own question doesn't name `y`, so there it is text.
+    let dir = TempDir::new().unwrap();
+    let mut h = Harness::half_saved(dir.path()).await;
+    h.press(KeyCode::Char('q')).await;
+    h.send_key(plain(KeyCode::Char('y')));
+    assert_eq!(h.step().await.flow, Flow::Continue);
+    assert_eq!(h.app().pattern().value(), "d/*y");
 }
 
 /// D9.

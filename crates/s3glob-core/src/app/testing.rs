@@ -102,6 +102,7 @@ pub fn input_name(input: &Input) -> &'static str {
         Input::Key { .. } => "key",
         Input::Press | Input::Click(_) | Input::Wheel { .. } | Input::ScrolledTo { .. } => "mouse",
         Input::Viewport(_) | Input::Other => "other",
+        Input::Close => "close",
         Input::Deadline => "deadline",
         Input::Query(QueryEvent::Matches(_)) => "matches",
         Input::Query(QueryEvent::ListingFailed { .. }) => "listing_failed",
