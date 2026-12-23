@@ -662,6 +662,10 @@ const UNSEEN: &[(&str, &str)] = &[
         "Keys only a terminal has (Meta apart from Alt)",
         "gpui has no such key to send",
     ),
+    (
+        "What To starts as",
+        "a case's app is started by nothing: `launch.rs` and `tests.rs` have it",
+    ),
     ("More rows than fit", LISTS),
     ("A key too long for its pane", LISTS),
     ("The mouse under an open sheet", MOUSE),

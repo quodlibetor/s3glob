@@ -14,6 +14,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
 use super::*;
+use crate::app::sheet::SheetSettings;
 use crate::app::status::refusal_line;
 use crate::download::fake::FakeS3;
 use crate::options::{GuiOpts, split_pattern};
@@ -45,6 +46,7 @@ fn an_app_starts_with_what_was_asked_for() {
         access,
         log,
         keymap,
+        sheet_settings,
     } = connected(Access::Profile("work".to_owned()));
     assert_eq!((bucket.as_str(), glob.as_str()), ("bkt", "a/*"));
     assert_eq!(cache.identity(), objects.identity());
@@ -53,6 +55,7 @@ fn an_app_starts_with_what_was_asked_for() {
     assert_eq!(access, Access::Profile("work".to_owned()));
     assert_eq!(log, Some(PathBuf::from("a-log")));
     assert_eq!(keymap, Keymap::Mac);
+    assert_eq!(sheet_settings, SheetSettings::default());
     assert_eq!(Access::of(&options(&[])), Access::Usual);
     assert_eq!(
         Access::of(&options(&["--no-sign-request"])),

@@ -987,8 +987,8 @@ impl QueryView {
 }
 
 /// What a [`Driver`] starts from. An app gets one from `connect::Connected`, and
-/// can't make or change one, so its listings, its downloads and its glob are of
-/// one bucket.
+/// can't make one, or change what it lists and downloads from, so its listings,
+/// its downloads and its glob are of one bucket.
 pub struct Config<S> {
     /// What queries list.
     pub(crate) cache: Arc<Cache<S>>,
@@ -1007,12 +1007,21 @@ pub struct Config<S> {
     pub(crate) log: Option<PathBuf>,
     /// Whose keys edit the texts.
     pub(crate) keymap: Keymap,
+    /// What the first download sheet opens with.
+    pub(crate) sheet_settings: SheetSettings,
 }
 
 impl<S> Config<S> {
     /// The bucket's name.
     pub fn bucket(&self) -> &str {
         &self.bucket
+    }
+
+    /// With `to` in the first download sheet's To, which is
+    /// [`sheet::HERE`] without this.
+    pub fn saving_to(mut self, to: String) -> Self {
+        self.sheet_settings.set_to(&to);
+        self
     }
 }
 
@@ -1178,6 +1187,7 @@ impl<S: PageSource> Driver<S> {
             access,
             log,
             keymap,
+            sheet_settings,
         } = config;
         let session = Session::new(
             Arc::clone(&cache),
@@ -1214,7 +1224,7 @@ impl<S: PageSource> Driver<S> {
             error_policy,
             objects,
             max_parallelism,
-            sheet_settings: SheetSettings::default(),
+            sheet_settings,
             next_id: 0,
             finishing: FuturesUnordered::new(),
             past,

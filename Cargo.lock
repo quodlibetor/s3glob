@@ -7409,6 +7409,7 @@ dependencies = [
  "anyhow",
  "assert_fs",
  "clap",
+ "dirs",
  "embed-resource",
  "futures",
  "gpui",

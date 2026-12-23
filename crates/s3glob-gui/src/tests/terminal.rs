@@ -13,7 +13,7 @@ use assert_fs::TempDir;
 use rustix::process::{ioctl_tiocsctty, setsid};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 
-use crate::terminal;
+use crate::launch;
 
 /// Set in the process that is the app.
 const SAID: &str = "S3GLOB_GUI_TEST_SAID";
@@ -40,9 +40,13 @@ fn wait_for(what: &str, path: &std::path::Path) -> String {
 }
 
 #[test]
-fn a_program_that_asks_finds_no_terminal_and_the_shell_keeps_the_app() {
+fn a_terminal_is_seen_then_left_to_the_shell_which_keeps_the_app() {
     if let Some(said) = std::env::var_os(SAID) {
-        terminal::leave().unwrap();
+        let (has_terminal, left) = launch::ask_then_leave();
+        left.unwrap();
+        // It was asked before it was left, and afterwards there is none.
+        assert!(has_terminal);
+        assert!(!launch::ask_then_leave().0);
         // As the SDK runs one, whose input is the app's.
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let output = runtime.block_on(async {

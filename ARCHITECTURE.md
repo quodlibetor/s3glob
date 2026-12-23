@@ -3759,7 +3759,8 @@ an X11 display.
 
 **`s3glob gui [bucket[/glob]] [global flags]`** looks for `s3glob-gui`
 beside its own executable, then on `PATH`, where a relative entry is passed
-over, and runs it with the same arguments. An argument that is no option can be
+over, and runs it with the same arguments, after one that says who started it
+(*Downloading*, *Where To starts*). An argument that is no option can be
 `gui` too, so `gui::arguments` finds the subcommand by parsing. That program's
 command line is `options::GuiOpts`, in the core, so that the test of `arguments`
 parses its result with it. It takes an option given twice, since `s3glob` takes
@@ -4626,7 +4627,8 @@ dialog, and has a minute. So the attempt stops before the first request that cou
   with the helper left to end by itself.
 - **A helper of a window finds no terminal**, since there is none that could be lent: the shell
   that started the window reads it again, or waits for the window. So before anything else
-  `s3glob-gui` leaves it (`terminal::leave`): its input becomes `/dev/null`, and it gives up
+  `s3glob-gui` leaves it (`terminal::leave`, by way of `launch::ask_then_leave`, which first asks
+  whether there is one): its input becomes `/dev/null`, and it gives up
   its controlling terminal (`TIOCNOTTY`). What it starts inherits both. A helper that reads its
   input gets its end at once, and one that opens `/dev/tty` an error, where it would else take
   the shell's keys, or, in a background job, be stopped until its minute is over. A process that
@@ -5612,6 +5614,7 @@ are the system's (`keys::is_systems`).
 | Rule | Decider |
 | --- | --- |
 | Which program `s3glob gui` runs | `gui::program`, in the root package |
+| What To starts as | `launch::first_to`, in `s3glob-gui` (*Downloading § The sheet*) |
 
 | Invariant | Enforced by |
 | --- | --- |
@@ -5629,6 +5632,7 @@ is no difference: in both it leaves the selection.
 | The clipboard's keys while a question is up or a mark was refused | any key withdraws it, and Ctrl-C quits | they leave it there: they are no key of the core's |
 | Keys in a text box | emacs's and a shell's, and what terminals send for each system's | each system's own too, by *The keys*: selecting, undo, the clipboard |
 | To, when the sheet opens | its text is replaced by typing, Left moves back from its end, and Backspace deletes a character there | the same text is selected, so Left goes to its start and Backspace deletes it all |
+| What To starts as | `.` | the same, or the Downloads folder's whole path in an app that was not started from a command line (*Downloading § The sheet*) |
 | Down, Right and Left that leave a text box | with any modifiers | with none |
 | A copied key with a character that isn't drawn | has `�` for it, as on the screen | has the character |
 | A dead key, on Windows | the terminal composes it | composes in a text box. From the results `^` then `e` starts a glob with `^e` |
@@ -7758,7 +7762,7 @@ stored focus, is drawn plain.
 | Field | Values | First value |
 | --- | --- | --- |
 | What | while the query lists: matches so far; all, with later matches; the selected row. Once it has ended: all matches, or "matches found" when the listing was not whole; the selected row. Last, "N marked" when there are marks | the matches, or "N marked" as `sheet::offer` decides (*Marking files § Downloading marked files*) |
-| To | a `LineBox`: a directory, relative to where `s3glob` was started | `.` |
+| To | a `LineBox`: a directory; a relative one is relative to where the app was started | *Where To starts* |
 | Paths | from first glob, absolute, shortest: `dl`'s `--path-mode` | from first glob, `dl`'s default |
 | Flatten | no, yes: `dl`'s `--flatten` | no |
 
@@ -7787,6 +7791,34 @@ To, Paths and Flatten keep their values from the last download started in
 this TUI, so a second download to the same place is `d`, Enter again. What
 starts where `sheet::offer` says and never at the last download's: a kept
 "selected row" would silently download one file of many.
+
+**Where To starts** goes by how the app was started. From a command line it is
+`.`, the directory the person is in. An app that was opened otherwise is in a
+directory that nobody chose (`/` on macOS, the program's folder on Windows,
+usually the home on Linux), so there To is a whole path:
+
+| The app | To starts as |
+| --- | --- |
+| `s3glob tui`, `s3glob gui`, or `s3glob-gui` with a controlling terminal | `.` |
+| otherwise | the system's Downloads folder: `~/Downloads` on macOS, the Known Folder `Downloads` on Windows, `XDG_DOWNLOAD_DIR` of `user-dirs.dirs` on Linux |
+| and the system names none | the home |
+| and there is no home | `.` |
+
+A folder whose path is relative, or isn't UTF-8, counts as not named, since To
+holds text. One that isn't there is made as files arrive, but Windows doesn't
+name a Downloads folder that is missing or can't be reached, so there To is the
+home. Downloading there overwrites as anywhere, and the sheet says so.
+
+A controlling terminal is one that `/dev/tty` opens. A desktop that passes its
+own on to what it launches therefore makes a clicked app start at `.`.
+
+`launch::first_to`, in `s3glob-gui`, decides, from a `Launch` of those facts.
+The window gives the answer to the driver with `Config::saving_to`; the TUI
+keeps the default. `s3glob gui` says that it started the program with the
+hidden flag `--started-by-s3glob`, because on Windows no console tells: there
+`s3glob-gui` typed by itself starts in Downloads too. A flag is inherited by
+nothing that the app starts. Elsewhere the program also asks whether `/dev/tty`
+opens, before it leaves the terminal (`launch::ask_then_leave`).
 
 **Typing in To replaces the text it opened with**, which is drawn reversed
 until then: with the cursor after `.`, typing `out` would otherwise name

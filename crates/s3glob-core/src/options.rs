@@ -389,7 +389,15 @@ pub struct GuiOpts {
 
     #[clap(flatten)]
     pub global: GlobalOpts,
+
+    /// `s3glob gui` started the program. It is an argument, so that nothing
+    /// that the app starts inherits it.
+    #[arg(long = STARTED_BY_S3GLOB, hide = true)]
+    pub started_by_s3glob: bool,
 }
+
+/// The long name of the flag behind [`GuiOpts::started_by_s3glob`].
+pub const STARTED_BY_S3GLOB: &str = "started-by-s3glob";
 
 /// Why an argument is no bucket and glob.
 pub const BAD_PATTERN: &str =

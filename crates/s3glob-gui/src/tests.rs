@@ -23,7 +23,7 @@ use gpui::{
 use gpui_component::Root;
 use s3glob::app::driver::{Config, DOUBLE_CLICK, Driver, Input};
 use s3glob::app::key::{Key, KeyCode, Modifiers};
-use s3glob::app::sheet::Field;
+use s3glob::app::sheet::{self, Field};
 use s3glob::app::start::StartViewport;
 use s3glob::app::state::Focus;
 use s3glob::app::testing::{
@@ -44,6 +44,7 @@ use tokio::runtime::{Handle, Runtime};
 
 use crate::keys::keymap;
 use crate::keys::tests::stroke_of;
+use crate::launch::{self, Launch};
 use crate::page::Feed;
 use crate::screen::Screen;
 use crate::shell::{Asked, Close, Exit, Hide, Host, Minimize, Quit, Shell};
@@ -160,7 +161,8 @@ impl Exits {
 fn host(runtime: Handle) -> (Host, Exits) {
     let exits = Exits::default();
     let seen = exits.clone();
-    let host = Host::new(runtime, move |exit, _| seen.0.borrow_mut().push(exit));
+    let here = sheet::HERE.to_owned();
+    let host = Host::new(runtime, here, move |exit, _| seen.0.borrow_mut().push(exit));
     (host, exits)
 }
 
@@ -365,8 +367,11 @@ fn an_argument_that_cannot_be_opened_is_kept_with_the_reason() {
             "“arn:aws:s3:::b” is not a bucket s3glob can open",
         ),
     ] {
-        let GuiOpts { pattern, global } =
-            GuiOpts::parse_from(["s3glob-gui", "--no-sign-request", argument]);
+        let GuiOpts {
+            pattern,
+            global,
+            started_by_s3glob: _,
+        } = GuiOpts::parse_from(["s3glob-gui", "--no-sign-request", argument]);
         let asked = Asked {
             pattern,
             retrier: new_retrier(&global).unwrap(),
@@ -997,6 +1002,55 @@ fn wait_outside(what: &str, mut done: impl FnMut() -> bool) {
         std::thread::sleep(Duration::from_millis(5));
     }
     panic!("never: {what}");
+}
+
+#[tokio::test]
+async fn a_clicked_apps_sheet_saves_to_downloads_by_its_whole_path() {
+    let dir = TempDir::new().unwrap();
+    // Not there yet.
+    let downloads = dir.path().join("Downloads");
+    let to = launch::first_to(&Launch {
+        by_s3glob: false,
+        has_terminal: false,
+        downloads: Some(downloads.clone()),
+        home: Some(dir.path().to_owned()),
+    });
+    let clock: Arc<dyn Clock> = Arc::new(WallClock);
+    let cache = Arc::new(Cache::new(pages_of_100(&["d/whole-1"]), Arc::clone(&clock)));
+    let s3 = FakeS3::default();
+    let policy = ErrorPolicy::KeepGoing;
+    let config = testing::config(&cache, &s3, "bkt", "d/*", glob_options(100), policy, None);
+    let host = Host::new(Handle::current(), to, |_, _| {});
+    let (mut cx, _screen) = open(config, clock, host, Feed::Loop);
+    let cx = &mut cx;
+    read_aloud(cx);
+    wait_for(cx, "Results: d/* · 1").await;
+    press(cx, KeyCode::Tab);
+    press(cx, KeyCode::Enter);
+
+    let whole = downloads.to_str().unwrap();
+    let saved = downloads.join("whole-1");
+    let lines = Seen::of(cx).lines();
+    let at = lines.iter().position(|line| line == "Download").unwrap();
+    // No line under To names a directory: the box says it all.
+    assert_eq!(
+        lines[at + 2..at + 8],
+        [
+            format!("To  [{whole}]"),
+            "Paths  from first glob".to_owned(),
+            "Flatten  no".to_owned(),
+            "1 object · 0 B".to_owned(),
+            "Overwrites files already there.".to_owned(),
+            format!("→ {}", saved.to_str().unwrap()),
+        ]
+    );
+    assert!(!downloads.exists());
+
+    press(cx, KeyCode::Enter);
+    wait(cx, |_| {
+        std::fs::read(&saved).is_ok_and(|body| body == b"whole")
+    })
+    .await;
 }
 
 /// How an app ends in which a download runs and a search still lists.

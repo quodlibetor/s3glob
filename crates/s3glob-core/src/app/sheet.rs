@@ -24,7 +24,8 @@ use crate::glob_matcher::PrefixResult;
 use crate::object::S3Object;
 use crate::path_mode::PathMode;
 
-/// What the sheet opens with: the last started download's.
+/// What the sheet opens with: the last started download's, or before any the
+/// defaults, whose To the app can set (`Config::saving_to`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SheetSettings {
     to: String,
@@ -32,17 +33,19 @@ pub(crate) struct SheetSettings {
     flatten: bool,
 }
 
+/// To's text for the directory that the app was started in.
+pub const HERE: &str = ".";
+
 impl Default for SheetSettings {
     fn default() -> Self {
         SheetSettings {
-            to: ".".to_owned(),
+            to: HERE.to_owned(),
             paths: PathMode::FromFirstGlob,
             flatten: false,
         }
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
 impl SheetSettings {
     pub(super) fn set_to(&mut self, to: &str) {
         to.clone_into(&mut self.to);

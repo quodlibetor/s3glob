@@ -160,6 +160,7 @@ impl<S: PageSource + 'static> Screen<S> {
         let room = Room::new(window.scale_factor());
         let driver = {
             let _entered = host.runtime.enter();
+            let config = config.saving_to(host.first_to.as_ref().to_owned());
             Driver::new(config, room.viewport())
         };
         let at_quit = cx.on_app_quit(|this, _| {

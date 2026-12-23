@@ -19,6 +19,7 @@ mod fit;
 #[cfg(unix)]
 mod keeper;
 mod keys;
+mod launch;
 mod list;
 mod page;
 mod screen;
@@ -46,20 +47,31 @@ use s3glob::stop::StopSignals;
 use s3glob::{message_err, progress};
 use tokio::runtime::Runtime;
 
+use launch::Launch;
 use shell::{Asked, Exit, Host, Shell};
 
 fn main() -> ExitCode {
-    let GuiOpts { pattern, global } = GuiOpts::parse();
+    let GuiOpts {
+        pattern,
+        global,
+        started_by_s3glob,
+    } = GuiOpts::parse();
     setup_logging(global.log_directive());
     let _ = MESSAGE_LEVEL.set(global.message_level());
     #[cfg(unix)]
-    if let Err(err) = terminal::leave() {
+    let (has_terminal, left) = launch::ask_then_leave();
+    #[cfg(unix)]
+    if let Err(err) = left {
         // The window is of use without.
         tracing::debug!("the terminal could not be left: {err}");
     }
+    // There is none to ask about.
+    #[cfg(not(unix))]
+    let has_terminal = false;
+    let first_to = launch::first_to(&Launch::here(started_by_s3glob, has_terminal));
     // The window shows a download's progress, so no bar may draw on stderr.
     progress::init_hidden();
-    match run(pattern, global) {
+    match run(pattern, global, first_to) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             print(&err);
@@ -83,7 +95,7 @@ fn fail(err: &anyhow::Error) -> ! {
 
 /// Open the window, and return when the app has quit, unless the platform ends
 /// the process then, as macOS does.
-fn run(pattern: Option<String>, global: GlobalOpts) -> anyhow::Result<()> {
+fn run(pattern: Option<String>, global: GlobalOpts, first_to: String) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     display::check(&gpui::GraphicalEnvironment::detect())?;
     // gpui has the main thread, so nothing runs on this one: what needs it
@@ -106,13 +118,17 @@ fn run(pattern: Option<String>, global: GlobalOpts) -> anyhow::Result<()> {
     let retrier = new_retrier(&global)?;
     let quits = Rc::new(Cell::new(false));
     let quit = Rc::clone(&quits);
-    let host = Host::new(runtime.handle().clone(), move |exit, cx| match exit {
-        Exit::Quit => {
-            quit.set(true);
-            cx.quit();
-        }
-        Exit::Stopped(signal) => fail(&signal.into()),
-    });
+    let host = Host::new(
+        runtime.handle().clone(),
+        first_to,
+        move |exit, cx| match exit {
+            Exit::Quit => {
+                quit.set(true);
+                cx.quit();
+            }
+            Exit::Stopped(signal) => fail(&signal.into()),
+        },
+    );
     let asked = Asked {
         pattern,
         opts: global,

@@ -23,6 +23,7 @@ use tracing::debug;
 
 use crate::app::driver::Config;
 use crate::app::line_edit::Keymap;
+use crate::app::sheet::SheetSettings;
 use crate::cache::Cache;
 use crate::credential_process::Helper;
 use crate::listing::{BucketIdentity, PageError, PageRequest, PageSource as _};
@@ -88,6 +89,7 @@ impl Connected {
             access,
             log,
             keymap,
+            sheet_settings: SheetSettings::default(),
         }
     }
 }

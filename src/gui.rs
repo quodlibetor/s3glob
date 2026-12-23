@@ -7,6 +7,7 @@ use std::process::Command as Program;
 
 use anyhow::{Context as _, Result};
 use clap::Parser as _;
+use s3glob::options::STARTED_BY_S3GLOB;
 
 use crate::{Command, Opts, message_err};
 
@@ -75,7 +76,8 @@ fn can_run(program: &Path) -> bool {
     program.is_file()
 }
 
-/// `argv`, which parsed as `gui`, without its first word and `gui` itself.
+/// What `s3glob-gui` is given: that this program started it, then `argv`,
+/// which parsed as `gui`, without its first word and `gui` itself.
 /// An option's value can be `gui` too: the subcommand is the first word that
 /// makes the words up to it parse as one.
 fn arguments(argv: impl Iterator<Item = OsString>) -> Vec<OsString> {
@@ -84,15 +86,20 @@ fn arguments(argv: impl Iterator<Item = OsString>) -> Vec<OsString> {
         Opts::try_parse_from(&argv[..=i])
             .is_ok_and(|opts| matches!(opts.command, Command::Gui { pattern: _ }))
     });
-    argv.into_iter()
+    let words = argv
+        .into_iter()
         .enumerate()
         .filter(|(i, _)| *i > 0 && Some(*i) != gui)
-        .map(|(_, word)| word)
+        .map(|(_, word)| word);
+    // First, where no `--` of the person's can make a pattern of it.
+    std::iter::once(format!("--{STARTED_BY_S3GLOB}").into())
+        .chain(words)
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use clap::CommandFactory as _;
     use rstest::rstest;
     use s3glob::options::GuiOpts;
 
@@ -109,10 +116,15 @@ mod tests {
     #[case(&["gui", "--fail-fast", "x", "--no-fail-fast"], &["--fail-fast", "x", "--no-fail-fast"])]
     #[case(&["-vv", "gui", "x"], &["-vv", "x"])]
     #[case(&["gui", "x", "-v", "-v"], &["x", "-v", "-v"])]
-    fn the_other_program_gets_every_argument_but_gui(#[case] argv: &[&str], #[case] want: &[&str]) {
+    #[case(&["gui", "--", "x"], &["--", "x"])]
+    fn the_other_program_is_told_who_started_it_and_gets_every_argument_but_gui(
+        #[case] argv: &[&str],
+        #[case] want: &[&str],
+    ) {
         let argv = || ["s3glob"].iter().chain(argv).map(OsString::from);
         let given = arguments(argv());
-        assert_eq!(given, want);
+        assert_eq!(given[0], "--started-by-s3glob");
+        assert_eq!(given[1..], *want);
 
         // That program accepts them, and reads them as this one does.
         let program = [OsString::from("s3glob-gui")];
@@ -122,7 +134,16 @@ mod tests {
             panic!("no gui: {here:?}");
         };
         assert_eq!(there.pattern, pattern);
+        assert!(there.started_by_s3glob);
         assert_eq!(format!("{:?}", there.global), format!("{:?}", here.global));
+    }
+
+    #[test]
+    fn who_started_the_other_program_is_no_documented_option() {
+        let help = GuiOpts::command().render_long_help().to_string();
+        assert!(help.contains("--no-sign-request"), "{help}");
+        assert!(!help.contains(STARTED_BY_S3GLOB), "{help}");
+        assert!(!GuiOpts::parse_from(["s3glob-gui"]).started_by_s3glob);
     }
 
     /// A file that can be run, or can't, as `s3glob-gui` in a new `dir`.

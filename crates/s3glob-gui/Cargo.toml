@@ -35,6 +35,8 @@ x11 = ["gpui_platform/x11"]
 s3glob-core = { path = "../s3glob-core" }
 anyhow.workspace = true
 clap.workspace = true
+# The system's Downloads folder, which can be moved.
+dirs = "6"
 # Exact, all three: the toolkit is young, and an upgrade should be read before
 # it is taken. They are released together.
 gpui = { version = "=0.3.0", default-features = false, features = [

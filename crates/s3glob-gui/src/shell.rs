@@ -50,14 +50,20 @@ type End = dyn Fn(Exit, &App);
 #[derive(Clone)]
 pub struct Host {
     pub runtime: Handle,
+    /// What the first download sheet's To starts as.
+    pub first_to: Rc<str>,
     exit: Rc<End>,
 }
 
 impl Host {
     /// `exit` is an [`End`].
-    pub fn new(runtime: Handle, exit: impl Fn(Exit, &App) + 'static) -> Self {
+    pub fn new(runtime: Handle, first_to: String, exit: impl Fn(Exit, &App) + 'static) -> Self {
         let exit = Rc::new(exit);
-        Host { runtime, exit }
+        Host {
+            runtime,
+            first_to: first_to.into(),
+            exit,
+        }
     }
 
     pub fn exit(&self, exit: Exit, cx: &App) {

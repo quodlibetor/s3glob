@@ -23,7 +23,7 @@ use super::input::{HasMarks, Hint, HistoryAt, KeyClass, LiveDownload, Panes, Res
 use super::input::{ResultsShow, hints};
 use super::key::{Key, KeyCode, Modifiers};
 use super::line_edit::Keymap;
-use super::sheet::{self, Field, StartRefusal};
+use super::sheet::{self, Field, SheetSettings, StartRefusal};
 use super::state::{App, Focus, LimitShown};
 use super::status::Fit;
 use crate::cache::Cache;
@@ -64,6 +64,7 @@ pub fn config<S>(
         access: Access::Unsigned,
         log,
         keymap: Keymap::Terminal,
+        sheet_settings: SheetSettings::default(),
     }
 }
 
