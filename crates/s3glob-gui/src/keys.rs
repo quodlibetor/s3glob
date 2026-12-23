@@ -3,7 +3,7 @@
 
 use gpui::{Keystroke, OperatingSystem};
 use s3glob::app::key::{Key, KeyCode, Modifiers};
-use s3glob::app::line_edit::is_edit_key;
+use s3glob::app::line_edit::{Keymap, is_edit_key};
 
 /// Whether `stroke` belongs to `os`: the app neither acts on it nor stops it,
 /// so that the platform can. On a Mac what Cmd-H, Cmd-M, Cmd-Q and Cmd-W do
@@ -24,7 +24,9 @@ pub fn is_systems(stroke: &Keystroke, os: OperatingSystem) -> bool {
     let name = stroke.key.as_str();
     let with_alt = alt && !control && !platform;
     match os {
-        OperatingSystem::Mac => platform && key(stroke, os).is_some_and(|key| !is_edit_key(&key)),
+        OperatingSystem::Mac => {
+            platform && key(stroke, os).is_some_and(|key| !is_edit_key(&key, Keymap::Terminal))
+        }
         OperatingSystem::Windows => {
             let alone = !alt && !control && !platform;
             (with_alt && matches!(name, "f4" | "space")) || (alone && name == "f10")
@@ -138,7 +140,7 @@ fn character(name: &str, typed: Option<&str>, modifiers: Modifiers, os: Operatin
         // Option types: on a German layout it is what gives `[`, `{` and `|`.
         // The chords that edit a line keep their meaning.
         (false, true, false) if os == OperatingSystem::Mac => match typed {
-            Some(c) if typed != named && !is_edit_key(&as_key(named)) => {
+            Some(c) if typed != named && !is_edit_key(&as_key(named), Keymap::Terminal) => {
                 let alt = false;
                 Key::new(KeyCode::Char(c), Modifiers { alt, ..modifiers })
             }

@@ -7,6 +7,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use humansize::{FormatSizeOptions, SizeFormatter};
 use num_format::{Locale, ToFormattedString};
+use s3glob::app::line_edit::Keymap;
 use s3glob::columns::{MatchColumns, decimal_format, match_columns};
 use s3glob::connect::{connect, connect_bucket, new_retrier};
 use s3glob::glob_matcher::{
@@ -481,7 +482,7 @@ async fn run_tui(opts: &Opts, pattern: &str, retrier: &mut Option<retry::Retrier
     let log = s3glob::query_log::path(&opts.global);
     let connected = connect(opts.global.clone(), arg, log, retrier).await?;
     let clock: std::sync::Arc<dyn session::Clock> = std::sync::Arc::new(session::WallClock);
-    let config = connected.into_config(std::sync::Arc::clone(&clock));
+    let config = connected.into_config(std::sync::Arc::clone(&clock), Keymap::Terminal);
     tui::run(config, tui::ClipboardEnv::read(), clock).await
 }
 

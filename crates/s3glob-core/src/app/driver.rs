@@ -23,14 +23,15 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 use super::downloads::{self, Download, DownloadOf, EntryDownload, SetOf};
 use super::input::{
     Answer, Click, HistoryAt, KeyOutcome, Pane, Panes, Quit, ResultsAt, ResultsShow, Then, answers,
-    handle_click, handle_key, handle_sheet_key,
+    handle_click, handle_key, handle_sheet_key, pattern_outcome,
 };
 use super::key::Key;
 use super::limit::LimitBox;
+use super::line_edit::{Applied, Keymap, LineBox, TextAct};
 use super::marks::{ListId, Mark, MarkRefusal, MarkedList, Marking, Marks, Source, can_mark};
 use super::scroll::{Height, Move, Scroll, Wheel};
 use super::sheet::{self, About, BoxHolds, Opener, Sheet, SheetSettings, StartRequest};
-use super::state::App;
+use super::state::{App, BoxId};
 use crate::bucket::Bucket;
 use crate::cache::Cache;
 use crate::download::CommonDir;
@@ -481,6 +482,8 @@ pub enum Target {
     Pattern,
     Limit,
     Download,
+    /// The sheet's box: the one place that takes a click while it is open.
+    To,
     Row(RowRef),
     /// The mark of a row of the results.
     Mark(RowRef),
@@ -891,6 +894,14 @@ impl QueryView {
         self.results_row(self.results_scroll().selected.min(last))
     }
 
+    /// The key of the results' selected row, while the row is on screen.
+    pub(super) fn shown_selected_key(&self) -> Option<&str> {
+        if self.results_scroll().off_screen() {
+            return None;
+        }
+        self.selected_row().map(ResultsRow::key)
+    }
+
     /// Apply a key or click that marks: K1 to K4 of ARCHITECTURE.md § TUI §
     /// Marking files § Keys and clicks.
     fn mark(&mut self, marking: Marking) {
@@ -990,6 +1001,8 @@ pub struct Config<S> {
     pub(crate) error_policy: ErrorPolicy,
     /// The query log, `query_log::path`; `None` keeps no history across runs.
     pub(crate) log: Option<PathBuf>,
+    /// Whose keys edit the texts.
+    pub(crate) keymap: Keymap,
 }
 
 impl<S> Config<S> {
@@ -1039,6 +1052,11 @@ pub enum Input {
         held: Held,
         selected: Selected,
     },
+    /// What the app's own text box did to a text, wherever the focus is.
+    Text {
+        text_box: BoxId,
+        act: TextAct,
+    },
     /// The left button went down, anywhere. It withdraws a question and a
     /// refused mark's words, so an app sends it before the press's `Click`.
     Press,
@@ -1077,9 +1095,11 @@ pub enum Input {
 }
 
 /// What the app does after an input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Flow {
     Continue,
+    /// Put this on the clipboard.
+    Copy(String),
     Quit,
 }
 
@@ -1152,6 +1172,7 @@ impl<S: PageSource> Driver<S> {
             glob_options,
             error_policy,
             log,
+            keymap,
         } = config;
         let session = Session::new(
             Arc::clone(&cache),
@@ -1172,7 +1193,7 @@ impl<S: PageSource> Driver<S> {
             }
             None => (None, None),
         };
-        let mut app = App::new(bucket);
+        let mut app = App::new(bucket, keymap);
         app.cache_bytes = cache.stats().stored_bytes;
         app.view.set_viewport(viewport);
         let every = |period| {
@@ -1200,7 +1221,7 @@ impl<S: PageSource> Driver<S> {
         };
         // Row 38: the startup glob is issued as Enter would, cursor at its end.
         if !glob.is_empty() {
-            driver.app.pattern.replace(glob);
+            driver.app.pattern = LineBox::new(glob);
             driver.issue();
             let history = driver.session.history();
             driver.app.view.refresh_history(history);
@@ -1357,6 +1378,7 @@ impl<S: PageSource> Driver<S> {
                     Some(Question::ClearMarks) | None => {}
                 }
                 let App {
+                    keymap,
                     bucket: _,
                     focus,
                     pattern,
@@ -1367,14 +1389,15 @@ impl<S: PageSource> Driver<S> {
                 let outcome = if let Some(open) = sheet {
                     let plan = sheet::plan(open, view);
                     let choices = open.choices(view);
-                    handle_sheet_key(focus, pattern, sheet, choices, plan, key)
+                    handle_sheet_key(focus, pattern, sheet, choices, plan, *keymap, key)
                 } else {
                     let panes = view.panes();
                     let limit = view.limit_box_mut(pattern.value());
-                    handle_key(focus, pattern, limit, panes, key)
+                    handle_key(focus, pattern, limit, panes, *keymap, key)
                 };
                 return self.apply_outcome(outcome, before);
             }
+            Input::Text { text_box, act } => return self.on_text(text_box, act),
             Input::Press => {
                 if self.app.takes_mouse() {
                     self.app.view.asked = None;
@@ -1514,13 +1537,12 @@ impl<S: PageSource> Driver<S> {
                     self.issue();
                 }
             }
-            KeyOutcome::Edited => {
-                if self.app.pattern.value().is_empty() {
-                    self.clear();
-                } else {
-                    self.app.view.debounce.arm();
-                }
+            KeyOutcome::Edited => self.on_edited(),
+            KeyOutcome::Killed(text) => {
+                self.on_edited();
+                return Flow::Copy(text);
             }
+            KeyOutcome::Copy(text) => return Flow::Copy(text),
             KeyOutcome::OpenSheet => self.open_sheet(Opener::Box),
             KeyOutcome::OpenMarkedSheet => self.open_sheet(Opener::Marks),
             // Rows 41 and 42.
@@ -1546,6 +1568,55 @@ impl<S: PageSource> Driver<S> {
         Flow::Continue
     }
 
+    /// The pattern's text changed.
+    fn on_edited(&mut self) {
+        if self.app.pattern.value().is_empty() {
+            self.clear();
+        } else {
+            self.app.view.debounce.arm();
+        }
+    }
+
+    /// Do what the app's box did to the text that it draws. A text that isn't
+    /// shown, or is under the open sheet, stays as it is.
+    fn on_text(&mut self, text_box: BoxId, act: TextAct) -> Flow {
+        let App {
+            keymap: _,
+            bucket: _,
+            focus: _,
+            pattern,
+            cache_bytes: _,
+            sheet,
+            view,
+        } = &mut self.app;
+        let applied = match (text_box, sheet) {
+            (BoxId::To, Some(sheet)) => sheet.act(act),
+            (BoxId::Pattern, None) => pattern.act(act),
+            (BoxId::Limit, None) => match view.limit_box_mut(pattern.value()) {
+                Some(limit) => limit.act(act),
+                None => return Flow::Continue,
+            },
+            (BoxId::To, None) | (BoxId::Pattern | BoxId::Limit, Some(_)) => return Flow::Continue,
+        };
+        match applied {
+            // As a key does. A press that only selects has done it already.
+            Applied::Changed | Applied::Killed(_) => {
+                view.asked = None;
+                view.mark_refused = None;
+            }
+            Applied::Unchanged | Applied::Unbound => return Flow::Continue,
+        }
+        let outcome = match text_box {
+            BoxId::Pattern => pattern_outcome(applied),
+            BoxId::Limit | BoxId::To => KeyOutcome::Nothing,
+        };
+        let before = Before {
+            asked: None,
+            esc: EscDoes::Nothing,
+        };
+        self.apply_outcome(outcome, before)
+    }
+
     /// Rows 39, 40 and 48. A sheet about a search is about the pattern box's
     /// glob, so that is made the current query first. Nothing can issue
     /// another while the sheet is open.
@@ -1560,7 +1631,7 @@ impl<S: PageSource> Driver<S> {
                 self.app.view.debounce.clear();
             }
         }
-        self.app.sheet = Some(Sheet::open(&self.sheet_settings, offer));
+        self.app.sheet = Some(Sheet::open(&self.sheet_settings, offer, self.app.keymap));
     }
 
     /// Row D1.
@@ -1623,10 +1694,14 @@ impl<S: PageSource> Driver<S> {
     /// Apply a click: M8, M16, M18 and M20 of the table in ARCHITECTURE.md §
     /// TUI § The mouse. One on a control or a row that is gone does nothing.
     fn on_click(&mut self, target: Target) -> Flow {
-        if !self.app.takes_mouse() {
+        if let Some(sheet) = &mut self.app.sheet {
+            if target == Target::To {
+                sheet.go_to_to();
+            }
             return Flow::Continue;
         }
         let App {
+            keymap: _,
             bucket: _,
             focus,
             pattern,
@@ -1641,6 +1716,7 @@ impl<S: PageSource> Driver<S> {
                 None => return Flow::Continue,
             },
             Target::Download => Click::Download(pattern),
+            Target::To => return Flow::Continue,
             Target::Row(row) => match view.select_row(row) {
                 Some(pane) => Click::Row(pane),
                 None => return Flow::Continue,

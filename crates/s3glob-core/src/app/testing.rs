@@ -17,6 +17,7 @@ use super::driver::{Config, Driver, Input, Phase};
 use super::input::{HasMarks, Hint, HistoryAt, KeyClass, LiveDownload, Panes, ResultsAt};
 use super::input::{ResultsShow, hints};
 use super::key::{Key, KeyCode, Modifiers};
+use super::line_edit::Keymap;
 use super::sheet::{self, Field, StartRefusal};
 use super::state::{App, Focus, LimitShown};
 use super::status::Fit;
@@ -56,7 +57,13 @@ pub fn config<S>(
         glob_options,
         error_policy,
         log,
+        keymap: Keymap::Terminal,
     }
+}
+
+/// `config` with the keys of an app in a window; [`config`] gives a terminal's.
+pub fn with_keymap<S>(config: Config<S>, keymap: Keymap) -> Config<S> {
+    Config { keymap, ..config }
 }
 
 /// `s3` as the bucket that `arg` names, once it has answered.
@@ -135,6 +142,7 @@ pub struct Step<F> {
 pub fn input_name(input: &Input) -> &'static str {
     match input {
         Input::Key { .. } => "key",
+        Input::Text { .. } => "text",
         Input::Press | Input::Click(_) | Input::Wheel { .. } | Input::ScrolledTo { .. } => "mouse",
         Input::Viewport(_) | Input::Other => "other",
         Input::Close => "close",

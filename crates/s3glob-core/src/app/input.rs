@@ -9,7 +9,7 @@ use super::downloads::EntryDownload;
 use super::driver::QuitBy;
 use super::key::{Key, KeyCode, Modifiers};
 use super::limit::LimitBox;
-use super::line_edit::{Applied, LineBox};
+use super::line_edit::{Applied, Keymap, LineBox};
 use super::marks::Marking;
 use super::scroll::Move;
 use super::sheet::{self, Plan, Sheet, SheetOutcome, StartRefusal, StartRequest, What};
@@ -107,6 +107,10 @@ pub(crate) enum KeyOutcome {
     Nothing,
     /// The pattern's text changed.
     Edited,
+    /// So it did, and this went out of it for the clipboard.
+    Killed(String),
+    /// This went out of another text for the clipboard.
+    Copy(String),
     /// Enter in the pattern box: issue the pattern now.
     RunNow,
     /// Move a pane's selection.
@@ -161,6 +165,8 @@ impl KeyOutcome {
             | KeyOutcome::CancelDownloads => Some(Pane::History),
             KeyOutcome::Nothing
             | KeyOutcome::Edited
+            | KeyOutcome::Killed(_)
+            | KeyOutcome::Copy(_)
             | KeyOutcome::RunNow
             | KeyOutcome::Move(_, _)
             | KeyOutcome::Show(_)
@@ -244,10 +250,11 @@ pub(crate) fn handle_key(
     pattern: &mut LineBox,
     limit: Option<&mut LimitBox>,
     panes: Panes,
+    keymap: Keymap,
     key: Key,
 ) -> KeyOutcome {
     let at = focus.get(LimitShown::of(limit.as_deref()));
-    let outcome = key_outcome(focus, pattern, limit, panes, key);
+    let outcome = key_outcome(focus, pattern, limit, panes, keymap, key);
     match outcome.needs_row() {
         Some(pane) if panes.off_screen(pane) => {
             // All that such an outcome has changed.
@@ -264,6 +271,7 @@ fn key_outcome(
     pattern: &mut LineBox,
     limit: Option<&mut LimitBox>,
     panes: Panes,
+    keymap: Keymap,
     key: Key,
 ) -> KeyOutcome {
     if key.is_ctrl_c() {
@@ -279,19 +287,29 @@ fn key_outcome(
     // A control that went while it had focus doesn't get it back when it
     // comes again: the person has been typing in the pattern box.
     focus.set(at);
-    match (at, key.code) {
+    let code = match at {
+        Focus::Pattern => match leaves_box(&key, keymap) {
+            Some(code) => code,
+            None => return edit(pattern, key, keymap),
+        },
+        // `q` is no edit of a number.
+        Focus::Limit if key.code != KeyCode::Char('q') => match leaves_box(&key, keymap) {
+            Some(code) => code,
+            None => return edit_limit(limit, &key, keymap),
+        },
+        Focus::Limit | Focus::Download | Focus::Results | Focus::History => key.code,
+    };
+    match (at, code) {
         (Focus::Results, KeyCode::Tab) => return KeyOutcome::Pick(Then::Run),
         (_, KeyCode::Tab) => focus.set(at.next(shown)),
         (_, KeyCode::BackTab) => focus.set(at.prev(shown)),
-        // The crossing keys match any modifiers: no line edit binds Down,
-        // and a modified Right at the end has nothing left to move over.
         (Focus::Pattern | Focus::Limit, KeyCode::Down) => {
             focus.set(Focus::Results);
             return KeyOutcome::Move(Pane::Results, Move::Home);
         }
         (Focus::Pattern, KeyCode::Right) if at_end(pattern) => focus.set(at.next(shown)),
         (Focus::Pattern, KeyCode::Enter) => return KeyOutcome::RunNow,
-        (Focus::Pattern, _) => return edit(pattern, key),
+        (Focus::Pattern, _) => return edit(pattern, key, keymap),
         (Focus::Download, KeyCode::Left) => focus.set(at.prev(shown)),
         (Focus::Download, KeyCode::Right) if shown == LimitShown::Yes => {
             focus.set(at.next(shown));
@@ -302,7 +320,7 @@ fn key_outcome(
         (Focus::Download, KeyCode::Enter) => {
             return handle_click(focus, Click::Download(pattern));
         }
-        (Focus::Download, _) => return type_into_pattern(focus, pattern, key),
+        (Focus::Download, _) => return type_into_pattern(focus, pattern, key, keymap),
         (Focus::Limit, code) => {
             // `StoredFocus::get` gives `Limit` only with a box.
             let Some(limit) = limit else {
@@ -310,7 +328,7 @@ fn key_outcome(
             };
             match code {
                 KeyCode::Right if at_end(limit.text()) => focus.set(at.next(shown)),
-                KeyCode::Left if limit.text().cursor() == 0 => focus.set(at.prev(shown)),
+                KeyCode::Left if at_start(limit.text()) => focus.set(at.prev(shown)),
                 KeyCode::Enter => {
                     // The control already shows why a text is refused.
                     if let Ok(raised) = limit.raised() {
@@ -320,7 +338,7 @@ fn key_outcome(
                         return KeyOutcome::Raise(raised);
                     }
                 }
-                _ => limit.apply(&key),
+                _ => return edit_limit(Some(limit), &key, keymap),
             }
         }
         (Focus::Results, KeyCode::Char(' ')) if key.modifiers.at_most_shift() => {
@@ -358,7 +376,7 @@ fn key_outcome(
                     }
                     ResultsShow::Search => return KeyOutcome::OpenSheet,
                 },
-                _ => return type_into_pattern(focus, pattern, key),
+                _ => return type_into_pattern(focus, pattern, key, keymap),
             }
         }
         (Focus::History, code) => {
@@ -392,7 +410,7 @@ fn key_outcome(
                 KeyCode::Char('x') if key.modifiers == Modifiers::NONE => {
                     return KeyOutcome::CancelDownloads;
                 }
-                _ => return type_into_pattern(focus, pattern, key),
+                _ => return type_into_pattern(focus, pattern, key, keymap),
             }
         }
     }
@@ -407,13 +425,15 @@ pub(crate) fn handle_sheet_key(
     open: &mut Option<Sheet>,
     choices: &[What],
     plan: Result<Plan, StartRefusal>,
+    keymap: Keymap,
     key: Key,
 ) -> KeyOutcome {
     let Some(sheet) = open else {
         return KeyOutcome::Nothing;
     };
-    let outcome = match sheet::handle_key(sheet, choices, plan, key) {
+    let outcome = match sheet::handle_key(sheet, choices, plan, keymap, key) {
         SheetOutcome::Stay => return KeyOutcome::Nothing,
+        SheetOutcome::Copy(text) => return KeyOutcome::Copy(text),
         SheetOutcome::Quit => return KeyOutcome::Quit(Quit::Now),
         SheetOutcome::Close => KeyOutcome::Nothing,
         SheetOutcome::Start(request) => {
@@ -421,7 +441,7 @@ pub(crate) fn handle_sheet_key(
             focus.set(Focus::History);
             KeyOutcome::StartDownload(request)
         }
-        SheetOutcome::Type => type_into_pattern(focus, pattern, key),
+        SheetOutcome::Type => type_into_pattern(focus, pattern, key, keymap),
     };
     *open = None;
     outcome
@@ -465,25 +485,80 @@ pub(super) fn answers(by: QuitBy, key: &Key) -> Option<Answer> {
 /// A printable character with no command where it lands moves focus to the
 /// pattern box and is typed there, so typing starts a new ls. Any other
 /// key does nothing.
-fn type_into_pattern(focus: &mut StoredFocus, pattern: &mut LineBox, key: Key) -> KeyOutcome {
+fn type_into_pattern(
+    focus: &mut StoredFocus,
+    pattern: &mut LineBox,
+    key: Key,
+    keymap: Keymap,
+) -> KeyOutcome {
     if !matches!(key.code, KeyCode::Char(_)) || !key.modifiers.at_most_shift() {
         return KeyOutcome::Nothing;
     }
     focus.set(Focus::Pattern);
     // The cursor goes to the end first, so the key extends the glob.
     pattern.go_to_end();
-    edit(pattern, key)
+    edit(pattern, key, keymap)
 }
 
-fn edit(pattern: &mut LineBox, key: Key) -> KeyOutcome {
-    match pattern.apply(&key) {
+fn edit(pattern: &mut LineBox, key: Key, keymap: Keymap) -> KeyOutcome {
+    pattern_outcome(pattern.apply(&key, keymap))
+}
+
+/// What the queries make of what was done to the pattern.
+pub(super) fn pattern_outcome(applied: Applied) -> KeyOutcome {
+    match applied {
         Applied::Changed => KeyOutcome::Edited,
+        Applied::Killed(text) => KeyOutcome::Killed(text),
         Applied::Unchanged | Applied::Unbound => KeyOutcome::Nothing,
     }
 }
 
+fn edit_limit(limit: Option<&mut LimitBox>, key: &Key, keymap: Keymap) -> KeyOutcome {
+    match limit.map(|limit| limit.apply(key, keymap)) {
+        Some(Applied::Killed(text)) => KeyOutcome::Copy(text),
+        Some(Applied::Changed | Applied::Unchanged | Applied::Unbound) | None => {
+            KeyOutcome::Nothing
+        }
+    }
+}
+
+/// The key that `key`, pressed in a text box, may leave the box or act as: the
+/// one decider. `None` is that it can only edit.
+///
+/// In a terminal any modifiers do: no line edit there binds Down, and a
+/// modified Right at the end has nothing left to move over. In a window those
+/// go to the text's end or select, and emacs's `C-n` and `C-p` are Down and Up.
+pub(super) fn leaves_box(key: &Key, keymap: Keymap) -> Option<KeyCode> {
+    if keymap == Keymap::Terminal {
+        return Some(key.code);
+    }
+    match key.code {
+        KeyCode::Char('n') if key.modifiers == Modifiers::CTRL => Some(KeyCode::Down),
+        KeyCode::Char('p') if key.modifiers == Modifiers::CTRL => Some(KeyCode::Up),
+        // Some platforms report its Shift, and some don't.
+        KeyCode::BackTab if key.modifiers.at_most_shift() => Some(KeyCode::BackTab),
+        KeyCode::Tab
+        | KeyCode::Enter
+        | KeyCode::Esc
+        | KeyCode::Up
+        | KeyCode::Down
+        | KeyCode::Left
+        | KeyCode::Right
+            if key.modifiers == Modifiers::NONE =>
+        {
+            Some(key.code)
+        }
+        _ => None,
+    }
+}
+
+/// Whether the cursor is at the end, and no selection has it there.
 fn at_end(text: &LineBox) -> bool {
-    text.cursor() == text.value().chars().count()
+    text.selection().is_empty() && text.cursor() == text.value().chars().count()
+}
+
+fn at_start(text: &LineBox) -> bool {
+    text.selection().is_empty() && text.cursor() == 0
 }
 
 /// Declares `KeyClass` and `KEY_CLASSES` from one list, so the list holds

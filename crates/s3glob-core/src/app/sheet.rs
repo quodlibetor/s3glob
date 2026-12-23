@@ -12,13 +12,11 @@
 
 use std::path::{Path, PathBuf};
 
-use tui_input::InputRequest;
-
 use super::downloads::{DownloadOf, SetOf};
 use super::driver::{Matched, Outcome, PhaseView, QueryView, Rows, RowsState};
-use super::input::{Hint, KeyClass, ResultsShow};
+use super::input::{Hint, KeyClass, ResultsShow, leaves_box};
 use super::key::{Key, KeyCode};
-use super::line_edit::{LineBox, request};
+use super::line_edit::{Applied, Edit, Keymap, LineBox, TextAct, request};
 use super::marks::Marks;
 use super::status::parse_error_words;
 use crate::download::{CommonDir, KeyRefusal, local_path, prefix_to_strip};
@@ -214,24 +212,27 @@ pub struct Sheet {
     what: What,
     to: LineBox,
     /// To holds the text it opened with, which the first character typed
-    /// replaces.
+    /// replaces. Only in a terminal: elsewhere the text is selected.
     untouched: bool,
     paths: PathMode,
     flatten: bool,
 }
 
 impl Sheet {
-    pub(super) fn open(settings: &SheetSettings, offer: Offer) -> Self {
+    pub(super) fn open(settings: &SheetSettings, offer: Offer, keymap: Keymap) -> Self {
         let Offer { about, first } = offer;
         let SheetSettings { to, paths, flatten } = settings;
-        let mut text = LineBox::default();
-        text.replace(to.clone());
+        // A terminal's box shows no selection.
+        let (text, untouched) = match keymap {
+            Keymap::Terminal => (LineBox::new(to.clone()), true),
+            Keymap::Mac | Keymap::Windows | Keymap::Linux => (LineBox::selected(to.clone()), false),
+        };
         Sheet {
             about,
             field: Field::What,
             what: first,
             to: text,
-            untouched: true,
+            untouched,
             paths: *paths,
             flatten: *flatten,
         }
@@ -310,15 +311,29 @@ impl Sheet {
 
     /// Apply `key` to To as a line edit. The text the box opened with goes
     /// at the first character typed; any other edit keeps it.
-    fn edit_to(&mut self, key: &Key) {
-        let Some(edit) = request(key) else {
-            return;
+    fn edit_to(&mut self, key: &Key, keymap: Keymap) -> SheetOutcome {
+        let Some(edit) = request(key, keymap) else {
+            return SheetOutcome::Stay;
         };
-        if self.untouched && matches!(edit, InputRequest::InsertChar(_)) {
+        if self.untouched && matches!(edit, Edit::Insert(_)) {
             self.to.replace(String::new());
         }
         self.untouched = false;
-        self.to.apply(key);
+        match self.to.apply(key, keymap) {
+            Applied::Killed(text) => SheetOutcome::Copy(text),
+            Applied::Changed | Applied::Unchanged | Applied::Unbound => SheetOutcome::Stay,
+        }
+    }
+
+    /// Do what an app's box did to To.
+    pub(super) fn act(&mut self, act: TextAct) -> Applied {
+        self.untouched = false;
+        self.to.act(act)
+    }
+
+    /// Give To the keys.
+    pub(super) fn go_to_to(&mut self) {
+        self.field = Field::To;
     }
 }
 
@@ -787,6 +802,8 @@ pub(crate) fn destination(text: &str) -> Option<PathBuf> {
 pub(crate) enum SheetOutcome {
     /// The sheet stays open.
     Stay,
+    /// It does, and this went out of To for the clipboard.
+    Copy(String),
     /// Close it.
     Close,
     /// Close it and start this.
@@ -803,12 +820,20 @@ pub(crate) fn handle_key(
     sheet: &mut Sheet,
     choices: &[What],
     plan: Result<Plan, StartRefusal>,
+    keymap: Keymap,
     key: Key,
 ) -> SheetOutcome {
     if key.is_ctrl_c() {
         return SheetOutcome::Quit;
     }
-    match (sheet.field, key.code) {
+    let code = match sheet.field {
+        Field::To => match leaves_box(&key, keymap) {
+            Some(code) => code,
+            None => return sheet.edit_to(&key, keymap),
+        },
+        Field::What | Field::Paths | Field::Flatten => key.code,
+    };
+    match (sheet.field, code) {
         (_, KeyCode::Esc) => return SheetOutcome::Close,
         (_, KeyCode::Enter) => {
             // The sheet already shows why it can't.
@@ -818,7 +843,7 @@ pub(crate) fn handle_key(
         }
         (_, KeyCode::Tab | KeyCode::Down) => sheet.field = sheet.field.next(),
         (_, KeyCode::BackTab | KeyCode::Up) => sheet.field = sheet.field.prev(),
-        (Field::To, _) => sheet.edit_to(&key),
+        (Field::To, _) => return sheet.edit_to(&key, keymap),
         (_, KeyCode::Left) => sheet.change(Step::Previous, choices),
         (_, KeyCode::Right) => sheet.change(Step::Next, choices),
         (_, KeyCode::Char(c)) if key.modifiers.at_most_shift() => {

@@ -2,11 +2,12 @@
 //! the driver change it.
 
 use super::downloads::DownloadOf;
-use super::driver::{HistoryItem, QueryView};
-use super::input::StoredFocus;
+use super::driver::{HistoryItem, QueryView, Question};
+use super::input::{StoredFocus, answers};
+use super::key::Key;
 use super::limit::LimitBox;
-use super::line_edit::LineBox;
-use super::sheet::Sheet;
+use super::line_edit::{Edit, Keymap, LineBox, request};
+use super::sheet::{Field, Sheet};
 
 /// The control that keys go to. Keys and clicks move it (`app::input`, its
 /// only writer); the focused control draws a thick border.
@@ -85,7 +86,18 @@ impl LimitShown {
     }
 }
 
+/// A text box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxId {
+    Pattern,
+    Limit,
+    /// The sheet's.
+    To,
+}
+
 pub struct App {
+    /// Whose keys edit the texts.
+    pub(super) keymap: Keymap,
     /// The bucket every pattern is matched in.
     pub(super) bucket: String,
     /// Read it through [`App::focus`].
@@ -103,8 +115,9 @@ pub struct App {
 }
 
 impl App {
-    pub(crate) fn new(bucket: String) -> Self {
+    pub(crate) fn new(bucket: String, keymap: Keymap) -> Self {
         App {
+            keymap,
             bucket,
             focus: StoredFocus::new(Focus::Pattern),
             pattern: LineBox::default(),
@@ -143,6 +156,53 @@ impl App {
     /// sheet is open its opener keeps the focus, but the keys go to the sheet.
     pub fn has_keys(&self, control: Focus) -> bool {
         self.sheet.is_none() && self.focus() == control
+    }
+
+    /// The text of a box, while it is shown.
+    pub fn text_box(&self, id: BoxId) -> Option<&LineBox> {
+        match id {
+            BoxId::Pattern => Some(&self.pattern),
+            BoxId::Limit => self.limit_box().map(LimitBox::text),
+            BoxId::To => self.sheet().map(Sheet::to),
+        }
+    }
+
+    /// The box that has the keys, if one does.
+    pub fn box_with_keys(&self) -> Option<BoxId> {
+        match (self.sheet(), self.focus()) {
+            (Some(sheet), _) => (sheet.field() == Field::To).then_some(BoxId::To),
+            (None, Focus::Pattern) => Some(BoxId::Pattern),
+            (None, Focus::Limit) => Some(BoxId::Limit),
+            (None, Focus::Download | Focus::Results | Focus::History) => None,
+        }
+    }
+
+    /// Whether `key` types its character into the box that has the keys, so
+    /// that an app may let its platform compose it: the one decider. The
+    /// limit takes digits alone, since a letter is a command there.
+    pub fn types_in_box(&self, key: &Key) -> bool {
+        let takes_text = match self.box_with_keys() {
+            Some(BoxId::Pattern | BoxId::To) => true,
+            Some(BoxId::Limit) | None => false,
+        };
+        // It answers the question, and types nothing.
+        let answers = match self.view.asked() {
+            Some(Question::Quit(by)) => answers(by, key).is_some(),
+            Some(Question::ClearMarks) | None => false,
+        };
+        let types = matches!(request(key, self.keymap), Some(Edit::Insert(_)));
+        takes_text && types && !answers
+    }
+
+    /// What Copy puts on the clipboard: the one decider.
+    pub fn copied(&self) -> Option<String> {
+        if let Some(id) = self.box_with_keys() {
+            return self.text_box(id)?.selected_text();
+        }
+        if !self.has_keys(Focus::Results) {
+            return None;
+        }
+        self.view.shown_selected_key().map(str::to_owned)
     }
 
     /// What the downloads are of at the entry where the person is: the

@@ -254,7 +254,8 @@ impl<S: PageSource + 'static> Screen<S> {
         };
         cx.notify();
         match flow {
-            Flow::Continue => {}
+            // No key of a terminal's gives a text.
+            Flow::Continue | Flow::Copy(_) => {}
             Flow::Quit => self.end(Exit::Quit, window, cx),
         }
     }

@@ -132,6 +132,11 @@ impl<S: PageSource> Screen<S> {
         match self.driver.apply(input) {
             driver::Flow::Continue => Flow::Continue,
             driver::Flow::Quit => Flow::Quit,
+            // None of a terminal's keys gives it.
+            driver::Flow::Copy(text) => Flow::Copy {
+                mode: clipboard::mode(&self.clipboard, &text),
+                text,
+            },
         }
     }
 

@@ -12,6 +12,7 @@ use gpui::{
     ParentElement as _, Render, Styled as _, Subscription, Task, Window, actions, div, px,
 };
 use gpui_component::{ActiveTheme as _, Theme};
+use s3glob::app::line_edit::Keymap;
 use s3glob::bucket::Bucket;
 use s3glob::connect::{self, Connected, new_retrier};
 use s3glob::messaging::error_lines;
@@ -85,7 +86,7 @@ impl<F: Future> Future for Entered<F> {
 /// The app over the bucket.
 fn open(connected: Connected, host: Host, window: &mut Window, cx: &mut Context<Shell>) -> State {
     let clock: Arc<dyn Clock> = Arc::new(WallClock);
-    let config = connected.into_config(Arc::clone(&clock));
+    let config = connected.into_config(Arc::clone(&clock), Keymap::Terminal);
     State::Open(cx.new(|cx| Screen::new(config, clock, host, Feed::Loop, window, cx)))
 }
 

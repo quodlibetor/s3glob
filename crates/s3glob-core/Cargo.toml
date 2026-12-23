@@ -70,6 +70,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio-util.workspace = true
 # Without its default features, which are its terminal backend.
 tui-input = { version = "0.15.6", default-features = false }
+unicode-segmentation = "1.13"
 parking_lot.workspace = true
 url.workspace = true
 

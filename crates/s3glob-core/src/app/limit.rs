@@ -3,10 +3,8 @@
 
 use std::num::{IntErrorKind, NonZeroUsize};
 
-use tui_input::InputRequest;
-
 use super::key::Key;
-use super::line_edit::{LineBox, request};
+use super::line_edit::{Applied, Edit, Keymap, LineBox, TextAct, request};
 use crate::glob_matcher::PrefixLimit;
 
 /// The limit control of a query that stopped at the prefix limit: the
@@ -31,8 +29,7 @@ pub(crate) enum NotALimit {
 impl LimitBox {
     /// A box offering a limit that lets the stopped step pass.
     pub(crate) fn new(hit: PrefixLimit) -> Self {
-        let mut text = LineBox::default();
-        text.replace(suggested(&hit).to_string());
+        let text = LineBox::new(suggested(&hit).to_string());
         LimitBox { hit, text }
     }
 
@@ -60,13 +57,32 @@ impl LimitBox {
 
     /// Apply `key` as a line edit; a character other than a digit is
     /// ignored.
-    pub(crate) fn apply(&mut self, key: &Key) {
-        if let Some(InputRequest::InsertChar(c)) = request(key)
+    pub(crate) fn apply(&mut self, key: &Key, keymap: Keymap) -> Applied {
+        if let Some(Edit::Insert(c)) = request(key, keymap)
             && !c.is_ascii_digit()
         {
-            return;
+            return Applied::Unchanged;
         }
-        self.text.apply(key);
+        self.text.apply(key, keymap)
+    }
+
+    /// Do what an app's box did, keeping only digits. A text with none does
+    /// nothing, and leaves what it would have replaced.
+    pub(crate) fn act(&mut self, act: TextAct) -> Applied {
+        let act = match act {
+            TextAct::Replace { range, text } => {
+                let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+                if digits.is_empty() && !text.is_empty() {
+                    return Applied::Unchanged;
+                }
+                TextAct::Replace {
+                    range,
+                    text: digits,
+                }
+            }
+            act @ (TextAct::Select { .. } | TextAct::Undo | TextAct::Redo) => act,
+        };
+        self.text.act(act)
     }
 }
 

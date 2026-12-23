@@ -7397,6 +7397,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tui-input",
+ "unicode-segmentation",
  "url",
 ]
 

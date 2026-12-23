@@ -12,6 +12,7 @@ use aws_config::meta::region::RegionProviderChain;
 use aws_sdk_s3::{Client, config::BehaviorVersion, config::Region};
 
 use crate::app::driver::Config;
+use crate::app::line_edit::Keymap;
 use crate::cache::Cache;
 use crate::options::{GlobalOpts, PatternArg};
 use crate::session::Clock;
@@ -44,8 +45,9 @@ impl Connected {
         }
     }
 
-    /// `clock` is what the cache dates its listings by.
-    pub fn into_config(self, clock: Arc<dyn Clock>) -> Config<bucket::Bucket> {
+    /// `clock` is what the cache dates its listings by, and `keymap` whose keys
+    /// edit the texts.
+    pub fn into_config(self, clock: Arc<dyn Clock>, keymap: Keymap) -> Config<bucket::Bucket> {
         let Connected {
             bucket: objects,
             arg: PatternArg { bucket, glob },
@@ -61,6 +63,7 @@ impl Connected {
             glob_options: opts.glob_options(),
             error_policy: opts.error_policy(),
             log,
+            keymap,
         }
     }
 }
@@ -261,11 +264,13 @@ mod tests {
             glob_options,
             error_policy,
             log,
-        } = connected.into_config(Arc::new(WallClock));
+            keymap,
+        } = connected.into_config(Arc::new(WallClock), Keymap::Mac);
         assert_eq!((bucket.as_str(), glob.as_str()), ("bkt", "a/*"));
         assert_eq!(cache.identity(), objects.identity());
         assert_eq!((max_parallelism, glob_options.delimiter), (7, ':'));
         assert_eq!(error_policy, ErrorPolicy::FailFast);
         assert_eq!(log, Some(PathBuf::from("a-log")));
+        assert_eq!(keymap, Keymap::Mac);
     }
 }

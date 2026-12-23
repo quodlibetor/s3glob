@@ -586,11 +586,14 @@ async fn closings_question_is_answered_in_a_text_and_under_the_sheet() {
             };
             let before = text(&h);
             assert_eq!(h.feed(Input::Close), Flow::Continue);
+            // An answer isn't left to a platform to type.
+            let answers = want.is_some();
+            assert_eq!(h.app().types_in_box(&plain(code)), !answers, "{code:?}");
             h.send_key(plain(code));
             let flow = h.step().await.flow;
             assert_eq!(flow, want.unwrap_or(Flow::Continue), "{code:?}");
             assert_eq!(h.app().sheet().is_some(), sheet, "{code:?}");
-            assert_eq!(text(&h) == before, want.is_some(), "{code:?}");
+            assert_eq!(text(&h) == before, answers, "{code:?}");
             assert_eq!(h.app().view().asked(), None, "{code:?}");
         }
     }
@@ -1568,11 +1571,11 @@ async fn sheet_key_table_is_exhaustive() {
             about: About::Search,
             first: choices[0],
         };
-        let mut sheet = Sheet::open(&settings, offer);
+        let mut sheet = Sheet::open(&settings, offer, Keymap::Terminal);
         while sheet.field() != field {
             let refused = Err(StartRefusal::NoMatches);
             let key = plain(KeyCode::Down);
-            let _ = sheet::handle_key(&mut sheet, choices, refused, key);
+            let _ = sheet::handle_key(&mut sheet, choices, refused, Keymap::Terminal, key);
         }
         sheet
     };
@@ -1585,7 +1588,8 @@ async fn sheet_key_table_is_exhaustive() {
         } else {
             Err(StartRefusal::NoMatches)
         };
-        match sheet::handle_key(&mut sheet, choices, plan, class.example()) {
+        match sheet::handle_key(&mut sheet, choices, plan, Keymap::Terminal, class.example()) {
+            SheetOutcome::Copy(text) => panic!("a terminal copied {text:?}"),
             SheetOutcome::Quit => SheetDid::Quits,
             SheetOutcome::Close => SheetDid::Closes,
             SheetOutcome::Start(_) => SheetDid::Starts,
@@ -1625,7 +1629,7 @@ async fn sheet_key_table_is_exhaustive() {
             .map(|_| {
                 let refused = Err(StartRefusal::NoMatches);
                 let key = plain(KeyCode::Right);
-                let _ = sheet::handle_key(&mut sheet, choices, refused, key);
+                let _ = sheet::handle_key(&mut sheet, choices, refused, Keymap::Terminal, key);
                 sheet.what(choices)
             })
             .collect();
