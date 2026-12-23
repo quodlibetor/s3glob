@@ -47,11 +47,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      # As the release does. The .sh installer needs `unzip`, which isn't there.
       - name: Install dist
+        shell: pwsh
         run: |
-          version=$(sed -n 's/^cargo-dist-version = "\(.*\)"$/\1/p' dist-workspace.toml)
-          curl --proto '=https' --tlsv1.2 -LsSf \
-            "https://github.com/axodotdev/cargo-dist/releases/download/v$version/cargo-dist-installer.sh" | sh
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -Path dist-workspace.toml -Pattern '^cargo-dist-version = "(.+)"$').Matches[0].Groups[1].Value
+          irm "https://github.com/axodotdev/cargo-dist/releases/download/v$version/cargo-dist-installer.ps1" | iex
+          dist --version
       - name: Build
         run: dist build --artifacts=local --target=x86_64-pc-windows-msvc --print=linkage
       - uses: actions/upload-artifact@v7
