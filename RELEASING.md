@@ -147,7 +147,7 @@ change `AZURE_SIGNING_PROFILE` to the real profile, or turn signing off, and re-
    issuer's id above the list.
 3. In GitHub, limit the environment `Apple GUI Build` to tags: under *Deployment branches
    and tags* choose *Selected branches and tags*, and add a rule of the type *Tag* with the
-   pattern `*`. Do this before the next step, or any branch's workflow can read the secrets.
+   pattern `v*`. Do this before the next step, or any branch's workflow can read the secrets.
 4. Put the secrets in that environment:
 
    ```sh
@@ -158,13 +158,12 @@ change `AZURE_SIGNING_PROFILE` to the real profile, or turn signing off, and re-
    gh secret set APPLE_API_ISSUER --env "Apple GUI Build"
    ```
 
-5. Set `SIGN_RELEASES` to `macos`, or to `all`, and try it without a release. The workflow has
-   to be on the default branch first. The tag must contain it too, and must not look like a
-   version, which would start a release:
+5. Set `SIGN_RELEASES` to `macos`, or to `all`, and try it without a release. Tag a commit that
+   has the workflow, on any branch. The tag has to start with `vtry-`, which is no version, and
+   so starts no release:
 
    ```sh
-   git tag try-mac && git push origin try-mac
-   gh workflow run package-macos.yml --ref try-mac
+   git tag vtry-mac && git push origin vtry-mac
    ```
 
    The disk image is then an artifact of the run.
