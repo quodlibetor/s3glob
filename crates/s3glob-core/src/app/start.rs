@@ -230,7 +230,7 @@ pub(crate) enum ListAt {
 }
 
 impl StartFocus {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) const ALL: [StartFocus; 5 + Field::ALL.len()] = [
         StartFocus::Box,
         StartFocus::Button,

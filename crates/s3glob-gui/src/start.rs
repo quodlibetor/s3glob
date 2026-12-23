@@ -283,22 +283,6 @@ impl StartScreen {
         &self.start
     }
 
-    pub(crate) fn room_for(&self) -> StartViewport {
-        self.viewport()
-    }
-
-    /// Go on with `start`, in the room that there is, as if it had been this
-    /// screen's.
-    pub(crate) fn show(&mut self, start: Start, window: &mut Window, cx: &mut Context<Self>) {
-        let _entered = self.host.runtime.enter();
-        self.start = start;
-        self.list = List::default();
-        let (start, room) = (&mut self.start, self.room);
-        self.list.follow(&mut Searches { start, room });
-        window.focus(&self.wires.focus, cx);
-        cx.notify();
-    }
-
     pub(crate) fn the_box(&self, id: StartBox) -> Entity<TextBox> {
         self.text_boxes.get(id).clone()
     }

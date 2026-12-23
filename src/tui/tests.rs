@@ -6,7 +6,6 @@
 //! leaves behind in [`wheel`], the downloads' in [`download`] and the marked
 //! files' in [`marks`].
 
-mod agreement;
 mod download;
 mod marks;
 mod mouse;

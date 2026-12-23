@@ -386,19 +386,6 @@ impl<S: PageSource> Screen<S> {
         &mut self.driver
     }
 
-    /// Go on with `driver`, in the room that there is, as if it had been this
-    /// screen's.
-    pub(crate) fn show(&mut self, driver: Driver<S>, window: &mut Window, cx: &mut Context<Self>) {
-        let _entered = self.host.runtime.enter();
-        self.driver = driver;
-        self.panes = Panes::new(self.panes.room());
-        let viewport = Input::Viewport(self.viewport());
-        // It never quits.
-        let _: Flow = self.panes.apply(&mut self.driver, viewport);
-        window.focus(&self.wires.focus, cx);
-        cx.notify();
-    }
-
     pub(crate) fn is_ending(&self) -> bool {
         self.ending.is_some()
     }

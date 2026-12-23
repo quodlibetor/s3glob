@@ -49,7 +49,6 @@ use crate::page::Feed;
 use crate::screen::Screen;
 use crate::shell::{Asked, Close, Exit, Hide, Host, Minimize, Quit, Shell};
 
-mod agreement;
 mod menu;
 mod model;
 mod mouse;

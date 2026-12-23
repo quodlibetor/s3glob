@@ -574,7 +574,7 @@ macro_rules! key_classes {
             $($(#[$meta])* $class),*
         }
 
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(test)]
         pub(crate) const KEY_CLASSES: &[KeyClass] = &[$(KeyClass::$class),*];
     };
 }

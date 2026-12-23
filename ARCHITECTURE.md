@@ -3674,6 +3674,12 @@ state. The rules themselves are in *TUI*: its tables are the spec for both
 apps, except for the cells, the terminal and the mouse's text selection,
 which are the TUI's alone.
 
+**The two apps offer the same features. They needn't look or act the same.** What is shared is
+what must be right in both: what is listed and downloaded, how it signs in, and what is asked
+before something is lost or sent. How a control works in the window is the toolkit's: use
+gpui-component's own, with its own keys and behaviour, before one of ours, and don't bring it
+into step with the TUI. No test compares the two apps, and none should.
+
 *TUI § Modules* lists what is where. *In the GUI* is the GUI as it is. What its
 later parts need of the core is in *What the GUI adds*, and comes with the part
 that calls it, so the core has no public item without a caller.
@@ -3912,7 +3918,7 @@ in a window only alone.
 Which thing is said is the core's, as closed enums: `StatusLine`,
 `QueryState`, `Why`, `Age`, `NotALimit`, `StartRefusal`, `MarkRefusal`,
 `SetOf`, `DownloadOutcome`, `RunState`, `Question`, `Hint` and `MatchColumns`.
-So is its wording, since both apps say the same: the maps from those enums to
+So is its wording: the maps from those enums to
 text are in `status` and `sheet`, and `status::current_hints` says which hints
 there are.
 
@@ -4978,7 +4984,7 @@ puts it back to be changed.
 | A line of either age reads | `a_line_of_either_age_reads`, `a_line_holds_only_its_fields` |
 | No refusal asks for a restart, and each control that one names has the keys after Tab | `each_remedy_is_where_tab_goes`, for every `Refusal` and both values of `sign_in_changes` |
 | Every field is reached, Tab and Shift-Tab undo each other, and no hidden field has the keys | `every_field_is_reached`: a walk from each focus, by Tab and by the arrows, closed and open, with and without rows |
-| No key depends on where a row breaks | type: `handle_key` has no rows and no width; `app::agreement`, whose TUI and window break them differently |
+| No key depends on where a row breaks | type: `handle_key` has no rows and no width |
 | No field is split, lost or out of order, and there are no more rows than putting each where it first fits gives | `prop_the_fields_flow`: `start::flow` over any widths; the table's columns are in the test of the clicks, below, with a window of 1100 and of 800 pixels |
 | Nothing moves as a value changes | `a_choice_changes_only_its_word`, in each app |
 | What is drawn is what is clicked, wherever the rows break | `a_click_on_the_options_is_on_what_is_drawn_there`: in a terminal at each side of each bound of the table, in a window at four widths |
@@ -5196,12 +5202,10 @@ own, which has a home and an environment of the test's and nothing of the person
 #### Its changes
 
 **To come: the rest of *The options***. The line and its five fields are in, with what
-*Connecting, and why it fails* has for them, and with cases in `app::agreement` (*What the GUI
-adds § What shows that the apps agree*). Until the parts below, an open bucket doesn't show what
+*Connecting, and why it fails* has for them. Until the parts below, an open bucket doesn't show what
 was set, and a row says nothing of it: it brings back its text, its sign-in and, once agreed to,
 its endpoint, and the other fields stay as the person last set them. Two parts, each of which
-can land alone, bring their states to `app::agreement`, and run the tests that their invariants
-name:
+can land alone, and run the tests that their invariants name:
 
 1. **The open bucket's words**, after its name. *If nothing follows*: a setting is shown wherever
    it is in force. A row is run with what the fields say.
@@ -6045,43 +6049,7 @@ a million:
 Splitting the batches, or dropping and queueing in tasks, would each add a
 lifecycle to save a pause that few would see once.
 
-#### What shows that the apps agree
-
-`app::agreement`, in `test-support`, is a list of cases: every named state, each
-place that the keys can be in it, and every `KeyClass`. `states!` and `key_classes!`
-declare them with their lists, so a new one joins by itself. The states are of both
-screens: what was found, scrolled, marked, asked and refused; the limit; a listing and
-a download going on; the sheet as it opens, typed in and refused; the start screen with
-its searches or none, connecting and refused; and a text with the cursor at its end,
-at its start and inside it. Left out is the start screen while a helper has the
-terminal, when a TUI draws nothing.
-
-**What is expected comes from the core**, driven with the `Key` directly; the core's
-own tables say whether that is right. Each app is given the same state, gets the key as
-its **native** event and reads `Facts` back from what it drew: what has the keys, each
-text with its cursor and its selection, the selected rows and the marked ones, the
-sheet's values, the button and the sign-in, the status words with the question or the
-message, and the hints. The TUI reads cells, their styles and the terminal's cursor; the
-GUI the last frame's painted rectangles, and the words from the accessibility tree. The TUI runs
-every case, and so does the GUI with Linux's keys. With those of macOS and of Windows
-it runs the states that a system's keys turn on (`Which::OfKeys`), since the rest of the
-screen is the same code. A letter with Option comes as it does from a terminal, not as
-the character that a Mac's layout types with it.
-
-**The terminal's keys are the measure for both.** What the GUI does otherwise is a list in
-its `tests/agreement.rs`: the row of *What differs in the GUI*, where, which classes, and
-what is expected instead. A difference that isn't listed fails; so does an entry that has
-come to be the same in every state (`everything_listed_still_differs`), and a row of the
-table that is neither in the list nor among those that no case can show, each with its
-reason (`the_lists_are_the_table`). There is no list of classes that an app can't
-produce: both can send every one, and a class that has another's key fails.
-
-Each app also gives its `Fit` a control and a zero-width character. The mouse is not in
-it.
-
-`KeyClass::SuperChar` is Super, which is Cmd, with a letter, since `q`, `r`, `j` and `k`
-are commands with any modifier. On macOS the core sees none of them, since those chords
-are the system's (`keys::is_systems`).
+#### Which program runs, and what holds the crates apart
 
 | Rule | Decider |
 | --- | --- |
@@ -6094,8 +6062,8 @@ are the system's (`keys::is_systems`).
 
 #### What differs in the GUI
 
-These can't be the same, or a desktop user would expect otherwise. The wheel
-is no difference: in both it leaves the selection.
+What someone who knows the TUI may trip over. It is no list to keep complete: a new difference
+needs no row and no reason. The wheel is no difference: in both it leaves the selection.
 
 | Where | TUI | GUI by default |
 | --- | --- | --- |
@@ -6140,7 +6108,6 @@ All are in. Each adds to the core only what it calls.
    then `text_box`, `page::route`, the clipboard, the menu and the lints.
 3. Scrolling and clicks: `ScrolledTo`, `count_line`, elements keyed by `RowRef`.
 4. Ending: `Close`, the stop signals, the quit hook, a Mac's menu.
-5. `app::agreement`, run by both apps, and `KeyClass`'s Super class.
 
 ## TUI
 

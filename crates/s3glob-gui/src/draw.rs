@@ -1108,27 +1108,6 @@ fn status_lines(app: &App, now: ListedAt, look: &Look) -> impl gpui::IntoElement
         .child(hints)
 }
 
-/// The colours that say where the keys are and what is selected, for a test that
-/// reads them off the screen.
-#[cfg(test)]
-pub(crate) struct Telling {
-    pub accent: Hsla,
-    pub selected: Hsla,
-    pub left_selected: Hsla,
-}
-
-#[cfg(test)]
-impl Telling {
-    pub(crate) fn new(cx: &Gpui) -> Self {
-        let colors = Colors::new(cx.theme());
-        Telling {
-            accent: colors.accent,
-            selected: colors.selected,
-            left_selected: colors.left_selected,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use gpui::{Rgba, TestAppContext};
