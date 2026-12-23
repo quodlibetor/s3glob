@@ -148,6 +148,23 @@ impl Choosing {
         self.cx.run_until_parked();
     }
 
+    /// Press the left button, for the `count`th time in quick succession.
+    fn down_nth(&mut self, position: Point<Pixels>, count: usize) {
+        self.cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::none(),
+            click_count: count,
+            first_mouse: false,
+        });
+        self.cx.run_until_parked();
+    }
+
+    fn click_nth(&mut self, at: Point<Pixels>, count: usize) {
+        self.down_nth(at, count);
+        self.up(at, MouseButton::Left);
+    }
+
     fn click(&mut self, selector: &'static str) {
         let at = self.place(selector);
         self.down(at, MouseButton::Left);
@@ -237,6 +254,7 @@ async fn the_start_screen_is_drawn() {
         window.lines(),
         [
             "[]",
+            "(Open)",
             "(Previous)",
             "AWS default",
             "(Next)",
@@ -256,10 +274,12 @@ async fn the_start_screen_is_drawn() {
     window.strike("tab");
     assert_eq!(Seen::of(&mut window.cx).focused(), "sign-in");
     window.strike("right");
-    assert_eq!(window.lines()[2], PROFILES[0]);
-    window.strike("tab tab down");
+    assert_eq!(window.lines()[3], PROFILES[0]);
+    window.strike("tab");
+    assert_eq!(Seen::of(&mut window.cx).focused(), "open");
+    window.strike("tab down");
     assert_eq!(Seen::of(&mut window.cx).focused(), "searches");
-    assert!(window.lines()[6].starts_with(&format!("> {GOES}")));
+    assert!(window.lines()[7].starts_with(&format!("> {GOES}")));
     assert_eq!(
         window.foot(),
         ["↑↓ j k: move · Enter or click: open this search · e: edit · Esc: back · q quit"]
@@ -338,7 +358,7 @@ async fn a_list_with_no_rows_says_why_and_none_is_not_there() {
     let mut window = with(LINUX, Some(""), false, pending()).await;
     let lines = window.lines();
     assert_eq!(
-        lines[4..],
+        lines[5..],
         [
             "Recent searches · 0",
             "No searches yet: they show here once one has matched something",
@@ -352,6 +372,7 @@ async fn a_list_with_no_rows_says_why_and_none_is_not_there() {
         window.lines(),
         [
             "[]",
+            "(Open)",
             "no credentials",
             "Enter: open what you type · Tab: sign in"
         ]
@@ -386,9 +407,16 @@ async fn a_small_window_keeps_the_foot_and_the_box() {
         let foot = window.cx.debug_bounds("status").unwrap();
         assert!(foot.bottom() <= px(height), "{foot:?} in {width}x{height}");
         assert!(foot.size.height > px(50.), "{foot:?} in {width}x{height}");
-        for part in ["bucket", "sign-in"] {
-            let part = window.cx.debug_bounds(part).unwrap();
-            assert!(part.right() <= px(width) && part.size.width > px(50.));
+        for part in ["bucket", "open", "sign-in"] {
+            let bounds = window.cx.debug_bounds(part).unwrap();
+            assert!(bounds.right() <= px(width), "{part} in {width}");
+            // The box has what the others leave.
+            let shown = bounds.size.width > px(50.);
+            assert!(
+                shown || (part == "bucket" && width < 400.),
+                "{part} in {width}"
+            );
+            let part = bounds;
             assert_eq!(part.size.height, px(32.));
         }
         // A long name gives way to the control's label and its arrows.
@@ -410,6 +438,8 @@ async fn a_small_window_keeps_the_foot_and_the_box() {
     }
     let lines = window.lines();
     assert!(lines.iter().any(|line| line.starts_with("wide/名前")));
+    window.resize(60., 100.);
+    assert!(window.cx.debug_bounds("open").is_some());
 }
 
 // ---------------------------------------------------------------------
@@ -421,7 +451,7 @@ async fn a_small_window_keeps_the_foot_and_the_box() {
 #[tokio::test(start_paused = true)]
 async fn a_click_is_on_what_is_under_the_pointer_here() {
     let mut window = choosing().await;
-    let access = |window: &mut Choosing| window.lines()[2].clone();
+    let access = |window: &mut Choosing| window.lines()[3].clone();
     window.click("next");
     assert_eq!(access(&mut window), PROFILES[0]);
     window.click("access-name");
@@ -452,12 +482,111 @@ async fn a_click_is_on_what_is_under_the_pointer_here() {
     assert_eq!(window.text(), GOES);
     assert_eq!(access(&mut window), "no credentials");
     // The row that was picked shows it, and nothing that is clicked now acts.
-    assert!(window.lines()[6].starts_with(&format!("> {GOES}")));
+    assert!(window.lines()[7].starts_with(&format!("> {GOES}")));
     for part in ["search-0", "next", "bucket"] {
         window.click(part);
         assert!(window.attempted().is_none(), "{part}");
         assert_eq!(window.text(), GOES);
         assert_eq!(window.state(Start::focus), StartFocus::List);
+    }
+}
+
+/// Open becomes Stop where it is, and a press on the one that is let go on the
+/// other is no click, though a click on Stop counts by then.
+#[tokio::test(start_paused = true)]
+async fn the_button_changes_only_its_word() {
+    let mut window = choosing().await;
+    window.resize(800., 500.);
+    window.strike("b");
+    let parts = |window: &mut Choosing, button| {
+        let mut at = |name| window.cx.debug_bounds(name).unwrap();
+        [at("bucket"), at(button), at("sign-in"), at("searches")]
+    };
+    let before = parts(&mut window, "open");
+    let at = window.place("open");
+    window.down(at, MouseButton::Left);
+    window.strike("enter");
+    let attempt = window.begun();
+    assert_eq!(parts(&mut window, "stop"), before);
+    assert_eq!(window.lines()[1], "(Stop)");
+    tokio::time::advance(DOUBLE_CLICK).await;
+    // After a key gpui has nothing under the pointer until it moves, and a
+    // release there would be no click on anything.
+    let held = Some(MouseButton::Left);
+    window.cx.simulate_mouse_move(at, held, Modifiers::none());
+    window.cx.run_until_parked();
+    window.up(at, MouseButton::Left);
+    assert!(window.state(Start::is_connecting));
+    window.click("stop");
+    assert!(!window.state(Start::is_connecting));
+    assert_eq!(window.lines()[1], "(Open)");
+    drop(attempt);
+}
+
+/// A press that continues a double click does nothing once the page is another
+/// one, or its button the other: neither to a word of the pattern, nor when the
+/// core would let it stop what the first click began.
+#[tokio::test(start_paused = true)]
+async fn a_double_click_stays_with_the_page_it_began_on() {
+    let pattern = |cx: &mut VisualTestContext| cx.debug_bounds("pattern").unwrap().center();
+    let mut window = choosing().await;
+    window.strike("b k t / a b");
+    window.click("open");
+    window.begun().answer(global());
+    wait_for(&mut window.cx, "[s3://bkt/ab]").await;
+    let at = pattern(&mut window.cx);
+    window.click_nth(at, 2);
+    window.strike("x");
+    wait_for(&mut window.cx, "[s3://bkt/abx]").await;
+    // The key was a first one, and the press still isn't.
+    window.click_nth(at, 2);
+    window.strike("y");
+    wait_for(&mut window.cx, "[s3://bkt/abxy]").await;
+    window.click_nth(at, 1);
+    window.click_nth(at, 2);
+    window.strike("z");
+    wait_for(&mut window.cx, "[s3://bkt/z]").await;
+
+    let mut window = choosing().await;
+    window.strike("b");
+    let at = window.place("open");
+    window.click_nth(at, 1);
+    let _attempt = window.begun();
+    window.down_nth(at, 2);
+    tokio::time::advance(DOUBLE_CLICK).await;
+    window.up(at, MouseButton::Left);
+    assert!(window.state(Start::is_connecting));
+    window.click_nth(at, 2);
+    assert!(window.state(Start::is_connecting));
+    // A first press lets no held key through.
+    let foot = window.place("status");
+    window.click_nth(foot, 1);
+    window.hold("escape");
+    assert!(window.state(Start::is_connecting));
+    window.click_nth(at, 1);
+    assert!(!window.state(Start::is_connecting));
+}
+
+/// A click that comes as the bucket opens is not on Download.
+#[tokio::test(start_paused = true)]
+async fn nothing_that_starts_lies_under_the_button() {
+    let mut window = choosing().await;
+    let (mut limited, _fake) = Harness::limited();
+    for searched in [false, true] {
+        if searched {
+            limited.search("*/x").await;
+        }
+        assert_eq!(limited.app().limit_box().is_some(), searched);
+        for width in [400., 800., 1600.] {
+            window.resize(width, 500.);
+            limited.act(|cx, _| cx.simulate_resize(size(px(width), px(500.))));
+            let button = window.cx.debug_bounds("open").unwrap();
+            let download = limited.at("download");
+            assert!(
+                !button.intersects(&download),
+                "{width}: {button:?} {download:?}"
+            );
+        }
     }
 }
 
@@ -615,6 +744,7 @@ async fn the_box_is_the_apps_text_box() {
     window.strike("l o g s / a");
     let at = window.place("bucket");
     let start = window.cx.debug_bounds("bucket").unwrap().left() + px(14.);
+    window.click("bucket");
     for (clicks, want) in [(2, "logs"), (3, "logs/a")] {
         let position = point(start, at.y);
         window.cx.simulate_event(MouseDownEvent {
@@ -663,6 +793,13 @@ async fn nothing_reaches_the_box_while_a_bucket_is_being_opened() {
     assert!(window.attempted().is_none());
     window.refused(attempt, 2).await;
     assert!(window.accepts());
+    // Stop is not among what is covered.
+    window.strike("enter");
+    let _attempt = window.begun();
+    tokio::time::advance(DOUBLE_CLICK).await;
+    window.click("stop");
+    assert!(!window.state(Start::is_connecting));
+    assert_eq!(window.text(), "logs");
     window.strike("x");
     assert_eq!(window.text(), "x", "what was selected still is");
 }
@@ -694,22 +831,22 @@ async fn the_boxs_menu_goes_with_its_keys() {
 /// there when the bucket is asked for.
 #[tokio::test(start_paused = true)]
 async fn what_is_composed_is_what_opens() {
-    for by_click in [false, true] {
+    for by_click in [None, Some("next"), Some("open")] {
         let mut window = choosing().await;
         window.strike("a");
         window.compose("名前");
         assert_eq!(window.text(), "a");
-        if by_click {
-            window.click("next");
-            window.strike("enter");
-        } else {
+        if let Some(on) = by_click {
+            window.click(on);
+        }
+        if by_click != Some("open") {
             window.strike("enter");
         }
-        assert_eq!(window.text(), "a名前", "by a click: {by_click}");
+        assert_eq!(window.text(), "a名前", "by a click: {by_click:?}");
         assert_eq!(
             window.foot()[0],
             "Connecting to s3://a名前…",
-            "by a click: {by_click}"
+            "by a click: {by_click:?}"
         );
         // The method's answer to being ended comes too late to be typed twice.
         assert!(!window.accepts());
@@ -929,7 +1066,7 @@ fn the_start_screens_loop_is_woken() {
     let mut cx = VisualTestContext::from_window(window.into(), &cx);
     read_aloud(&mut cx);
     see(&mut cx, "Recent searches · 5");
-    assert_eq!(Seen::of(&mut cx).lines()[1], "no credentials");
+    assert_eq!(Seen::of(&mut cx).lines()[2], "no credentials");
     // The name is one that the SDK refuses, so nothing is sent.
     for stroke in "arn:aws:s3:::b".chars() {
         press(&mut cx, KeyCode::Char(stroke));

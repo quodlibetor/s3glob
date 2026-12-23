@@ -98,6 +98,9 @@ pub struct Wires {
     pub focus: FocusHandle,
     /// Whether a key has been pressed since the page became what it is.
     pressed: Cell<bool>,
+    /// Whether the left button has been pressed since then, but for the rest of
+    /// a double click that began before.
+    clicked: Cell<bool>,
     /// Feeds the core's own inputs. `None` in a test that does so itself.
     _loop: Option<Task<()>>,
     _keys: Subscription,
@@ -144,6 +147,7 @@ impl Wires {
         Wires {
             focus,
             pressed: Cell::new(false),
+            clicked: Cell::new(false),
             _loop: match feed {
                 Feed::Loop => Some(run(window, cx)),
                 #[cfg(test)]
@@ -155,9 +159,20 @@ impl Wires {
     }
 
     /// The page is another one to the person from here on: a key that is held
-    /// was pressed for the one before, and its repeats do nothing.
-    pub fn forget_keys(&self) {
+    /// was pressed for the one before, and its repeats do nothing; nor does a
+    /// press that continues a double click.
+    pub fn becomes_another(&self) {
         self.pressed.set(false);
+        self.clicked.set(false);
+    }
+
+    /// Whether the left button's press, the `count`th of quick ones, is for the
+    /// page as it is now.
+    fn takes_press(&self, count: usize) -> bool {
+        if count <= 1 {
+            self.clicked.set(true);
+        }
+        self.clicked.get()
     }
 }
 
@@ -322,6 +337,16 @@ fn on_mouse_down<P: Page>(
     window: &mut Window,
     cx: &mut Gpui,
 ) {
+    if event.button == MouseButton::Left {
+        let count = event.click_count;
+        let takes = this.read_with(cx, |this, _| this.wires().takes_press(count));
+        // An error is that the page is gone.
+        if takes.is_ok_and(|takes| !takes) {
+            // Without its press, the release is no click.
+            cx.stop_propagation();
+            return;
+        }
+    }
     settle(this, window, cx);
     if event.button == MouseButton::Left {
         // An error is that the page is gone.

@@ -4667,7 +4667,7 @@ dialog, and has a minute. So the attempt stops before the first request that cou
 | A click on Open is Enter in the box, and one on Stop is Esc | `the_button_is_the_keys_it_stands_for`: from each focus, with a text, an empty box and `s3://`; the state, focus, text, sign-in and line are compared with the key's | an Open that leaves the keys on the list; a Stop that moves them |
 | One gesture on the button does one thing | `a_click_on_the_button_waits_for_its_action_to_stand`: both actions, named while the other holds and has stood, and before and after `DOUBLE_CLICK` has gone by since an Open, a Stop and a refusal, to the millisecond; Esc acts at once, and so does a click on Stop on a screen that opened its argument | a double click that stops what it opened; one that opens what it stopped; a click for Stop that tries a refusal again |
 | Enter never stops an attempt | `nothing_else_acts_while_it_connects`, from the button too | a held Enter that opens and stops by turns |
-| The button keeps its place and size as it changes, and is where a click finds it | `the_button_changes_only_its_word`, in each app; `a_click_is_on_what_is_drawn_there`, at its corners and one cell outside; `a_click_is_on_what_is_under_the_pointer_here`, a press on Open that is let go on Stop, once that has stood, included | a width that follows the word; one id for both |
+| The button keeps its place and size as it changes, and is where a click finds it | `the_button_changes_only_its_word`, in each app, and in a window a press on Open that is let go on Stop, once that has stood; `a_click_is_on_what_is_drawn_there`, at its corners and one cell outside | a width that follows the word; one id for both |
 | The next screen has nothing under the button that starts something | `nothing_that_starts_lies_under_the_button`: its area doesn't meet Download's, with and without the limit control: the TUI at every width from 52 to 200, a window at 400, 800 and 1600 | a button moved to the right edge, over Download |
 | In a window a double click ends with what it began on | `a_double_click_stays_with_the_page_it_began_on`: over the pattern box, where a first press then acts; and on Open, the second release coming after `DOUBLE_CLICK`: the attempt goes on. A key pressed between lets no second press through, nor a press a key's repeat | the glob's word selected by the second press, and replaced by the next letter; a slow second click that stops what the first began |
 | Stop can be clicked while the box and the control take nothing | `nothing_reaches_the_box_while_a_bucket_is_being_opened`, which then clicks Stop | a cover over the whole row |
@@ -4700,12 +4700,9 @@ own, which has a home and an environment of the test's and nothing of the person
 
 #### Its changes
 
-Smallest first. Each builds, passes the gate, and brings the sections it makes false up to
-date.
-
-1. The button in the GUI, and the page that drops the rest of a double click.
-2. The start screen's cases in `app::agreement`, with that module (*What the GUI adds § Its
-   first commits*).
+One is to come: the start screen's cases in `app::agreement`, with that module (*What the GUI
+adds § Its first commits*). It builds, passes the gate, and brings the sections it makes false
+up to date.
 
 Left out: filtering the list by what is typed, which can come later; a way back to the
 start screen; a control for the region or the endpoint; `--profile`; removing a row; `aws

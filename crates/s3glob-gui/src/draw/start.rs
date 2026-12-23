@@ -5,12 +5,12 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App as Gpui, Div, Entity, FocusHandle, InteractiveElement as _, ParentElement as _, Pixels,
-    Role, Size, Stateful, StatefulInteractiveElement as _, Styled as _, Text,
+    App as Gpui, Div, Entity, FocusHandle, FontWeight, InteractiveElement as _, ParentElement,
+    Pixels, Role, Size, Stateful, StatefulInteractiveElement as _, Styled, Text,
     UniformListScrollHandle, Window, div, px,
 };
 use s3glob::app::scroll::Scroll;
-use s3glob::app::start::{SavedRef, Start, StartFocus, Target, Turn};
+use s3glob::app::start::{Action, SavedRef, Start, StartFocus, Target, Turn};
 use s3glob::app::status::{self, Said, Tone};
 use s3glob::session::ListedAt;
 
@@ -22,6 +22,8 @@ use super::{
 use crate::list::Shape;
 use crate::text_box::{Style, TextBox};
 
+/// The button's, with either word.
+const ACTION_WIDTH: Pixels = px(64.);
 /// The control's width: a part of the window's, for the long names that
 /// profiles have.
 const SIGN_IN_PART: f32 = 0.4;
@@ -151,27 +153,58 @@ impl Look {
 
 /// The whole window, `now` being what the searches' ages are counted to.
 pub fn screen(start: &Start, now: ListedAt, look: &Rc<Look>) -> Div {
-    let top = controls(start, look);
-    let top = if start.is_connecting() {
-        // The core takes nothing of what is done to them, and so they say.
-        top.opacity(OUT_OF_USE).child(cover())
-    } else {
-        top
-    };
     whole_window(&look.paint)
-        .child(top)
+        .child(controls(start, look))
         .children(start.has_list().then(|| searches(start, now, look)))
         .child(foot(start, look))
 }
 
 fn controls(start: &Start, look: &Look) -> Div {
+    let text = div().flex_1().min_w_0().child(bucket_box(start, look));
     div()
-        .relative()
         .flex()
         .flex_none()
         .gap(px(10.))
-        .child(div().flex_1().min_w_0().child(bucket_box(start, look)))
-        .child(sign_in(start, look))
+        .child(in_use(text, start))
+        .child(action(start, look))
+        .child(in_use(sign_in(start, look), start))
+}
+
+/// `part`, which the core takes nothing for while a bucket is being opened, and
+/// which says so then.
+fn in_use<E: Styled + ParentElement>(part: E, start: &Start) -> E {
+    if !start.is_connecting() {
+        return part;
+    }
+    part.relative().opacity(OUT_OF_USE).child(cover())
+}
+
+/// The button that opens and stops: an element for each, so that a press on the
+/// one and a release on the other is no click.
+fn action(start: &Start, look: &Look) -> Stateful<Div> {
+    let action = start.action();
+    let id = match action {
+        Action::Open => "open",
+        Action::Stop => "stop",
+    };
+    let words = status::action_words(action);
+    let focused = start.has_keys(StartFocus::Button);
+    let button = look.paint.framed(id, Role::Button, focused);
+    let button = look
+        .clicked(has_keys(button, focused), Target::Button(action))
+        .aria_label(words)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(ACTION_WIDTH)
+        .h(BOX_HEIGHT)
+        .child(Text::new_inaccessible(words.into()));
+    if focused {
+        button.font_weight(FontWeight::SEMIBOLD)
+    } else {
+        button
+    }
 }
 
 fn bucket_box(start: &Start, look: &Look) -> Stateful<Div> {

@@ -100,7 +100,7 @@ impl StartScreen {
             window.focus(&self.wires.focus, cx);
         }
         if self.start.is_connecting() != before.1 {
-            self.wires.forget_keys();
+            self.wires.becomes_another();
         }
         match flow {
             Flow::Continue => {}
