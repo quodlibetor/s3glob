@@ -8,6 +8,7 @@ lockfile = true
 "github:axodotdev/cargo-dist" = { version = "0.34", exe = "dist" }
 gh = "latest"
 git-cliff = "latest"
+uv = "latest"
 vhs = "latest"
 ttyd = "latest"
 ffmpeg = "latest"
@@ -84,6 +85,15 @@ cargo clippy -p s3glob-gui -- -D warnings
 cargo nextest run -p s3glob-gui --no-fail-fast
 cargo build -p s3glob-gui
 """
+
+[tasks.icon]
+description = """
+Make the icon files again after a change to s3glob.svg
+
+The png, ico and icns files are committed beside the drawing, in
+crates/s3glob-gui/icon, for the packages to use.
+"""
+run = "uv run --script --locked crates/s3glob-gui/icon/make.py"
 
 [tasks.proptest-deep]
 description = """

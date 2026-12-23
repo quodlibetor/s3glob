@@ -39,8 +39,9 @@ cleanup() {
 trap cleanup EXIT
 
 app=$work/image/s3glob.app
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$program" "$app/Contents/MacOS/s3glob-gui"
+cp "$(dirname "$0")/../../crates/s3glob-gui/icon/s3glob.icns" "$app/Contents/Resources/s3glob.icns"
 chmod 755 "$app/Contents/MacOS/s3glob-gui"
 # Apple wants numbers only here, so a prerelease's suffix goes. The oldest macOS
 # is the one that package-macos.yml builds for.
@@ -52,6 +53,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleExecutable</key><string>s3glob-gui</string>
+  <key>CFBundleIconFile</key><string>s3glob</string>
   <key>CFBundleIdentifier</key><string>io.github.quodlibetor.s3glob</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>s3glob</string>

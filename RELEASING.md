@@ -151,3 +151,8 @@ for that one build. `.github/workflows/release-signatures.yml` then checks the r
 
 `.github/workflows/package-macos.yml` builds the Mac app for both processors, and
 `.github/scripts/package-macos.sh` puts it in a disk image, signed or not.
+
+## The icon
+
+`crates/s3glob-gui/icon/s3glob.svg` is the drawing. After a change to it run `mise run icon`, which
+makes the files for each system, and commit them.
