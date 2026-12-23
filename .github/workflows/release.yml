@@ -406,3 +406,12 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+
+  custom-homebrew-cask:
+    needs:
+      - plan
+      - announce
+    uses: $/.github/workflows/homebrew-cask.yml
+    with:
+      plan: ${{ needs.plan.outputs.val }}
+    secrets: inherit

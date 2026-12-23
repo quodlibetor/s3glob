@@ -107,6 +107,29 @@ jobs:
       - name: Build
         run: cargo build -p s3glob-gui ${{ matrix.features }}
 
+  # The cask a release would publish, with a made-up version and checksum: the
+  # audit downloads nothing without `--online`. Its script, against local taps.
+  cask:
+    name: Homebrew cask
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Audit
+        run: |
+          brew update --quiet
+          brew tap-new --no-git s3glob/check
+          sha256=$(printf 'no image' | shasum -a 256 | cut -d ' ' -f 1)
+          .github/scripts/homebrew-cask.sh 1.2.3 "$sha256" > "$(brew --repository s3glob/check)/Casks/s3glob-gui.rb"
+          brew trust --cask s3glob/check/s3glob-gui
+          brew style s3glob/check/s3glob-gui
+          brew audit --cask --strict s3glob/check/s3glob-gui
+
+      - name: Publish to a local tap
+        run: .github/scripts/test-publish-cask.sh
+
   # Compile the instrumented tests once. The archive holds every binary that
   # running the tests and reporting their coverage need, so no job has to know
   # where cargo puts them.

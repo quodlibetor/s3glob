@@ -12,7 +12,10 @@ the desktop app:
 | `s3glob-gui-macos.dmg` | `.github/workflows/package-macos.yml` |
 | `s3glob-gui-linux-x86_64.AppImage` | `.github/workflows/package-linux.yml` |
 
-The last two workflows also run by hand, from the Actions tab, without a release.
+A release that isn't a prerelease also goes to the Homebrew tap, `quodlibetor/homebrew-tap`: dist pushes the
+formula `s3glob`, and `.github/workflows/homebrew-cask.yml` the [cask](#the-homebrew-cask) `s3glob-gui`.
+
+`package-macos.yml` and `package-linux.yml` also run by hand, from the Actions tab, without a release.
 
 To try the packages without a release, put the label `build-packages` on a pull request from a
 branch of this repository, or start
@@ -56,8 +59,8 @@ gh variable set SIGN_RELEASES --body all
 gh variable set SIGN_RELEASES --body off
 ```
 
-The README says that the releases aren't signed, and what to click because of that. Change it with
-the first signed release.
+The README says that the releases aren't signed, what to click because of that, and that the
+Homebrew cask comes with the first signed release. Change it with that release.
 
 While it is on, a file that can't be signed, or has no valid signature, stops the release
 before it publishes.
@@ -188,6 +191,28 @@ A file that is missing fails too.
 `plan`. If a branch changed that, GitHub would still refuse: Apple's secrets are in an environment
 that takes tags only, and Azure accepts tags only. In a release, only the jobs `attest` and dist's
 own builds can ask GitHub for the proof of identity that Azure takes.
+
+## The Homebrew cask
+
+`brew install --cask quodlibetor/tap/s3glob-gui` installs the Mac app from the release's disk image, and
+links its program as `s3glob-gui`, which `s3glob gui` looks for. The formula `s3glob` in the same tap is the
+command line, and neither installs the other.
+
+The release publishes the cask last, and only while `SIGN_RELEASES` is `macos` or `all`: macOS refuses an
+unsigned app that Homebrew installed. With signing off, the tap keeps the cask of the last signed release.
+The job uses the secret `HOMEBREW_TAP_TOKEN`, as dist's does. If it fails, the release is out all the same:
+re-run that job alone. A cask that is in the tap already, or a newer one, is left as it is.
+
+`.github/scripts/homebrew-cask.sh VERSION SHA256` prints the cask. The job *Homebrew cask* of `rust.yml` audits it
+on every pull request, without a release. After the first release with it, check the published one on a Mac,
+which downloads the image:
+
+```sh
+brew install --cask quodlibetor/tap/s3glob-gui
+brew audit --cask --online quodlibetor/tap/s3glob-gui
+```
+
+`brew uninstall --zap` also removes the search history, which the command line shares.
 
 ## The icon
 

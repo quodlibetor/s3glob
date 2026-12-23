@@ -160,13 +160,20 @@ It is a download of its own, `s3glob-gui`, on the
   Fedora 36), a graphics driver with Vulkan or OpenGL ES, and FUSE's `fusermount3` or
   `fusermount`; without FUSE, start it with `--appimage-extract-and-run`.
 
+From the first signed release on, Homebrew installs the Mac app too, and puts `s3glob-gui`
+on your PATH:
+
+```bash
+brew install --cask quodlibetor/tap/s3glob-gui
+```
+
 The releases aren't signed yet, so macOS and Windows warn the first time. On a Mac,
 try to open the app, then choose *Open Anyway* under System Settings → Privacy &
 Security. On Windows choose *More info*, then *Run anyway*.
 
 `s3glob gui` starts the program `s3glob-gui`, which has to be beside `s3glob` or on
-your PATH. Windows' installer sees to that. On Linux give the AppImage that name; on a
-Mac link to the one in the app:
+your PATH. Windows' installer and Homebrew's cask see to that. On Linux give the AppImage that
+name; for the Mac's disk image link to the one in the app:
 
 ```console
 ln -s /Applications/s3glob.app/Contents/MacOS/s3glob-gui ~/.local/bin/s3glob-gui
