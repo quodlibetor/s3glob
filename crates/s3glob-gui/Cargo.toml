@@ -13,6 +13,19 @@ publish = false
 [package.metadata.release]
 release = false
 
+# Windows only: the packages for macOS and Linux are made by jobs of our own
+# (local-artifacts-jobs in dist-workspace.toml).
+[package.metadata.dist]
+dist = true
+installers = ["msi"]
+targets = ["x86_64-pc-windows-msvc"]
+
+[package.metadata.wix]
+upgrade-guid = "87C7FA93-F723-4BBF-9837-02F109FD2BF2"
+path-guid = "8863569A-842F-40B9-B467-A2BA5973DC3D"
+license = false
+eula = false
+
 [features]
 # Windows under X11 too, not under Wayland alone. Off by default: it needs
 # libxkbcommon-x11's development files to build.

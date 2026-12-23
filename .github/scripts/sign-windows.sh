@@ -25,7 +25,8 @@ fail() {
 
 # dist compares release.yml with what its settings would generate, and stops at a
 # difference. The committed pair was compared when the release was planned.
-changed=$(awk '{ print } /^\[dist\]/ { print "allow-dirty = [\"ci\"]" }' "$config")
+[[ $(grep -c '^allow-dirty = \["msi"\]' "$config") -eq 1 ]] || fail "$config doesn't have the line allow-dirty = [\"msi\"]"
+changed=$(sed 's/^allow-dirty = .*/allow-dirty = ["ci", "msi"]/' "$config")
 cat > "$config" <<TOML
 $changed
 

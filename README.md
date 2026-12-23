@@ -144,9 +144,32 @@ brew install quodlibetor/tap/s3glob
 `s3glob gui my-bucket` shows what `s3glob tui` shows, in a window, and takes
 the same keys, clicks and wheel. Without a bucket, as when you open the app by a
 click, it lets you type one, choose the credentials to use, and open a recent search
-with one click. It runs a second program, `s3glob-gui`, that no
-package holds yet, so build it yourself and put it beside `s3glob` or on your
-PATH:
+with one click.
+
+It is a download of its own, `s3glob-gui`, on the
+[releases page](https://github.com/quodlibetor/s3glob/releases/latest):
+
+- **macOS 12 and newer:** `s3glob-gui-macos.dmg`. Drag the app to Applications.
+- **Windows, x64:** `s3glob-gui-x86_64-pc-windows-msvc.msi`. It adds s3glob to the
+  Start menu and `s3glob-gui` to your PATH.
+- **Linux, x86_64:** `s3glob-gui-linux-x86_64.AppImage`. Make it executable
+  (`chmod +x`) and run it. It needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12,
+  Fedora 36), a graphics driver with Vulkan or OpenGL ES, and FUSE's `fusermount3` or
+  `fusermount`; without FUSE, start it with `--appimage-extract-and-run`.
+
+The releases aren't signed yet, so macOS and Windows warn the first time. On a Mac,
+try to open the app, then choose *Open Anyway* under System Settings → Privacy &
+Security. On Windows choose *More info*, then *Run anyway*.
+
+`s3glob gui` starts the program `s3glob-gui`, which has to be beside `s3glob` or on
+your PATH. Windows' installer sees to that. On Linux give the AppImage that name; on a
+Mac link to the one in the app:
+
+```console
+ln -s /Applications/s3glob.app/Contents/MacOS/s3glob-gui ~/.local/bin/s3glob-gui
+```
+
+Or build it yourself:
 
 ```console
 cargo install --git https://github.com/quodlibetor/s3glob s3glob-gui --locked

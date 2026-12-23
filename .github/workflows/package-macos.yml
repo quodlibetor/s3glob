@@ -1,6 +1,7 @@
 # The disk image with the Mac app, signed while the repository variable
 # SIGN_RELEASES is `macos` or `all`: see RELEASING.md. Run it by hand to try the
-# signing without a release: the image is then an artifact of the run.
+# signing without a release: the image is then an artifact of the run. The release
+# calls it as `local-artifacts-jobs` in dist-workspace.toml says.
 name: Package for macOS
 
 on:
@@ -77,3 +78,22 @@ jobs:
           name: artifacts-build-local-macos-app
           path: out/
           if-no-files-found: error
+
+  # Says that this repository's release built the files, as dist does for its own.
+  # A job of its own: with `id-token` a step can prove to others that it is this
+  # repository, so no code of a dependency runs beside it.
+  attest:
+    needs: dmg
+    if: ${{ inputs.plan }}
+    runs-on: ubuntu-latest
+    permissions:
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: artifacts-build-local-macos-app
+          path: app
+      - uses: actions/attest@v4
+        with:
+          subject-path: app/*

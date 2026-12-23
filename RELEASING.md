@@ -3,7 +3,20 @@
 Ensure git-cliff and cargo-release are both installed (run `mise install` to get them)
 and run `cargo release [patch|minor]`. If things look good, run again with `--execute`.
 Pushing the tag starts the release workflow, which [dist](https://axodotdev.github.io/cargo-dist/)
-generates from `dist-workspace.toml`.
+generates from `dist-workspace.toml`. A release holds the command line for every system, and
+the desktop app:
+
+| File | Made by |
+| --- | --- |
+| `s3glob-gui-x86_64-pc-windows-msvc.msi`, and the same as a `.zip` | dist, as `crates/s3glob-gui/Cargo.toml` says |
+| `s3glob-gui-macos.dmg` | `.github/workflows/package-macos.yml` |
+| `s3glob-gui-linux-x86_64.AppImage` | `.github/workflows/package-linux.yml` |
+
+The last two workflows also run by hand, from the Actions tab, without a release.
+Pull requests only run dist's `plan`: they build no package and get no secret.
+
+dist doesn't write or check the two `.wxs` files, because the app's has a Start menu entry that
+dist would remove. After a change to a package's name or description, edit them by hand.
 
 ## Code signing
 
@@ -13,13 +26,14 @@ Actions → Variables:
 | `SIGN_RELEASES` | Release |
 | --- | --- |
 | not set, or `off` | nothing is signed, and no account is needed |
-| `windows` | the `.exe` and `.msi` files for Windows are signed |
+| `windows` | the `.exe` and `.msi` files for Windows are signed, the app's too |
 | `macos` | the Mac app is signed and notarized |
 | `all` | both |
 | anything else | the release stops before it publishes |
 
-**Releases don't contain the Mac app yet**, so for now `macos` only matters to the workflow
-*Package for macOS*, which is run by hand. The command-line programs for macOS are never signed.
+The command-line programs for macOS are never signed, and nor is the AppImage: Linux has nobody
+who would check. Every file has an attestation from GitHub that this repository's release built it,
+signed or not.
 
 The PowerShell installer, `s3glob-installer.ps1`, is never signed: Windows doesn't warn about
 a script that is run the way the README says.
@@ -147,10 +161,18 @@ an hour, and enter their password.
 
 `.github/release-build-setup.yml` holds two steps that run before the build for Windows. They
 log in to Azure and run `.github/scripts/sign-windows.sh`, which turns on dist's own signing
-for that one build. `.github/workflows/release-signatures.yml` then checks the result.
+for that one build.
 
 `.github/workflows/package-macos.yml` builds the Mac app for both processors, and
 `.github/scripts/package-macos.sh` puts it in a disk image, signed or not.
+
+`.github/workflows/release-signatures.yml` then checks both, for each system that signing is on for.
+A file that is missing fails too.
+
+**No pull request reaches a signing secret.** Its run of the release workflow skips every job but
+`plan`. If a branch changed that, GitHub would still refuse: Apple's secrets are in an environment
+that takes tags only, and Azure accepts tags only. In a release, only the jobs `attest` and dist's
+own builds can ask GitHub for the proof of identity that Azure takes.
 
 ## The icon
 

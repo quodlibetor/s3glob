@@ -20,6 +20,9 @@ targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-apple-da
 install-path = "CARGO_HOME"
 # Publish jobs to run in CI
 publish-jobs = ["homebrew"]
+# crates/s3glob-gui/wix/main.wxs has a Start menu entry and an icon, which dist
+# would take out again: it doesn't write or check the .wxs files any more
+allow-dirty = ["msi"]
 # Whether to install an updater program
 install-updater = false
 # Whether to enable GitHub Attestations
@@ -27,8 +30,16 @@ github-attestations = true
 # Steps before each build, relative to .github/workflows: they turn on code signing
 # while the repository variable SIGN_RELEASES asks for it (RELEASING.md)
 github-build-setup = "../release-build-setup.yml"
+# The desktop app for macOS and Linux, which dist can't package: its installer
+# for Windows is in crates/s3glob-gui/Cargo.toml
+local-artifacts-jobs = ["./package-macos", "./package-linux"]
 # Checks the signatures, if there should be any, before anything is published
 global-artifacts-jobs = ["./release-signatures"]
 
 [dist.github-custom-runners]
 global = "ubuntu-22.04"
+
+# What the `attest` job of each needs, and what its other jobs give up again
+[dist.github-custom-job-permissions]
+package-macos = { attestations = "write", contents = "read", id-token = "write" }
+package-linux = { attestations = "write", contents = "read", id-token = "write" }

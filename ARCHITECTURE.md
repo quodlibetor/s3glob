@@ -3730,10 +3730,11 @@ the packages it is given, so every coverage command names both.
 
 - `dist` builds `--workspace` by default, gpui and the musl target
   included. `dist-workspace.toml` therefore sets `precise-builds = true`,
-  which builds `--package=s3glob`.
-- The core and the GUI have `publish = false` and no `dist = true`. Without
-  `publish = false`, `dist` announces `s3glob-gui` with an installer of its own,
-  whatever `precise-builds` says.
+  which builds each released package for its own targets.
+- The GUI has `dist = true` for Windows alone, with an MSI as its one installer.
+  dist can't make an app for macOS or Linux, so `local-artifacts-jobs` runs
+  `package-macos.yml` and `package-linux.yml` for those. The release waits for
+  both. The core has `publish = false` and no `dist = true`, so dist leaves it out.
 - `cargo install --path .` is unchanged. `cargo install --git <url>` has to
   name a package once there are two with binaries:
   `cargo install --git <url> s3glob`, or `… s3glob s3glob-gui` for both.
@@ -3750,7 +3751,8 @@ directory upwards, so the one file serves all.
 **X11 is a feature of the GUI's, off by default.** `s3glob-gui` is built for
 Wayland alone unless it is given `--features x11`, which links
 `libxkbcommon-x11`, whose development files a desktop often lacks. CI builds
-with it. A build without it says so where there is only an X11 display.
+with it, and the AppImage has it. A build without it says so where there is only
+an X11 display.
 
 **`s3glob gui [bucket[/glob]] [global flags]`** looks for `s3glob-gui`
 beside its own executable, then on `PATH`, where a relative entry is passed
@@ -3764,7 +3766,9 @@ its status. When there is none it prints this and exits 1:
 
 ```text
 s3glob gui needs the program s3glob-gui, which is not installed.
-Install it beside s3glob, or on your PATH:
+Install it beside s3glob, or on your PATH, from
+  https://github.com/quodlibetor/s3glob/releases/latest
+or with
   cargo install --git https://github.com/quodlibetor/s3glob s3glob-gui --locked
 ```
 

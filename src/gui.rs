@@ -13,7 +13,9 @@ use crate::{Command, Opts, message_err};
 /// What is printed when there is no `s3glob-gui`.
 const NOT_INSTALLED: &str = "\
 s3glob gui needs the program s3glob-gui, which is not installed.
-Install it beside s3glob, or on your PATH:
+Install it beside s3glob, or on your PATH, from
+  https://github.com/quodlibetor/s3glob/releases/latest
+or with
   cargo install --git https://github.com/quodlibetor/s3glob s3glob-gui --locked";
 
 /// Become `s3glob-gui`, or on Windows run it and exit with its status.
