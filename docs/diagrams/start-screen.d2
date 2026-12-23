@@ -8,13 +8,13 @@ direction: down
 program: "s3glob tui, s3glob gui\nor a double-clicked app" {shape: oval}
 
 start: "app::start::Start" {
-  choosing: "Choosing\nthe box, the sign-in control, the list;\nand why the last attempt was refused"
-  connecting: "Connecting\nholds the attempt: its RunControl\nand the receiver of its answer"
+  choosing: "Choosing\nthe box, Open, the sign-in control, the list;\nand why the last attempt was refused"
+  connecting: "Connecting\nOpen has become Stop;\nholds the attempt: its RunControl\nand the receiver of its answer"
 
   choosing -> choosing: "a text that names no bucket"
-  choosing -> connecting: "Enter in the box;\na row picked, by Enter or a click"
+  choosing -> connecting: "Enter in the box, or a click on Open;\na row picked, by Enter or a click"
   connecting -> choosing: "refused"
-  connecting -> choosing: "Esc"
+  connecting -> choosing: "Esc, or a click on Stop"
   connecting -> connecting: "a credential_process is next:\nin the TUI, the terminal is lent first"
 }
 

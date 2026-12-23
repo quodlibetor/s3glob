@@ -3999,8 +3999,8 @@ are the TUI's.
 ### The start screen
 
 What `s3glob tui`, `s3glob gui` and a double-clicked app show when they are given no
-bucket: a box to type one in, and the searches of earlier runs. *Its changes*, at the end, is
-what is left.
+bucket: a box to type one in, a button that opens it, and the searches of earlier runs. *Its
+changes*, at the end, is what is left.
 
 **With an argument the TUI is as before**: it connects on the normal screen and prints why it
 can't. **The GUI opens its argument on this screen**, as if it had been typed and Enter pressed
@@ -4025,7 +4025,8 @@ Start::new(StartConfig { opts, retrier, log, keymap, first }, StartViewport) -> 
 start::Input  = Key { key, held } | Click(start::Target) | Wheel | ScrolledTo
               | Text(TextAct) | Viewport | TerminalLent | Close | Other
               | HelperNext | Answered | Saved | Profiles | Tick     only poll_input makes these
-start::Target = Box | SignIn | Change(Previous | Next) | Row(SavedRef)
+start::Target = Box | Button(Action) | SignIn | Change(Previous | Next) | Row(SavedRef)
+start::Action = Open | Stop
 start::Flow   = Continue | Copy(String) | LendTerminal | Quit | Open(Connected) | Fail(String)
 ```
 
@@ -4059,7 +4060,7 @@ refused, or **Connecting**. Once a bucket is open the screen is gone.
 
 | Event | Choosing | Connecting |
 | --- | --- | --- |
-| Enter in the box or on the sign-in control | S1: opens what is typed: `options::split_pattern` splits it. No bucket in it: the line says so. Else Connecting | nothing |
+| Enter in the box, on the button or on the sign-in control; a click on Open | S1: opens what is typed: `options::split_pattern` splits it. No bucket in it: the line says so. Else Connecting | nothing |
 | Enter on a row, a click on one | S2: the box takes the row's text, and the control its sign-in, or, if the log doesn't say, what the person last chose on it. Then Connecting | nothing |
 | the box's text changes | S3: the line goes | nothing: the box only shows |
 | `e` on a row | S4: as S2, but the keys go to the box and nothing connects. The line goes | nothing |
@@ -4067,7 +4068,7 @@ refused, or **Connecting**. Once a bucket is open the screen is gone.
 | Tab, the arrows and the other moving keys; a click on the box or the control | S6: *The keys and the mouse* | nothing |
 | the bucket answers | — | S7: `Flow::Open` |
 | it is refused; or the attempt's receiver closes, as after a panic, which is `Other` | — | S8: Choosing, the line says why, the box has the keys. The text and the sign-in stay |
-| Esc | S9: from the list or the control to the box; in the box nothing | S10: stops the attempt. Choosing, with no line; the focus is where it was |
+| Esc; a click on Stop | S9: Esc goes from the list, the control or the button to the box; in the box it does nothing. A click on Stop does nothing | S10: stops the attempt. Choosing, with no line; the focus is where it was |
 | `q` | S11: quits, status 0; in the box it is a letter | the same, but in the box it does nothing |
 | Ctrl-C | S12: the TUI quits. In a window it copies, or does nothing | the same |
 | closing the window | S13: quits, 0. Nothing is asked: no download can run | the same |
@@ -4078,6 +4079,10 @@ refused, or **Connecting**. Once a bucket is open the screen is gone.
 | the wheel, a resize, a tick | S18: scrolls the list, lays out, counts the seconds. No state, focus or text changes | the same |
 | the attempt comes to a `credential_process`; the terminal is lent | — | S19: *A helper that may ask something*. No text, focus or sign-in changes |
 
+- **A click on Open is Enter in the box, and a click on Stop is Esc.** `Start::apply` does
+  the one by S1's function, with the keys gone to the box first, and the other by S10's. So
+  the focus after a click is what it is after the key: the box, whatever had the keys before
+  Open; and where it was, after Stop. *The button* has the clicks that do nothing.
 - **An attempt belongs to its state.** `Connecting` holds the attempt's `RunControl`
   and the receiver of its answer, and leaving the state cancels the one and drops the
   other. So a late answer has nowhere to go, and no id has to be compared. S1 and S2
@@ -4087,6 +4092,9 @@ refused, or **Connecting**. Once a bucket is open the screen is gone.
   reads either.
 - The attempt is a task of `spawn_until_cancelled`, since reading credentials and making
   the TLS client can block.
+- **Enter never stops.** While it connects Enter does nothing, on the button too: a terminal
+  can't tell a held Enter, which would stop what it had opened, and open it again. Esc is the
+  key for it, from every focus.
 - **A held Enter starts one attempt.** `Held::Yes` does nothing for Enter here, or a
   refusal would be tried again at the keyboard's repeat rate. In a terminal, which
   mostly can't tell, that does happen, and stops with the key.
@@ -4107,9 +4115,9 @@ refused, or **Connecting**. Once a bucket is open the screen is gone.
 Choosing, just started:
 
 ```text
-┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌ Sign in with ────────┐
-┃▏                                                     ┃│◂     AWS default    ▸│
-┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────────────────┘
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┃▏                                             ┃│ Open ││◂     AWS default    ▸│
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
 ┌ Recent searches · 6 ─────────────────────────────────────────────────────────┐
 │  slow/a/*                  2 matches · ran 1m ago · at http://127.0.0.1:19000│
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
@@ -4138,9 +4146,9 @@ The same screen in its other states, without the empty rows.
 Choosing, with a profile chosen and then Down, Down:
 
 ```text
-┌ Bucket, or bucket/glob ──────────────────────────────┐┌ Sign in with ────────┐
-│nosuch/a                                              ││◂ company-…nistrator ▸│
-└──────────────────────────────────────────────────────┘└──────────────────────┘
+┌ Bucket, or bucket/glob ──────────────────────┐┌──────┐┌ Sign in with ────────┐
+│nosuch/a                                      ││ Open ││◂ company-…nistrator ▸│
+└──────────────────────────────────────────────┘└──────┘└──────────────────────┘
 ┏ Recent searches · 6 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 ┃  slow/a/*                  2 matches · ran 1m ago · at http://127.0.0.1:19000┃
 ┃  logs/2026-*/*.gz                                     42 matches · ran 3m ago┃
@@ -4159,9 +4167,9 @@ Choosing, with a profile chosen and then Down, Down:
 Connecting, from the first of them:
 
 ```text
-┌ Bucket, or bucket/glob ──────────────────────────────┐┌ Sign in with ────────┐
-│slow/a/*                                              ││◂     AWS default    ▸│
-└──────────────────────────────────────────────────────┘└──────────────────────┘
+┌ Bucket, or bucket/glob ──────────────────────┐┌──────┐┌ Sign in with ────────┐
+│slow/a/*                                      ││ Stop ││◂     AWS default    ▸│
+└──────────────────────────────────────────────┘└──────┘└──────────────────────┘
 ┌ Recent searches · 6 ─────────────────────────────────────────────────────────┐
 │> slow/a/*                  2 matches · ran 1m ago · at http://127.0.0.1:19000│
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
@@ -4180,9 +4188,9 @@ Connecting, from the first of them:
 Refused, with what was typed kept:
 
 ```text
-┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌ Sign in with ────────┐
-┃nosuch/a▏                                             ┃│◂     AWS default    ▸│
-┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────────────────┘
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┃nosuch/a▏                                     ┃│ Open ││◂     AWS default    ▸│
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
 ┌ Recent searches · 6 ─────────────────────────────────────────────────────────┐
 │  slow/a/*                  2 matches · ran 1m ago · at http://127.0.0.1:19000│
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
@@ -4201,9 +4209,9 @@ Refused, with what was typed kept:
 With `--no-history`, the box alone:
 
 ```text
-┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌ Sign in with ────────┐
-┃▏                                                     ┃│◂     AWS default    ▸│
-┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────────────────┘
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┃▏                                             ┃│ Open ││◂     AWS default    ▸│
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
 ┌ s3glob ──────────────────────────────────────────────────────────────────────┐
 │                                                                              │
 │                                                                              │
@@ -4211,16 +4219,16 @@ With `--no-history`, the box alone:
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-In a window, in the system's fonts and the theme's colours, with the box and the control
-at the sizes of the pattern box and the Download button:
+In a window, in the system's fonts and the theme's colours, with the box, the button and the
+control as high as the pattern box and the Download button:
 
 The frame of the list has its title in it, as every pane of a window has.
 
 ```text
 ╭───────────────────────────────────── s3glob ─────────────────────────── – □ ✕ ─╮
-│ ╔═════════════════════════════════════════╗ ╭────────────────────────────────╮ │
-│ ║ bucket, or bucket/glob                  ║ │ Sign in with ‹  AWS default  › │ │   choosing: the words
-│ ╚═════════════════════════════════════════╝ ╰────────────────────────────────╯ │   in the box are dim
+│ ╔════════════════════════════════╗ ╭──────╮ ╭────────────────────────────────╮ │
+│ ║ bucket, or bucket/glob         ║ │ Open │ │ Sign in with ‹  AWS default  › │ │   choosing: the words
+│ ╚════════════════════════════════╝ ╰──────╯ ╰────────────────────────────────╯ │   in the box are dim
 │ Recent searches · 5                                                            │
 │ ╭────────────────────────────────────────────────────────────────────────────╮ │
 │ │ logs/2026-*/*.gz                                  42 matches · ran 3m ago  ▐ │
@@ -4231,13 +4239,14 @@ The frame of the list has its title in it, as every pane of a window has.
 │ Enter: open what you type · ↓: recent · click: open one · Tab: sign in         │
 ╰────────────────────────────────────────────────────────────────────────────────╯
 
-connecting   the box and the control are dim, and take no keys
+connecting   the box and the control are dim, and take no keys; the button between them
+             isn't dim, and says Stop
              Connecting to s3://logs… 4s
              Esc: stop · q quit                    from the box, only Esc: stop
 refused      No AWS credentials were found                              in the alert colour
              Choose a profile, or “no credentials” for a public bucket (Tab, then ←→)
              Enter: try again · ↓: recent · click: open one · Tab: sign in
-no history   the box, the control and the lines at the foot, with nothing between
+no history   the box, the button, the control and the lines at the foot, with nothing between
 open         the bucket's own screen, in the same window
 ```
 
@@ -4252,6 +4261,16 @@ glob is cut before the words beside it, until it has 20 columns. On the control 
 "←→: change · Enter: open what you type · ↓: recent · Esc: back · q quit", and on a list
 whose selected row is off screen "↑↓ j k: move · Enter e: show selected row · Esc: back · q quit".
 
+On the button the hint is "Enter: open what you type · ↓: recent · Esc: back · q quit". The
+box's and the control's don't name the button, which says itself what a click does; while it
+connects the hint is "Esc: stop", since that is the key for it.
+
+**The button has the width of the wider of its two words** (`status::action_words`), and so
+the same for both: 8 columns, or 64 pixels. Nothing moves as Open becomes Stop. **The box gives
+up the room.** At 80 columns it keeps 48, and some 380 pixels in a window of 800, the narrowest
+that the window asks to be. In a smaller one the box has what is left, as the pattern box does
+on the next screen. The button has a frame, as Download has, and no outline of its own.
+
 **Two things are said otherwise in a window**, by `Start::has_terminal`. The box's hints add
 "click: open one" after "↓: recent"; in the TUI the line would be 83 columns long. And a
 helper is one "which may open a window or a browser page", since it can ask nowhere else.
@@ -4262,7 +4281,8 @@ width, and the name is cut.
 **In a window a row and an arrow of the control are outlined while the mouse is on them**,
 since a click on them does something at once. That is no selection: the mouse and the wheel move
 none, here as everywhere. While a bucket is being opened nothing is outlined, and a cover over
-the box and the control keeps the box's menu shut. The wheel still scrolls.
+the box and one over the control keep the box's menu shut. Stop has none. The wheel still
+scrolls.
 
 `status::search_words` cuts a row by two measures, since a window has the search in its fixed
 font and the words beside it in the proportional one. 20 characters, and not 20 of whatever
@@ -4284,33 +4304,103 @@ may type one.
 
 A space at either end counts, as in an argument: a key can end in one.
 
+#### The button
+
+It says what it does: Open while Choosing, Stop while Connecting (`Start::action`). It adds
+no rule for opening or stopping, only a place to click, without which the mouse alone can
+neither open what is typed nor stop an attempt.
+
+**It never looks off.** With an empty box a press does what Enter does there: the line says
+what to type, and the box has the keys. The Download button does so with an empty pattern too.
+A button that is off would say neither, and would need `split_pattern` at every frame.
+
+**A click names the action that was drawn**, `Button(Open)` or `Button(Stop)`, and `apply`
+drops one that isn't the present action. In a window the two are elements with ids of their
+own. So a press on one and a release on the other is no click, as with a row (M12). In a
+terminal a press on the button is the click, as on the Download button.
+
+**A click on the button does nothing until its action has stood for `DOUBLE_CLICK`** (500 ms,
+the time that a question waits for its answer from the close button). The core knows when it
+last changed: `apply` compares `is_connecting` before and after each input, and
+`tokio::time::Instant` is the clock, as for the seconds. This one rule covers every way that
+a click can come to mean the other thing. Until an input has changed the action there is nothing
+to wait for: a click on a screen just made acts, on Stop too when it opened its argument.
+
+| Click | Without the rule |
+| --- | --- |
+| the second of a double click on Open | stops what the first began |
+| the second of a double click on Stop | begins it again |
+| one meant for Stop, as the refusal arrives | tries again what was refused |
+
+It holds for the button alone. Esc and Enter always act. The rest of the screen means the same
+in both states, so clicks there have nothing to wait for. An empty box changes no action, so
+there a second click says the same again.
+
+**A click that lands as the bucket opens starts nothing on the next screen.** The button is
+drawn to the left of the control, so that what comes to lie there starts nothing: in a terminal
+the pattern box, or the limit control if the first listing has already stopped; in a window
+those or the label above them. It is never the Download button, which opens its sheet.
+
+- In a terminal a press there focuses the pattern box, which has the keys already, or the limit
+  control. A release alone does nothing.
+- In a window a first press is a press on what is shown: at most it puts the cursor in the
+  pattern.
+
+**In a window a double click ends with what it began on.** The core's 500 ms run from the first
+release, and a person may hold the second press for longer, or have set the system to a longer
+interval. And on the next screen a second press selects the word under it, which the next letter
+would replace. So a page drops a left press whose `click_count` is over 1 until it has seen a
+first press since it became what it is (`Wires`): when it is made, and when `is_connecting`
+changes, as for a held key. Presses have a flag of their own: a key pressed doesn't let a second
+press through, nor a press a key's repeat. The press is dropped before anything under it hears
+it, so its release is no click. That covers a row that was double-clicked too. The core's rule
+stays, for the terminal, which counts no clicks, and for a refusal that arrives under the
+pointer.
+
+**What is being composed is opened.** A press anywhere in a window first ends what is half done
+in the box (`page::settle`), so its text is the core's before the release that is the click.
+
+**While the terminal is lent there is no button**: the screen isn't drawn and the mouse isn't
+read. The words name Ctrl-C.
+
+**A screen reader** gets a button named "Open" or "Stop", whose press is the click. While it
+connects no part of the screen has the keys, the button neither; the status line says what
+connects. The button is beside the box in the tree, as it is drawn.
+
 #### The keys and the mouse
 
-`start::handle_key` is the one decider. The focus is on the box, the sign-in control or
-the list, in that order for Tab, which wraps; Shift-Tab goes back. A list with no rows,
-or none under `--no-history`, is passed over, and the hint doesn't name it.
+`start::handle_key` is the one decider. The focus is on the box, the sign-in control, the
+button or the list, in that order for Tab, which wraps; Shift-Tab goes back. A list with no
+rows, or none under `--no-history`, is passed over, and the hint doesn't name it.
+
+**Tab from the box goes to the sign-in control, though the button is drawn between them.** On
+the screen after this one Tab goes to the Download button first, since that is how a key gets
+there at all. Here Enter opens from the box and from the control, so the button needs no key;
+the control does, and the hint and the refusals say "Tab" for it. The limit control too comes
+later for Tab than it is drawn. Left and Right go by what is drawn.
 
 | Key | Focus | Does |
 | --- | --- | --- |
-| Down, or Right at the end of the text | box | goes to the list, on its first row, and with no rows does nothing; goes to the control. With modifiers as in the pattern box |
+| Down, or Right at the end of the text | box | goes to the list, on its first row, and with no rows does nothing; goes to the button. With modifiers as in the pattern box |
 | Copy, and a key that types its character | box | `Start::copied` and `Start::types_in_box`, the deciders that `App` has for the screen after it: what is selected, and whether the platform may compose. While it connects, neither |
 | Left, Right | control | the previous or next choice, wrapping, as the sheet's fields do |
-| Down | control | goes to the list, as from the box |
+| Left, Right | button | goes to the box, with its cursor where it was; goes to the control |
+| Down | control, button | goes to the list, as from the box |
 | Up, `k`, Down, `j`, PageUp, PageDown, Home, End | list | move, by `Scroll`. Up on the first row goes to the box |
-| Enter | box, control | S1 |
+| Enter | box, control, button | S1 |
 | Enter | list | S2 |
 | `e` | list | puts the row's text and sign-in in place, and goes to the box. Nothing connects |
-| another printable character | control, list | goes into the box, at its end, as from the results |
+| another printable character, Space too | control, button, list | goes into the box, at its end, as from the results and the Download button. `q` is no such character there |
 
 - **A row that the wheel left off screen is only shown** by Enter and `e`, as
   everywhere (*Focus and keys*).
 - **Picking a row opens it**, by Enter and by a click. The history of an open bucket
   differs: there Enter only recalls, and a click only selects, since the next key is a
-  step away. Here a person with a mouse alone has nothing else to press. A click counts
+  step away. Here opening is all that a row is for. A click counts
   as it does there: pressed and released on the same row (M12), named by its
   `SavedRef`.
 - A click on the box or the control gives it the keys, and one on `◂` or `▸` also
-  changes the choice. In the TUI there is no text to select here; Shift and a drag is the
+  changes the choice. A click on the button is *The button*'s. In the TUI there is no text to select here; Shift and a drag is the
   terminal's own.
 
 #### The list
@@ -4560,6 +4650,9 @@ dialog, and has a minute. So the attempt stops before the first request that cou
 | --- | --- |
 | Whether an app starts here | the TUI: its argument is absent; a window always does |
 | What a key or a click does | `start::handle_key`, `Start::apply` |
+| What the button does now, and what it says | `Start::action`; `status::action_words` |
+| Whether a click on the button counts | `Start::on_click`, by the action it names and `DOUBLE_CLICK` |
+| Whether a press continues a double click that began on another page, or in the other state | `page`, by `Wires` |
 | What has the keys, what they type, what Copy takes | `Start::has_keys`, `types_in_box`, `copied` |
 | How many rows a window's list has room for | `draw::start::Room::rows` |
 | Where a keystroke goes in a window | `page::route`, as on the screen after it |
@@ -4571,7 +4664,14 @@ dialog, and has a minute. So the attempt stops before the first request that cou
 
 | Invariant | Test | The fault it catches |
 | --- | --- | --- |
-| Every key has an answer in every state | `start_key_table_is_exhaustive`: each focus, list and `KeyClass`; `nothing_else_acts_while_it_connects`: each key, click and text from each focus | an Enter that starts a second attempt; a pasted `q` that quits while it connects |
+| A click on Open is Enter in the box, and one on Stop is Esc | `the_button_is_the_keys_it_stands_for`: from each focus, with a text, an empty box and `s3://`; the state, focus, text, sign-in and line are compared with the key's | an Open that leaves the keys on the list; a Stop that moves them |
+| One gesture on the button does one thing | `a_click_on_the_button_waits_for_its_action_to_stand`: both actions, named while the other holds and has stood, and just before and at `DOUBLE_CLICK` after an Open, a Stop and a refusal; Esc acts at once, and so does a click on Stop on a screen that opened its argument | a double click that stops what it opened; one that opens what it stopped; a click for Stop that tries a refusal again |
+| Enter never stops an attempt | `nothing_else_acts_while_it_connects`, from the button too | a held Enter that opens and stops by turns |
+| The button keeps its place and size as it changes, and is where a click finds it | `the_button_changes_only_its_word`, in each app; `a_click_is_on_what_is_drawn_there`, at its corners and one cell outside; `a_click_is_on_what_is_under_the_pointer_here`, a press on Open that is let go on Stop, once that has stood, included | a width that follows the word; one id for both |
+| The next screen has nothing under the button that starts something | `nothing_that_starts_lies_under_the_button`: its area doesn't meet Download's, with and without the limit control: the TUI at every width from 52 to 200, a window at 400, 800 and 1600 | a button moved to the right edge, over Download |
+| In a window a double click ends with what it began on | `a_double_click_stays_with_the_page_it_began_on`: over the pattern box, where a first press then acts; and on Open, the second release coming after `DOUBLE_CLICK`: the attempt goes on. A key pressed between lets no second press through, nor a press a key's repeat | the glob's word selected by the second press, and replaced by the next letter; a slow second click that stops what the first began |
+| Stop can be clicked while the box and the control take nothing | `nothing_reaches_the_box_while_a_bucket_is_being_opened`, which then clicks Stop | a cover over the whole row |
+| Every key has an answer in every state | `start_key_table_is_exhaustive`: each focus, list and `KeyClass`; `nothing_else_acts_while_it_connects`: each key, click and text from each focus, but a click on Stop, once it has stood | an Enter that starts a second attempt; a pasted `q` that quits while it connects |
 | A stopped attempt never opens a bucket, and sends nothing more | type: `Connecting` holds the attempt's run and its answer; `nothing_else_acts_while_it_connects`: Esc drops the attempt | an attempt that is detached and not cancelled |
 | A `Driver` starts only from a bucket that answered, with its own glob and listings. For an argument, one whose `HEAD` was refused but named a region has answered | type: `Connected`, and `Config` that only the core makes; `what_is_picked_is_what_opens` compares bucket, glob and access | a pick that opens with the text typed before it |
 | What the box does is what the argument does | `the_box_takes_what_the_argument_takes`: texts through both | a second parser |
@@ -4587,7 +4687,7 @@ dialog, and has a minute. So the attempt stops before the first request that cou
 | A helper runs only once it has the terminal, and has it alone | type: the attempt awaits `HelperGate`; `a_helper_waits_for_the_terminal`; `a_program_that_asks_has_the_terminal`, on a real one | what is typed after the program goes to the next screen |
 | The terminal has one reader, which has ended when `stop` returns; and it loses no key | type: `Reader::stop` gives back what wasn't taken; `a_reader_that_was_stopped_reads_no_more`, `a_reader_that_fails_says_so`, over a source of the test's | a stop that doesn't wait; a panic that leaves the screen deaf |
 | A click is on what is drawn in its cell, a list that the wheel turned too | `tui::start`'s `layout`, for drawing and the mouse; `a_click_is_on_what_is_drawn_there`, `the_wheel_turns_the_list_under_the_pointer` | a row opened by a press alone |
-| In a window, what is typed, composed, pasted and clicked is the core's, and nothing reaches the box while it connects | `the_box_is_the_apps_text_box`, `what_is_composed_is_what_opens`, `nothing_reaches_the_box_while_a_bucket_is_being_opened`, `a_click_is_on_what_is_under_the_pointer_here` | a box whose `Content` types while it connects; a composition that a click drops |
+| In a window, what is typed, composed, pasted and clicked is the core's, and nothing reaches the box while it connects | `the_box_is_the_apps_text_box`, `what_is_composed_is_what_opens`, by Enter and by a click on Open, `nothing_reaches_the_box_while_a_bucket_is_being_opened`, `a_click_is_on_what_is_under_the_pointer_here` | a box whose `Content` types while it connects; a composition that a click drops |
 | The box's menu goes from the screen with its box's keys, and doesn't open while it connects | `the_boxs_menu_goes_with_its_keys`, `nothing_reaches_the_box_while_a_bucket_is_being_opened` | a closed menu that stays drawn until something else changes |
 | A held key acts only on the screen that it was pressed on, but under X11, where gpui can't tell a repeat | `a_held_key_stays_with_the_screen_it_was_pressed_on` | an Enter that runs the open bucket's search again and again |
 | An argument is opened at once, and stays in the box with what refuses it | `an_argument_is_opened_at_once`, `an_argument_that_cannot_be_opened_is_kept_with_the_reason` | a window that only says an error |
@@ -4603,7 +4703,10 @@ own, which has a home and an environment of the test's and nothing of the person
 Smallest first. Each builds, passes the gate, and brings the sections it makes false up to
 date.
 
-1. The start screen's cases in `app::agreement`, with that module (*What the GUI adds § Its
+1. The button in the core and the TUI. `CLOSES_AFTER` becomes `DOUBLE_CLICK`, for both of its
+   uses.
+2. The button in the GUI, and the page that drops the rest of a double click.
+3. The start screen's cases in `app::agreement`, with that module (*What the GUI adds § Its
    first commits*).
 
 Left out: filtering the list by what is typed, which can come later; a way back to the
@@ -4763,7 +4866,9 @@ gets a `Viewport`, after the frame.
 **Clicks.** Each control and each row is a gpui element that sends the `Target` it
 is. A text box acts on the press, as *The mouse and the drawing* says, and the rest
 on a release over the same element. A list's items are keyed by `RowRef`, so a press on one row
-and a release on the one that took its place is no click (M12). A row is as wide
+and a release on the one that took its place is no click (M12). The start screen's button does
+the same by its action, and a page drops the rest of a double click that began on another page
+(*The start screen § The button*). A row is as wide
 as its pane, and its mark takes clicks from the pane's edge. The
 left button sends `Press` first, wherever it goes down. While
 `App::takes_mouse()` is false, a cover over the whole window takes what the mouse
@@ -4832,7 +4937,7 @@ at once, a `credential_process` that runs or not.
 - **A held Cmd-Q, Cmd-W or, on Windows, Alt-F4 closes once.** `page::route` takes these
   chords itself (`keys::closes`), since a bound action doesn't say that its key is
   held. A Linux compositor takes Alt-F4 for itself: if it repeats it, and the first
-  repeat comes after `CLOSES_AFTER`, that closes the app.
+  repeat comes after `DOUBLE_CLICK`, that closes the app.
 - **A signal's status and words are the TUI's**: "Error: stopped by SIGTERM" on
   stderr, and 1. The app exits by `std::process::exit` then, since gpui's `quit`
   ends a Mac's process with 0. The signals are taken over before the window opens.
@@ -5482,6 +5587,8 @@ is no difference: in both it leaves the selection.
 | A held key while a question is up | answers it: most terminals send a repeat as a press, and one that tells them apart has its repeats dropped | does nothing. gpui can't tell a repeat under X11, so there it answers too |
 | A key held as the start screen becomes another | acts there, since a repeat is a press | does nothing until a key is pressed, but under X11 it acts, for the same reason |
 | A row of the start screen under the mouse | nothing shows it | outlined |
+| A click on the start screen's button | the press | the press and the release on the same word |
+| The second press of a double click that opened a bucket | focuses what it is on | dropped |
 | Selecting result text with the mouse | drag, copied on release | none at first; the copy key copies the selected row's key |
 | A click in a text box | focuses it | also puts the cursor there; dragging, double and triple click select |
 | Pasting | arrives as keys, line ends included | goes whole into the text box with the keys, line ends dropped, and is no Enter or Tab; with the keys elsewhere it does nothing |
@@ -7900,7 +8007,7 @@ themselves, and the core stops both:
   question is up a repeat does nothing, Esc's to "clear marks?" included. The press
   that answers a question is over too: until the next press its repeats do nothing,
   so a held `n` types nothing and a held Esc closes no sheet.
-- *A double click on the close button.* `Close` says yes only `CLOSES_AFTER`, 500
+- *A double click on the close button.* `Close` says yes only `DOUBLE_CLICK`, 500
   ms, or more after the question came up. Before that it does nothing.
 
 **While a question is up there are no key hints** (`status::current_hints`), in
