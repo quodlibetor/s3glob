@@ -5,20 +5,22 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App as Gpui, Div, Entity, FocusHandle, FontWeight, InteractiveElement as _, ParentElement,
-    Pixels, Role, Size, Stateful, StatefulInteractiveElement as _, Styled, Text,
+    App as Gpui, Div, Entity, FocusHandle, FontWeight, InteractiveElement as _, Length,
+    ParentElement, Pixels, Role, Size, Stateful, StatefulInteractiveElement as _, Styled, Text,
     UniformListScrollHandle, Window, div, px,
 };
+use gpui_component::select::Select;
 use s3glob::app::scroll::Scroll;
-use s3glob::app::start::{Action, SavedRef, Start, StartBox, StartFocus, Target, Turn};
+use s3glob::app::start::{Action, SavedRef, Start, StartBox, StartFocus, Target};
 use s3glob::app::status::{self, Said, Tone};
 use s3glob::session::ListedAt;
 
 use super::{
-    BAR_INSET, BOX_HEIGHT, INSET, KEY_SIZE, Paint, RESULT_HEIGHT, SMALL_SIZE, WORDS_SIZE, cover,
-    empty, has_keys, item_height_of, measured, on_click, pane, pixels, scrolled, whole,
-    whole_window,
+    BAR_INSET, BOX_HEIGHT, INSET, KEY_SIZE, Paint, RESULT_HEIGHT, SMALL_SIZE, WINDOW_INSET,
+    WORDS_SIZE, cover, empty, has_keys, item_height_of, measured, on_click, pane, pixels, scrolled,
+    whole, whole_window,
 };
+use crate::choices;
 use crate::list::Shape;
 use crate::text_box::{Style, TextBox};
 
@@ -31,8 +33,10 @@ const ACTION_WIDTH: Pixels = px(64.);
 const SIGN_IN_PART: f32 = 0.4;
 const LEAST_SIGN_IN: Pixels = px(200.);
 const MOST_SIGN_IN: Pixels = px(440.);
-/// Of each of its arrows.
-const ARROW_WIDTH: Pixels = px(32.);
+/// Wider than the control, for names that begin alike.
+const SIGN_IN_LIST: Pixels = px(480.);
+/// Between a label and what it is of.
+const LABEL_GAP: Pixels = px(6.);
 const LINE_HEIGHT: Pixels = px(18.);
 /// Those that the foot has room for, empty or not.
 const MESSAGE_LINES: usize = 2;
@@ -42,8 +46,6 @@ const OUT_OF_USE: f32 = 0.55;
 /// A part whose size the words and the core go by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
-    /// The name in the sign-in control.
-    SignIn,
     Searches,
     Foot,
 }
@@ -53,7 +55,6 @@ pub enum Part {
 pub struct Room {
     /// The window's device pixels for one of its own.
     scale: f32,
-    sign_in: Size<Pixels>,
     searches: Size<Pixels>,
     foot: Size<Pixels>,
 }
@@ -62,7 +63,6 @@ impl Room {
     pub fn new(scale: f32) -> Self {
         Room {
             scale,
-            sign_in: Size::default(),
             searches: Size::default(),
             foot: Size::default(),
         }
@@ -70,7 +70,6 @@ impl Room {
 
     fn of(&self, part: Part) -> Size<Pixels> {
         match part {
-            Part::SignIn => self.sign_in,
             Part::Searches => self.searches,
             Part::Foot => self.foot,
         }
@@ -79,7 +78,6 @@ impl Room {
     pub fn set(&mut self, part: Part, size: Size<Pixels>, scale: f32) {
         self.scale = scale;
         *match part {
-            Part::SignIn => &mut self.sign_in,
             Part::Searches => &mut self.searches,
             Part::Foot => &mut self.foot,
         } = size;
@@ -138,6 +136,7 @@ pub struct Hooks {
     /// Told what a click is on.
     pub clicked: Clicked,
     pub text_boxes: TextBoxes,
+    pub choices: [(StartFocus, Entity<choices::State>); 3],
     /// What has the window's keys.
     pub focus: FocusHandle,
     /// Where the list is scrolled to.
@@ -256,72 +255,65 @@ fn bucket_box(start: &Start, look: &Look) -> Stateful<Div> {
         ))
 }
 
-fn sign_in(start: &Start, look: &Look) -> Stateful<Div> {
-    let paint = &look.paint;
-    let focused = start.has_keys(StartFocus::SignIn);
-    let fit = paint.measure_of(&paint.words, WORDS_SIZE);
-    let words = status::sign_in_words(start, &fit, look.width(Part::SignIn));
-    let arrow = |id, turn| arrow(id, turn, ARROW_WIDTH, Target::Change(turn), look);
-    let changes = start.sign_in_changes();
-    let control = paint.framed("sign-in", Role::Group, focused);
-    look.clicked(has_keys(control, focused), Target::SignIn)
-        .aria_label(status::SIGN_IN)
+fn sign_in(start: &Start, look: &Look) -> Div {
+    let label = look.paint.aside("sign-in-label", status::SIGN_IN);
+    div()
         .flex()
         .flex_none()
         .items_center()
+        .gap(LABEL_GAP)
         .w(gpui::relative(SIGN_IN_PART))
         .min_w(LEAST_SIGN_IN)
         .max_w(MOST_SIGN_IN)
-        .h(BOX_HEIGHT)
-        .overflow_hidden()
-        // The control's name has the same words, for a screen reader.
         .child(
-            div()
+            label
                 .debug_selector(|| "sign-in-label".to_owned())
-                .flex_none()
-                .pl(INSET)
-                .text_size(SMALL_SIZE)
-                .text_color(paint.colors.dim)
-                .child(Text::new_inaccessible(status::SIGN_IN.into())),
+                .flex_none(),
         )
-        .children(changes.then(|| arrow("previous", Turn::Previous)))
-        .child(
-            paint
-                .line("access", words)
-                .debug_selector(|| "access-name".to_owned())
-                .relative()
-                .flex_1()
-                .text_center()
-                .child(look.measured(Part::SignIn)),
-        )
-        .children(changes.then(|| arrow("next", Turn::Next)))
+        .child(choices(
+            start,
+            StartFocus::SignIn,
+            "sign-in",
+            status::SIGN_IN,
+            BOX_HEIGHT,
+            SIGN_IN_LIST
+                .min(look.window_width - WINDOW_INSET * 2.)
+                .into(),
+            look,
+        ))
 }
 
-/// One of the two arrows of a control, whose click is one on `target`.
-fn arrow(
+/// The list of the choices that are `at`, as wide as there is room, and `open`
+/// wide while it is open.
+fn choices(
+    start: &Start,
+    at: StartFocus,
     id: &'static str,
-    turn: Turn,
-    width: Pixels,
-    target: Target,
+    label: &'static str,
+    height: Pixels,
+    open: Length,
     look: &Look,
-) -> Stateful<Div> {
-    let (label, arrow) = match turn {
-        Turn::Previous => ("Previous", "‹"),
-        Turn::Next => ("Next", "›"),
-    };
-    let arrow = div()
-        .id(id)
+) -> Div {
+    let mut lists = look.hooks.choices.iter();
+    let state = lists.find(|(list, _)| *list == at).map(|(_, state)| state);
+    div()
         .debug_selector(|| id.to_owned())
-        .role(Role::Button)
-        .aria_label(label)
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .w(width)
-        .h_full()
-        .child(Text::new_inaccessible(arrow.into()));
-    look.clicked(outlined(arrow, true, &look.paint), target)
+        .flex_1()
+        .min_w_0()
+        .h(height)
+        .children(state.map(|state| {
+            Select::new(state)
+                .id(id)
+                .accessibility_label(label)
+                // What covers the page then stops the mouse, but not a screen reader.
+                .disabled(start.is_connecting())
+                .h(height)
+                .menu_width(open)
+                .text_size(WORDS_SIZE)
+                .border_color(look.paint.colors.edge)
+                // What is around it is dim already.
+                .opacity(1.)
+        }))
 }
 
 fn searches(start: &Start, now: ListedAt, look: &Rc<Look>) -> Stateful<Div> {

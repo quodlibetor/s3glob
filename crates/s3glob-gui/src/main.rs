@@ -11,6 +11,7 @@
 // Started by a click, it opens no console.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod choices;
 mod clipboard;
 #[cfg(target_os = "linux")]
 mod display;
@@ -134,7 +135,8 @@ fn run(pattern: Option<String>, global: GlobalOpts, first_to: String) -> anyhow:
         opts: global,
         retrier,
     };
-    gpui_platform::application().run(move |cx| {
+    let app = gpui_platform::application().with_assets(gpui_kit_assets::Assets);
+    app.run(move |cx| {
         gpui_component::init(cx);
         let size = size(px(1100.), px(700.));
         let options = WindowOptions {

@@ -15,6 +15,7 @@ use gpui::{
     Render, Role, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     WeakEntity, Window, canvas, div,
 };
+use gpui_base::actions::Confirm;
 use s3glob::app::driver::Held;
 use s3glob::app::key::{Key, KeyCode};
 use s3glob::app::line_edit::{LineBox, TextAct};
@@ -57,6 +58,9 @@ pub trait Page: Render + Sized + 'static {
     fn box_with_keys(&self) -> Option<Self::Box>;
     /// Whether `key` types its character into the box that has the keys.
     fn types_in_box(&self, key: &Key) -> bool;
+    /// Where `key` goes if a list of choices gets it, `None` being one without a
+    /// name.
+    fn list_takes(&self, key: Option<&Key>, cx: &Gpui) -> Option<Route>;
     /// Whether the repeats of a held key do nothing now.
     fn drops_repeats(&self) -> bool;
     /// What Copy puts on the clipboard.
@@ -163,6 +167,12 @@ impl Wires {
     /// press that continues a double click.
     pub fn becomes_another(&self) {
         self.pressed.set(false);
+        self.clicked.set(false);
+    }
+
+    /// What was over the page is gone: a press that continues a double click on
+    /// it is not for what was under it.
+    pub fn uncovered(&self) {
         self.clicked.set(false);
     }
 
@@ -356,11 +366,16 @@ fn on_mouse_down<P: Page>(
 
 /// Where a keystroke goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Route {
+pub enum Route {
     /// Closes the window or the app.
     Close(Closer),
-    /// To the open menu of a box.
+    /// To the open menu of a box, or to a list of choices.
     Menu,
+    /// Opens a list of choices, or picks what is highlighted in it. Once for a
+    /// key that is held.
+    Confirm,
+    /// Types in the search of a list, and does so once for a key that is held.
+    TypeOnce,
     Clip(Clip),
     /// Opens a Mac's window of emoji and symbols.
     Palette,
@@ -381,13 +396,18 @@ impl Route {
     /// Whether the platform and the bindings get the key.
     fn lets_through(self) -> bool {
         match self {
-            Route::Close(Closer::System) | Route::Menu | Route::System | Route::Typing => true,
+            Route::Close(Closer::System)
+            | Route::Menu
+            | Route::TypeOnce
+            | Route::System
+            | Route::Typing => true,
             Route::Close(Closer::App)
             | Route::Clip(_)
             | Route::Palette
             | Route::OpenMenu
             | Route::Nothing
             | Route::Composing
+            | Route::Confirm
             | Route::Core(_) => false,
         }
     }
@@ -404,6 +424,9 @@ fn route<P: Page>(
 ) -> Route {
     match route_of_press(page, stroke, os, cx) {
         route @ (Route::Close(_) | Route::Menu | Route::System) => route,
+        // A list would open and pick at the rate of the repeats, and what opened
+        // it would be typed in its search.
+        Route::Confirm | Route::TypeOnce if held == Held::Yes => Route::Nothing,
         // The platform would type it, and its text says of no key that it is
         // held.
         _ if held == Held::Yes && (page.drops_repeats() || !page.wires().pressed.get()) => {
@@ -415,6 +438,8 @@ fn route<P: Page>(
         | Route::Nothing
         | Route::Composing
         | Route::Typing
+        | Route::Confirm
+        | Route::TypeOnce
         | Route::Core(_)) => route,
     }
 }
@@ -423,6 +448,9 @@ fn route<P: Page>(
 fn route_of_press<P: Page>(page: &P, stroke: &Keystroke, os: OperatingSystem, cx: &Gpui) -> Route {
     if let Some(closer) = keys::closes(stroke, os) {
         return Route::Close(closer);
+    }
+    if let Some(route) = page.list_takes(keys::key(stroke, os).as_ref(), cx) {
+        return route;
     }
     let has_keys = page.box_with_keys();
     let wants = has_keys.map(|id| page.text_box(id).read(cx).wants());
@@ -485,7 +513,13 @@ fn on_key_down<P: Page>(
         // The system then sends no message to close, either.
         Route::Close(Closer::App | Closer::System) if held == Held::Yes => {}
         Route::Close(Closer::App) => close(this, window, cx),
-        Route::Close(Closer::System) | Route::Menu | Route::System | Route::Typing => return,
+        Route::Close(Closer::System)
+        | Route::Menu
+        | Route::TypeOnce
+        | Route::System
+        | Route::Typing => return,
+        // Not by its binding, which comes before gpui says that a key is held.
+        Route::Confirm => window.dispatch_action(Box::new(Confirm { secondary: false }), cx),
         Route::Nothing | Route::Composing => {}
         Route::Clip(does) => {
             settle(this, window, cx);

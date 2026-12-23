@@ -18,6 +18,7 @@ use super::*;
 use crate::start::StartScreen;
 use crate::text_box::TextBox;
 
+mod choices;
 mod options;
 
 const LINUX: OperatingSystem = OperatingSystem::Linux;
@@ -75,6 +76,8 @@ async fn with(
         Root::new(shell, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), &cx);
+    // Only then does gpui say that something got the keys or lost them.
+    cx.update(|window, _| window.activate_window());
     read_aloud(&mut cx);
     cx.run_until_parked();
     Choosing {
@@ -249,7 +252,7 @@ fn global() -> s3glob::options::GlobalOpts {
 // What is drawn in each state
 // ---------------------------------------------------------------------
 
-/// The control's name is between its arrows, and the box says what it is for by
+/// The control has its name in it, and the box says what it is for by
 /// its label.
 #[tokio::test(start_paused = true)]
 async fn the_start_screen_is_drawn() {
@@ -259,9 +262,8 @@ async fn the_start_screen_is_drawn() {
         [
             "[]",
             "(Open)",
-            "(Previous)",
+            "Sign in with",
             "AWS default",
-            "(Next)",
             "(Options: endpoint, region, delimiter)",
             "Recent searches · 5",
             "logs/2026-*/*.gz  42 matches · ran 1h ago",
@@ -279,14 +281,14 @@ async fn the_start_screen_is_drawn() {
     window.strike("tab");
     assert_eq!(Seen::of(&mut window.cx).focused(), "sign-in");
     window.strike("right");
-    assert_eq!(window.lines()[3], PROFILES[0]);
+    assert_eq!(window.shown("sign-in"), PROFILES[0]);
     window.strike("tab");
     assert_eq!(Seen::of(&mut window.cx).focused(), "options");
     window.strike("tab");
     assert_eq!(Seen::of(&mut window.cx).focused(), "open");
     window.strike("tab down");
     assert_eq!(Seen::of(&mut window.cx).focused(), "searches");
-    assert!(window.lines()[8].starts_with(&format!("> {GOES}")));
+    assert!(window.lines()[7].starts_with(&format!("> {GOES}")));
     assert_eq!(
         window.foot(),
         ["↑↓ j k: move · Enter or click: open this search · e: edit · Esc: back · q quit"]
@@ -365,7 +367,7 @@ async fn a_list_with_no_rows_says_why_and_none_is_not_there() {
     let mut window = with(LINUX, Some(""), false, pending()).await;
     let lines = window.lines();
     assert_eq!(
-        lines[6..],
+        lines[5..],
         [
             "Recent searches · 0",
             "No searches yet: they show here once one has matched something",
@@ -380,6 +382,7 @@ async fn a_list_with_no_rows_says_why_and_none_is_not_there() {
         [
             "[]",
             "(Open)",
+            "Sign in with",
             "no credentials",
             "(Options: endpoint, region, delimiter)",
             "Enter: open what you type · Tab: sign in"
@@ -427,14 +430,10 @@ async fn a_small_window_keeps_the_foot_and_the_box() {
             let part = bounds;
             assert_eq!(part.size.height, px(32.));
         }
-        // A long name gives way to the control's label and its arrows.
-        let mut at = |name| window.cx.debug_bounds(name).unwrap();
-        let (label, name) = (at("sign-in-label"), at("access-name"));
-        assert!(label.left() >= at("sign-in").left() && label.size.width > px(60.));
-        assert!(label.right() <= at("previous").left());
-        assert!(at("previous").right() <= name.left() && name.size.width > px(30.));
-        assert!(name.right() <= at("next").left());
-        assert!(at("next").right() <= at("sign-in").right());
+        let mut at = |part| window.cx.debug_bounds(part).unwrap();
+        let (label, control) = (at("sign-in-label"), at("sign-in"));
+        assert!(label.size.width > px(60.), "{label:?} in {width}");
+        assert!(label.right() <= control.left(), "{label:?} in {width}");
         let lines = window.lines();
         for line in &lines {
             assert!(!line.contains(char::is_control), "{line:?}");
@@ -459,16 +458,14 @@ async fn a_small_window_keeps_the_foot_and_the_box() {
 #[tokio::test(start_paused = true)]
 async fn a_click_is_on_what_is_under_the_pointer_here() {
     let mut window = choosing().await;
-    let access = |window: &mut Choosing| window.lines()[3].clone();
-    window.click("next");
-    assert_eq!(access(&mut window), PROFILES[0]);
-    window.click("access-name");
-    assert_eq!(access(&mut window), PROFILES[0]);
+    let access = |window: &mut Choosing| window.shown("sign-in");
+    window.click("sign-in");
+    assert!(window.is_open("sign-in"));
+    window.strike("escape");
+    assert_eq!(access(&mut window), "AWS default");
     assert_eq!(window.state(Start::focus), StartFocus::SignIn);
     window.click("bucket");
     assert_eq!(window.state(Start::focus), StartFocus::Box);
-    window.click("previous");
-    assert_eq!(access(&mut window), "AWS default");
 
     let (goes, logs) = (window.place("search-1"), window.place("search-0"));
     let list = window.cx.debug_bounds("searches-list").unwrap();
@@ -490,8 +487,8 @@ async fn a_click_is_on_what_is_under_the_pointer_here() {
     assert_eq!(window.text(), GOES);
     assert_eq!(access(&mut window), "no credentials");
     // The row that was picked shows it, and nothing that is clicked now acts.
-    assert!(window.lines()[8].starts_with(&format!("> {GOES}")));
-    for part in ["search-0", "next", "bucket"] {
+    assert!(window.lines()[7].starts_with(&format!("> {GOES}")));
+    for part in ["search-0", "sign-in", "bucket"] {
         window.click(part);
         assert!(window.attempted().is_none(), "{part}");
         assert_eq!(window.text(), GOES);
@@ -816,8 +813,6 @@ async fn nothing_reaches_the_box_while_a_bucket_is_being_opened() {
 #[tokio::test(start_paused = true)]
 async fn the_boxs_menu_goes_with_its_keys() {
     let mut window = choosing().await;
-    // Only then does gpui say that a focus is lost.
-    window.cx.update(|window, _| window.activate_window());
     window.strike("a");
     let at = window.place("bucket");
     window.down(at, MouseButton::Right);
@@ -839,13 +834,16 @@ async fn the_boxs_menu_goes_with_its_keys() {
 /// there when the bucket is asked for.
 #[tokio::test(start_paused = true)]
 async fn what_is_composed_is_what_opens() {
-    for by_click in [None, Some("next"), Some("open")] {
+    for by_click in [None, Some("sign-in"), Some("open")] {
         let mut window = choosing().await;
         window.strike("a");
         window.compose("名前");
         assert_eq!(window.text(), "a");
         if let Some(on) = by_click {
             window.click(on);
+        }
+        if by_click == Some("sign-in") {
+            window.strike("escape escape");
         }
         if by_click != Some("open") {
             window.strike("enter");
@@ -998,8 +996,9 @@ async fn every_way_out_of_the_start_screen_is_at_once() {
             let (signal, came) = oneshot::channel();
             let stopped = came.map(|signal| signal.expect("the test sends one"));
             let mut window = with(os, Some(LOG), false, stopped).await;
-            // Not in the box, where `q` is a letter.
-            window.strike("l tab");
+            // On the button, since `q` is a letter in the box and Enter opens a
+            // list from the sign-in.
+            window.strike("l tab tab tab");
             let mut helper = None;
             match when {
                 When::Choosing => {}
@@ -1074,7 +1073,7 @@ fn the_start_screens_loop_is_woken() {
     let mut cx = VisualTestContext::from_window(window.into(), &cx);
     read_aloud(&mut cx);
     see(&mut cx, "Recent searches · 5");
-    assert_eq!(Seen::of(&mut cx).lines()[2], "no credentials");
+    assert_eq!(Seen::of(&mut cx).lines()[3], "no credentials");
     // The name is one that the SDK refuses, so nothing is sent.
     for stroke in "arn:aws:s3:::b".chars() {
         press(&mut cx, KeyCode::Char(stroke));

@@ -5,7 +5,6 @@
 
 use super::super::key::Key;
 use super::super::line_edit::{Applied, Keymap, LineBox, TextAct};
-use super::Turn;
 use crate::connect::{Access, BadEndpoint, Refusal};
 use crate::options::GlobalOpts;
 use crate::query_log::Place;
@@ -156,7 +155,12 @@ impl Fields {
 
     /// Whether the bucket goes in the path.
     pub(crate) fn path_style(&self) -> bool {
-        match self.addressing {
+        self.path_style_of(self.addressing)
+    }
+
+    /// The same with `addressing` chosen.
+    pub(crate) fn path_style_of(&self, addressing: Addressing) -> bool {
+        match addressing {
             Addressing::Auto => self.said_endpoint().takes_path(),
             Addressing::Path => true,
             Addressing::Host => false,
@@ -302,20 +306,12 @@ impl Fields {
         self.edit(field, |text| text.act(act))
     }
 
-    /// To the choice before or after the present one of `field`, if it has any.
-    /// Whether it did.
-    pub(crate) fn turn(&mut self, field: Field, turn: Turn) -> bool {
-        match field {
-            Field::Endpoint | Field::Region | Field::Delimiter => false,
-            Field::BucketIn => {
-                self.addressing = turn.of(&Addressing::ALL, &self.addressing);
-                true
-            }
-            Field::CrossDelim => {
-                self.cross_delim = turn.of(&[true, false], &self.cross_delim);
-                true
-            }
-        }
+    pub(crate) fn set_addressing(&mut self, addressing: Addressing) {
+        self.addressing = addressing;
+    }
+
+    pub(crate) fn set_cross_delim(&mut self, cross_delim: bool) {
+        self.cross_delim = cross_delim;
     }
 
     /// The keys came to the delimiter or left it. It is `selected` if they came

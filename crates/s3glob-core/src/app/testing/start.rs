@@ -122,6 +122,17 @@ impl StartProbe {
 }
 
 impl Attempted {
+    /// What it connects with, for an app's tests to look in.
+    pub fn wanted(&self) -> String {
+        let Wanted {
+            arg: _,
+            access,
+            settings,
+            was_at,
+        } = &self.wanted;
+        format!("{access:?} {settings:?} {was_at:?}")
+    }
+
     /// The bucket answers.
     pub fn answer(self, opts: GlobalOpts) {
         self.answer_with_log(opts, None);
@@ -205,6 +216,14 @@ pub fn wrong_region() -> usize {
     let refusals = refusals_to_open();
     let mut refusals = refusals.iter();
     let index = refusals.position(|refusal| *refusal == Refusal::WrongRegion);
+    index.expect("it is one of them")
+}
+
+/// The refusal of a row's store that is another than now, as [`wrong_region`].
+pub fn other_endpoint() -> usize {
+    let refusals = refusals_to_open();
+    let mut refusals = refusals.iter();
+    let index = refusals.position(|refusal| matches!(refusal, Refusal::OtherEndpoint { .. }));
     index.expect("it is one of them")
 }
 

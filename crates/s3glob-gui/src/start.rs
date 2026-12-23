@@ -11,10 +11,11 @@ use s3glob::app::driver::Held;
 use s3glob::app::key::Key;
 use s3glob::app::line_edit::LineBox;
 use s3glob::app::scroll::Scroll;
-use s3glob::app::start::{Field, Flow, Input, Start, StartBox, StartViewport, Target};
+use s3glob::app::start::{Field, Flow, Input, Start, StartBox, StartFocus, StartViewport, Target};
 use s3glob::connect::Connected;
 use s3glob::session::Clock;
 
+use crate::choices::ChoiceList;
 use crate::clipboard;
 use crate::draw::start::{self as draw, Part, Room, TextBoxes};
 use crate::list::{List, Scrolls, Shape};
@@ -59,6 +60,7 @@ pub struct StartScreen {
     room: Room,
     list: List,
     text_boxes: TextBoxes,
+    choices: [ChoiceList; 3],
     wires: Wires,
 }
 
@@ -71,6 +73,10 @@ impl StartScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut choices = ChoiceList::all(window, cx);
+        for list in &mut choices {
+            list.follow(&start, window, cx);
+        }
         StartScreen {
             start,
             clock,
@@ -84,13 +90,14 @@ impl StartScreen {
                 region: page::text_box(StartBox::Region, cx),
                 delimiter: page::text_box(StartBox::Delimiter, cx),
             },
+            choices,
             wires: Wires::new(Feed::Loop, window, cx),
         }
     }
 
     /// Apply `input`, draw what it changed, and do what follows from it.
     pub fn send(&mut self, input: Input, window: &mut Window, cx: &mut Context<Self>) {
-        let before = (self.box_with_keys(), self.start.is_connecting());
+        let before = (self.start.focus(), self.start.is_connecting());
         let flow = {
             let _entered = self.host.runtime.enter();
             let (start, room) = (&mut self.start, self.room);
@@ -100,8 +107,14 @@ impl StartScreen {
             flow
         };
         cx.notify();
-        if self.box_with_keys() != before.0 {
-            // The box's open menu may have them, and would keep them.
+        for list in &mut self.choices {
+            list.follow(&self.start, window, cx);
+        }
+        let list = self.list_with_keys();
+        if (self.start.focus(), self.start.is_connecting()) != before
+            && !list.is_some_and(|list| list.control.contains_focused(window, cx))
+        {
+            // A box's open menu or a list may have them, and would keep them.
             window.focus(&self.wires.focus, cx);
         }
         if self.start.is_connecting() != before.1 {
@@ -116,6 +129,32 @@ impl StartScreen {
             Flow::LendTerminal | Flow::Fail(_) => {
                 debug_assert!(false, "the core says these to an app in a terminal alone");
             }
+        }
+    }
+
+    fn list_with_keys(&self) -> Option<&ChoiceList> {
+        let mut lists = self.choices.iter();
+        lists.find(|list| self.start.has_keys(list.at))
+    }
+
+    /// The window's keys went to the list that is `at`, which a click on
+    /// `target` gives the core's.
+    pub fn list_got_keys(
+        &mut self,
+        at: StartFocus,
+        target: Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.start.has_keys(at) {
+            self.send(Input::Click(target), window, cx);
+        }
+    }
+
+    pub fn list_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wires.uncovered();
+        for list in &mut self.choices {
+            list.follow(&self.start, window, cx);
         }
     }
 
@@ -189,6 +228,10 @@ impl Page for StartScreen {
         self.start.types_in_box(key)
     }
 
+    fn list_takes(&self, key: Option<&Key>, cx: &gpui::App) -> Option<page::Route> {
+        self.list_with_keys()?.takes(key, cx)
+    }
+
     /// No key answers a question here.
     fn drops_repeats(&self) -> bool {
         false
@@ -244,6 +287,12 @@ impl Render for StartScreen {
             let (start, room) = (&mut self.start, self.room);
             self.list.hear(&mut Searches { start, room });
         }
+        // The core gave a list the keys, or a press beside it took them.
+        if let Some(list) = self.list_with_keys()
+            && self.wires.focus.is_focused(window)
+        {
+            window.focus(&list.control, cx);
+        }
         let this = cx.entity();
         let read: draw::ReadStart = Rc::new(move |cx| &this.read(cx).start);
         let this = cx.weak_entity();
@@ -269,6 +318,7 @@ impl Render for StartScreen {
                 drew: Rc::new(drew),
                 clicked: Rc::new(clicked),
                 text_boxes: self.text_boxes.clone(),
+                choices: self.choices.each_ref().map(|it| (it.at, it.state.clone())),
                 focus: self.wires.focus.clone(),
                 searches: self.list.handle().clone(),
             },

@@ -4107,6 +4107,7 @@ start::Input  = Key { key, held } | Click(start::Target) | Wheel | ScrolledTo
               | HelperNext | Answered | Saved | Profiles | Tick     only poll_input makes these
 start::Target = Box | Button(Action) | SignIn | Change(Previous | Next) | Row(SavedRef)
               | Options | Field(Field) | Turn(Field, Previous | Next) | Remedy(Remedy)
+              | Choose(StartFocus, Choice)     a pick in a window's list
 start::Action = Open | Stop
 start::Flow   = Continue | Copy(String) | LendTerminal | Quit | Open(Connected) | Fail(String)
 ```
@@ -4311,9 +4312,9 @@ The frame of the list has its title in it, as every pane of a window has.
 
 ```text
 ╭───────────────────────────────────── s3glob ─────────────────────────── – □ ✕ ─╮
-│ ╔════════════════════════════════╗ ╭──────╮ ╭────────────────────────────────╮ │
-│ ║ bucket, or bucket/glob         ║ │ Open │ │ Sign in with ‹  AWS default  › │ │   choosing: the words
-│ ╚════════════════════════════════╝ ╰──────╯ ╰────────────────────────────────╯ │   in the box are dim
+│ ╔════════════════════════════════╗ ╭──────╮              ╭───────────────────╮ │
+│ ║ bucket, or bucket/glob         ║ │ Open │ Sign in with │ AWS default     ⌄ │ │   choosing: the words
+│ ╚════════════════════════════════╝ ╰──────╯              ╰───────────────────╯ │   in the box are dim
 │ › Options   endpoint, region, delimiter                                        │   *The options*
 │ Recent searches · 5                                                            │
 │ ╭────────────────────────────────────────────────────────────────────────────╮ │
@@ -4343,7 +4344,7 @@ when Enter was pressed. The three lines at the foot keep their place when they a
 so nothing moves. The seconds show from the third on, on the screen's one-second tick.
 On a low terminal the TUI drops the empty lines, once the list is down to five rows, and
 then those; a
-glob is cut before the words beside it, until it has 20 columns. On the control the hint is
+glob is cut before the words beside it, until it has 20 columns. In the TUI the control's hint is
 "←→: change · Enter: open what you type · ↓: recent · Esc: back · q quit", and on a list
 whose selected row is off screen "↑↓ j k: move · Enter e: show selected row · Esc: back · q quit".
 
@@ -4359,14 +4360,15 @@ on the next screen. The button has a frame, as Download has, and no outline of i
 
 **Three things are said otherwise in a window**, by `Start::has_terminal`. The box's hints add
 "click: open one" after "↓: recent", unless Tab leads to what helps with a refusal; in the TUI
-the line would be 83 columns long. On an option with choices they add "q quit", for the same
-reason. And a helper is one "which may open a window or a browser page", since it can ask nowhere else.
+the line would be 83 columns long. On a control with choices they have "↓ or Enter: open the
+list" (*The lists in a window*), and on an option "q quit" too, for which 80 columns have no
+room. And a helper is one "which may open a window or a browser page", since it can ask nowhere else.
 
-**In the control the label stands before the name**, as the TUI has it in the title. It keeps its
-width, and the name is cut.
+**The label stands before the control**, as the TUI has it in the title. It keeps its
+width, and the name is cut, at its end.
 
-**In a window a row and an arrow of the control are outlined while the mouse is on them**,
-since a click on them does something at once. That is no selection: the mouse and the wheel move
+**In a window a row is outlined while the mouse is on it**,
+since a click on it does something at once. That is no selection: the mouse and the wheel move
 none, here as everywhere. While a bucket is being opened nothing is outlined, and a cover over
 the box and one over the control keep the box's menu shut. Stop has none. The wheel still
 scrolls.
@@ -4488,7 +4490,7 @@ later for Tab than it is drawn. Left and Right go by what is drawn.
   as it does there: pressed and released on the same row (M12), named by its
   `SavedRef`.
 - A click on the box or the control gives it the keys, and one on `◂` or `▸` also
-  changes the choice. A click on the button is *The button*'s. In the TUI there is no text to select here; Shift and a drag is the
+  changes the choice. In a window it opens the control's list (*The lists in a window*). A click on the button is *The button*'s. In the TUI there is no text to select here; Shift and a drag is the
   terminal's own.
 
 #### The list
@@ -4531,9 +4533,10 @@ Access = Usual             the SDK's own chain: the environment, AWS_PROFILE or 
 
 It starts at `Usual`, which reads "AWS default", or the name of the profile that
 `AWS_PROFILE` says, unless keys in the environment come before that. That profile is then
-one choice and not two. A name that is too long is cut in its middle, since those that
-begin alike differ at their ends. The choices are `Usual`, each profile's name in
-alphabetical order without regard to case, and `Unsigned`, which reads "no credentials". The names come from the SDK's own reader
+one choice and not two. The TUI cuts a name that is too long in its middle, since those that
+begin alike differ at their ends; in a window the open list is wider than the control. The
+choices are `Usual`, each profile's name in alphabetical order without regard to case, and
+`Unsigned`, which reads "no credentials". The names come from the SDK's own reader
 (`aws_config::profile::load`), so `AWS_CONFIG_FILE` counts. Until it has read the files,
 and if it can't, there are the two.
 
@@ -4761,14 +4764,14 @@ In 60 columns, three rows:
   Delimiter [/ ]  ? and [!a] ◂    match it    ▸
 ```
 
-The same in a window. A field that takes text has the box's look, and one with choices the
-sign-in control's arrows with no frame:
+The same in a window. A field that takes text has the box's look, and one with choices is a
+list, as the sign-in control is:
 
 ```text
 ╭──────────────────────────────── s3glob ──────────────────────────────── – □ ✕ ─╮
-│ ╔════════════════════════════════╗ ╭──────╮ ╭────────────────────────────────╮ │
-│ ║ bucket, or bucket/glob         ║ │ Open │ │ Sign in with ‹  AWS default  › │ │
-│ ╚════════════════════════════════╝ ╰──────╯ ╰────────────────────────────────╯ │
+│ ╔════════════════════════════════╗ ╭──────╮              ╭───────────────────╮ │
+│ ║ bucket, or bucket/glob         ║ │ Open │ Sign in with │ AWS default     ⌄ │ │
+│ ╚════════════════════════════════╝ ╰──────╯              ╰───────────────────╯ │
 │ › Options   endpoint, region, delimiter                                        │   closed
 │ Recent searches · 3                                                            │
 │ ╭────────────────────────────────────────────────────────────────────────────╮ │
@@ -4779,9 +4782,9 @@ sign-in control's arrows with no frame:
 │                      ╭─────────────────────────────╮          ╭──────────────╮ │   open, at the default
 │ ⌄ Options   Endpoint │ AWS, unless set elsewhere   │   Region │ us-east-1    │ │   width: two rows
 │                      ╰─────────────────────────────╯          ╰──────────────╯ │
-│                                            ╭───╮                               │
-│ Bucket in ‹ auto (host name) ›   Delimiter │ / │   ? and [!a] ‹ match it ›     │
-│                                            ╰───╯                               │
+│           ╭────────────────────╮           ╭───╮            ╭────────────╮     │
+│ Bucket in │ auto (host name) ⌄ │ Delimiter │ / │ ? and [!a] │ match it ⌄ │     │
+│           ╰────────────────────╯           ╰───╯            ╰────────────╯     │
 
 │ The bucket is in another region                                                │   refused; the line that
 │ Type its region in Options (Tab), then press Enter                             │   says Tab is a button
@@ -4815,8 +4818,7 @@ sign-in control's arrows with no frame:
   A window has two at its default width and at the narrowest that it asks to be, 800 pixels.
   In one that is too low for them the list goes, and then the last rows.
 - **What has the keys is marked `>`** in the TUI, in the gap before a field or the line, with
-  its cursor if it takes text; in a window by its outline, and one with choices gets a frame of
-  its own then, in room that it always has.
+  its cursor if it takes text; in a window by its outline.
 - **It starts closed, always**, and only Tab after a refusal opens it unasked. Whether it was
   open isn't remembered.
 - While a bucket is being opened the line and the fields are inert and dim, like the box.
@@ -4907,11 +4909,36 @@ isn't told the rows, and no key means "the field below".
 - The hints. On the line: "→ or Enter: show the options · ↓: recent · Esc: back · q quit", and
   open "← or Enter: hide the options · Tab: next · ↓: recent · Esc: back · q quit". In a text:
   "Tab: next · Enter: open what you type · ↓: recent · Esc: back · Ctrl-C quit". On choices:
-  "←→: change · Tab: next · Enter: open what you type · ↓: recent · Esc: back", with "q quit"
-  where there is room, in a window. With no rows "↓: recent" is left out. With a remedy a
+  "←→: change · Tab: next · Enter: open what you type · ↓: recent · Esc: back" in the TUI, and
+  "←→: change · Tab: next · ↓ or Enter: open the list · Esc: back · q quit" in a window.
+  With no rows "↓: recent" is left out. With a remedy a
   window's hint leaves out "click: open one".
 - A hidden field never has the keys: only the line's own keys and a click on it hide the
   fields, and each leaves the keys on the line.
+
+##### The lists in a window
+
+**Sign in with, Bucket in and ? and [!a] are gpui-component's `Select` in a window**
+(`choices::ChoiceList`), with its keys, its popup and its look. The TUI has the arrows.
+
+- **The core has the choices and the present one** (`Start::choices_at`), and a pick goes to it
+  as `Target::Choose`, a change by the person, as an arrow is. What it has changed itself, by a
+  row or by the profiles being read, the list is given after each input,
+  or once it closes (`ChoiceList::follow`), and `Select` reports none of that as a pick. Which
+  row is highlighted, what is searched for and whether the list is open are the widget's own.
+- **Closed, a list has Up, Down, Enter and Space**, which open it; the core has every other key,
+  so Left and Right change the choice as in the TUI, and Enter opens no bucket there. **Open, it
+  has every key but Tab**, which closes it and goes on in the core's order. Esc closes the list
+  alone. `ChoiceList::takes` is the one decider, asked by `page::route`.
+  A held Enter or Space acts once.
+- **The keys of the window follow the core's focus** to the list's own handle, and a press on a
+  list moves the core's focus there. While a bucket is being opened the lists are disabled.
+- The second press of a double click that picked or closed a list does nothing, since it is on
+  what was under the list.
+- Sign in with has a search box, for `~/.aws` with many profiles. It is the widget's and not the
+  app's text box: its keys and its clipboard are gpui-component's.
+- Their icons are `gpui-kit-assets`', which `main` gives the app. Without them gpui-component's
+  widgets draw blanks.
 
 **A refusal that names a control leads to it.** `Refusal::remedy` is the one decider: it gives
 `SignIn`, a field, `UsePlace` or nothing, by an exhaustive `match`; the table of refusals has
@@ -5388,8 +5415,8 @@ app runs; edges and the selected row's ground are stronger than the theme's own
 window's title, in the status area, and before the glob, where a long name is cut
 and keeps its `/`.
 
-**Every key is the core's, but for the system's own chords and what types in a text
-box.** gpui's keystroke interceptor stops each key before any widget's binding gets it.
+**Every key is the core's, but for the system's own chords, what types in a text
+box and what a list of choices takes (*The lists in a window*).** gpui's keystroke interceptor stops each key before any widget's binding gets it.
 A listener on the screen's element (`page::on_key_down`) still hears it, as the first
 on the path to the focus, and does what `page::route` says: most keys go to `apply` as
 a `Key`. It is the listener that acts because only there does gpui say whether a key is

@@ -3,7 +3,9 @@
 
 use super::{Fit, HIDDEN, Said, count, first_line, middle_cut, past_words};
 use crate::app::input::{Hint, KeyClass as K};
-use crate::app::start::{Action, Addressing, Field, ListAt, Message, Searches, Start, StartFocus};
+use crate::app::start::{
+    Action, Addressing, Choice, Chosen, Field, ListAt, Message, Searches, Start, StartFocus,
+};
 use crate::connect::{Access, BadEndpoint, Refusal, Remedy};
 use crate::session::ListedAt;
 use crate::settings::{Endpoint, PLAIN_DELIMITER, PLAIN_DELIMITER_TEXT, PLAIN_REGION, Settings};
@@ -48,15 +50,28 @@ const LEAST_FOR_SEARCH: usize = 20;
 /// their end, in characters.
 const LEAST_FOR_PROFILE: usize = 9;
 
-/// The present choice of the sign-in control, in `width`. The usual credentials
-/// have the name of the profile that they are, if `AWS_PROFILE` says one.
+/// The present choice of the sign-in control, in `width`.
 pub fn sign_in_words(start: &Start, fit: &dyn Fit, width: usize) -> String {
-    let words = match start.access() {
+    middle_cut(access_words(start, start.access()), fit, width)
+}
+
+/// The usual credentials have the name of the profile that they are, if
+/// `AWS_PROFILE` says one.
+fn access_words<'a>(start: &'a Start, access: &'a Access) -> &'a str {
+    match access {
         Access::Usual => start.usual_profile().unwrap_or("AWS default"),
         Access::Profile(name) => name,
         Access::Unsigned => "no credentials",
-    };
-    middle_cut(words, fit, width)
+    }
+}
+
+/// A choice of the sign-in control or of a field, whole.
+pub fn choice_words<'a>(start: &'a Start, choice: &'a Choice) -> &'a str {
+    match &choice.0 {
+        Chosen::SignIn(access) => access_words(start, access),
+        Chosen::BucketIn(addressing) => addressing_words(start, *addressing),
+        Chosen::CrossDelim(cross_delim) => cross_delim_words(*cross_delim),
+    }
 }
 
 /// What the line of the options says after its name, in `width`, and whether
@@ -183,17 +198,23 @@ pub const fn field_choices(field: Field) -> &'static [&'static str] {
 
 /// The present choice of a field that has some.
 pub fn field_words(start: &Start, field: Field) -> &'static str {
-    let fields = start.fields();
     match field {
         Field::Endpoint | Field::Region | Field::Delimiter => "",
-        Field::CrossDelim if fields.cross_delim() => MATCH,
-        Field::CrossDelim => DONT_MATCH,
-        Field::BucketIn => match fields.addressing() {
-            Addressing::Auto if fields.path_style() => AUTO_PATH,
-            Addressing::Auto => AUTO_HOST,
-            Addressing::Path => PATH,
-            Addressing::Host => HOST,
-        },
+        Field::CrossDelim => cross_delim_words(start.fields().cross_delim()),
+        Field::BucketIn => addressing_words(start, start.fields().addressing()),
+    }
+}
+
+fn cross_delim_words(cross_delim: bool) -> &'static str {
+    if cross_delim { MATCH } else { DONT_MATCH }
+}
+
+fn addressing_words(start: &Start, addressing: Addressing) -> &'static str {
+    match addressing {
+        Addressing::Auto if start.fields().path_style_of(addressing) => AUTO_PATH,
+        Addressing::Auto => AUTO_HOST,
+        Addressing::Path => PATH,
+        Addressing::Host => HOST,
     }
 }
 
@@ -579,6 +600,8 @@ pub fn start_hints(start: &Start) -> Vec<Hint> {
     const OPEN: Hint = Hint::acts(&[K::Enter], "Enter: open what you type");
     const NEXT: Hint = Hint::acts(&[K::Tab], "Tab: next");
     const CHANGE: Hint = Hint::acts(&[K::Left, K::Right], "←→: change");
+    // A window's list of choices has these keys before the core does.
+    const LIST: Hint = Hint::acts(&[K::Down, K::Enter], "↓ or Enter: open the list");
     const BACK: Hint = Hint::acts(&[K::Esc], "Esc: back");
     const Q_QUITS: Hint = Hint::acts(&[K::Q], "q quit");
     const CTRL_C: Hint = Hint::acts(&[K::CtrlC], "Ctrl-C quit");
@@ -634,7 +657,11 @@ pub fn start_hints(start: &Start) -> Vec<Hint> {
         StartFocus::Button => vec![Some(OPEN), recent, Some(BACK), Some(quits)],
         StartFocus::SignIn => {
             let change = start.sign_in_changes().then_some(CHANGE);
-            vec![change, Some(OPEN), recent, Some(BACK), Some(quits)]
+            if start.has_terminal() {
+                vec![change, Some(OPEN), recent, Some(BACK), Some(quits)]
+            } else {
+                vec![change, Some(LIST), Some(BACK), Some(quits)]
+            }
         }
         StartFocus::Options if start.shows_fields() => {
             let hide = Hint::acts(&[K::Left, K::Enter], "← or Enter: hide the options");
@@ -647,14 +674,13 @@ pub fn start_hints(start: &Start) -> Vec<Hint> {
         StartFocus::Field(field) if field.text_box().is_some() => {
             vec![Some(NEXT), Some(OPEN), recent, Some(BACK), Some(quits)]
         }
+        StartFocus::Field(_) if start.has_terminal() => {
+            // `q` has no room in 80 columns.
+            vec![Some(CHANGE), Some(NEXT), Some(OPEN), recent, Some(BACK)]
+        }
         StartFocus::Field(_) => {
-            let back = if start.has_terminal() {
-                // The other key has no room in 80 columns.
-                BACK
-            } else {
-                Hint::acts(&[K::Esc, K::Q], "Esc: back · q quit")
-            };
-            vec![Some(CHANGE), Some(NEXT), Some(OPEN), recent, Some(back)]
+            let back = Hint::acts(&[K::Esc, K::Q], "Esc: back · q quit");
+            vec![Some(CHANGE), Some(NEXT), Some(LIST), Some(back)]
         }
         StartFocus::List => {
             const MOVES: Hint = Hint::acts(&[K::Up, K::Down, K::J, K::K], "↑↓ j k: move");

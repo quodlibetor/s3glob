@@ -104,6 +104,18 @@ impl Turn {
     }
 }
 
+/// A choice of a control that has some, for an app that lists them. Its words
+/// are `status::choice_words`'.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice(pub(crate) Chosen);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Chosen {
+    SignIn(Access),
+    BucketIn(Addressing),
+    CrossDelim(bool),
+}
+
 /// The control that the present refusal leads to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Remedy(connect::Remedy);
@@ -132,6 +144,8 @@ pub enum Target {
     Field(Field),
     /// One of the arrows of a field with choices.
     Turn(Field, Turn),
+    /// A choice in the list of the control that is there.
+    Choose(StartFocus, Choice),
     /// The words of a refusal, and where they said that Tab leads.
     Remedy(Remedy),
 }
@@ -789,14 +803,35 @@ impl Start {
         self.sources.usual_profile.as_deref()
     }
 
-    /// What the control goes through.
-    fn choices(&self) -> Vec<Access> {
-        connect::access_choices(
-            self.usual_profile(),
-            &self.profiles,
-            &self.access,
-            self.unsigned_only,
-        )
+    /// What the control `at` goes through, and the present one of it. `None`
+    /// for what has no choices.
+    pub fn choices_at(&self, at: StartFocus) -> Option<(Vec<Choice>, Choice)> {
+        let (all, present) = match at {
+            StartFocus::SignIn => {
+                let all = connect::access_choices(
+                    self.usual_profile(),
+                    &self.profiles,
+                    &self.access,
+                    self.unsigned_only,
+                );
+                let all = all.into_iter().map(Chosen::SignIn).collect();
+                (all, Chosen::SignIn(self.access.clone()))
+            }
+            StartFocus::Field(Field::BucketIn) => {
+                let all = Addressing::ALL.map(Chosen::BucketIn).to_vec();
+                (all, Chosen::BucketIn(self.fields.addressing()))
+            }
+            StartFocus::Field(Field::CrossDelim) => {
+                let all = [true, false].map(Chosen::CrossDelim).to_vec();
+                (all, Chosen::CrossDelim(self.fields.cross_delim()))
+            }
+            StartFocus::Field(Field::Endpoint | Field::Region | Field::Delimiter)
+            | StartFocus::Box
+            | StartFocus::Button
+            | StartFocus::Options
+            | StartFocus::List => return None,
+        };
+        Some((all.into_iter().map(Choice).collect(), Choice(present)))
     }
 
     fn height(&self) -> Height {
@@ -984,9 +1019,9 @@ impl Start {
             KeyOutcome::Move(step) => {
                 self.scroll_list(|scroll, len, height| scroll.moved(step, len, height));
             }
-            KeyOutcome::Change(turn) => self.change(turn),
+            KeyOutcome::Change(turn) => self.turn(StartFocus::SignIn, turn),
             KeyOutcome::Show(shown) => self.shown = shown,
-            KeyOutcome::Turn(field, turn) => self.turn(field, turn),
+            KeyOutcome::Turn(field, turn) => self.turn(StartFocus::Field(field), turn),
             KeyOutcome::Remedy => {
                 if let Some(remedy) = self.remedy() {
                     self.follow(remedy);
@@ -1003,10 +1038,7 @@ impl Start {
             _ if self.is_connecting() => {}
             Target::Box => self.focus = StartFocus::Box,
             Target::SignIn => self.focus = StartFocus::SignIn,
-            Target::Change(turn) => {
-                self.focus = StartFocus::SignIn;
-                self.change(turn);
-            }
+            Target::Change(turn) => self.turn(StartFocus::SignIn, turn),
             Target::Row(SavedRef(index)) => {
                 self.focus = StartFocus::List;
                 self.scroll_list(|scroll, len, height| scroll.select(index, len, height));
@@ -1023,8 +1055,9 @@ impl Start {
             Target::Field(field) => self.focus = StartFocus::Field(field),
             Target::Turn(field, turn) => {
                 self.focus = StartFocus::Field(field);
-                self.turn(field, turn);
+                self.turn(StartFocus::Field(field), turn);
             }
+            Target::Choose(at, choice) => self.choose(at, choice),
             // The words may have changed since they were drawn.
             Target::Remedy(remedy) if Some(&remedy) != self.remedy().as_ref() => {}
             Target::Remedy(remedy) => self.follow(remedy),
@@ -1054,10 +1087,33 @@ impl Start {
         self.focus = StartFocus::Field(field);
     }
 
-    fn turn(&mut self, field: Field, turn: Turn) {
-        if self.fields.turn(field, turn) {
-            self.state = State::Choosing(None);
+    /// To the choice before or after the present one of the control `at`.
+    fn turn(&mut self, at: StartFocus, turn: Turn) {
+        if let Some((choices, present)) = self.choices_at(at) {
+            self.choose(at, turn.of(&choices, &present));
         }
+    }
+
+    /// The person picks `choice` at `at`, which has the keys from then on. One
+    /// that isn't among the choices changes nothing.
+    fn choose(&mut self, at: StartFocus, choice: Choice) {
+        let choices = self.choices_at(at).filter(|_| self.has(at));
+        let Some((choices, present)) = choices else {
+            return;
+        };
+        self.focus = at;
+        if choice == present || !choices.contains(&choice) {
+            return;
+        }
+        match choice.0 {
+            Chosen::SignIn(access) => {
+                self.chosen = access.clone();
+                self.access = access;
+            }
+            Chosen::BucketIn(addressing) => self.fields.set_addressing(addressing),
+            Chosen::CrossDelim(cross_delim) => self.fields.set_cross_delim(cross_delim),
+        }
+        self.state = State::Choosing(None);
     }
 
     /// Do what Enter in the box or Esc does. But a click that was for the other
@@ -1080,15 +1136,6 @@ impl Start {
     /// Stop the attempt.
     fn stop(&mut self) {
         self.state = State::Choosing(None);
-    }
-
-    fn change(&mut self, turn: Turn) {
-        let access = turn.of(&self.choices(), &self.access);
-        if access != self.access {
-            self.chosen = access.clone();
-            self.access = access;
-            self.state = State::Choosing(None);
-        }
     }
 
     /// Put the selected row's text and sign-in in place, and expect the store

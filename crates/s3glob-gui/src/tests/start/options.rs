@@ -10,7 +10,7 @@ impl Choosing {
         bounds.unwrap_or_else(|| panic!("no {name}"))
     }
 
-    fn settings(&mut self) -> [String; 5] {
+    pub(super) fn settings(&mut self) -> [String; 5] {
         self.state(|start| {
             let text = |id| start.text_of(id).value().to_owned();
             let chosen = |field| status::field_words(start, field).to_owned();
@@ -40,7 +40,7 @@ async fn the_options_are_drawn() {
     let mut window = choosing().await;
     window.click("options");
     assert_eq!(
-        window.lines()[5..20],
+        window.lines()[4..15],
         [
             "(Options)",
             "Endpoint",
@@ -48,15 +48,11 @@ async fn the_options_are_drawn() {
             "Region",
             "[us-east-1]",
             "Bucket in",
-            "(Previous)",
             "auto (host name)",
-            "(Next)",
             "Delimiter",
             "[/]",
             "? and [!a]",
-            "(Previous)",
             "match it",
-            "(Next)",
         ]
     );
     window.strike("right");
@@ -78,7 +74,7 @@ async fn the_options_are_drawn() {
     window.click("options");
     let line = "(Options: endpoint http://minio:9000 · region garage · bucket in the host name \
                 · delimiter “|” · ? and [!a] don't match the delimiter)";
-    assert_eq!(window.lines()[5], line);
+    assert_eq!(window.lines()[4], line);
     assert_eq!(window.text(), "");
 }
 
@@ -98,6 +94,8 @@ async fn a_click_on_the_options_is_on_what_is_drawn_there() {
             window.click(name);
             let focus = window.state(Start::focus);
             assert_eq!(focus, StartFocus::Field(field), "{width}");
+            // Closes the list of one that has choices.
+            window.strike("escape");
             let at = window.bounds(name);
             assert!(at.right() <= px(width - 12.), "{name} in {width}: {at:?}");
             let least = if name == "delimiter" { 30. } else { 100. };
@@ -112,16 +110,6 @@ async fn a_click_on_the_options_is_on_what_is_drawn_there() {
         seen.push(tops.len());
         let list = window.bounds("searches");
         assert!(last.unwrap().bottom() < list.top(), "{width}");
-        for (at, next, previous) in [
-            (2, "bucket-in-next", "bucket-in-previous"),
-            (4, "cross-delim-next", "cross-delim-previous"),
-        ] {
-            let words = window.settings()[at].clone();
-            window.click(next);
-            assert_ne!(window.settings()[at], words);
-            window.click(previous);
-            assert_eq!(window.settings()[at], words);
-        }
     }
     assert_eq!(seen, [1, 2, 2, 4]);
     window.click("options");
@@ -144,25 +132,25 @@ async fn a_choice_changes_only_its_word() {
             "endpoint",
             "region",
             "bucket-in",
-            "bucket-in-previous",
-            "bucket-in-words",
-            "bucket-in-next",
             "delimiter",
             "cross-delim",
-            "cross-delim-previous",
-            "cross-delim-words",
-            "cross-delim-next",
             "searches",
         ];
         names.map(|name| window.bounds(name))
     };
     let before = places(&mut window);
     let mut words = Vec::new();
-    for (next, at) in [("bucket-in-next", 2); 3]
-        .into_iter()
-        .chain([("cross-delim-next", 4); 2])
-    {
-        window.click(next);
+    for (keys, at) in [
+        ("right", 2),
+        ("right", 2),
+        ("right", 2),
+        ("tab tab right", 4),
+        ("right", 4),
+    ] {
+        if words.is_empty() {
+            window.strike("tab tab tab");
+        }
+        window.strike(keys);
         words.push(window.settings()[at].clone());
         assert_eq!(places(&mut window), before);
     }

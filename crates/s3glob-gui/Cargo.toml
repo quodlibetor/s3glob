@@ -51,6 +51,10 @@ gpui_platform = { version = "=0.3.0", default-features = false, features = [
   "wayland",
 ] }
 gpui-component = "=1.1.0"
+# The action that Enter is to its widgets, which gpui-component keeps private.
+gpui-base = "=1.1.0"
+# The icons that its widgets draw, which are blank without this.
+gpui-kit-assets = "=1.1.0"
 tokio.workspace = true
 tracing.workspace = true
 unicode-segmentation = "1.13"

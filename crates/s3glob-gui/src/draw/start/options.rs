@@ -1,16 +1,15 @@
 //! The options in a window: the line under the box, and the fields in the rows
-//! that `start::flow` gives them. A field with choices has a frame only while it
-//! has the keys, and keeps the room for one.
+//! that `start::flow` gives them.
 
 use gpui::{
-    Div, FontWeight, InteractiveElement as _, ParentElement as _, Pixels, Role, Stateful,
+    Div, FontWeight, Length, ParentElement as _, Pixels, Role, Stateful,
     StatefulInteractiveElement as _, Styled as _, Text, div, px,
 };
-use s3glob::app::start::{self, Field, Start, StartFocus, Target, Turn};
+use s3glob::app::start::{self, Field, Start, StartFocus, Target};
 use s3glob::app::status::{self, Fit as _};
 
 use super::super::{INSET, KEY_SIZE, WINDOW_INSET, WORDS_SIZE, has_keys, pixels};
-use super::{Look, arrow};
+use super::{LABEL_GAP, Look, choices};
 use crate::text_box::{Style, TextBox};
 
 const ROW_HEIGHT: Pixels = px(28.);
@@ -20,10 +19,10 @@ const RING: Pixels = px(3.);
 /// Of the options' name, in bold.
 const NAME_WIDTH: Pixels = px(88.);
 const NAME_INSET: Pixels = px(6.);
-/// Before a field, and between its label and its value.
+/// Before a field.
 const FIELD_GAP: Pixels = px(16.);
-const LABEL_GAP: Pixels = px(6.);
-const ARROW_WIDTH: Pixels = px(24.);
+/// What a choice has around it: the frame, its padding, and the mark of a list.
+const AROUND_CHOICE: Pixels = px(52.);
 /// What a text has around it: the frame, its padding and the caret.
 const AROUND_TEXT: Pixels = px(20.);
 const REGION_CHARS: usize = 15;
@@ -94,14 +93,13 @@ fn text_width(chars: usize, look: &Look) -> usize {
     fit.width(&"0".repeat(chars)) + pixels(AROUND_TEXT)
 }
 
-/// Of the longest choice between its arrows.
+/// Of the longest choice.
 fn choice_width(field: Field, look: &Look) -> usize {
     let paint = &look.paint;
     let fit = paint.measure_of(&paint.words, WORDS_SIZE);
     let choices = status::field_choices(field).iter();
     let widest = choices.map(|words| fit.width(words)).max().unwrap_or(0);
-    // Its edges, and what a width that is rounded lacks.
-    widest + pixels(ARROW_WIDTH * 2.) + 4
+    widest + pixels(AROUND_CHOICE)
 }
 
 fn wide(pixels: usize) -> Pixels {
@@ -202,25 +200,17 @@ fn drawn_field(start: &Start, field: Field, look: &Look) -> Div {
             let width = wide(text_width(DELIMITER_CHARS, look));
             row.flex_none().children(text.map(|text| text.w(width)))
         }
-        Field::BucketIn => {
-            let ids = [
-                "bucket-in",
-                "bucket-in-previous",
-                "bucket-in-words",
-                "bucket-in-next",
-            ];
-            row.min_w_0().child(choices(start, field, ids, look))
-        }
-        Field::CrossDelim => {
-            let ids = [
-                "cross-delim",
-                "cross-delim-previous",
-                "cross-delim-words",
-                "cross-delim-next",
-            ];
-            row.min_w_0().child(choices(start, field, ids, look))
-        }
+        Field::BucketIn => row.child(list(start, field, "bucket-in", look)),
+        Field::CrossDelim => row.child(list(start, field, "cross-delim", look)),
     }
+}
+
+/// The list of a field with choices.
+fn list(start: &Start, field: Field, id: &'static str, look: &Look) -> Div {
+    let (at, name) = (StartFocus::Field(field), status::field_name(field));
+    choices(start, at, id, name, ROW_HEIGHT, Length::Auto, look)
+        .flex_none()
+        .w(wide(choice_width(field, look)))
 }
 
 /// The box of a field that takes text.
@@ -237,38 +227,4 @@ fn text(start: &Start, field: Field, id: &'static str, look: &Look) -> Option<St
     let frame = paint.box_frame(id, label, start.text_of(text_box), focused);
     let text = TextBox::element(of, style, None, &look.hooks.focus);
     Some(frame.h_full().child(text))
-}
-
-/// The current choice between the arrows that change it. The names are of the
-/// whole, the arrow back, the choice and the arrow on.
-fn choices(
-    start: &Start,
-    field: Field,
-    [id, previous, chosen, next]: [&'static str; 4],
-    look: &Look,
-) -> Stateful<Div> {
-    let focused = start.has_keys(StartFocus::Field(field));
-    let turn = |id, turn| {
-        let arrow = arrow(id, turn, ARROW_WIDTH, Target::Turn(field, turn), look);
-        arrow.text_color(look.paint.colors.accent)
-    };
-    let words = look.paint.line(chosen, status::field_words(start, field));
-    let control = unframed(id, Role::Group, focused, look);
-    look.clicked(control, Target::Field(field))
-        .aria_label(status::field_name(field))
-        .flex()
-        .flex_shrink(1.)
-        .items_center()
-        .w(wide(choice_width(field, look)))
-        .h_full()
-        .overflow_hidden()
-        .child(turn(previous, Turn::Previous))
-        .child(
-            words
-                .debug_selector(|| chosen.to_owned())
-                .flex_1()
-                .text_center()
-                .text_size(WORDS_SIZE),
-        )
-        .child(turn(next, Turn::Next))
 }

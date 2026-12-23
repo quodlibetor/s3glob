@@ -281,6 +281,11 @@ impl<S: PageSource + 'static> Page for Screen<S> {
         self.driver.app().types_in_box(key)
     }
 
+    /// There is none here.
+    fn list_takes(&self, _: Option<&Key>, _: &gpui::App) -> Option<page::Route> {
+        None
+    }
+
     fn drops_repeats(&self) -> bool {
         self.driver.drops_repeats()
     }

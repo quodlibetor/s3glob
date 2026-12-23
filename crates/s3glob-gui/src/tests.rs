@@ -112,7 +112,7 @@ impl Seen {
             inside
         };
         match text("role") {
-            "Label" => lines.push(text("value").to_owned()),
+            "Label" | "ComboBox" => lines.push(text("value").to_owned()),
             "TextInput" => {
                 lines.push(format!("[{}{}]", inside().concat(), text("value")));
             }
@@ -128,9 +128,11 @@ impl Seen {
         }
     }
 
-    /// The control that has the keys.
+    /// The control that has the keys: a widget's by itself, and one of the
+    /// app's own by what its screen says.
     fn focused(&self) -> &str {
-        let id = self.0["active_descendant_focus"].as_str().unwrap();
+        let said = self.0["active_descendant_focus"].as_str();
+        let id = said.or(self.0["gpui_focus"].as_str()).unwrap();
         id_of(&self.0["nodes"][id]).unwrap()
     }
 }
