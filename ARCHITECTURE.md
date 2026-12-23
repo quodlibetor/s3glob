@@ -2849,10 +2849,10 @@ are read before the merge because `x/{a/b,a/c}` merges into two texts that
 share `x/a/`, while the first glob is the brace.
 
 `prefix_to_strip` cuts the lead after its last `/`, whatever the
-delimiter, since local paths are made of `/`. A lead with no `/` strips
-nothing: the mode keeps the path from the first part that holds a glob,
-and that part is then the first one. So `foo*` saves `foobar` under its
-full name.
+delimiter, since a key's `/` is what makes directories of it. A lead with
+no `/` strips nothing: the mode keeps the path from the first part that
+holds a glob, and that part is then the first one. So `foo*` saves `foobar`
+under its full name.
 
 | Pattern | Key | Strips | Saved as |
 | --- | --- | --- | --- |
@@ -2935,7 +2935,9 @@ prefix, flattens if asked (every character that the platform splits a path
 at becomes a `-`: `/`, and on Windows `\` too), and then reads the result's
 `std::path::Component`s. The check comes last because stripping can expose
 a leading `/`: `a//etc/x` without `a/` is `/etc/x`, and joining an absolute
-path replaces the destination.
+path replaces the destination. The path has the platform's separators, the
+destination's own included, so it can be shown as it is: `C:\out\b\c`, and not
+`C:\out\b/c`, in the sheet, in what `dl` prints and in an error.
 
 | The path after stripping and flattening | Result |
 | --- | --- |
@@ -4625,13 +4627,15 @@ dialog, and has a minute. So the attempt stops before the first request that cou
   The app stays in the shell's job, so Ctrl-C there and a closed terminal end it. **On Linux**
   the system tells the whole job in the foreground. **On macOS** it tells only the processes of
   the job that have the terminal, so before the app leaves it, it forks one that keeps it
-  (`keeper::Keeper`), and that does nothing but wait. A SIGINT, SIGQUIT or SIGHUP ends the
-  keeper, and a thread of the app raises the same on the app. So there:
+  (`keeper::Keeper`), and that does nothing but wait: a second `s3glob-gui` in the list of
+  processes. A SIGINT, SIGQUIT or SIGHUP ends the keeper, and a thread of the app raises the same
+  on the app. A SIGQUIT that the app was started to ignore, the keeper ignores too. So there:
   - The terminal's first Ctrl-C is the only one that the app hears. `END_WITHIN` bounds the
     end that it asks for.
   - Ctrl-Z stops neither: the app hasn't the terminal, and the keeper ignores it.
   - Any other end of the keeper's is not the app's: `kill %1` sends each its own SIGTERM, and a
-    second one would end the app before it has cleaned up. A SIGINT sent to the whole job by
+    second one would end the app before it has cleaned up. An app that has lost its keeper so
+    runs on, and no longer hears the terminal. A SIGINT sent to the whole job by
     a program does count twice, as two of them do in *Ending*.
   - The keeper ends with the app, however that ends: it waits on a pipe that only the app holds.
 

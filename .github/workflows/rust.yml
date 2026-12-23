@@ -56,12 +56,12 @@ jobs:
         run: cargo clippy -- -D warnings
 
       # Whether an append is whole and the open log can be renamed is the
-      # system's to say.
+      # system's to say, and so is what a path's separators are.
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
 
-      - name: Test the query log's files
-        run: cargo nextest run -p s3glob-core -E 'test(query_log)'
+      - name: Test the query log's files and the local paths
+        run: cargo nextest run -p s3glob-core -E 'test(query_log) or test(local_path)'
 
   # The GUI is outside the workspace's default members, so no other job builds
   # it or its toolkit. Its tests need no display.

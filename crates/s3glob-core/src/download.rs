@@ -419,7 +419,8 @@ impl fmt::Display for KeyRefusal {
 
 impl std::error::Error for KeyRefusal {}
 
-/// The path under `base` that `key` is downloaded to, or why it has none.
+/// The path under `base` that `key` is downloaded to, or why it has none. It
+/// has the platform's separators, so it is fit to be shown.
 ///
 /// Keys are untrusted: whoever can write to the bucket chooses them. The
 /// check reads the path's components after stripping and flattening,
@@ -452,7 +453,15 @@ pub fn local_path(
     if !names_a_file {
         return Err(KeyRefusal::NoFileName);
     }
-    Ok(base.join(suffix))
+    // Windows reads a `/` as its own separator, and leaves it in the text. After
+    // `\\?\` it is no separator.
+    let base = match base.to_str() {
+        Some(text) if cfg!(windows) && !text.starts_with(r"\\?\") => {
+            PathBuf::from(text.replace('/', std::path::MAIN_SEPARATOR_STR))
+        }
+        _ => base.to_owned(),
+    };
+    Ok(base.join(suffix.replace('/', std::path::MAIN_SEPARATOR_STR)))
 }
 
 /// The common directory of the keys added so far: the longest string
@@ -848,18 +857,26 @@ mod tests {
             common.add(key);
             let prefix = strip(pattern, *mode, &common);
             let actual = local_path(Path::new("dest"), key, &prefix, *flatten);
-            // As strings: `Path` equality ignores `//` and `/./`. Windows
-            // joins with a backslash.
-            let actual = actual.map(|p| {
-                let path = p.to_str().unwrap();
-                path.replace(std::path::MAIN_SEPARATOR, "/")
-            });
+            // As strings: `Path` equality ignores `//`, `/./` and, on
+            // Windows, which separator it is.
+            let actual = actual.map(|path| path.to_str().unwrap().to_owned());
+            let expected = expected.map(|path| path.replace('/', std::path::MAIN_SEPARATOR_STR));
             assert2::check!(
-                actual.as_deref() == expected.as_ref().copied(),
+                actual == expected,
                 "{pattern} over {key:?}, {mode:?}, flatten: {flatten}"
             );
         }
         assert2::check!(local_path(Path::new("dest"), "b/c", "a/", false) == Err(OutsidePrefix));
+        #[cfg(windows)]
+        for (base, path) in [
+            ("C:/to/x", r"C:\to\x\b\c"),
+            ("../x/", r"..\x\b\c"),
+            ("//server/share/x", r"\\server\share\x\b\c"),
+            (r"\\?\C:\to", r"\\?\C:\to\b\c"),
+        ] {
+            let actual = local_path(Path::new(base), "b/c", "", false).unwrap();
+            assert2::check!(actual.to_str() == Some(path));
+        }
     }
 
     #[test]
