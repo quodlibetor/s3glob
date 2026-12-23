@@ -1,6 +1,11 @@
+use std::collections::HashMap;
+use std::error::Error;
 use std::fmt;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
+use aws_smithy_runtime_api::box_error::BoxError;
 use aws_smithy_runtime_api::client::http::{
     HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpClient,
     SharedHttpConnector,
@@ -14,14 +19,19 @@ use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector as HyperHttpConnector;
 use hyper_util::rt::TokioExecutor;
+use parking_lot::Mutex;
 use rustls_platform_verifier::BuilderVerifierExt as _;
 use tower::Service as _;
 
-type HyperClient = Client<HttpsConnector<HyperHttpConnector>, SdkBody>;
+type TlsConnector = HttpsConnector<HyperHttpConnector>;
+type HyperClient = Client<ConnectWithin<TlsConnector>, SdkBody>;
 
 /// Builds a [`SharedHttpClient`] that verifies TLS certificates using the
 /// platform's native trust store (macOS Keychain, Windows Cert Store, etc.)
 /// via `rustls-platform-verifier`.
+///
+/// Of the SDK's [`HttpConnectorSettings`] it honours the connect timeout, and
+/// ignores the read timeout.
 pub(crate) fn build() -> SharedHttpClient {
     let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let tls_config = rustls::ClientConfig::builder_with_provider(provider)
@@ -30,21 +40,82 @@ pub(crate) fn build() -> SharedHttpClient {
         .with_platform_verifier()
         .expect("platform TLS verifier should initialize")
         .with_no_client_auth();
-    let https_connector = hyper_rustls::HttpsConnectorBuilder::new()
+    let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls_config)
         .https_or_http()
         .enable_http1()
         .enable_http2()
         .build();
-    let client = Client::builder(TokioExecutor::new()).build(https_connector);
     SharedHttpClient::new(PlatformTlsClient {
-        client: Arc::new(client),
+        connector,
+        clients: Mutex::default(),
     })
+}
+
+/// Opening a connection, TCP and TLS handshake included, took longer than
+/// this.
+#[derive(Debug)]
+struct ConnectTimedOut(Duration);
+
+impl fmt::Display for ConnectTimedOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HTTP connect timeout occurred after {:?}", self.0)
+    }
+}
+
+impl Error for ConnectTimedOut {}
+
+/// Opens connections with `inner`, and fails with [`ConnectTimedOut`] when one
+/// takes longer than `limit`. What is sent over an open connection is not
+/// timed.
+#[derive(Clone)]
+struct ConnectWithin<C> {
+    inner: C,
+    limit: Option<Duration>,
+}
+
+impl<C, Destination> tower::Service<Destination> for ConnectWithin<C>
+where
+    C: tower::Service<Destination, Error = BoxError>,
+    C::Future: Send + 'static,
+{
+    type Response = C::Response;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<C::Response, BoxError>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, to: Destination) -> Self::Future {
+        let connecting = self.inner.call(to);
+        let limit = self.limit;
+        Box::pin(async move {
+            match limit {
+                Some(limit) => tokio::time::timeout(limit, connecting)
+                    .await
+                    .map_err(|_| ConnectTimedOut(limit))?,
+                None => connecting.await,
+            }
+        })
+    }
+}
+
+/// The SDK's name for an error of the hyper client.
+fn connector_error(err: hyper_util::client::legacy::Error) -> ConnectorError {
+    let mut cause: Option<&(dyn Error + 'static)> = Some(&err);
+    while let Some(e) = cause {
+        if e.is::<ConnectTimedOut>() {
+            return ConnectorError::timeout(err.into());
+        }
+        cause = e.source();
+    }
+    ConnectorError::io(err.into())
 }
 
 #[derive(Clone)]
 struct PlatformTlsConnector {
-    client: Arc<HyperClient>,
+    client: HyperClient,
 }
 
 impl fmt::Debug for PlatformTlsConnector {
@@ -59,44 +130,191 @@ impl HttpConnector for PlatformTlsConnector {
             Ok(r) => r,
             Err(e) => return HttpConnectorFuture::ready(Err(ConnectorError::user(e.into()))),
         };
-        let mut client = (*self.client).clone();
+        let mut client = self.client.clone();
         HttpConnectorFuture::new(async move {
             let response = client
                 .call(request)
                 .await
-                .map_err(|e| ConnectorError::io(e.into()))?
+                .map_err(connector_error)?
                 .map(SdkBody::from_body_1_x);
             SmithyResponse::try_from(response).map_err(|e| ConnectorError::other(e.into(), None))
         })
     }
 }
 
-#[derive(Clone, Debug)]
 struct PlatformTlsClient {
-    client: Arc<HyperClient>,
+    connector: TlsConnector,
+    /// The client for each connect timeout asked for so far. The SDK asks for
+    /// a connector on every request, and a client holds the pool of open
+    /// connections, so a new one each time would never reuse a connection.
+    clients: Mutex<HashMap<Option<Duration>, HyperClient>>,
+}
+
+impl fmt::Debug for PlatformTlsClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlatformTlsClient").finish_non_exhaustive()
+    }
 }
 
 impl HttpClient for PlatformTlsClient {
     fn http_connector(
         &self,
-        _settings: &HttpConnectorSettings,
+        settings: &HttpConnectorSettings,
         _components: &RuntimeComponents,
     ) -> SharedHttpConnector {
-        SharedHttpConnector::new(PlatformTlsConnector {
-            client: self.client.clone(),
-        })
+        let limit = settings.connect_timeout();
+        let client = self
+            .clients
+            .lock()
+            .entry(limit)
+            .or_insert_with(|| {
+                Client::builder(TokioExecutor::new()).build(ConnectWithin {
+                    inner: self.connector.clone(),
+                    limit,
+                })
+            })
+            .clone();
+        SharedHttpConnector::new(PlatformTlsConnector { client })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use aws_sdk_s3::error::SdkError;
+    use aws_sdk_s3::operation::head_bucket::HeadBucketError;
+    use aws_smithy_types::retry::RetryConfig;
+    use aws_smithy_types::timeout::TimeoutConfig;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::Instant;
+
     use super::*;
 
-    #[test]
-    fn test_build_does_not_panic() {
-        // Verifies that the platform TLS client initializes without error.
-        // The actual certificate verification is delegated to the OS trust store,
-        // so we just confirm the constructor succeeds.
-        let _client = build();
+    const LIMIT: Duration = Duration::from_secs(3);
+    /// Far past every limit here, for a request that is never given up.
+    const FOREVER: Duration = Duration::from_secs(600);
+
+    /// One HeadBucket through the S3 client, with `limit` as its connect
+    /// timeout, and how long it took.
+    async fn head_bucket(
+        http: &SharedHttpClient,
+        endpoint: String,
+        limit: Duration,
+    ) -> (Result<(), SdkError<HeadBucketError>>, Duration) {
+        let config = aws_sdk_s3::config::Builder::new()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .allow_no_auth()
+            .force_path_style(true)
+            .retry_config(RetryConfig::disabled())
+            .timeout_config(TimeoutConfig::builder().connect_timeout(limit).build())
+            .endpoint_url(endpoint)
+            .http_client(http.clone())
+            .build();
+        let client = aws_sdk_s3::Client::from_conf(config);
+        let start = Instant::now();
+        let answer = tokio::time::timeout(FOREVER, client.head_bucket().bucket("bucket").send())
+            .await
+            .expect("the request was never given up");
+        (answer.map(|_| ()), start.elapsed())
+    }
+
+    fn assert_given_up_at(
+        limit: Duration,
+        (answer, took): (Result<(), SdkError<HeadBucketError>>, Duration),
+    ) {
+        let err = answer.expect_err("nothing answered");
+        assert!(
+            matches!(&err, SdkError::DispatchFailure(d) if d.is_timeout()),
+            "{err:?}"
+        );
+        assert!(
+            limit <= took && took < limit * 2,
+            "{took:?} for a limit of {limit:?}"
+        );
+    }
+
+    /// Reads up to and including the blank line that ends a request.
+    async fn read_request(conn: &mut TcpStream) {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(conn.read_u8().await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_tls_handshake_is_given_up_at_each_clients_limit() {
+        let http = build();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("https://{}", listener.local_addr().unwrap());
+
+        for limit in [LIMIT, LIMIT * 5] {
+            let silent = async {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                // The client's first TLS message: TCP is done, and only the
+                // handshake is left to wait for.
+                conn.read_u8().await.unwrap();
+                tokio::time::pause();
+                conn
+            };
+            let (result, _conn) = tokio::join!(head_bucket(&http, endpoint.clone(), limit), silent);
+            tokio::time::resume();
+            assert_given_up_at(limit, result);
+        }
+    }
+
+    /// Only Linux drops the connections that don't fit in a listener's queue;
+    /// elsewhere they may be refused.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn a_tcp_connection_that_never_opens_is_given_up() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(0).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut queued = Vec::new();
+        let full = loop {
+            match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
+                Ok(conn) => queued.push(conn),
+                Err(e) => break e,
+            }
+            assert!(queued.len() < 10, "the queue never fills");
+        };
+        assert_eq!(full.kind(), std::io::ErrorKind::TimedOut);
+
+        let result = head_bucket(&build(), format!("https://{addr}"), LIMIT).await;
+        assert_given_up_at(LIMIT, result);
+    }
+
+    #[tokio::test]
+    async fn an_open_connection_is_reused_and_its_answers_are_not_timed() {
+        let http = build();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+
+        let requests = async {
+            for _ in 0..2 {
+                let (answer, took) = head_bucket(&http, endpoint.clone(), LIMIT).await;
+                answer.unwrap();
+                assert!(took > LIMIT, "the answer was not slow: {took:?}");
+            }
+        };
+        let slow = async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            // From here a second connection is refused.
+            drop(listener);
+            for _ in 0..2 {
+                read_request(&mut conn).await;
+                tokio::time::pause();
+                tokio::time::advance(LIMIT * 5).await;
+                tokio::time::resume();
+                conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        };
+        tokio::time::timeout(FOREVER, async { tokio::join!(requests, slow) })
+            .await
+            .expect("both requests on one connection");
     }
 }
