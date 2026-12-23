@@ -201,6 +201,11 @@ pub(crate) fn refusal_words(refusal: &Refusal, may_choose: bool) -> (String, Opt
         Some(endpoint) => endpoint.clone(),
         None => aws.to_owned(),
     };
+    // A public bucket opens without credentials, whatever is wrong with these.
+    let or_unsigned = |words: &str| match may_choose {
+        true => format!("{words} · try “no credentials” {HOW_TO_CHOOSE}"),
+        false => words.to_owned(),
+    };
     match refusal {
         Refusal::NothingNamed => (
             "Type a bucket, or a bucket and a glob: my-bucket/logs/*.gz".to_owned(),
@@ -212,7 +217,13 @@ pub(crate) fn refusal_words(refusal: &Refusal, may_choose: bool) -> (String, Opt
         ),
         Refusal::NotAllowed { uri, signed: true } => two(
             format!("You may not list {uri}"),
-            "If you may list part of it, type that part too: team/dir/".to_owned(),
+            if may_choose {
+                format!(
+                    "Add the part you may list (team/dir/), or pick “no credentials” {HOW_TO_CHOOSE}"
+                )
+            } else {
+                "If you may list part of it, type that part too: team/dir/".to_owned()
+            },
         ),
         Refusal::NotAllowed { uri, signed: false } => two(
             format!("{uri} is not public"),
@@ -232,16 +243,20 @@ pub(crate) fn refusal_words(refusal: &Refusal, may_choose: bool) -> (String, Opt
             format!("Choose a profile, or “no credentials” for a public bucket {HOW_TO_CHOOSE}"),
         ),
         Refusal::CredentialsFailed { detail } => two(
-            "Your AWS credentials could not be loaded".to_owned(),
+            or_unsigned("Your AWS credentials could not be loaded"),
             format!("With SSO, run `aws sso login` first. {detail}"),
         ),
         Refusal::HelperFailed(failed) => (format!("Could not sign in: {failed}"), None),
         Refusal::Expired => two(
             "Your AWS credentials have expired".to_owned(),
-            "Renew them, then press Enter".to_owned(),
+            if may_choose {
+                format!("Renew them, then press Enter, or choose “no credentials” {HOW_TO_CHOOSE}")
+            } else {
+                "Renew them, then press Enter".to_owned()
+            },
         ),
         Refusal::Rejected { detail } => two(
-            "S3 did not accept your credentials".to_owned(),
+            or_unsigned("S3 did not accept your credentials"),
             detail.clone(),
         ),
         Refusal::Unreachable { endpoint, detail } => two(

@@ -4563,12 +4563,12 @@ refused before anything is sent is `checked`'s. `status` has the words.
 | --- | --- | --- | --- |
 | `NothingNamed` | the text has no bucket | "Type a bucket, or a bucket and a glob: my-bucket/logs/*.gz" | |
 | `NoSuchBucket` | `NoSuchBucket`, `InvalidBucketName` | "There is no bucket named “logz”" | "Correct the name, then press Enter" |
-| `NotAllowed` | `AccessDenied`, `AllAccessDisabled`, for a lead that the engine asks for | "You may not list s3://team"; unsigned, "s3://team is not public" | "If you may list part of it, type that part too: team/dir/". Unsigned: "Choose the credentials to use (Tab, then ←→)", or under `--no-sign-request` that s3glob was started with it |
+| `NotAllowed` | `AccessDenied`, `AllAccessDisabled`, for a lead that the engine asks for | "You may not list s3://team"; unsigned, "s3://team is not public" | "Add the part you may list (team/dir/), or pick “no credentials” (Tab, then ←→)", or under `--no-sign-request` "If you may list part of it, type that part too: team/dir/". Unsigned: "Choose the credentials to use (Tab, then ←→)", or under `--no-sign-request` that s3glob was started with it |
 | `NoCredentials` | the chain or the profile has none (`CredentialsNotLoaded`) | "No AWS credentials were found"; of a profile, "~/.aws has no profile “work”, or no credentials in it" | "Choose a profile, or “no credentials” for a public bucket (Tab, then ←→)" |
-| `CredentialsFailed` | there are some and they can't be loaded (any other `CredentialsError`), an SSO login that has ended among them | "Your AWS credentials could not be loaded" | "With SSO, run `aws sso login` first.", then the detail |
+| `CredentialsFailed` | there are some and they can't be loaded (any other `CredentialsError`), an SSO login that has ended among them | "Your AWS credentials could not be loaded · try “no credentials” (Tab, then ←→)" | "With SSO, run `aws sso login` first.", then the detail |
 | `HelperFailed` | the profile's `credential_process` gave none | "Could not sign in: " and the guard's own words (*Credentials*), over both lines | |
-| `Expired` | `ExpiredToken`, `TokenRefreshRequired` | "Your AWS credentials have expired" | "Renew them, then press Enter" |
-| `Rejected` | `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `InvalidToken` | "S3 did not accept your credentials" | the detail |
+| `Expired` | `ExpiredToken`, `TokenRefreshRequired` | "Your AWS credentials have expired" | "Renew them, then press Enter, or choose “no credentials” (Tab, then ←→)" |
+| `Rejected` | `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `InvalidToken` | "S3 did not accept your credentials · try “no credentials” (Tab, then ←→)" | the detail |
 | `Unreachable` | no answer: no network, no such host, refused, TLS, a time limit | "Could not reach S3", or "Could not reach http://minio:9000" | the detail |
 | `WrongRegion` | `PermanentRedirect`, `AuthorizationHeaderMalformed`, `IllegalLocationConstraintException`, with no region named | "The bucket is in another region" | "Start s3glob with --region" |
 | `BadEndpoint` | the SDK's resolver refuses the endpoint that is set: no address, one with a query, or with FIPS | "The endpoint that is set can't be used" | "Look at AWS_ENDPOINT_URL, and at endpoint_url in ~/.aws/config" |
@@ -4576,6 +4576,10 @@ refused before anything is sent is `checked`'s. `status` has the words.
 | `OtherEndpoint` | a picked row's isn't the present one | "That search was at http://minio:9000, and s3glob now uses AWS" | "Start it with AWS_ENDPOINT_URL set, or choose the profile that has it" |
 | `Other` | anything else, throttling, a clock that is wrong and a panic among them | "Could not open s3://logs" | the detail |
 
+- **A refusal that a public bucket can meet when it is tried with credentials names
+  “no credentials”**, which opens it: nothing is retried unsigned by itself.
+  `HelperFailed` doesn't, as the helper's words take both lines. Under `--no-sign-request`
+  there is no other choice, so the words above that name one are left out.
 - **The detail is `RetryError::brief`**: S3's code and message, or the innermost cause
   ("Name or service not known"). For credentials it is the innermost cause too.
 - **No debug text is on the screen.** The full text, which holds an answer's headers, is

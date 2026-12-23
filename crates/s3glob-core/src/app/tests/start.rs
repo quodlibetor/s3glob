@@ -906,8 +906,9 @@ async fn the_words_fit_80_columns_and_name_keys_that_act() {
     }
     check!(named > 0);
 
-    for index in 0..count_of_refusals() {
-        let (mut start, mut probe) = screen(Keymap::Terminal).await;
+    for (index, unsigned) in (0..count_of_refusals()).flat_map(|i| [(i, false), (i, true)]) {
+        let (mut start, mut probe) =
+            crate::app::testing::start(true, unsigned, Keymap::Terminal, VIEWPORT);
         enter("ab", &mut start);
         probe.attempted().unwrap().refuse(index);
         let answered = answer(&mut start).await;
@@ -927,6 +928,20 @@ async fn the_words_fit_80_columns_and_name_keys_that_act() {
         check!((hint == "Enter: open what you type") == anew, "{refusal:?}");
         let lines = says(&start);
         check!((1..=2).contains(&lines.len()), "{refusal:?}");
+        // What a public bucket can meet when it is tried with credentials
+        // names the choice that opens it, where there is one to make. A
+        // helper's words take both lines. `NoCredentials` can't come of a
+        // request that isn't signed.
+        let public = matches!(
+            refusal,
+            Refusal::NotAllowed { signed: true, .. }
+                | Refusal::CredentialsFailed { .. }
+                | Refusal::Expired
+                | Refusal::Rejected { .. }
+        );
+        let named = lines.iter().any(|line| line.contains("“no credentials”"));
+        let missing = matches!(refusal, Refusal::NoCredentials { .. });
+        check!(named == (missing || public && !unsigned), "{lines:?}");
         for line in &lines {
             check!(Chars(1).width(line) <= 78, "{line}");
         }
