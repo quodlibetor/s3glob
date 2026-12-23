@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
-      # dist gives it to every job of ours.
+      # dist gives it to every job of ours. packages.yml, which releases nothing, doesn't.
       plan:
-        required: true
+        required: false
         type: string
 
 permissions:

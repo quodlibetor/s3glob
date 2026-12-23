@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
-      # dist gives it to every job of ours.
+      # dist gives it to every job of ours. packages.yml, which releases nothing, doesn't.
       plan:
-        required: true
+        required: false
         type: string
 
 permissions:
@@ -48,8 +48,9 @@ jobs:
   dmg:
     needs: build
     runs-on: macos-15
-    # It holds Apple's secrets. Without signing the job doesn't enter it.
-    environment: ${{ contains(fromJSON('["macos", "all"]'), vars.SIGN_RELEASES) && 'Apple GUI Build' || '' }}
+    # It holds Apple's secrets. Without signing the job doesn't enter it, and for a
+    # pull request (packages.yml) it never signs.
+    environment: ${{ github.event_name != 'pull_request' && contains(fromJSON('["macos", "all"]'), vars.SIGN_RELEASES) && 'Apple GUI Build' || '' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -61,7 +62,7 @@ jobs:
 
       - name: Package
         env:
-          SIGN: ${{ contains(fromJSON('["macos", "all"]'), vars.SIGN_RELEASES) && '1' || '' }}
+          SIGN: ${{ github.event_name != 'pull_request' && contains(fromJSON('["macos", "all"]'), vars.SIGN_RELEASES) && '1' || '' }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}

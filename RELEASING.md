@@ -13,10 +13,22 @@ the desktop app:
 | `s3glob-gui-linux-x86_64.AppImage` | `.github/workflows/package-linux.yml` |
 
 The last two workflows also run by hand, from the Actions tab, without a release.
-Pull requests only run dist's `plan`: they build no package and get no secret.
+
+To try the packages without a release, put the label `build-packages` on a pull request from a
+branch of this repository, or start
+*Try the packages* from the Actions tab once `packages.yml` is on `main`. The Mac, Windows and Linux
+packages are then artifacts at the end of the run's page, in zip files. Nothing is published.
+To build again, take the label off and put it back. To try the signing, use `package-macos.yml`
+itself, as below: *Try the packages* gets no secret, so by hand its Mac job fails while signing is on.
+
+Of the release workflow a pull request only runs dist's `plan`. It never signs, and gets no signing secret.
 
 dist doesn't write or check the two `.wxs` files, because the app's has a Start menu entry that
-dist would remove. After a change to a package's name or description, edit them by hand.
+dist would remove. They alone decide what is in the installers: after a change to a package's name,
+description, authors, repository or `[package.metadata.wix]`, edit them by hand.
+
+dist's table of downloads on the release's page has the app for Windows only. The disk image and the
+AppImage are in the list of files under it.
 
 ## Code signing
 
@@ -32,8 +44,9 @@ Actions → Variables:
 | anything else | the release stops before it publishes |
 
 The command-line programs for macOS are never signed, and nor is the AppImage: Linux has nobody
-who would check. Every file has an attestation from GitHub that this repository's release built it,
-signed or not.
+who would check. Each program and package has an attestation from GitHub that this repository's
+release built it, signed or not. The install scripts, the Homebrew formula, the source archive and
+`sha256.sum` have none.
 
 The PowerShell installer, `s3glob-installer.ps1`, is never signed: Windows doesn't warn about
 a script that is run the way the README says.
@@ -42,6 +55,9 @@ a script that is run the way the README says.
 gh variable set SIGN_RELEASES --body all
 gh variable set SIGN_RELEASES --body off
 ```
+
+The README says that the releases aren't signed, and what to click because of that. Change it with
+the first signed release.
 
 While it is on, a file that can't be signed, or has no valid signature, stops the release
 before it publishes.
