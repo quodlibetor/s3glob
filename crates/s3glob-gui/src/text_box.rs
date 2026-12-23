@@ -10,12 +10,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App as Gpui, Bounds, Context, CursorStyle, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Hitbox, HitboxBehavior, Hsla, IntoElement as _, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, ShapedLine,
-    Styled as _, Task, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point,
-    px, size,
+    AnyElement, App as Gpui, Bounds, Context, CursorStyle, DismissEvent, ElementInputHandler,
+    Entity, EntityInputHandler, FocusHandle, Focusable as _, Hitbox, HitboxBehavior, Hsla,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, OperatingSystem, ParentElement as _, Pixels, Point, Render, ShapedLine,
+    Styled as _, Subscription, Task, TextRun, UTF16Selection, UnderlineStyle, Window, anchored,
+    canvas, deferred, div, fill, point, px, size,
 };
+use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use s3glob::app::line_edit::word_at;
 
 use crate::fit::{Measure, boundaries, cursor_byte, drawn};
@@ -30,6 +32,8 @@ pub struct Content {
     pub has_keys: bool,
     /// Whether the platform may give it text, typed or composed.
     pub types: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
 }
 
 /// What a person did to a box, in positions of [`Content::text`].
@@ -45,11 +49,25 @@ pub enum Out {
         anchor: usize,
         head: usize,
     },
+    /// Chosen in its menu.
+    Do(Do),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Do {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
 }
 
 /// Which keys are to reach a box by the platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wants {
+    /// All: its menu is open.
+    Every,
     /// Those that type.
     Typing,
     /// Those too, and those that have no name but to an input method.
@@ -72,6 +90,8 @@ pub struct Style {
     pub left_selected: Hsla,
     /// Of the frame, on the left and the right.
     pub padding: Pixels,
+    /// The mouse reaches it over what covers the window.
+    pub above: bool,
 }
 
 pub struct TextBox {
@@ -88,6 +108,15 @@ pub struct TextBox {
     drag: Option<Drag>,
     /// Where the platform was last told that the caret is.
     told: Option<Point<Pixels>>,
+    menu: Option<Menu>,
+}
+
+struct Menu {
+    popup: Entity<PopupMenu>,
+    at: Point<Pixels>,
+    /// What had the window's keys, and gets them back.
+    back: FocusHandle,
+    _closed: [Subscription; 2],
 }
 
 struct Composing {
@@ -109,6 +138,8 @@ struct Laid {
     line: ShapedLine,
     text: String,
     bounds: Bounds<Pixels>,
+    /// What has the window's keys while the box has them.
+    focus: FocusHandle,
 }
 
 struct Drag {
@@ -147,6 +178,7 @@ impl TextBox {
             laid: None,
             drag: None,
             told: None,
+            menu: None,
         }
     }
 
@@ -160,7 +192,9 @@ impl TextBox {
     ) -> AnyElement {
         let pressed = {
             let this = this.clone();
-            // The whole frame takes the press, and not the line alone.
+            // An element of its own, since what is drawn later leaves its place
+            // among what is read aloud, too. The whole frame takes the press,
+            // and not the line alone.
             canvas(
                 |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
                 move |_, hitbox, window, _| Self::listen(&this, hitbox, window),
@@ -168,10 +202,16 @@ impl TextBox {
             .absolute()
             .inset_0()
         };
+        let pressed = if style.above {
+            deferred(pressed).into_any_element()
+        } else {
+            pressed.into_any_element()
+        };
         let (laying, painting) = (this.clone(), this.clone());
         let (padding, focus) = (style.padding, focus.clone());
+        let back = focus.clone();
         let line = canvas(
-            move |bounds, _, cx| laying.update(cx, |this, cx| this.lay(bounds, &style, cx)),
+            move |bounds, _, cx| laying.update(cx, |this, cx| this.lay(bounds, &style, back, cx)),
             move |bounds, painted, window, cx| {
                 if let Some(painted) = painted {
                     painted.paint(&painting, bounds, &focus, window, cx);
@@ -187,10 +227,15 @@ impl TextBox {
             .child(pressed)
             .children(before)
             .child(line.flex_1().min_w(px(40.)).h(px(18.)))
+            // Its menu, if it is open.
+            .child(this.clone())
             .into_any_element()
     }
 
     pub fn wants(&self) -> Wants {
+        if self.menu.is_some() {
+            return Wants::Every;
+        }
         match (self.ending, &self.composing) {
             (true, _) => Wants::Nothing,
             (false, Some(_)) => Wants::Composing,
@@ -223,6 +268,74 @@ impl TextBox {
             });
         });
         self.composed(composing, cx).into_iter().collect()
+    }
+
+    /// Open the menu at the cursor, for the menu's key.
+    pub fn open_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((laid, view)) = self.laid.as_ref().zip(self.view(cx)) else {
+            return;
+        };
+        let head = laid.line.x_for_index(cursor_byte(&laid.text, view.head));
+        let at = point(
+            laid.bounds.left() - self.scroll + head,
+            laid.bounds.bottom(),
+        );
+        self.open_menu_at(at, window, cx);
+    }
+
+    fn open_menu_at(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(content), Some(laid)) = ((self.read)(cx), &self.laid) else {
+            return;
+        };
+        let back = laid.focus.clone();
+        let selects = content.anchor != content.head;
+        let item = |label: &'static str, does: Do, can: bool| {
+            let tell = self.tell.clone();
+            PopupMenuItem::new(label)
+                .disabled(!can)
+                .on_click(move |_, window, cx| tell(Out::Do(does), window, cx))
+        };
+        let undo = [
+            item("Undo", Do::Undo, content.can_undo),
+            item("Redo", Do::Redo, content.can_redo),
+        ];
+        let clipboard = [
+            item("Cut", Do::Cut, selects),
+            item("Copy", Do::Copy, selects),
+            // Always on: to know better, the clipboard would have to be read
+            // when nobody asked to paste, which macOS may tell the person of,
+            // and which waits for the app that has it.
+            item("Paste", Do::Paste, true),
+        ];
+        let all = item("Select all", Do::SelectAll, !content.text.is_empty());
+        let popup = PopupMenu::build(window, cx, |menu, _, _| {
+            let menu = undo.into_iter().fold(menu, PopupMenu::item).separator();
+            let menu = clipboard.into_iter().fold(menu, PopupMenu::item);
+            menu.separator().item(all)
+        });
+        let focus = popup.read(cx).focus_handle(cx);
+        let closed = [
+            cx.subscribe_in(&popup, window, |this, _, _: &DismissEvent, window, cx| {
+                this.close_menu(window, cx);
+            }),
+            // The keys went to another control, or the window lost them.
+            cx.on_blur(&focus, window, Self::close_menu),
+        ];
+        window.focus(&focus, cx);
+        self.menu = Some(Menu {
+            popup,
+            at,
+            back,
+            _closed: closed,
+        });
+        cx.notify();
+    }
+
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.menu.take() {
+            window.focus(&menu.back, cx);
+            cx.notify();
+        }
     }
 
     /// What there is to tell of a composition that is done.
@@ -333,9 +446,20 @@ impl TextBox {
         window.set_cursor_style(CursorStyle::IBeam, &hitbox);
         let to = this.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-            let on_it = phase.bubble() && hitbox.is_hovered(window);
-            if on_it && event.button == MouseButton::Left {
-                to.update(cx, |this, cx| this.press(event, window, cx));
+            if !(phase.bubble() && hitbox.is_hovered(window)) {
+                return;
+            }
+            // gpui tells a Mac's Ctrl-click as it is.
+            let is_mac = cx.platform_info().os == OperatingSystem::Mac;
+            match event.button {
+                MouseButton::Left if is_mac && event.modifiers.control => {
+                    to.update(cx, |this, cx| this.press_for_menu(event, window, cx));
+                }
+                MouseButton::Left => to.update(cx, |this, cx| this.press(event, window, cx)),
+                MouseButton::Right => {
+                    to.update(cx, |this, cx| this.press_for_menu(event, window, cx));
+                }
+                MouseButton::Middle | MouseButton::Navigate(_) => {}
             }
         });
         let to = this.clone();
@@ -389,6 +513,27 @@ impl TextBox {
             ticking: None,
         });
         (self.tell)(Out::Select { anchor, head }, window, cx);
+    }
+
+    /// A press on what is selected keeps it, for the menu to act on.
+    fn press_for_menu(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        (self.tell)(Out::Press, window, cx);
+        let x = event.position.x;
+        if let (Some(gap), Some(under), Some(content)) =
+            (self.gap_at(x), self.under(x), (self.read)(cx))
+            && !ordered(content.anchor, content.head).contains(&under)
+        {
+            let (anchor, head) = (gap, gap);
+            (self.tell)(Out::Select { anchor, head }, window, cx);
+        }
+        // Or gpui gives the keys to what is under the press.
+        window.prevent_default();
+        self.open_menu_at(event.position, window, cx);
     }
 
     fn drag_to(&mut self, x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
@@ -450,7 +595,13 @@ impl TextBox {
     }
 
     /// Shape the line and scroll it as little as shows the caret.
-    fn lay(&mut self, bounds: Bounds<Pixels>, style: &Style, cx: &Gpui) -> Option<Painted> {
+    fn lay(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        style: &Style,
+        focus: FocusHandle,
+        cx: &Gpui,
+    ) -> Option<Painted> {
         let has_keys = (self.read)(cx)?.has_keys;
         if !has_keys {
             // It goes with the keys. `settle` came first wherever there was
@@ -493,6 +644,7 @@ impl TextBox {
             line: line.clone(),
             text: view.text,
             bounds,
+            focus,
         });
         Some(Painted {
             line,
@@ -510,6 +662,24 @@ impl TextBox {
     /// Whether the platform's text is the box's now.
     fn hears(&self, cx: &Gpui) -> bool {
         !self.ending && (self.read)(cx).is_some_and(|content| content.types)
+    }
+}
+
+/// The menu alone, over all else: the box itself is [`TextBox::element`].
+impl Render for TextBox {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let area = window.viewport_size();
+        div().absolute().children(self.menu.as_ref().map(|menu| {
+            let placed = anchored()
+                .position(menu.at)
+                .snap_to_window_with_margin(px(8.))
+                .child(menu.popup.clone());
+            // A press beside the menu closes it and reaches nothing under it. The
+            // screen hears of it first, as of any press, and withdraws a question.
+            let beside = div().w(area.width).h(area.height).occlude().child(placed);
+            let all = anchored().position(point(px(0.), px(0.))).child(beside);
+            deferred(all).with_priority(1)
+        }))
     }
 }
 

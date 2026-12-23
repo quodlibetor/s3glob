@@ -46,6 +46,7 @@ use crate::keys::tests::stroke_of;
 use crate::screen::{Feed, Screen};
 use crate::shell::{Close, Exit, Hide, Host, Minimize, Quit, Shell};
 
+mod menu;
 mod model;
 mod mouse;
 mod text;
@@ -844,7 +845,8 @@ async fn the_systems_chords_go_through_and_no_other_key_does() {
     assert_ne!(h.lines(), asked);
 }
 
-/// It is no quit here, and not yet a copy: no key at all.
+/// It is no quit here. It may copy, which shows nowhere, and on a Mac it is no
+/// key at all.
 #[tokio::test(start_paused = true)]
 async fn ctrl_c_does_nothing_anywhere() {
     let ctrl = Modifiers {
@@ -852,25 +854,28 @@ async fn ctrl_c_does_nothing_anywhere() {
         ..Modifiers::NONE
     };
     let ctrl_c = Key::new(KeyCode::Char('c'), ctrl);
-    let (mut h, _fake) = Harness::limited();
-    h.search("*/x").await;
-    for _ in Focus::ALL {
-        let before = h.lines();
+    for os in text::SYSTEMS {
+        SYSTEM.set(os);
+        let (mut h, _fake) = Harness::limited();
+        h.search("*/x").await;
+        for _ in Focus::ALL {
+            let before = h.lines();
+            h.send_key(ctrl_c);
+            h.step().await;
+            assert!(h.is_open(), "{:?} on {os:?}", h.app().focus());
+            assert_eq!(h.lines(), before, "{os:?}");
+            assert!(!before.last().unwrap().contains("Ctrl-C"), "{before:#?}");
+            h.press(KeyCode::BackTab).await;
+        }
+        // It does not answer `q`'s question, nor withdraw it.
+        let dir = TempDir::new().unwrap();
+        let mut h = Harness::half_saved(dir.path()).await;
+        h.press(KeyCode::Char('q')).await;
+        let asked = h.lines();
         h.send_key(ctrl_c);
         h.step().await;
-        assert!(h.is_open(), "{:?}", h.app().focus());
-        assert_eq!(h.lines(), before);
-        assert!(!before.last().unwrap().contains("Ctrl-C"), "{before:#?}");
-        h.press(KeyCode::BackTab).await;
+        assert_eq!(h.lines(), asked, "{os:?}");
     }
-    // It does not answer `q`'s question, nor withdraw it.
-    let dir = TempDir::new().unwrap();
-    let mut h = Harness::half_saved(dir.path()).await;
-    h.press(KeyCode::Char('q')).await;
-    let asked = h.lines();
-    h.send_key(ctrl_c);
-    h.step().await;
-    assert_eq!(h.lines(), asked);
 }
 
 // ---------------------------------------------------------------------

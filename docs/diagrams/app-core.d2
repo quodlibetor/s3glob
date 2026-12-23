@@ -12,7 +12,7 @@ cli: "s3glob (root package, binary)\nratatui, crossterm, tui-panel-select" {
 }
 
 gui: "s3glob-gui (binary)\ngpui, gpui-component" {
-  app: "gpui app\nshell: connect, then a screen\nscreen: loop of poll_input, apply, yield;\nending, and the platform's quit hook\nkeys: keystroke to Key\ndraw: App to elements, and their room"
+  app: "gpui app\nshell: connect, then a screen\nscreen: loop of poll_input, apply, yield;\nending, and the platform's quit hook\nkeys: keystroke to Key\ndraw: App to elements, and their room\ntext_box: typing, composing, the mouse\nclipboard: the one way to the system's"
 }
 
 core: "s3glob-core (library, crate name s3glob)\ntui-input without its terminal backend;\nno terminal and no GUI dependency" {
@@ -28,6 +28,6 @@ core: "s3glob-core (library, crate name s3glob)\ntui-input without its terminal 
 cli.gui_cmd -> gui: "starts the program\n(no crate edge)" {style.stroke-dash: 4}
 cli.commands -> core.engine
 cli.tui <-> core.app: "in: Key, Press, Click(Target),\nWheel, Viewport, Other\nout: &App, Flow"
-gui.app <-> core.app: "in: Key, Press, Click(Target),\nScrolledTo, Viewport, Close\nout: &App, Flow"
+gui.app <-> core.app: "in: Key, Text, Press, Click(Target),\nScrolledTo, Viewport, Close\nout: &App, Flow"
 core.stop -> cli.tui: "the first ends it"
 core.stop -> gui.app: "the first ends it"

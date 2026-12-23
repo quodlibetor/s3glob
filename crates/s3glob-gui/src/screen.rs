@@ -22,12 +22,12 @@ use s3glob::app::state::BoxId;
 use s3glob::listing::PageSource;
 use s3glob::session::Clock;
 
-use crate::draw;
 use crate::fit::drawn;
-use crate::keys::{self, Closer};
+use crate::keys::{self, Clip, Closer};
 use crate::list::{Panes, Shape};
 use crate::shell::{Entered, Exit, Host};
-use crate::text_box::{Content, Out, TextBox, Wants};
+use crate::text_box::{Content, Do, Out, TextBox, Wants};
+use crate::{clipboard, draw};
 
 /// The longest that inputs are applied before a frame may be drawn.
 const BUDGET: Duration = Duration::from_millis(4);
@@ -141,6 +141,13 @@ impl TextBoxes {
 enum Route {
     /// Closes the window or the app.
     Close(Closer),
+    /// To the open menu of a box.
+    Menu,
+    Clip(Clip),
+    /// Opens a Mac's window of emoji and symbols.
+    Palette,
+    /// Opens the menu of the box.
+    OpenMenu(BoxId),
     /// No key at all, or none of the app's.
     Nothing,
     /// To the platform, which has a use for it.
@@ -156,8 +163,14 @@ impl Route {
     /// Whether the platform and the bindings get the key.
     fn lets_through(self) -> bool {
         match self {
-            Route::Close(Closer::System) | Route::System | Route::Typing => true,
-            Route::Close(Closer::App) | Route::Nothing | Route::Composing | Route::Core(_) => false,
+            Route::Close(Closer::System) | Route::Menu | Route::System | Route::Typing => true,
+            Route::Close(Closer::App)
+            | Route::Clip(_)
+            | Route::Palette
+            | Route::OpenMenu(_)
+            | Route::Nothing
+            | Route::Composing
+            | Route::Core(_) => false,
         }
     }
 }
@@ -296,6 +309,8 @@ impl<S: PageSource + 'static> Screen<S> {
                 BoxId::Pattern | BoxId::To => true,
                 BoxId::Limit => false,
             },
+            can_undo: line.can_undo(),
+            can_redo: line.can_redo(),
         })
     }
 
@@ -311,8 +326,56 @@ impl<S: PageSource + 'static> Screen<S> {
             }
             Out::Replace { range, text } => TextAct::Replace { range, text },
             Out::Select { anchor, head } => TextAct::Select { anchor, head },
+            Out::Do(Do::Undo) => TextAct::Undo,
+            Out::Do(Do::Redo) => TextAct::Redo,
+            Out::Do(Do::SelectAll) => TextAct::Select {
+                anchor: 0,
+                head: usize::MAX,
+            },
+            Out::Do(Do::Copy) => return self.clip(Clip::Copy, window, cx),
+            Out::Do(Do::Cut) => return self.clip(Clip::Cut, window, cx),
+            Out::Do(Do::Paste) => return self.clip(Clip::Paste, window, cx),
         };
         let text_box = id;
+        self.send_by_hand(Input::Text { text_box, act }, window, cx);
+    }
+
+    /// Copy, cut or paste where the keys are.
+    fn clip(&mut self, clip: Clip, window: &mut Window, cx: &mut Context<Self>) {
+        let app = self.driver.app();
+        let in_box = app
+            .box_with_keys()
+            .and_then(|id| Some((id, app.text_box(id)?.selection())));
+        let (text, (text_box, range)) = match clip {
+            Clip::Copy => {
+                if let Some(copied) = app.copied() {
+                    clipboard::write(copied, cx);
+                }
+                return;
+            }
+            Clip::Cut => {
+                // With nothing selected, nothing is copied.
+                let Some((in_box, copied)) = in_box.zip(app.copied()) else {
+                    return;
+                };
+                // The cut would be refused, so nothing may be copied for it.
+                if self.ending.is_some() {
+                    return;
+                }
+                clipboard::write(copied, cx);
+                (String::new(), in_box)
+            }
+            Clip::Paste => {
+                let Some(in_box) = in_box else {
+                    return;
+                };
+                let Some(pasted) = clipboard::read(cx) else {
+                    return;
+                };
+                (pasted, in_box)
+            }
+        };
+        let act = TextAct::Replace { range, text };
         self.send_by_hand(Input::Text { text_box, act }, window, cx);
     }
 
@@ -375,14 +438,19 @@ impl<S: PageSource + 'static> Screen<S> {
 
     /// Apply `input`, draw what it changed, and end the app if it says so.
     pub fn send(&mut self, input: Input, window: &mut Window, cx: &mut Context<Self>) {
+        let had_keys = self.driver.app().box_with_keys();
         let flow = {
             let _entered = self.host.runtime.enter();
             self.panes.apply(&mut self.driver, input)
         };
         cx.notify();
+        if self.driver.app().box_with_keys() != had_keys {
+            // A box's open menu may have them, and would keep them.
+            window.focus(&self.focus, cx);
+        }
         match flow {
-            // No key of a terminal's gives a text.
-            Flow::Continue | Flow::Copy(_) => {}
+            Flow::Continue => {}
+            Flow::Copy(text) => clipboard::write(text, cx),
             Flow::Quit => self.end(Exit::Quit, window, cx),
         }
     }
@@ -415,11 +483,17 @@ impl<S: PageSource + 'static> Screen<S> {
     /// lets it through by this, and the listener does the rest.
     fn route(&self, stroke: &Keystroke, held: Held, os: OperatingSystem, cx: &Gpui) -> Route {
         match self.route_of_press(stroke, os, cx) {
-            route @ (Route::Close(_) | Route::System) => route,
+            route @ (Route::Close(_) | Route::Menu | Route::System) => route,
             // The platform would type it, and its text says of no key that it is
             // held.
             _ if held == Held::Yes && self.driver.drops_repeats() => Route::Nothing,
-            route @ (Route::Nothing | Route::Composing | Route::Typing | Route::Core(_)) => route,
+            route @ (Route::Clip(_)
+            | Route::Palette
+            | Route::OpenMenu(_)
+            | Route::Nothing
+            | Route::Composing
+            | Route::Typing
+            | Route::Core(_)) => route,
         }
     }
 
@@ -428,25 +502,37 @@ impl<S: PageSource + 'static> Screen<S> {
         if let Some(closer) = keys::closes(stroke, os) {
             return Route::Close(closer);
         }
+        let app = self.driver.app();
+        let has_keys = app.box_with_keys();
+        let wants = has_keys.map(|id| self.text_boxes.get(id).read(cx).wants());
+        if wants == Some(Wants::Every) {
+            return Route::Menu;
+        }
+        if let Some(clip) = keys::clipboard(stroke, os) {
+            return Route::Clip(clip);
+        }
+        if keys::opens_palette(stroke, os) {
+            return Route::Palette;
+        }
+        if let Some(id) = has_keys.filter(|_| keys::opens_menu(stroke, os)) {
+            return Route::OpenMenu(id);
+        }
         if keys::is_systems(stroke, os) {
             return Route::System;
         }
         let Some(key) = keys::key(stroke, os) else {
             return Route::Nothing;
         };
-        // The core quits on it, as a terminal does. In a window it is copy's
-        // key, or no key at all.
+        // The core quits on it, as a terminal does. On a Mac it is no key.
         if key.is_ctrl_c() {
             return Route::Nothing;
         }
-        let app = self.driver.app();
-        let wants = app
-            .box_with_keys()
-            .map(|id| self.text_boxes.get(id).read(cx).wants());
         match wants {
             Some(Wants::Composing) if key.code == KeyCode::Other => Route::Composing,
             Some(Wants::Composing | Wants::Typing) if app.types_in_box(&key) => Route::Typing,
-            Some(Wants::Composing | Wants::Typing | Wants::Nothing) | None => Route::Core(key),
+            Some(Wants::Every | Wants::Composing | Wants::Typing | Wants::Nothing) | None => {
+                Route::Core(key)
+            }
         }
     }
 
@@ -473,8 +559,23 @@ impl<S: PageSource + 'static> Screen<S> {
             // The system then sends no message to close, either.
             Route::Close(Closer::App | Closer::System) if held == Held::Yes => {}
             Route::Close(Closer::App) => Self::close(this, window, cx),
-            Route::Close(Closer::System) | Route::System | Route::Typing => return,
+            Route::Close(Closer::System) | Route::Menu | Route::System | Route::Typing => return,
             Route::Nothing | Route::Composing => {}
+            Route::Clip(clip) => {
+                Self::settle(this, window, cx);
+                let _ = this.update(cx, |this, cx| this.clip(clip, window, cx));
+            }
+            Route::Palette => {
+                Self::settle(this, window, cx);
+                window.show_character_palette();
+            }
+            Route::OpenMenu(id) => {
+                Self::settle(this, window, cx);
+                if let Ok(text_box) = this.read_with(cx, |this, _| this.text_boxes.get(id).clone())
+                {
+                    text_box.update(cx, |text_box, cx| text_box.open_menu(window, cx));
+                }
+            }
             Route::Core(key) => {
                 Self::settle(this, window, cx);
                 let _ = this.update(cx, |this, cx| {
@@ -513,6 +614,8 @@ impl<S: PageSource + 'static> Screen<S> {
         Self::settle(this, window, cx);
         // An error is that the window is gone.
         let _ = this.update(cx, |this, cx| {
+            // Closes an open menu, which would get the answer.
+            window.focus(&this.focus, cx);
             this.send_by_hand(Input::Close, window, cx);
             if this.driver.app().view().asked().is_some() {
                 cx.activate(true);

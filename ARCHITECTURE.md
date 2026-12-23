@@ -4541,6 +4541,9 @@ login`'s sessions, whose feature adds crates.
   the eye. A click or a wheel is gpui's own event, at where an element was drawn.
   A property test drives a list's pixels and a real `Driver` together.
 
+  **A known gap**: a screen reader gets the text of a text box as the core has it. It
+  isn't told where the cursor is, what is selected or what is being composed.
+
 ### Deciders and invariants
 
 *TUI § Deciders* holds, with the functions in `app`. New or changed:
@@ -4635,7 +4638,7 @@ For the others:
   layout gives.
 - On macOS, Option types what the layout has for it (`[` on a German one), but
   for the chords that edit a line, which `line_edit::is_edit_key` knows.
-- Ctrl-C does nothing, and its hint, "Ctrl-C quit", is left out
+- Ctrl-C never quits (*The clipboard*), and its hint, "Ctrl-C quit", is left out
   (`Hint::is_ctrl_c`).
 - A held key's repeats act as presses, but do nothing while a question is up, nor
   after the press that answered it (*Focus, `d`, `x` and `q`*).
@@ -4744,8 +4747,7 @@ log's last line written. Before there is a `Screen` there is nothing to stop.
   (Cmd-M) and Close (Cmd-W) under Window.
 
 **The text boxes** are `text_box`'s, over the core's `LineBox`es: *The text box* and
-what follows it. There is no clipboard yet, and so no menu, and the mouse doesn't reach
-To's.
+what follows it.
 
 ### What the GUI adds
 
@@ -4788,8 +4790,10 @@ TextBox::settle(&mut self, &mut Window, &mut Context<TextBox>) -> Vec<Out>
                                                      what it holds that the core hasn't
 TextBox::open_menu(&mut self, &mut Window, &mut Context<TextBox>)   for the menu's key
 
-Content = { text, anchor, head, has_keys, types }    in, read at each use, never stored
-Style   = { font, size, colours, the frame's padding }   in
+Content = { text, anchor, head, has_keys, types, can_undo, can_redo }
+                                                     in, read at each use, never stored
+Style   = { font, size, colours, the frame's padding, above }
+                                                     in; `above`: the mouse reaches it over a cover
 Wants   = Every | Typing | Composing | Nothing       its menu is open | as usual | the same, and
                                                      it composes | after `settle`
 Out     = Press                                      it was pressed, so it wants the keys
@@ -4815,13 +4819,13 @@ Out     = Press                                      it was pressed, so it wants
 
 **The checks.** What is in the module is private to it, so the compiler holds that.
 What gpui and the toolkit offer everybody is held by clippy. Each allowed use has an
-`#[expect]` with its reason: the box's, and one clipboard function's in `Screen`.
+`#[expect]` with its reason: the box's, and those of the module `clipboard`.
 
 | List | Names |
 | --- | --- |
 | `disallowed-methods`, input | `gpui::Window::handle_input`, `gpui::ElementInputHandler::new` |
 | `disallowed-methods`, clipboard, all of `gpui::App` | `read_from_clipboard`, `read_from_clipboard_async`, `write_to_clipboard`, `read_from_primary`, `write_to_primary`, `read_from_find_pasteboard`, `write_to_find_pasteboard` |
-| `disallowed-types` | `gpui::ElementInputHandler`, `gpui::UTF16Selection`; `gpui_component::input::{InputState, TextareaState, EditorState}`, `gpui_base::OtpState` |
+| `disallowed-types` | `gpui::ElementInputHandler`, `gpui::UTF16Selection`; `gpui_component::input::{InputState, TextareaState, EditorState}`, `gpui_base::OtpState`; `gpui_component::clipboard::Clipboard`, a button that copies |
 
 The entries are `allow-invalid`, since most packages don't build gpui. clippy doesn't
 see an `impl` of gpui's `EntityInputHandler`, but no such type takes input without
@@ -4927,7 +4931,7 @@ macOS and Windows, and so would macOS's accents on a held key.
   (`invalidate_character_coordinates`). gpui otherwise says so only when the box
   gets the keys, and the candidates' window stays there.
 - Characters typed where no box has the keys, as over the results to start a glob,
-  are the core's keys as today. Nothing composes them, so on Windows `^` then `e`
+  are the core's keys. Nothing composes them, so on Windows `^` then `e`
   types `^e` there.
 
 #### Selection, undo and the kill buffer
@@ -4944,7 +4948,7 @@ that selects or undoes, so nothing changes there.
 | `Kill`, which is `C-k` in a window | deletes to the end. The text goes to the kill buffer, joined to a kill just before it, and to the clipboard, alone. At the end of the text it does nothing, and neither buffer nor clipboard changes | deletes the selection, which goes to the kill buffer and to the clipboard |
 | `C-y` | inserts the kill buffer | takes the selection's place |
 | Undo, redo | the text, cursor and selection of that step. Neither writes the clipboard or the kill buffer | the same |
-| `replace`, `go_to_end` | as today | the same, and nothing is selected then |
+| `replace`, `go_to_end` | puts another text in, and the cursor at its end; puts the cursor at the end | the same, and nothing is selected then |
 
 **One undo step** is a stretch of typed characters, a stretch of Backspace, a
 stretch of Delete, or any one other change: a word or line deletion, a cut, a paste,
@@ -4956,14 +4960,14 @@ joins a stretch of typing. Undo is an edit like any other: it arms
 the debounce, and an emptied pattern clears.
 
 **A box starts with its first text and no history**: `LineBox::new(text)`, for the
-startup glob, the limit's number and To. Made empty and then filled, as today, the first
-undo would empty it.
+startup glob, the limit's number and To. Made empty and then filled, the first undo would
+empty it.
 
 **`C-k` reaches the clipboard through `Flow::Copy`.** `LineBox::apply` returns
 `Applied::Killed(String)`, which is `Changed` with the text, and `LimitBox::apply` and
 the sheet return what their box did in place of dropping it. `Driver::apply` gives the
 text as `Flow::Copy` from any of the three boxes, after what a changed text does, and
-`Screen::send` writes it with the one clipboard function. `Kill` is not
+`Screen::send` writes it with `clipboard::write`. `Kill` is not
 `Delete(End)`, which Cmd-Delete is, and the terminal's `C-k`: neither writes a
 clipboard. The TUI's match has the arm, and copies as its own `Flow::Copy` does; no
 row of the terminal's makes one.
@@ -5002,32 +5006,31 @@ To   = PrevChar | NextChar | PrevWord | NextWord | Start | End
 `Move` selects to there, unless that key with Shift has a row of its own. A letter
 counts in lower case for it, so `C-S-e` selects to the end.
 
-In the tables, **bold** is new to a box in a window. The rest `EDITS` has today, for
-every system. The clipboard's rows are `keys::clipboard`'s and not `EDITS`'s, since the
-core has no clipboard.
+The clipboard's rows are `keys::clipboard`'s and not `EDITS`'s, since the core has no
+clipboard.
 
 macOS:
 
 | Edit | Keys |
 | --- | --- |
 | Back, forward a character | Left, `C-b`; Right, `C-f` |
-| Back a word | Alt-Left, `M-b`, **`C-M-b`** |
-| Forward a word | Alt-Right, `M-f`, **`C-M-f`** |
-| To the start | Home, Cmd-Left, `C-a`, **Ctrl-Left, Cmd-Up, Alt-Up, Up, `C-p`** |
-| To the end | End, Cmd-Right, `C-e`, **Ctrl-Right, Cmd-Down, Alt-Down, Down, `C-n`** |
-| Select to any of these | **the same with Shift** |
-| Select all | **Cmd-A** |
-| Delete a character back | Backspace, `C-h`, **Shift-Backspace, Ctrl-Backspace** |
-| Delete a character forward | Delete, `C-d`, **Shift-Delete** |
-| Delete a word back | Alt-Backspace, `C-w`, **`C-M-Backspace`** |
+| Back a word | Alt-Left, `M-b`, `C-M-b` |
+| Forward a word | Alt-Right, `M-f`, `C-M-f` |
+| To the start | Home, Cmd-Left, `C-a`, Ctrl-Left, Cmd-Up, Alt-Up, Up, `C-p` |
+| To the end | End, Cmd-Right, `C-e`, Ctrl-Right, Cmd-Down, Alt-Down, Down, `C-n` |
+| Select to any of these | the same with Shift |
+| Select all | Cmd-A |
+| Delete a character back | Backspace, `C-h`, Shift-Backspace, Ctrl-Backspace |
+| Delete a character forward | Delete, `C-d`, Shift-Delete |
+| Delete a word back | Alt-Backspace, `C-w`, `C-M-Backspace` |
 | Delete a word forward | Alt-Delete, Ctrl-Delete, `M-d` |
 | Delete to the start | Cmd-Backspace, `C-u` |
-| Delete to the end | **Cmd-Delete** |
-| Kill to the end, and copy it | `C-k`, **which now copies** |
+| Delete to the end | Cmd-Delete |
+| Kill to the end, and copy it | `C-k` |
 | Put back what was killed | `C-y` |
-| Undo; redo | **Cmd-Z; Cmd-Shift-Z** |
-| Cut; copy; paste | **Cmd-X; Cmd-C; Cmd-V** |
-| Emoji and symbols | **Ctrl-Cmd-Space** |
+| Undo; redo | Cmd-Z; Cmd-Shift-Z |
+| Cut; copy; paste | Cmd-X; Cmd-C; Cmd-V |
+| Emoji and symbols | Ctrl-Cmd-Space |
 
 Windows:
 
@@ -5036,19 +5039,19 @@ Windows:
 | Back, forward a character | Left, `C-b`; Right, `C-f` |
 | Back a word | Ctrl-Left, Alt-Left, `M-b` |
 | Forward a word | Ctrl-Right, Alt-Right, `M-f` |
-| To the start | Home, **Ctrl-Home, Ctrl-Up, Up, `C-p`** |
-| To the end | End, `C-e`, **Ctrl-End, Ctrl-Down, Down, `C-n`** |
-| Select to any of these | **the same with Shift** |
-| Select all | **Ctrl-A** |
-| Delete a character back | Backspace, `C-h`, **Shift-Backspace** |
+| To the start | Home, Ctrl-Home, Ctrl-Up, Up, `C-p` |
+| To the end | End, `C-e`, Ctrl-End, Ctrl-Down, Down, `C-n` |
+| Select to any of these | the same with Shift |
+| Select all | Ctrl-A |
+| Delete a character back | Backspace, `C-h`, Shift-Backspace |
 | Delete a character forward | Delete, `C-d` |
 | Delete a word back | Ctrl-Backspace, Alt-Backspace, `C-w` |
 | Delete a word forward | Ctrl-Delete, Alt-Delete, `M-d` |
 | Delete to the start | `C-u` |
-| Kill to the end, and copy it | `C-k`, **which now copies** |
-| Undo; redo | **Ctrl-Z; Ctrl-Y, Ctrl-Shift-Z** |
-| Cut; copy; paste | **Ctrl-X, Shift-Delete; Ctrl-C, Ctrl-Insert; Ctrl-V, Shift-Insert** |
-| The box's menu | **the Menu key, Shift-F10** |
+| Kill to the end, and copy it | `C-k` |
+| Undo; redo | Ctrl-Z; Ctrl-Y, Ctrl-Shift-Z |
+| Cut; copy; paste | Ctrl-X, Shift-Delete; Ctrl-C, Ctrl-Insert; Ctrl-V, Shift-Insert |
+| The box's menu | the Menu key, Shift-F10 |
 
 Linux:
 
@@ -5057,39 +5060,39 @@ Linux:
 | Back, forward a character | Left, `C-b`; Right, `C-f` |
 | Back a word | Ctrl-Left, Alt-Left, `M-b` |
 | Forward a word | Ctrl-Right, Alt-Right, `M-f` |
-| To the start | Home, `C-a`, **Ctrl-Home, Ctrl-Up, Up, `C-p`** |
-| To the end | End, `C-e`, **Ctrl-End, Ctrl-Down, Down, `C-n`** |
-| Select to any of these | **the same with Shift** |
-| Select all | **Ctrl-/** |
-| Delete a character back | Backspace, `C-h`, **Shift-Backspace** |
+| To the start | Home, `C-a`, Ctrl-Home, Ctrl-Up, Up, `C-p` |
+| To the end | End, `C-e`, Ctrl-End, Ctrl-Down, Down, `C-n` |
+| Select to any of these | the same with Shift |
+| Select all | Ctrl-/ |
+| Delete a character back | Backspace, `C-h`, Shift-Backspace |
 | Delete a character forward | Delete, `C-d` |
 | Delete a word back | Ctrl-Backspace, Alt-Backspace, `C-w` |
 | Delete a word forward | Ctrl-Delete, Alt-Delete, `M-d` |
-| Delete to the start | `C-u`, **Ctrl-Shift-Backspace** |
-| Kill to the end, and copy it | `C-k`, **which now copies** |
+| Delete to the start | `C-u`, Ctrl-Shift-Backspace |
+| Kill to the end, and copy it | `C-k` |
 | Put back what was killed | `C-y` |
-| Undo; redo | **Ctrl-Z; Ctrl-Shift-Z** |
-| Cut; copy; paste | **Ctrl-X, Shift-Delete, the Cut key; Ctrl-C, Ctrl-Insert, the Copy key; Ctrl-V, Shift-Insert, the Paste key** |
-| The box's menu | **the Menu key, Shift-F10** |
+| Undo; redo | Ctrl-Z; Ctrl-Shift-Z |
+| Cut; copy; paste | Ctrl-X, Shift-Delete, the Cut key; Ctrl-C, Ctrl-Insert, the Copy key; Ctrl-V, Shift-Insert, the Paste key |
+| The box's menu | the Menu key, Shift-F10 |
 
 - The whole line goes with `C-u` or Cmd-Backspace from its end, where the cursor
   is after typing, or with select all and Backspace from anywhere.
 - **Windows has no key that puts back a kill**, since Ctrl-Y is redo there. Ctrl-V does
   it for `C-k`, and undo for the rest.
-- **Changed for macOS**: Ctrl-Left and Ctrl-Right go to the line's ends and
-  Ctrl-Backspace deletes one character, where `EDITS` has the word today. The
+- On macOS Ctrl-Left and Ctrl-Right go to the line's ends and Ctrl-Backspace deletes
+  one character, where the other keymaps have the word. The
   system often takes Ctrl-arrows itself, for its Spaces.
 - **Down and `C-n` alone leave the box** (*The keys that are not the box's*), so their
   rows are for Shift: they select to the end. So do Up and `C-p` in To.
 - Super-Left, Super-Right and Super-Backspace, which are Cmd's, become rows of macOS
   and the terminal only.
 - On macOS, `M-b`, `M-f` and `M-d` keep Option-b, -f and -d from typing `∫`, `ƒ` and
-  `∂`. That is so today.
-- **The terminal gets three new rows**, since they do nothing in a box today and can
-  only be meant one way: Shift-Backspace, Ctrl-Home and Ctrl-End. Terminals with
-  the kitty protocol send Shift-Backspace apart from Backspace, so a Backspace with
-  Shift still held is lost now. Its other rows, its words, its `C-k` and its yank
-  stay.
+  `∂`.
+- **The terminal shares three of these rows**, which can only be meant one way:
+  Shift-Backspace, Ctrl-Home and Ctrl-End. Terminals with the kitty protocol send
+  Shift-Backspace apart from Backspace, so without its row a Backspace with Shift
+  still held would be lost. The rest of the terminal's rows, its words, its `C-k` and
+  its yank are its own.
 - Left out: `C-t` and `C-o`; `C-l` and `C-v`, which scroll; PageUp and PageDown;
   Insert, which overwrites in GTK; Ctrl-Shift-A and `C-\`, with which GTK
   deselects. In one line they have no use, or nobody looks for them.
@@ -5170,9 +5173,9 @@ others are emacs's.** Each is a row of `EDITS`, so another answer changes rows o
 | A digit | limit | goes in, as a key; no other character does, and `q` quits |
 
 **Off the terminal these are for the keys with no modifiers** but Shift-Tab, and for
-`C-n` and `C-p`. Today they match any, so Cmd-Right pressed twice would leave the box
-for the button, Cmd-Down would go to the results, and Shift-Right would leave a
-selection behind. The TUI keeps that, as its *Focus and keys* says.
+`C-n` and `C-p`. If they matched any, Cmd-Right pressed twice would leave the box for
+the button, Cmd-Down would go to the results, and Shift-Right would leave a selection
+behind. The TUI matches any, as its *Focus and keys* says.
 
 #### The mouse and the drawing
 
@@ -5191,18 +5194,25 @@ selection behind. The TUI keeps that, as its *Focus and keys* says.
   changes by anything else; when the sheet opens or closes; when the window loses the
   keys; and with a move while no button is held, which is how a release that never
   came shows.
-- The right button opens a menu: Undo, Redo, Cut, Copy, Paste, Select all, each off
-  when it can do nothing. It tells `Press`, as the left one does, so its box has the
-  keys, and moves the cursor there unless the press is on the selection. The menu's key
-  opens it at the cursor. The box holds the toolkit's `PopupMenu` itself, so it knows
+- The right button opens a menu, and so does Ctrl-click on macOS: Undo, Redo, Cut,
+  Copy, Paste, Select all, each off when it can do nothing. Only Paste is always on:
+  to know, the box would have to read the clipboard before anybody asked it to, for
+  which macOS can ask the person, and another app may answer late. It tells `Press`,
+  as the left one does, so its box has the keys, and moves the cursor there unless the
+  press is on the selection. The menu's key opens it at the cursor. The box holds the toolkit's `PopupMenu` itself, so it knows
   when it is open; the keys are the menu's until it closes, and then the window's focus
-  is the screen's again. A press that opens it calls `prevent_default`, since gpui
+  is the screen's again. It closes too when the window or its box loses the keys. A
+  press that opens it calls `prevent_default`, since gpui
   gives the keys to what lies under a press, which is the screen. A press beside the
-  menu closes it and does nothing else.
+  menu closes it and reaches nothing under it. Like any press it also withdraws a
+  question.
 - **With the sheet open, To is the one thing that the mouse reaches.**
   `Click(Target::To)` is taken only then, and makes To the sheet's field; `takes_mouse`
-  stays as it is for the rest. To's frame is drawn over the cover (gpui's `deferred`),
-  and all else under it.
+  stays as it is for the rest. What catches To's presses is drawn over the cover
+  (gpui's `deferred`), and all else under it. It is an element of its own, since one
+  that is drawn later also leaves its place in the order that is read aloud.
+- A right press opens the menu and leaves a question as it is, as in the TUI. Until the
+  menu closes the keys are the menu's and not the question's.
 - **Every character is drawn, by `fit::drawn`**, with a mark for one that isn't
   seen. Places are on the graphemes of that text, so the cursor stands on either
   side of a mark, a wide character or a letter with its accent, and never inside.
@@ -5210,7 +5220,7 @@ selection behind. The TUI keeps that, as its *Focus and keys* says.
   anywhere on the last character after it.
 - The line scrolls as little as shows the caret, and leaves no gap at its end.
 - In right-to-left text the caret is drawn at the run's left edge and not beside its
-  character, as in the GUI today. Editing is right; only the place is wrong.
+  character. Editing is right; only the place is wrong.
 
 #### The clipboard
 
@@ -5228,8 +5238,8 @@ selection behind. The TUI keeps that, as its *Focus and keys* says.
 
 `App::copied` decides what is copied, for the key and the menu. Ctrl-C copies on
 Windows and Linux and Cmd-C on macOS. Neither quits, and Ctrl-C on macOS does
-nothing. All of it goes through one function of `Screen`, the only one that reaches the
-clipboard. The clipboard's keys settle a composition first, as any other does.
+nothing. All of it goes through the module `clipboard`, `write` and `read`, the only
+code that reaches the clipboard. The clipboard's keys settle a composition first, as any other does.
 
 #### What the trial showed
 
@@ -5273,7 +5283,7 @@ X11, whether a composition that a key ended is typed twice.
 
 | Invariant | Test | The fault it catches |
 | --- | --- | --- |
-| Every row of each system's tables does what it says, and with Shift where the table says so | `every_key_does_as_on_its_system`: native key events, for the three systems on any machine (gpui's `set_platform_info`), in the pattern, the limit and To. It runs over all of it: `EDITS`, the clipboard's keys, the palette, the menu's keys and the keys that leave a box. A second list, written by hand from the sources, must have the same rows | a row that another route, a crossing key or `is_systems` swallows; a standard key that nobody entered |
+| Every row of each system's tables does what it says, and with Shift where the table says so | `every_key_does_as_on_its_system`: native key events, for the three systems on any machine (gpui's `set_platform_info`), in the pattern, the limit and To. It runs over `EDITS`, and a second list, written by hand from the sources, must have the same rows. The other keys have tests of their own: `the_clipboards_keys_do_as_on_their_system`, `a_macs_palette_has_one_chord`, `the_menus_keys` and `the_keys_that_leave_a_box_do_so_alone`; and `the_connected_screen_has_its_systems_keys` has the keymap of a window that connected | a row that another route, a crossing key or `is_systems` swallows; a standard key that nobody entered |
 | No character is lost, moved or changed but by an edit that names it | `a_box_is_its_model`, below | a wrong UTF-16 position; a selection that outlives its text |
 | What is being composed never reaches the core before it is done, reaches it once, and cancelling leaves no trace | the same test asks the core after each step, with a listing's inputs between | a debounce that lists half a word; text given twice |
 | The clipboard changes only by a copy, a cut or `C-k` that has something to copy | the same test compares it after each step | an empty cut; an undo that copies |
@@ -5288,11 +5298,16 @@ X11, whether a composition that a key ended is typed twice.
 ones, a kill buffer and a clipboard, after each random step. The texts have a tab, line
 ends, a zero-width space, U+202E, U+2028, and wide and combining characters. The steps
 are keys, typed text, compositions, presses, double presses and drags in each box, To
-included, pastes, undo, picks and `C-k`. With the sheet open a press anywhere else
-changes nothing. These steps end something half done: the menu opening, acting and closing; the sheet
-opening and closing; the focus moving; the app ending a composition, with the platform
-giving it again; a release that never comes; the window losing the keys; and the window
-closing.
+included, pastes, undo, picks and `C-k`. With the sheet open a press on the pattern or
+the limit changes nothing. These steps end something half done: the menu opening,
+acting and closing; the sheet opening and closing; the focus moving; the app ending a
+composition, with the platform giving it again; a release that never comes; and the
+window losing the keys.
+
+Closing is not a step, since little can follow it.
+`a_held_key_types_nothing_into_a_question_or_its_answer` has a close that asks, and
+`what_is_half_done_ends_with_the_app` a signal. A drag past an edge needs a clock and
+has `a_drag_past_an_edge_goes_on_until_it_ends`.
 
 The behaviour tests go by the window's native events and by what the core holds
 after them, and never look into the box, so they would judge another one. gpui lets no
@@ -5371,8 +5386,7 @@ progress and sends log lines to a file or its own view. That doesn't change `app
 
 #### Its first commits
 
-The first, the third, the fourth and the core's half of the second are in; the others
-are to come. Each adds to the core only what it calls.
+All but the fifth are in. Each adds to the core only what it calls.
 
 1. The `s3glob-gui` package and `s3glob gui`: a window, the loop, the results and
    the native key map; `precise-builds`, the package's `publish` and `release`
@@ -9452,7 +9466,9 @@ In `s3glob-gui`, whose `main` starts the runtime and gpui:
   It reads state only.
 - `text_box`: `TextBox`, where a person types, points and composes, behind the
   interface in *The text box*. All of gpui's text input is in it.
-- `keys`: `keymap`, `is_systems`, and `key`, gpui's keystrokes to `Key`s.
+- `clipboard`: `write` and `read`, the one way to the clipboard.
+- `keys`: `keymap`, `is_systems`, and `key`, gpui's keystrokes to `Key`s; and the
+  chords that are no `Key`: `clipboard`, `opens_menu` and `opens_palette`.
 - `fit`: `drawn`, how any text is drawn; `cursor_byte` and `boundaries`; and `Measure`, the GUI's
   `Fit`.
 

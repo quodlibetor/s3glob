@@ -163,6 +163,11 @@ async fn a_press_anywhere_withdraws_a_question() {
         let at = h.at(on).center();
         h.down(at, MouseButton::Right);
         assert!(h.app().view().asked().is_some(), "{on}");
+        if on == "pattern" {
+            // Its menu, which would take the next press.
+            h.press(KeyCode::Esc).await;
+            assert!(h.app().view().asked().is_some());
+        }
         h.down(at, LEFT);
         assert!(h.app().view().asked().is_none(), "{on}");
         h.up(at, LEFT);

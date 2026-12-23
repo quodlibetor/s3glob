@@ -1,8 +1,9 @@
 //! A text box against a plain model of one, over random steps: a string, two
-//! positions, the states to undo to, and a kill buffer. The model has its own
+//! positions, the states to undo to, a kill buffer and a clipboard. The model has its own
 //! rules, written from ARCHITECTURE.md § *Selection, undo and the kill
 //! buffer*, and shares none of `LineBox`'s code.
 
+use gpui::MouseButton;
 use proptest::prelude::*;
 use s3glob::app::line_edit::word_at;
 use s3glob::app::state::BoxId;
@@ -26,10 +27,24 @@ enum Do {
     /// With so many clicks, Shift or not, on one place and over to another:
     /// shares of the text.
     Drag(usize, bool, f32, f32),
+    /// The same, and the release isn't heard: what comes next meets a drag
+    /// that goes on.
+    Hold(usize, bool, f32, f32),
+    /// The mouse goes to a place, with its button down or not.
+    Move(f32, bool),
+    /// Open the menu, there or by its key.
+    Menu(Option<f32>, Option<&'static str>),
     /// The window loses the keys and gets them back.
     LeaveWindow,
     /// A press where there is nothing.
     PressElsewhere,
+    /// The keys go to another control, and back by a key or by a press there.
+    Focus(Option<f32>),
+    /// The sheet opens over the box and closes, with presses on the box between.
+    /// To's own closes and opens, which makes a new box.
+    Sheet,
+    /// The history's selected search goes into the pattern.
+    Pick,
     /// Something else changes the state, and no text.
     Arrives,
 }
@@ -51,23 +66,75 @@ const KEYS: &[&str] = &[
     "ctrl-/",
     "ctrl-z",
     "ctrl-shift-z",
+    "ctrl-c",
+    "ctrl-x",
+    "ctrl-v",
     "f5",
 ];
 
+/// What is done with an open menu. `None` closes it.
+const ITEMS: &[Option<&str>] = &[
+    None,
+    Some("Undo"),
+    Some("Redo"),
+    Some("Cut"),
+    Some("Copy"),
+    Some("Paste"),
+    Some("Select all"),
+];
+
+/// How far along a box.
+fn share() -> impl Strategy<Value = f32> {
+    0f32..=1.
+}
+
+/// Steps in any order. Some come in threes, since a release that never came
+/// shows only when the mouse then moves twice.
+fn steps() -> impl Strategy<Value = Vec<Do>> {
+    let lost = (1usize..3, share(), share(), share(), share()).prop_map(
+        |(clicks, from, to, without, with)| {
+            vec![
+                Do::Hold(clicks, false, from, to),
+                Do::Move(without, false),
+                Do::Move(with, true),
+            ]
+        },
+    );
+    let some = prop_oneof![20 => step().prop_map(|step| vec![step]), 1 => lost];
+    prop::collection::vec(some, 1..40).prop_map(|some| some.concat())
+}
+
 fn step() -> impl Strategy<Value = Do> {
-    let texts = prop::sample::select(vec!["", "x", "日本", "𠮷", "a\tb\nc", "e\u{301}", "12"]);
-    let share = || 0f32..=1.;
+    let texts = prop::sample::select(vec![
+        "",
+        "x",
+        "日本",
+        "𠮷",
+        "a\tb\nc",
+        "e\u{301}",
+        "12",
+        "a\u{202E}b",
+        "\u{2028}",
+    ]);
     prop_oneof![
         8 => prop::sample::select(KEYS).prop_map(Do::Strike),
-        4 => prop::sample::select(vec!['a', '7', '/', 'é', '名', '\u{301}']).prop_map(Do::Write),
+        4 => prop::sample::select(vec!['a', '7', '/', 'é', '名', '\u{301}', '\u{202E}']).prop_map(Do::Write),
         3 => texts.clone().prop_map(Do::Compose),
         3 => texts.prop_map(Do::Commit),
         1 => Just(Do::Unmark),
         2 => Just(Do::Frame),
         4 => (1usize..4, any::<bool>(), share(), share())
             .prop_map(|(clicks, shift, from, to)| Do::Drag(clicks, shift, from, to)),
+        2 => (1usize..4, any::<bool>(), share(), share())
+            .prop_map(|(clicks, shift, from, to)| Do::Hold(clicks, shift, from, to)),
+        2 => (share(), any::<bool>()).prop_map(|(to, down)| Do::Move(to, down)),
+        3 => (prop::option::of(share()), prop::sample::select(ITEMS))
+            .prop_map(|(at, item)| Do::Menu(at, item)),
         1 => Just(Do::LeaveWindow),
         1 => Just(Do::PressElsewhere),
+        1 => prop::option::of(share()).prop_map(Do::Focus),
+        1 => Just(Do::Sheet),
+        1 => Just(Do::Pick),
         1 => Just(Do::Arrives),
     ]
 }
@@ -83,6 +150,13 @@ enum Stretch {
 
 type State = (Vec<char>, usize, usize);
 
+/// What a drag goes on from.
+#[derive(Debug, Clone)]
+enum From {
+    Place(usize),
+    Word(std::ops::Range<usize>),
+}
+
 #[derive(Debug, Clone)]
 struct Model {
     text: Vec<char>,
@@ -92,6 +166,7 @@ struct Model {
     future: Vec<State>,
     stretch: Stretch,
     killed: String,
+    clipboard: String,
     /// The next kill joins the buffer.
     joins: bool,
     composed: Option<&'static str>,
@@ -99,10 +174,18 @@ struct Model {
     deaf: usize,
     /// Only digits, and nothing from the platform.
     limit: bool,
+    /// The arrows leave it at its ends, as they don't leave To.
+    left_by_arrows: bool,
+    /// What undo leads back to.
+    oldest: String,
+    /// What the sheet opens To with.
+    opens_with: String,
+    /// With the text it is over.
+    drag: Option<(From, Vec<char>)>,
 }
 
 impl Model {
-    fn new(limit: bool, text: &str, anchor: usize, head: usize) -> Self {
+    fn new(id: BoxId, text: &str, anchor: usize, head: usize) -> Self {
         Model {
             text: text.chars().collect(),
             anchor,
@@ -111,10 +194,15 @@ impl Model {
             future: Vec::new(),
             stretch: Stretch::None,
             killed: String::new(),
+            clipboard: String::new(),
             joins: false,
             composed: None,
             deaf: 0,
-            limit,
+            limit: id == BoxId::Limit,
+            left_by_arrows: id != BoxId::To,
+            oldest: text.to_owned(),
+            opens_with: text.to_owned(),
+            drag: None,
         }
     }
 
@@ -186,6 +274,7 @@ impl Model {
 
     /// The app ends a composition: a key, a press or the window does.
     fn settle(&mut self) {
+        self.drag = None;
         if let Some(text) = self.composed.take() {
             self.put(text);
             self.deaf = 2;
@@ -255,6 +344,7 @@ impl Model {
                     self.killed.clear();
                 }
                 self.killed.push_str(&gone);
+                self.clipboard = gone;
                 self.change(range, "", Stretch::None);
                 self.joins = true;
             }
@@ -279,6 +369,21 @@ impl Model {
                     self.joins = false;
                 }
             }
+            "ctrl-c" | "ctrl-x" if nothing => {}
+            "ctrl-c" => self.clipboard = self.text[selected].iter().collect(),
+            "ctrl-x" => {
+                self.clipboard = self.text[selected].iter().collect();
+                self.put("");
+            }
+            "ctrl-v" => {
+                let mut pasted = self.clipboard.replace(['\r', '\n'], "");
+                if self.limit {
+                    pasted.retain(|c| c.is_ascii_digit());
+                }
+                if !pasted.is_empty() {
+                    self.put(&pasted);
+                }
+            }
             "f5" => {}
             other => panic!("the model has no {other}"),
         }
@@ -289,7 +394,8 @@ impl Model {
     fn leaves(&self, stroke: &str) -> bool {
         let mut settled = self.clone();
         settled.settle();
-        settled.selected().is_empty()
+        self.left_by_arrows
+            && settled.selected().is_empty()
             && match stroke {
                 "right" => settled.head == settled.text.len(),
                 "left" => self.limit && settled.head == 0,
@@ -306,29 +412,63 @@ impl Model {
             }
             self.change(self.selected(), &c.to_string(), Stretch::Typing);
         }
+        self.drag = None;
     }
 
     fn hears(&self) -> bool {
         self.deaf == 0 && !self.limit
     }
 
-    fn drag(&mut self, clicks: usize, shift: bool, from: usize, to: usize) {
+    fn press(&mut self, clicks: usize, shift: bool, at: usize) {
         self.settle();
-        let text = self.string();
-        let (anchor, head) = match clicks {
-            _ if shift => (self.anchor, to),
-            1 => (from, to),
+        let (from, anchor, head) = match clicks {
+            _ if shift => (Some(From::Place(self.anchor)), self.anchor, at),
+            1 => (Some(From::Place(at)), at, at),
             2 => {
-                let (first, over) = (word_at(&text, from), word_at(&text, to));
+                let word = word_at(&self.string(), at);
+                (Some(From::Word(word.clone())), word.start, word.end)
+            }
+            _ => (None, 0, self.text.len()),
+        };
+        self.go(anchor, head);
+        self.drag = from.map(|from| (from, self.text.clone()));
+    }
+
+    fn drag_to(&mut self, to: usize) {
+        let Some((from, text)) = self.drag.clone() else {
+            return;
+        };
+        if text != self.text {
+            self.drag = None;
+            return;
+        }
+        let (anchor, head) = match from {
+            From::Place(anchor) => (anchor, to),
+            From::Word(first) => {
+                let over = word_at(&self.string(), to);
                 if over.start < first.start {
                     (first.end, over.start)
                 } else {
                     (first.start, over.end)
                 }
             }
-            _ => (0, self.text.len()),
         };
-        self.go(anchor, head);
+        if (anchor, head) != (self.anchor, self.head) {
+            self.go(anchor, head);
+        }
+    }
+
+    /// The core puts another text in, as for a pick.
+    fn replace(&mut self, text: &str) {
+        self.change(0..self.text.len(), text, Stretch::None);
+    }
+
+    /// The stop that is `share` of the way along the text.
+    fn stop(&self, share: f32) -> usize {
+        let stops = self.stops();
+        let last = stops.len() - 1;
+        let at = (0..=last).rfind(|i| *i as f32 <= share * last as f32);
+        stops[at.unwrap()]
     }
 }
 
@@ -356,12 +496,14 @@ fn take(
         }
         Do::Compose(text) => {
             if model.hears() && (model.composed.is_some() || !text.is_empty()) {
+                model.drag = None;
                 model.composed = Some(text).filter(|text| !text.is_empty());
             }
             h.compose(id, text);
         }
         Do::Commit(text) => {
             if model.hears() {
+                model.drag = None;
                 model.composed = None;
                 if !text.is_empty() {
                     model.put(text);
@@ -379,19 +521,69 @@ fn take(
             model.deaf = model.deaf.saturating_sub(1);
             h.frame();
         }
-        Do::Drag(clicks, shift, from, to) => {
+        Do::Drag(clicks, shift, from, to) | Do::Hold(clicks, shift, from, to) => {
             model.settle();
-            let stops = model.stops();
-            let pick = |share: f32| {
-                let last = stops.len() - 1;
-                (0..=last).rfind(|i| *i as f32 <= share * last as f32)
-            };
-            let (from, to) = (stops[pick(from).unwrap()], stops[pick(to).unwrap()]);
+            let (from, to) = (model.stop(from), model.stop(to));
             // The places are where the text is drawn before the press, which
             // is with what is composed in it.
             let places = [h.place(id, from), h.place(id, to)];
-            model.drag(clicks, shift, from, to);
-            h.drag(clicks, shift, &places);
+            model.press(clicks, shift, from);
+            model.drag_to(to);
+            if matches!(step, Do::Drag(..)) {
+                model.drag = None;
+                h.drag(clicks, shift, &places);
+            } else {
+                h.hold(clicks, shift, &places);
+            }
+        }
+        // While it composes there is no drag, and no place of the model's.
+        Do::Move(_, _) if model.composed.is_some() => {}
+        Do::Move(to, down) => {
+            let to = model.stop(to);
+            let place = h.place(id, to);
+            if down {
+                model.drag_to(to);
+            } else {
+                model.drag = None;
+            }
+            h.move_to(place, down.then_some(LEFT));
+        }
+        Do::Menu(at, item) => {
+            model.settle();
+            match at {
+                Some(share) => {
+                    let at = model.stop(share);
+                    let place = h.place(id, at);
+                    h.press_button(MouseButton::Right, place);
+                    if !model.selected().contains(&at) {
+                        model.go(at, at);
+                    }
+                }
+                None => h.strike("menu"),
+            }
+            prop_assert_eq!(h.text(id), model.line());
+            // Nothing that is typed gets past it.
+            h.write("5");
+            h.strike("left ctrl-k");
+            prop_assert_eq!(h.text(id), model.line());
+            let some = !model.selected().is_empty();
+            let stroke = match item {
+                None => None,
+                // What is older than the case can't be modelled.
+                Some("Undo") => (!model.past.is_empty()).then_some("ctrl-z"),
+                Some("Redo") => (!model.future.is_empty()).then_some("ctrl-shift-z"),
+                Some("Cut") => some.then_some("ctrl-x"),
+                Some("Copy") => some.then_some("ctrl-c"),
+                Some("Paste") => Some("ctrl-v"),
+                Some(_) => (!model.text.is_empty()).then_some("ctrl-/"),
+            };
+            match (stroke, item) {
+                (Some(stroke), Some(item)) => {
+                    h.choose_item(item);
+                    model.strike(stroke);
+                }
+                (_, _) => h.strike("escape"),
+            }
         }
         Do::LeaveWindow => {
             model.settle();
@@ -404,12 +596,75 @@ fn take(
             h.act(|cx, _| cx.simulate_mouse_down(at, LEFT, gpui::Modifiers::none()));
             h.act(|cx, _| cx.simulate_mouse_up(at, LEFT, gpui::Modifiers::none()));
         }
+        Do::Focus(back) => {
+            model.settle();
+            h.strike("tab");
+            prop_assert_ne!(h.app().box_with_keys(), Some(id));
+            prop_assert_eq!(h.text(id), model.line());
+            match back {
+                Some(share) => {
+                    let at = model.stop(share);
+                    let place = h.place(id, at);
+                    model.press(1, false, at);
+                    model.drag = None;
+                    h.press_button(LEFT, place);
+                }
+                None => h.strike("shift-tab"),
+            }
+        }
+        Do::Sheet if id == BoxId::To => {
+            model.settle();
+            h.strike("escape");
+            prop_assert!(h.app().text_box(id).is_none(), "the sheet stays");
+            h.strike("enter down");
+            // It opens with what the last download had, all of it selected.
+            let (text, clipboard, deaf) = (&model.opens_with, model.clipboard.clone(), model.deaf);
+            *model = Model {
+                clipboard,
+                deaf,
+                ..Model::new(id, text, 0, text.chars().count())
+            };
+        }
+        Do::Sheet => {
+            model.settle();
+            let place = h.place(id, 0);
+            // Not Tab, which picks in the results.
+            for _ in Focus::ALL {
+                if h.app().focus() != Focus::Download {
+                    h.strike("shift-tab");
+                }
+            }
+            prop_assert_eq!(h.app().focus(), Focus::Download);
+            h.strike("enter");
+            if h.app().sheet().is_some() {
+                h.press_button(LEFT, place);
+                h.press_button(MouseButton::Right, place);
+                prop_assert_eq!(h.text(id), model.line());
+                h.strike("escape");
+            }
+            prop_assert!(h.app().sheet().is_none(), "the sheet stays");
+            for _ in Focus::ALL {
+                if h.app().box_with_keys() != Some(id) {
+                    h.strike("shift-tab");
+                }
+            }
+        }
+        Do::Pick if id != BoxId::Pattern => {}
+        Do::Pick => {
+            model.settle();
+            h.strike("shift-tab");
+            prop_assert_eq!(h.app().focus(), Focus::History);
+            let glob = h.selected_glob().unwrap();
+            h.strike("enter");
+            model.replace(&glob);
+        }
         Do::Arrives => {
             h.feed(Input::Progress);
             h.feed(Input::Tick);
         }
     }
     prop_assert_eq!(h.text(id), model.line());
+    prop_assert_eq!(&h.copied().unwrap(), &model.clipboard);
     prop_assert_eq!(h.accepts(id), model.hears());
     let told = h.told(id);
     let selected = model.selected();
@@ -429,14 +684,19 @@ fn take(
 #[tokio::test(start_paused = true)]
 async fn a_box_is_its_model() {
     let dir = TempDir::new().unwrap();
-    for (id, h) in boxes(dir.path()).await {
-        if id == BoxId::To {
-            continue;
+    for (id, mut h) in boxes(dir.path()).await {
+        let first = if id == BoxId::Limit {
+            "1234"
+        } else {
+            "a/名\u{200B}b\u{202E}.\u{2028}gz"
+        };
+        if id == BoxId::Pattern {
+            // For a pick to find.
+            h.search("d/*").await;
         }
-        let limit = id == BoxId::Limit;
-        let first = if limit { "1234" } else { "a/名\u{200B}b.gz" };
+        let opened_with = h.text(id).0;
         let h = RefCell::new(h);
-        proptest!(proptest_support::config(48), |(steps in prop::collection::vec(step(), 1..40))| {
+        proptest!(proptest_support::config(24), |(steps in steps())| {
             let mut h = h.borrow_mut();
             // The buffer is as the last case left it: a kill of its own.
             h.frames();
@@ -445,8 +705,11 @@ async fn a_box_is_its_model() {
             h.put(id, ("9".to_owned(), 0, 0));
             h.strike("ctrl-k");
             h.put(id, (first.to_owned(), 1, 1));
-            let mut model = Model::new(limit, first, 1, 1);
+            let mut model = Model::new(id, first, 1, 1);
+            model.opens_with.clone_from(&opened_with);
             model.killed = "9".to_owned();
+            model.clipboard = "a\tb\r\n7".to_owned();
+            h.has_copied(&model.clipboard);
             // The steps before are not this case's to undo.
             model.past.clear();
             let earlier = h.app().text_box(id).unwrap().can_undo();
@@ -467,7 +730,7 @@ async fn a_box_is_its_model() {
                 h.strike("ctrl-z");
                 prop_assert_eq!(h.text(id), model.line());
             }
-            prop_assert_eq!(h.text(id).0, first);
+            prop_assert_eq!(h.text(id).0, &*model.oldest);
             while !model.future.is_empty() {
                 model.strike("ctrl-shift-z");
                 h.strike("ctrl-shift-z");

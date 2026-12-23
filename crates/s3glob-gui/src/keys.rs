@@ -76,6 +76,61 @@ pub fn closes(stroke: &Keystroke, os: OperatingSystem) -> Option<Closer> {
     }
 }
 
+/// What a chord does with the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clip {
+    Copy,
+    Cut,
+    Paste,
+}
+
+/// The one decider for which chords are the clipboard's.
+pub fn clipboard(stroke: &Keystroke, os: OperatingSystem) -> Option<Clip> {
+    let none = gpui::Modifiers::none();
+    let ctrl = gpui::Modifiers::control();
+    let shift = gpui::Modifiers::shift();
+    let letters = if os == OperatingSystem::Mac {
+        gpui::Modifiers::command()
+    } else {
+        ctrl
+    };
+    match stroke.key.as_str() {
+        "c" if stroke.modifiers == letters => Some(Clip::Copy),
+        "x" if stroke.modifiers == letters => Some(Clip::Cut),
+        "v" if stroke.modifiers == letters => Some(Clip::Paste),
+        _ if os == OperatingSystem::Mac => None,
+        "insert" if stroke.modifiers == ctrl => Some(Clip::Copy),
+        "delete" if stroke.modifiers == shift => Some(Clip::Cut),
+        "insert" if stroke.modifiers == shift => Some(Clip::Paste),
+        _ if os == OperatingSystem::Windows => None,
+        // Keys of their own on some keyboards.
+        "copy" if stroke.modifiers == none => Some(Clip::Copy),
+        "cut" if stroke.modifiers == none => Some(Clip::Cut),
+        "paste" if stroke.modifiers == none => Some(Clip::Paste),
+        _ => None,
+    }
+}
+
+/// Whether `stroke` opens the menu of what has the keys. No key does on a Mac.
+pub fn opens_menu(stroke: &Keystroke, os: OperatingSystem) -> bool {
+    os != OperatingSystem::Mac
+        && match stroke.key.as_str() {
+            "menu" => stroke.modifiers == gpui::Modifiers::none(),
+            "f10" => stroke.modifiers == gpui::Modifiers::shift(),
+            _ => false,
+        }
+}
+
+/// Whether `stroke` opens a Mac's window of emoji and symbols, which would come
+/// from a menu item otherwise.
+pub fn opens_palette(stroke: &Keystroke, os: OperatingSystem) -> bool {
+    let ctrl_cmd = gpui::Modifiers {
+        control: true,
+        ..gpui::Modifiers::command()
+    };
+    os == OperatingSystem::Mac && stroke.key == "space" && stroke.modifiers == ctrl_cmd
+}
+
 /// The key that `stroke` presses on `os`. `None` for a modifier tapped alone,
 /// which gpui reports as a keystroke.
 pub fn key(stroke: &Keystroke, os: OperatingSystem) -> Option<Key> {

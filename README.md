@@ -132,8 +132,7 @@ brew install quodlibetor/tap/s3glob
 #### The desktop app
 
 `s3glob gui my-bucket` shows what `s3glob tui` shows, in a window, and takes
-the same keys, clicks and wheel. It can't do everything yet: there is no copying
-or pasting. It runs a second program, `s3glob-gui`, that no
+the same keys, clicks and wheel. It runs a second program, `s3glob-gui`, that no
 package holds yet, so build it yourself and put it beside `s3glob` or on your
 PATH:
 
@@ -145,6 +144,25 @@ On Linux the build needs the development files of wayland, xkbcommon and
 fontconfig (`libwayland-dev libxkbcommon-dev libfontconfig-dev` on Debian and
 Ubuntu). It opens windows under Wayland; add `--features x11`, and
 `libxkbcommon-x11-dev`, for X11 too.
+
+Its text boxes have your system's own editing keys: to move and delete by
+character, by word and to either end, to select with Shift, to undo and redo, and
+to copy, cut and paste. The emacs and shell keys work beside them (`C-a`, `C-e`,
+`C-w`, `C-k`, `M-b` and the rest) wherever the system has no other use for the key:
+
+- Ctrl-A selects everything on Windows. On Linux it goes to the start of the line,
+  and Ctrl-/ selects everything. On a Mac Cmd-A selects everything, and Ctrl-A goes
+  to the start.
+- Ctrl-K deletes to the end of the line and puts that on the clipboard. Ctrl-Y puts
+  it back, but on Windows, where it is redo.
+- A double click selects a word and a triple click everything; dragging selects,
+  Shift-click extends, and the right button opens a menu.
+- Pasting drops line ends, so a line end in it is never an Enter.
+- Dead keys and input methods work under Wayland. Nobody has tried them on the
+  other systems yet.
+
+Outside a text box, copying copies the selected result's key. Ctrl-C never quits the
+window as it does the TUI.
 
 ### Syntax
 

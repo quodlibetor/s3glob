@@ -384,6 +384,8 @@ fn pattern(app: &App, look: &Look) -> impl gpui::IntoElement {
         .flex_none()
         .max_w(gpui::relative(0.5))
         .text_color(look.colors.dim)
+        .font_family(look.keys.clone())
+        .text_size(KEY_SIZE)
         .child(look.line("bucket", format!("s3://{}", app.bucket())))
         .child(div().flex_none().child(text("bucket-end", "/")))
         .into_any_element();
@@ -484,6 +486,8 @@ fn text_box(
         selected: look.colors.selected,
         left_selected: look.colors.left_selected,
         padding: px(8.),
+        // The sheet's cover is under it: the one thing that the mouse reaches.
+        above: id == BoxId::To,
     };
     has_keys(look.framed(name, Role::TextInput, focused), focused)
         .aria_label(label)
@@ -492,8 +496,7 @@ fn text_box(
         .h(BOX_HEIGHT)
         .max_h_full()
         .overflow_hidden()
-        .font_family(look.keys.clone())
-        .text_size(KEY_SIZE)
+        // No font here, or the box's menu would have it.
         .child(TextBox::element(text_boxes.get(id), style, before, focus))
 }
 

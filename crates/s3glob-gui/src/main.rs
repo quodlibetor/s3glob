@@ -4,11 +4,13 @@
 //! [`shell`] is the window: it connects, or says why it can't. [`screen`] is
 //! what it holds then: the core's driver, its loop and the keys, which
 //! [`keys`] translates. [`draw`] draws the core's state, and [`fit`] measures
-//! text for it. [`text_box`] is where a person types, points and composes.
+//! text for it. [`text_box`] is where a person types, points and composes, and
+//! [`clipboard`] the one way to the system's.
 
 // Started by a click, it opens no console.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod clipboard;
 #[cfg(target_os = "linux")]
 mod display;
 mod draw;

@@ -15,16 +15,16 @@ use super::*;
 use crate::text_box::TextBox;
 use crate::text_box::testing::{Caret, Told};
 
-const PATTERN: BoxId = BoxId::Pattern;
-const LIMIT: BoxId = BoxId::Limit;
-const TO: BoxId = BoxId::To;
+pub(super) const PATTERN: BoxId = BoxId::Pattern;
+pub(super) const LIMIT: BoxId = BoxId::Limit;
+pub(super) const TO: BoxId = BoxId::To;
 pub(super) const LEFT: MouseButton = MouseButton::Left;
 
 /// A box's text, the end of its selection that the cursor isn't at, and the
 /// cursor.
-type Line = (String, usize, usize);
+pub(super) type Line = (String, usize, usize);
 
-fn line(text: &str, anchor: usize, head: usize) -> Line {
+pub(super) fn line(text: &str, anchor: usize, head: usize) -> Line {
     (text.to_owned(), anchor, head)
 }
 
@@ -117,7 +117,7 @@ impl<S: PageSource + 'static> Harness<S> {
     }
 
     /// Hold the left button down at the first place, and go over the others.
-    fn hold(&mut self, clicks: usize, shift: bool, places: &[Point<Pixels>]) {
+    pub(super) fn hold(&mut self, clicks: usize, shift: bool, places: &[Point<Pixels>]) {
         let modifiers = gpui::Modifiers {
             shift,
             ..gpui::Modifiers::none()
@@ -136,7 +136,7 @@ impl<S: PageSource + 'static> Harness<S> {
         }
     }
 
-    fn move_to(&mut self, position: Point<Pixels>, pressed_button: Option<MouseButton>) {
+    pub(super) fn move_to(&mut self, position: Point<Pixels>, pressed_button: Option<MouseButton>) {
         self.act(|cx, _| {
             cx.simulate_event(MouseMoveEvent {
                 position,
@@ -182,7 +182,7 @@ impl<S: PageSource + 'static> Harness<S> {
 
 /// A keystroke with what the key types on a US keyboard, as its platform says
 /// it: a Mac's Option types another character, which must not reach a box.
-fn struck(stroke: &str) -> Keystroke {
+pub(super) fn struck(stroke: &str) -> Keystroke {
     let mut stroke = Keystroke::parse_with_os(stroke, SYSTEM.get()).unwrap();
     let gpui::Modifiers {
         control,
@@ -376,7 +376,7 @@ impl Sample {
     }
 }
 
-const SYSTEMS: [OperatingSystem; 3] = [
+pub(super) const SYSTEMS: [OperatingSystem; 3] = [
     OperatingSystem::Mac,
     OperatingSystem::Windows,
     OperatingSystem::Linux,
@@ -937,9 +937,6 @@ async fn a_long_text_scrolls_with_the_cursor() {
 async fn the_mouse_selects() {
     let dir = TempDir::new().unwrap();
     for (id, mut h) in boxes(dir.path()).await {
-        if id == TO {
-            continue;
-        }
         if id == LIMIT {
             h.put(id, line("1234567", 0, 0));
             let places: Vec<_> = (0..=7).map(|at| h.place(id, at)).collect();
