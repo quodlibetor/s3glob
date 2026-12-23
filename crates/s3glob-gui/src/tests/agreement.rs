@@ -6,13 +6,14 @@
 use gpui::Hsla;
 use s3glob::app::agreement::{
     At, BUCKET_NOW, Differs, Does, Drawn, Facts, Says, Shows, Text, Which, agrees, hints_in,
-    shows_every_character, still_differ, value,
+    options_value, shows_every_character, still_differ, value,
 };
 use s3glob::app::driver::Viewport;
 use s3glob::app::input::KeyClass as K;
 use s3glob::app::line_edit::Keymap;
-use s3glob::app::start::{Start, StartFocus, StartViewport};
+use s3glob::app::start::{Field as Setting, Start, StartBox, StartFocus, StartViewport};
 use s3glob::app::state::BoxId;
+use s3glob::app::status;
 use s3glob::app::testing::{START_NOW, at, start};
 use s3glob::session::ListedAt;
 
@@ -28,7 +29,7 @@ use crate::text_box::TextBox;
 const SIZE: (f32, f32) = (2400., 330.);
 
 /// Low enough that the searches scroll.
-const START_SIZE: (f32, f32) = (2400., 230.);
+const START_SIZE: (f32, f32) = (2400., 268.);
 
 /// How many of a list's rows are looked for: more than there are.
 const ROWS: usize = 64;
@@ -336,17 +337,31 @@ impl Gui {
     fn start_facts(&self, window: &mut StartWindow) -> Facts {
         let screen = window.screen();
         let cx = &mut window.cx;
-        let text_box = screen.read_with(cx, |screen, _| screen.the_box());
+        let boxes = [
+            ("bucket", BUCKET, StartBox::Bucket),
+            ("endpoint", ENDPOINT, StartBox::Endpoint),
+            ("region", REGION, StartBox::Region),
+        ];
+        let boxes = boxes.map(|(name, at, id)| {
+            (
+                name,
+                at,
+                screen.read_with(cx, |screen, _| screen.the_box(id)),
+            )
+        });
         let mut frame = Frame::of(cx);
         let button = At::Start(StartFocus::Button);
-        let the_box = At::Start(StartFocus::Box);
         let sign_in = At::Start(StartFocus::SignIn);
         let list = At::Start(StartFocus::List);
         let keys = frame.keys(&[
-            ("bucket", the_box),
+            ("bucket", BUCKET),
             ("open", button),
             ("stop", button),
             ("sign-in", sign_in),
+            ("options", OPTIONS),
+            ("endpoint", ENDPOINT),
+            ("region", REGION),
+            ("bucket-in", BUCKET_IN),
             ("searches", list),
         ]);
         let actions = ["open", "stop"].into_iter().filter_map(|id| {
@@ -358,7 +373,25 @@ impl Gui {
         let arrows = frame.node("previous").is_some();
         assert_eq!(arrows, frame.node("next").is_some());
         values.push((sign_in, value(&access, arrows)));
-        let text = frame.text("bucket", &text_box).unwrap();
+        let options = &frame.node("options").unwrap()["aria"];
+        let shown = options["expanded"] == true;
+        let words = options["label"].as_str().unwrap();
+        let words = words.strip_prefix(status::OPTIONS).unwrap();
+        values.push((
+            OPTIONS,
+            options_value(words.trim_start_matches(": "), shown),
+        ));
+        if frame.bounds("bucket-in").is_some() {
+            let words = frame.labels_in("bucket-in");
+            let [previous, words, next] = &words[..] else {
+                panic!("{words:?}");
+            };
+            assert_eq!([previous, next], ["(Previous)", "(Next)"]);
+            values.push((BUCKET_IN, value(words, true)));
+        }
+        let texts = boxes.iter();
+        let texts = texts.filter_map(|(name, at, it)| Some((*at, frame.text(name, it)?)));
+        let texts = texts.collect();
         let mut selected = Vec::new();
         for (index, search) in frame.rows("searches", &self.searches, "glob") {
             if frame.is_selected(self.searches[index]) {
@@ -368,7 +401,7 @@ impl Gui {
         let (said, hints) = said_in(&frame, 0);
         Facts {
             keys,
-            texts: vec![(the_box, text)],
+            texts,
             selected,
             marked: Vec::new(),
             values,
@@ -499,6 +532,10 @@ const RESULTS: At = At::Control(Focus::Results);
 const HISTORY: At = At::Control(Focus::History);
 const TO: At = At::Field(Field::To);
 const BUCKET: At = At::Start(StartFocus::Box);
+const OPTIONS: At = At::Start(StartFocus::Options);
+const ENDPOINT: At = At::Start(StartFocus::Field(Setting::Endpoint));
+const REGION: At = At::Start(StartFocus::Field(Setting::Region));
+const BUCKET_IN: At = At::Start(StartFocus::Field(Setting::BucketIn));
 
 const EVERYWHERE: &[At] = &[
     PATTERN,
@@ -513,6 +550,10 @@ const EVERYWHERE: &[At] = &[
     BUCKET,
     At::Start(StartFocus::Button),
     At::Start(StartFocus::SignIn),
+    OPTIONS,
+    ENDPOINT,
+    REGION,
+    BUCKET_IN,
     At::Start(StartFocus::List),
 ];
 
@@ -555,6 +596,24 @@ const DIFFERS: &[Differs] = &[
         row: LEAVES,
         at: &[TO],
         classes: &[K::CtrlDown, K::ShiftDown, K::ShiftUp],
+        does: Does::ByItsKeymap,
+    },
+    Differs {
+        row: IN_A_BOX,
+        at: &[ENDPOINT, REGION],
+        classes: &[K::ShiftUp],
+        does: Does::ByItsKeymap,
+    },
+    Differs {
+        row: LEAVES,
+        at: &[ENDPOINT, REGION],
+        classes: &[K::CtrlRight, K::CtrlDown, K::ShiftDown],
+        does: Does::ByItsKeymap,
+    },
+    Differs {
+        row: LEAVES,
+        at: &[ENDPOINT],
+        classes: &[K::CtrlLeft],
         does: Does::ByItsKeymap,
     },
     Differs {
@@ -601,6 +660,8 @@ const ON_A_MAC: &[Differs] = &[
             At::Field(Field::Paths),
             At::Field(Field::Flatten),
             BUCKET,
+            ENDPOINT,
+            REGION,
         ],
         classes: &[K::SuperChar],
         does: Does::Closes,
@@ -610,15 +671,24 @@ const ON_A_MAC: &[Differs] = &[
 const SAYS: &[Says] = &[
     Says {
         row: CTRL_C,
-        at: &[PATTERN, BUCKET],
+        at: &[PATTERN, BUCKET, ENDPOINT, REGION],
         terminal: "Ctrl-C quit",
+        unless_helped: false,
         app: "",
     },
     Says {
         row: START_SAYS,
         at: &[BUCKET],
         terminal: "↓: recent",
+        unless_helped: true,
         app: "↓: recent · click: open one",
+    },
+    Says {
+        row: START_SAYS,
+        at: &[BUCKET_IN],
+        terminal: "Esc: back",
+        unless_helped: false,
+        app: "Esc: back · q quit",
     },
 ];
 

@@ -3,9 +3,10 @@
 
 use super::{Fit, HIDDEN, Said, count, first_line, middle_cut, past_words};
 use crate::app::input::{Hint, KeyClass as K};
-use crate::app::start::{Action, ListAt, Message, Searches, Start, StartFocus};
-use crate::connect::{Access, Refusal};
+use crate::app::start::{Action, Addressing, Field, ListAt, Message, Searches, Start, StartFocus};
+use crate::connect::{Access, BadEndpoint, Refusal, Remedy};
 use crate::session::ListedAt;
+use crate::settings::{Endpoint, PLAIN_DELIMITER, PLAIN_REGION, Settings};
 
 /// What the box is for: its title, or its words while it is empty.
 pub const START_BOX: &str = "Bucket, or bucket/glob";
@@ -19,6 +20,21 @@ pub const fn action_words(action: Action) -> &'static str {
 }
 
 pub const SIGN_IN: &str = "Sign in with";
+
+/// The name of the line that shows the options' fields.
+pub const OPTIONS: &str = "Options";
+
+/// What that line says of them while nothing is changed, so that somebody who
+/// needs one finds it.
+const OPTIONS_ARE: &str = "endpoint, region";
+
+/// Whether the bucket's name is what can't be reached is a question that a
+/// detail never pushes off the line.
+const IN_THE_PATH: &str = "Does the bucket go in the path? See Options (Tab)";
+
+/// The least of an endpoint in the line of the options, before what comes after
+/// it is only counted, in characters.
+const LEAST_FOR_ENDPOINT: usize = 16;
 
 const HOW_TO_CHOOSE: &str = "(Tab, then ←→)";
 
@@ -41,6 +57,117 @@ pub fn sign_in_words(start: &Start, fit: &dyn Fit, width: usize) -> String {
         Access::Unsigned => "no credentials",
     };
     middle_cut(words, fit, width)
+}
+
+/// What the line of the options says after its name, in `width`, and whether
+/// that is what has been changed. With the fields shown they say it themselves.
+pub fn options_words(start: &Start, fit: &dyn Fit, width: usize) -> (String, bool) {
+    if start.shows_fields() {
+        return (String::new(), false);
+    }
+    match settings_words(&start.fields().said(), fit, width) {
+        Some(words) => (words, true),
+        None => (first_line(OPTIONS_ARE, fit, width), false),
+    }
+}
+
+/// Each setting that isn't what it is by itself, in `width`, or `None`. An
+/// endpoint is as a `Place` has it, and is cut first; what still has no room is
+/// counted.
+fn settings_words(settings: &Settings, fit: &dyn Fit, width: usize) -> Option<String> {
+    let Settings {
+        endpoint,
+        path_style,
+        region,
+        delimiter,
+        cross_delim,
+    } = settings;
+    let endpoint_words = match endpoint {
+        Endpoint::AsSet => None,
+        Endpoint::Aws => Some("AWS".to_owned()),
+        Endpoint::Typed(url) => Some(url.origin().unwrap_or_else(|| "(no address)".to_owned())),
+    };
+    let others = [
+        (region != PLAIN_REGION).then(|| format!("region {region}")),
+        (*path_style != endpoint.takes_path()).then(|| {
+            let place = if *path_style { "path" } else { "host name" };
+            format!("bucket in the {place}")
+        }),
+        (*delimiter != PLAIN_DELIMITER).then(|| format!("delimiter “{delimiter}”")),
+        (!cross_delim).then(|| "? and [!a] don't match the delimiter".to_owned()),
+    ];
+    let others: Vec<String> = others.into_iter().flatten().collect();
+    if endpoint_words.is_none() && others.is_empty() {
+        return None;
+    }
+    let least = fit.width(&"0".repeat(LEAST_FOR_ENDPOINT));
+    let line = |kept: usize| {
+        let more = others.len() - kept;
+        let after = others[..kept].iter().cloned();
+        let after = after.chain((more > 0).then(|| format!("and {more} more")));
+        let with = |endpoint: Option<String>| {
+            let endpoint = endpoint.map(|it| format!("endpoint {it}"));
+            let all: Vec<String> = endpoint.into_iter().chain(after.clone()).collect();
+            all.join(" · ")
+        };
+        let Some(endpoint) = &endpoint_words else {
+            return with(None);
+        };
+        let room = width.saturating_sub(fit.width(&with(Some(String::new()))));
+        with(Some(middle_cut(endpoint, fit, room.max(least))))
+    };
+    let fits = |words: &String| fit.width(words) <= width;
+    let mut lines = (0..=others.len()).rev().map(line);
+    Some(match lines.find(fits) {
+        Some(words) => words,
+        None => first_line(&line(0), fit, width),
+    })
+}
+
+/// The name before a field.
+pub const fn field_label(field: Field) -> &'static str {
+    match field {
+        Field::Endpoint => "Endpoint",
+        Field::Region => "Region",
+        Field::BucketIn => "Bucket in",
+    }
+}
+
+/// What a field that takes text means while it is empty.
+pub const fn field_empty(field: Field) -> &'static str {
+    match field {
+        Field::Endpoint => "AWS, unless set elsewhere",
+        Field::Region => PLAIN_REGION,
+        Field::BucketIn => "",
+    }
+}
+
+const AUTO_PATH: &str = "auto (path)";
+const AUTO_HOST: &str = "auto (host name)";
+const PATH: &str = "path";
+const HOST: &str = "host name";
+
+/// Everything that [`field_words`] can say of a field, so that it can have room
+/// for the longest and nothing moves.
+pub const fn field_choices(field: Field) -> &'static [&'static str] {
+    match field {
+        Field::Endpoint | Field::Region => &[],
+        Field::BucketIn => &[AUTO_PATH, AUTO_HOST, PATH, HOST],
+    }
+}
+
+/// The present choice of a field that has some.
+pub fn field_words(start: &Start, field: Field) -> &'static str {
+    let fields = start.fields();
+    match field {
+        Field::Endpoint | Field::Region => "",
+        Field::BucketIn => match fields.addressing() {
+            Addressing::Auto if fields.said().path_style => AUTO_PATH,
+            Addressing::Auto => AUTO_HOST,
+            Addressing::Path => PATH,
+            Addressing::Host => HOST,
+        },
+    }
 }
 
 /// The list's title; `None` while there is no list.
@@ -140,7 +267,7 @@ pub fn start_message(start: &Start, fit: &dyn Fit, width: usize) -> Vec<Said> {
             said
         }
         Message::Refused(refusal) => {
-            let (first, second) = refusal_words(refusal, start.sign_in_changes());
+            let (first, second) = refusal_words(refusal, start.sign_in_changes(), fit, width);
             match second {
                 Some(second) => vec![Said::alert(cut(&first)), Said::alert(cut(&second))],
                 None => in_two_lines(&first, fit, width)
@@ -149,6 +276,41 @@ pub fn start_message(start: &Start, fit: &dyn Fit, width: usize) -> Vec<Said> {
                     .collect(),
             }
         }
+    }
+}
+
+/// The line of [`start_message`] that says what helps, while a refusal leads to
+/// a control: a click on it goes there.
+pub fn remedy_line(start: &Start) -> Option<usize> {
+    let _leads = start.remedy()?;
+    match start.message() {
+        Message::Refused(refusal) => Some(match refusal {
+            Refusal::CredentialsFailed { detail: _ } | Refusal::Rejected { detail: _ } => 0,
+            Refusal::NothingNamed
+            | Refusal::NoSuchBucket { bucket: _ }
+            | Refusal::NotAllowed { uri: _, signed: _ }
+            | Refusal::NoCredentials { profile: _ }
+            | Refusal::HelperFailed(_)
+            | Refusal::Expired
+            | Refusal::Unreachable {
+                endpoint: _,
+                bucket_in_host: _,
+                detail: _,
+            }
+            | Refusal::WrongRegion
+            | Refusal::BadEndpoint(_)
+            | Refusal::BadRegion { region: _ }
+            | Refusal::BadName {
+                bucket: _,
+                detail: _,
+            }
+            | Refusal::OtherEndpoint { was: _, now: _ }
+            | Refusal::Other {
+                bucket: _,
+                detail: _,
+            } => 1,
+        }),
+        Message::Nothing | Message::Connecting { .. } => None,
     }
 }
 
@@ -187,15 +349,31 @@ fn in_two_lines(text: &str, fit: &dyn Fit, width: usize) -> Vec<String> {
 
 /// As [`refusal_words`], for an error's one line.
 pub(crate) fn refusal_line(refusal: &Refusal, may_choose: bool) -> String {
-    match refusal_words(refusal, may_choose) {
+    /// No line is cut by it.
+    struct Whole;
+    impl Fit for Whole {
+        fn width(&self, _: &str) -> usize {
+            0
+        }
+        fn symbols(&self, text: &str) -> Vec<String> {
+            vec![text.to_owned()]
+        }
+    }
+    match refusal_words(refusal, may_choose, &Whole, 0) {
         (first, None) => first,
         (first, Some(second)) => format!("{first}. {second}"),
     }
 }
 
 /// Why a bucket didn't open, and what helps, which is no other sign-in unless
-/// the person `may_choose`. A first line without a second may take both.
-pub(crate) fn refusal_words(refusal: &Refusal, may_choose: bool) -> (String, Option<String>) {
+/// the person `may_choose`. A first line without a second may take both. What
+/// must not be cut at a line's end is cut here to `width`.
+fn refusal_words(
+    refusal: &Refusal,
+    may_choose: bool,
+    fit: &dyn Fit,
+    width: usize,
+) -> (String, Option<String>) {
     let two = |first: String, second: String| (first, Some(second));
     let store = |endpoint: &Option<String>, aws: &str| match endpoint {
         Some(endpoint) => endpoint.clone(),
@@ -259,42 +437,85 @@ pub(crate) fn refusal_words(refusal: &Refusal, may_choose: bool) -> (String, Opt
             or_unsigned("S3 did not accept your credentials"),
             detail.clone(),
         ),
-        Refusal::Unreachable { endpoint, detail } => two(
+        Refusal::Unreachable {
+            endpoint,
+            bucket_in_host,
+            detail,
+        } => two(
             format!("Could not reach {}", store(endpoint, "S3")),
-            detail.clone(),
+            if *bucket_in_host {
+                let asks = format!(" · {IN_THE_PATH}");
+                let left = width.saturating_sub(fit.width(&asks));
+                format!("{}{asks}", first_line(detail, fit, left))
+            } else {
+                detail.clone()
+            },
         ),
         Refusal::WrongRegion => two(
             "The bucket is in another region".to_owned(),
-            "Start s3glob with --region".to_owned(),
+            "Type its region in Options (Tab), then press Enter".to_owned(),
         ),
-        Refusal::BadEndpoint => two(
+        Refusal::BadEndpoint(BadEndpoint::Typed) => two(
+            "The endpoint can't be used".to_owned(),
+            "Type one like http://minio:9000, with no user name, password or query (Tab)"
+                .to_owned(),
+        ),
+        Refusal::BadEndpoint(BadEndpoint::Set) => two(
             "The endpoint that is set can't be used".to_owned(),
-            "Look at AWS_ENDPOINT_URL, and at endpoint_url in ~/.aws/config".to_owned(),
+            "Type another in Options (Tab), or correct AWS_ENDPOINT_URL or ~/.aws/config"
+                .to_owned(),
+        ),
+        Refusal::BadEndpoint(BadEndpoint::Fips) => two(
+            "FIPS endpoints are on, and so no other endpoint can be used".to_owned(),
+            if may_choose {
+                "Choose a profile without it, or type AWS in Options (Tab) to use AWS itself"
+            } else {
+                "Type AWS in Options (Tab) to use AWS itself"
+            }
+            .to_owned(),
+        ),
+        Refusal::BadRegion { region } => two(
+            format!("“{region}” is not a region"),
+            "Correct it in Options (Tab): us-east-1, eu-west-2".to_owned(),
         ),
         Refusal::BadName { bucket, detail } => two(
             format!("“{bucket}” is not a bucket s3glob can open"),
             detail.clone(),
         ),
-        Refusal::OtherEndpoint { was, now } => two(
-            format!(
-                "That search was at {}, and s3glob now uses {}",
-                store(was, "AWS"),
-                store(now, "AWS")
-            ),
-            match (was, may_choose) {
-                (Some(_), true) => {
-                    "Start it with AWS_ENDPOINT_URL set, or choose the profile that has it"
+        Refusal::OtherEndpoint { was, now } => {
+            let was = was.endpoint();
+            two(
+                other_endpoint(
+                    was.unwrap_or("AWS"),
+                    now.as_deref().unwrap_or("AWS"),
+                    fit,
+                    width,
+                ),
+                match was {
+                    Some(_) => "To search there, press Tab to use that endpoint, then Enter",
+                    None => "To search there, press Tab to use AWS, then Enter",
                 }
-                (Some(_), false) => "Start it with AWS_ENDPOINT_URL set",
-                (None, true) => "Start it without that endpoint, or choose a profile that has none",
-                (None, false) => "Start it without that endpoint",
-            }
-            .to_owned(),
-        ),
+                .to_owned(),
+            )
+        }
         Refusal::Other { bucket, detail } => {
             two(format!("Could not open s3://{bucket}"), detail.clone())
         }
     }
+}
+
+/// Where a picked search was, and what is used now. Each is cut in its middle,
+/// so that a host that only begins like another one shows its end.
+fn other_endpoint(was: &str, now: &str, fit: &dyn Fit, width: usize) -> String {
+    let words =
+        |was: &str, now: &str| format!("That search was at {was}, and s3glob now uses {now}");
+    let room = width.saturating_sub(fit.width(&words("", "")));
+    // A short one leaves the other what it doesn't need.
+    let half = room / 2;
+    let of_was = room.saturating_sub(fit.width(now)).max(half);
+    let was = middle_cut(was, fit, of_was);
+    let now = middle_cut(now, fit, room.saturating_sub(fit.width(&was)));
+    words(&was, &now)
 }
 
 /// Whether the same text can open once something outside s3glob has changed. Else
@@ -305,7 +526,8 @@ fn again_can_help(refusal: &Refusal) -> bool {
         | Refusal::NoSuchBucket { .. }
         | Refusal::BadName { .. }
         | Refusal::WrongRegion
-        | Refusal::BadEndpoint
+        | Refusal::BadEndpoint(_)
+        | Refusal::BadRegion { .. }
         | Refusal::OtherEndpoint { .. } => false,
         Refusal::NotAllowed { .. }
         | Refusal::NoCredentials { .. }
@@ -318,75 +540,103 @@ fn again_can_help(refusal: &Refusal) -> bool {
     }
 }
 
-/// The keys that do something now. `the_words_fit_80_columns_and_name_keys_that_act` checks that each
-/// does.
-pub fn start_hints(start: &Start) -> &'static [Hint] {
-    const STOP: Hint = Hint::acts(&[K::Esc], "Esc: stop");
+/// The keys that do something now.
+/// `the_words_fit_80_columns_and_name_keys_that_act` checks that each does.
+pub fn start_hints(start: &Start) -> Vec<Hint> {
+    const OPEN: Hint = Hint::acts(&[K::Enter], "Enter: open what you type");
+    const NEXT: Hint = Hint::acts(&[K::Tab], "Tab: next");
+    const CHANGE: Hint = Hint::acts(&[K::Left, K::Right], "←→: change");
+    const BACK: Hint = Hint::acts(&[K::Esc], "Esc: back");
     const Q_QUITS: Hint = Hint::acts(&[K::Q], "q quit");
     const CTRL_C: Hint = Hint::acts(&[K::CtrlC], "Ctrl-C quit");
-    const OPEN: Hint = Hint::acts(&[K::Enter], "Enter: open what you type");
-    const AGAIN: Hint = Hint::acts(&[K::Enter], "Enter: try again");
-    const RECENT: Hint = Hint::acts(&[K::Down], "↓: recent");
-    // With the other hints it has no room in 80 columns.
-    const RECENT_IN_A_WINDOW: Hint = Hint::acts(&[K::Down], "↓: recent · click: open one");
-    const SIGN_IN: Hint = Hint::acts(&[K::Tab], "Tab: sign in");
-    const CHANGE: Hint = Hint::acts(&[K::Left, K::Right], "←→: change");
-    const MOVES: Hint = Hint::acts(&[K::Up, K::Down, K::J, K::K], "↑↓ j k: move");
-    const BACK: Hint = Hint::acts(&[K::Esc], "Esc: back");
     let (focus, list) = (start.focus(), start.list_at());
+    // Where `q` is typed.
+    let is_text = match focus {
+        StartFocus::Box => true,
+        StartFocus::Field(field) => field.text_box().is_some(),
+        StartFocus::Button | StartFocus::SignIn | StartFocus::Options | StartFocus::List => false,
+    };
+    let quits = if is_text { CTRL_C } else { Q_QUITS };
     let again = match start.message() {
         Message::Connecting { .. } => {
-            return match focus {
-                StartFocus::Box => const { &[STOP, CTRL_C] },
-                StartFocus::Button | StartFocus::SignIn | StartFocus::List => {
-                    const { &[STOP, Q_QUITS] }
-                }
-            };
+            return vec![Hint::acts(&[K::Esc], "Esc: stop"), quits];
         }
         Message::Nothing => false,
         Message::Refused(refusal) => again_can_help(refusal),
     };
-    match (focus, list, again) {
-        (StartFocus::Box, ListAt::NoRows, false) => const { &[OPEN, SIGN_IN, CTRL_C] },
-        (StartFocus::Box, ListAt::NoRows, true) => const { &[AGAIN, SIGN_IN, CTRL_C] },
-        (StartFocus::Box, _, false) if !start.has_terminal() => {
-            const { &[OPEN, RECENT_IN_A_WINDOW, SIGN_IN, CTRL_C] }
+    let recent = (list != ListAt::NoRows).then_some(Hint::acts(&[K::Down], "↓: recent"));
+    let hints = match focus {
+        StartFocus::Box => {
+            let remedy = start.remedy_kind();
+            let open = if again {
+                Hint::acts(&[K::Enter], "Enter: try again")
+            } else {
+                OPEN
+            };
+            // With the other hints it has no room in 80 columns, nor in a window
+            // beside a remedy's.
+            let clicks = !start.has_terminal() && remedy.is_none();
+            let recent = recent.map(|recent| match clicks {
+                true => Hint::acts(&[K::Down], "↓: recent · click: open one"),
+                false => recent,
+            });
+            let tab = match remedy {
+                None | Some(Remedy::SignIn) => "Tab: sign in",
+                Some(Remedy::Endpoint) => "Tab: endpoint",
+                Some(Remedy::Region) => "Tab: region",
+                Some(Remedy::BucketIn) => "Tab: bucket in",
+                Some(Remedy::UsePlace(place)) => match place.endpoint() {
+                    Some(_) => "Tab: use that endpoint",
+                    None => "Tab: use AWS",
+                },
+            };
+            vec![
+                Some(open),
+                recent,
+                Some(Hint::acts(&[K::Tab], tab)),
+                Some(quits),
+            ]
         }
-        (StartFocus::Box, _, true) if !start.has_terminal() => {
-            const { &[AGAIN, RECENT_IN_A_WINDOW, SIGN_IN, CTRL_C] }
+        StartFocus::Button => vec![Some(OPEN), recent, Some(BACK), Some(quits)],
+        StartFocus::SignIn => {
+            let change = start.sign_in_changes().then_some(CHANGE);
+            vec![change, Some(OPEN), recent, Some(BACK), Some(quits)]
         }
-        (StartFocus::Box, _, false) => const { &[OPEN, RECENT, SIGN_IN, CTRL_C] },
-        (StartFocus::Box, _, true) => const { &[AGAIN, RECENT, SIGN_IN, CTRL_C] },
-        (StartFocus::SignIn, ListAt::NoRows, _) if start.sign_in_changes() => {
-            const { &[CHANGE, OPEN, BACK, Q_QUITS] }
+        StartFocus::Options if start.shows_fields() => {
+            let hide = Hint::acts(&[K::Left, K::Enter], "← or Enter: hide the options");
+            vec![Some(hide), Some(NEXT), recent, Some(BACK), Some(quits)]
         }
-        (StartFocus::SignIn, _, _) if start.sign_in_changes() => {
-            const { &[CHANGE, OPEN, RECENT, BACK, Q_QUITS] }
+        StartFocus::Options => {
+            let show = Hint::acts(&[K::Right, K::Enter], "→ or Enter: show the options");
+            vec![Some(show), recent, Some(BACK), Some(quits)]
         }
-        (StartFocus::Button | StartFocus::SignIn, ListAt::NoRows, _) => {
-            const { &[OPEN, BACK, Q_QUITS] }
+        StartFocus::Field(field) if field.text_box().is_some() => {
+            vec![Some(NEXT), Some(OPEN), recent, Some(BACK), Some(quits)]
         }
-        (StartFocus::Button | StartFocus::SignIn, _, _) => const { &[OPEN, RECENT, BACK, Q_QUITS] },
-        (StartFocus::List, ListAt::OffScreen, _) => {
-            const {
-                &[
-                    MOVES,
-                    Hint::acts(&[K::Enter, K::E], "Enter e: show selected row"),
-                    BACK,
-                    Q_QUITS,
-                ]
-            }
+        StartFocus::Field(_) => {
+            let back = if start.has_terminal() {
+                // The other key has no room in 80 columns.
+                BACK
+            } else {
+                Hint::acts(&[K::Esc, K::Q], "Esc: back · q quit")
+            };
+            vec![Some(CHANGE), Some(NEXT), Some(OPEN), recent, Some(back)]
         }
-        (StartFocus::List, _, _) => {
-            const {
-                &[
-                    MOVES,
+        StartFocus::List => {
+            const MOVES: Hint = Hint::acts(&[K::Up, K::Down, K::J, K::K], "↑↓ j k: move");
+            let row = match list {
+                ListAt::OffScreen => {
+                    vec![Hint::acts(&[K::Enter, K::E], "Enter e: show selected row")]
+                }
+                ListAt::NoRows | ListAt::FirstRow | ListAt::Below => vec![
                     Hint::acts(&[K::Enter], "Enter or click: open this search"),
                     Hint::acts(&[K::E], "e: edit"),
-                    BACK,
-                    Q_QUITS,
-                ]
-            }
+                ],
+            };
+            let row = row.into_iter().map(Some);
+            let after = [Some(BACK), Some(quits)];
+            [Some(MOVES)].into_iter().chain(row).chain(after).collect()
         }
-    }
+    };
+    hints.into_iter().flatten().collect()
 }

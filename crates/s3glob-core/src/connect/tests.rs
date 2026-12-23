@@ -20,6 +20,9 @@ use crate::download::fake::FakeS3;
 use crate::options::{GuiOpts, split_pattern};
 use crate::run_control::ErrorPolicy;
 use crate::session::WallClock;
+use crate::settings::TypedUrl;
+
+mod options;
 
 fn options(more: &[&str]) -> GlobalOpts {
     let args = ["s3glob-gui"].iter().chain(more);
@@ -65,17 +68,33 @@ fn an_app_starts_with_what_was_asked_for() {
 
 /// What a case asks of the child, as one word each: the argument, the access
 /// (`usual`, `none` or `=` and a profile), where a picked row was (`-` for a
-/// typed text, `aws`, or its endpoint), and the retries.
-const ASKS: [&str; 4] = ["TEST_ARG", "TEST_ACCESS", "TEST_WAS_AT", "TEST_RETRIES"];
+/// typed text, `aws`, or its endpoint), the retries, and what the fields say:
+/// the endpoint (`-` for none), the region, and `path` or `host`.
+const ASKS: [&str; 5] = [
+    "TEST_ARG",
+    "TEST_ACCESS",
+    "TEST_WAS_AT",
+    "TEST_RETRIES",
+    "TEST_SETTINGS",
+];
+
+fn endpoint(word: &str) -> Endpoint {
+    match word {
+        "-" => Endpoint::AsSet,
+        "AWS" => Endpoint::Aws,
+        url => Endpoint::Typed(TypedUrl::of(url)),
+    }
+}
 
 /// The child's side of [`Home::attempt`]. In the suite it has nothing to do.
 #[tokio::test]
 async fn attempt_of_a_child() {
-    let [arg, access, was_at, retries] = ASKS.map(|name| std::env::var(name).ok());
-    let (Some(arg), Some(access), Some(was_at), Some(retries)) = (arg, access, was_at, retries)
-    else {
+    let asks: Vec<String> = ASKS.iter().flat_map(std::env::var).collect();
+    let Ok::<[String; 5], _>([arg, access, was_at, retries, settings]) = asks.try_into() else {
         return;
     };
+    let mut settings = settings.split('\n');
+    let mut setting = || settings.next().unwrap();
     let access = match access.as_str() {
         "usual" => Access::Usual,
         "none" => Access::Unsigned,
@@ -91,6 +110,13 @@ async fn attempt_of_a_child() {
     let wanted = Wanted {
         arg: split_pattern(&arg).unwrap(),
         access,
+        settings: Settings {
+            endpoint: endpoint(setting()),
+            region: setting().to_owned(),
+            path_style: setting() == "path",
+            delimiter: '/',
+            cross_delim: true,
+        },
         was_at: match was_at.as_str() {
             "-" => None,
             "aws" => place(None),
@@ -122,6 +148,10 @@ struct Case<'a> {
     arg: &'a str,
     access: &'a str,
     was_at: &'a str,
+    endpoint: &'a str,
+    region: &'a str,
+    /// `path` or `host`.
+    bucket_in: &'a str,
 }
 
 impl<'a> Case<'a> {
@@ -130,6 +160,9 @@ impl<'a> Case<'a> {
             arg,
             access: "usual",
             was_at: "-",
+            endpoint: "-",
+            region: PLAIN_REGION,
+            bucket_in: "host",
         }
     }
 }
@@ -166,13 +199,24 @@ impl Home {
             arg,
             access,
             was_at,
+            endpoint,
+            region,
+            bucket_in,
         } = case;
+        let settings = [*endpoint, region, bucket_in].join("\n");
+        let asks = [arg, access, was_at, retries, &settings];
+        self.child("attempt_of_a_child", &ASKS, &asks).await
+    }
+
+    /// What the test `name` said, in a process with this home and these
+    /// variables.
+    async fn child(&self, name: &str, variables: &[&str], values: &[&str]) -> String {
         let said = self.path("said");
         let output = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "connect::tests::attempt_of_a_child"])
+            .args(["--exact", &format!("connect::tests::{name}")])
             .env_clear()
             .envs(self.env.iter().map(|(name, value)| (name, value)))
-            .envs(ASKS.into_iter().zip([arg, access, was_at, retries]))
+            .envs(variables.iter().zip(values))
             .env("TEST_SAID", &said)
             .output()
             .await
@@ -301,12 +345,20 @@ async fn each_refusal_has_its_reason() {
         ),
         ("SignatureDoesNotMatch", "Rejected {", "did not accept"),
         ("InvalidToken", "Rejected {", "did not accept"),
-        ("PermanentRedirect", "WrongRegion", "--region"),
-        ("AuthorizationHeaderMalformed", "WrongRegion", "--region"),
+        (
+            "PermanentRedirect",
+            "WrongRegion",
+            "region in Options (Tab)",
+        ),
+        (
+            "AuthorizationHeaderMalformed",
+            "WrongRegion",
+            "region in Options (Tab)",
+        ),
         (
             "IllegalLocationConstraintException",
             "WrongRegion",
-            "--region",
+            "region in Options (Tab)",
         ),
         (
             "XAdminUserNotFound",
@@ -419,17 +471,23 @@ async fn each_failure_to_ask_has_its_reason() {
             &[("AWS_ENDPOINT_URL", "nonsense")],
             "b",
             "none",
-            "BadEndpoint",
+            "BadEndpoint(Set)",
             "AWS_ENDPOINT_URL",
         ),
         (
             &[("AWS_ENDPOINT_URL", "http://user:hunter2@127.0.0.1:1/?x=1")],
             "b",
             "none",
-            "BadEndpoint",
+            "BadEndpoint(Set)",
             "AWS_ENDPOINT_URL",
         ),
-        (&fips, "b", "none", "BadEndpoint", "AWS_ENDPOINT_URL"),
+        (
+            &fips,
+            "b",
+            "none",
+            "BadEndpoint(Fips)",
+            "type AWS in Options (Tab)",
+        ),
     ] {
         // The case's own comes last, and so wins.
         let env: Vec<_> = [("AWS_ENDPOINT_URL", dead)]

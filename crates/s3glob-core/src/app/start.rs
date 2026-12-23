@@ -18,16 +18,23 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 use super::driver::{DOUBLE_CLICK, Held};
-use super::input::{at_end, leaves_box, selection_move};
+use super::input::{at_end, at_start, leaves_box, selection_move};
 use super::key::{Key, KeyCode, Modifiers};
 use super::line_edit::{Applied, Edit, Keymap, LineBox, TextAct, request};
 use super::scroll::{Height, Move, Scroll, Wheel};
 use crate::connect::{self, Access, Connected, Refusal, Wanted};
 use crate::options::{GlobalOpts, split_pattern};
-use crate::query_log::{self, Place, Saved};
+use crate::query_log::{self, Saved};
 use crate::retry::Retrier;
 use crate::run_control::{ErrorPolicy, Lost, RunControl};
 use crate::spawn::spawn_until_cancelled;
+
+mod fields;
+mod flow;
+
+pub(crate) use fields::{Addressing, Fields};
+pub use fields::{Field, StartBox};
+pub use flow::{flow, least_endpoint};
 
 /// How often the seconds and the rows' ages are drawn anew.
 const TICK: Duration = Duration::from_secs(1);
@@ -65,6 +72,10 @@ pub enum StartFocus {
     /// The button that opens and stops.
     Button,
     SignIn,
+    /// The line that shows the options' fields and hides them.
+    Options,
+    /// Only while they are shown.
+    Field(Field),
     /// Only while it has a row.
     List,
 }
@@ -80,6 +91,23 @@ pub enum Turn {
     Next,
 }
 
+impl Turn {
+    /// The one of `all` before or after `present`, both ways round.
+    fn of<T: Clone + PartialEq>(self, all: &[T], present: &T) -> T {
+        let at = all.iter().position(|it| it == present).unwrap_or(0);
+        let to = match self {
+            Turn::Previous => at + all.len().saturating_sub(1),
+            Turn::Next => at + 1,
+        };
+        let turned = all.iter().cycle().nth(to);
+        turned.unwrap_or(present).clone()
+    }
+}
+
+/// The control that the present refusal leads to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remedy(connect::Remedy);
+
 /// What the button does, and says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -90,7 +118,7 @@ pub enum Action {
 }
 
 /// What a click is on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Box,
     /// The button, and what it said it does.
@@ -99,6 +127,13 @@ pub enum Target {
     /// One of the control's arrows.
     Change(Turn),
     Row(SavedRef),
+    /// The line of the options.
+    Options,
+    Field(Field),
+    /// One of the arrows of a field with choices.
+    Turn(Field, Turn),
+    /// The words of a refusal, and where they said that Tab leads.
+    Remedy(Remedy),
 }
 
 /// What the person did, or the screen waited for.
@@ -116,8 +151,8 @@ pub enum Input {
         first: usize,
         whole: usize,
     },
-    /// What the app's own text box did to the text.
-    Text(TextAct),
+    /// What the app's own text box did to its text.
+    Text(StartBox, TextAct),
     Viewport(StartViewport),
     /// The answer to [`Flow::LendTerminal`]: the terminal is as it was before
     /// the app, and nothing of the app reads it.
@@ -175,6 +210,11 @@ pub(crate) enum KeyOutcome {
     ShowRow,
     Move(Move),
     Change(Turn),
+    /// S20: show the options' fields, or hide them.
+    Show(bool),
+    Turn(Field, Turn),
+    /// S22: to the control that the refusal names.
+    Remedy,
     Quit,
 }
 
@@ -191,78 +231,134 @@ pub(crate) enum ListAt {
 
 impl StartFocus {
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) const ALL: [StartFocus; 4] = [
+    pub(crate) const ALL: [StartFocus; 5 + Field::ALL.len()] = [
         StartFocus::Box,
         StartFocus::Button,
         StartFocus::SignIn,
+        StartFocus::Options,
+        StartFocus::Field(Field::Endpoint),
+        StartFocus::Field(Field::Region),
+        StartFocus::Field(Field::BucketIn),
         StartFocus::List,
     ];
 
-    /// In Tab's order, which wraps, and passes over a list with no row. The
-    /// control comes before the button, which is drawn before it: a key opens
-    /// from the box, but only the control changes the sign-in.
-    fn next(self, list: ListAt) -> Self {
-        match (self, list) {
-            (StartFocus::Box, _) => StartFocus::SignIn,
-            (StartFocus::SignIn, _) => StartFocus::Button,
-            (StartFocus::Button, ListAt::NoRows) | (StartFocus::List, _) => StartFocus::Box,
-            (StartFocus::Button, ListAt::FirstRow | ListAt::Below | ListAt::OffScreen) => {
-                StartFocus::List
-            }
+    /// Tab's order, which wraps, without what isn't there. The control comes
+    /// before the button, which is drawn before it: a key opens from the box, but
+    /// only the control changes the sign-in.
+    fn order(shown: bool, list: ListAt) -> Vec<Self> {
+        let mut order = vec![StartFocus::Box, StartFocus::SignIn, StartFocus::Options];
+        if shown {
+            order.extend(Field::ALL.map(StartFocus::Field));
         }
+        order.push(StartFocus::Button);
+        if list != ListAt::NoRows {
+            order.push(StartFocus::List);
+        }
+        order
     }
 
-    fn prev(self, list: ListAt) -> Self {
-        match (self, list) {
-            (StartFocus::Box, ListAt::NoRows) | (StartFocus::List, _) => StartFocus::Button,
-            (StartFocus::Box, ListAt::FirstRow | ListAt::Below | ListAt::OffScreen) => {
-                StartFocus::List
+    /// The text box that this is, if it is one.
+    fn text_box(self) -> Option<StartBox> {
+        match self {
+            StartFocus::Box => Some(StartBox::Bucket),
+            StartFocus::Field(field) => field.text_box(),
+            StartFocus::Button | StartFocus::SignIn | StartFocus::Options | StartFocus::List => {
+                None
             }
-            (StartFocus::Button, _) => StartFocus::SignIn,
-            (StartFocus::SignIn, _) => StartFocus::Box,
         }
     }
 }
 
-/// Apply `key` to the focus and the text while nothing connects
-/// (ARCHITECTURE.md § The start screen § The keys and the mouse has the table).
+impl StartBox {
+    fn focus(self) -> StartFocus {
+        match self {
+            StartBox::Bucket => StartFocus::Box,
+            StartBox::Endpoint => StartFocus::Field(Field::Endpoint),
+            StartBox::Region => StartFocus::Field(Field::Region),
+        }
+    }
+}
+
+/// What a key can reach, and what it turns on.
+pub(crate) struct Board<'a> {
+    pub(crate) text: &'a mut LineBox,
+    pub(crate) fields: &'a mut Fields,
+    /// Whether the fields are shown.
+    pub(crate) shown: bool,
+    pub(crate) list: ListAt,
+    /// Whether a refusal is shown that leads to a control.
+    pub(crate) has_remedy: bool,
+}
+
+/// Apply `key` to the focus and the texts while nothing connects
+/// (ARCHITECTURE.md § The start screen § The keys and the mouse, and § The
+/// options, have the tables).
 pub(crate) fn handle_key(
     focus: &mut StartFocus,
-    text: &mut LineBox,
-    list: ListAt,
+    board: Board<'_>,
     keymap: Keymap,
     key: Key,
 ) -> KeyOutcome {
     use StartFocus as F;
+    let Board {
+        text,
+        fields,
+        shown,
+        list,
+        has_remedy,
+    } = board;
     if key.is_ctrl_c() {
         return KeyOutcome::Quit;
     }
-    let code = match *focus {
-        F::Box => match leaves_box(&key, keymap) {
+    let code = match (*focus, focus.text_box()) {
+        (_, None) => key.code,
+        (at, Some(_)) => match leaves_box(&key, keymap) {
             Some(code) => code,
-            None => return edited(text.apply(&key, keymap)),
+            None => return edited(type_in(at, text, fields, &key, keymap)),
         },
-        F::Button | F::SignIn | F::List => key.code,
     };
+    let to = |turn: Turn, at: F| turn.of(&F::order(shown, list), &at);
     match (*focus, code) {
-        (at, KeyCode::Tab) => *focus = at.next(list),
-        (at, KeyCode::BackTab) => *focus = at.prev(list),
-        (F::Box | F::Button | F::SignIn, KeyCode::Down) => {
+        (F::Box, KeyCode::Tab) if has_remedy => return KeyOutcome::Remedy,
+        (at, KeyCode::Tab) => *focus = to(Turn::Next, at),
+        (at, KeyCode::BackTab) => *focus = to(Turn::Previous, at),
+        (F::Box | F::Button | F::SignIn | F::Options | F::Field(_), KeyCode::Down) => {
             if list != ListAt::NoRows {
                 *focus = F::List;
                 return KeyOutcome::Move(Move::Home);
             }
         }
-        (F::Box | F::Button | F::SignIn, KeyCode::Enter) => return KeyOutcome::Open,
+        (F::Box | F::Button | F::SignIn | F::Field(_), KeyCode::Enter) => return KeyOutcome::Open,
         (F::Box, KeyCode::Right) if at_end(text) => *focus = F::Button,
         (F::Box, _) => return edited(text.apply(&key, keymap)),
-        (F::Button | F::SignIn | F::List, KeyCode::Esc) => *focus = F::Box,
-        (F::Button | F::SignIn | F::List, KeyCode::Char('q')) => return KeyOutcome::Quit,
+        (F::Button | F::SignIn | F::Options | F::Field(_) | F::List, KeyCode::Esc)
+        | (F::Options | F::Field(_), KeyCode::Up) => *focus = F::Box,
+        (F::Options, KeyCode::Enter) => return KeyOutcome::Show(!shown),
+        (F::Options, KeyCode::Right) if shown => *focus = to(Turn::Next, F::Options),
+        (F::Options, KeyCode::Right) => return KeyOutcome::Show(true),
+        (F::Options, KeyCode::Left) if shown => return KeyOutcome::Show(false),
+        (F::Field(field), code) if field.text_box().is_some() => {
+            let at_edge = |edge: fn(&LineBox) -> bool| fields.text(field).is_some_and(edge);
+            match code {
+                KeyCode::Left if at_edge(at_start) => {
+                    *focus = to(Turn::Previous, F::Field(field));
+                }
+                KeyCode::Right if at_edge(at_end) => *focus = to(Turn::Next, F::Field(field)),
+                _ => return edited(fields.apply(field, &key, keymap)),
+            }
+        }
+        (F::Field(field), KeyCode::Left) => return KeyOutcome::Turn(field, Turn::Previous),
+        (F::Field(field), KeyCode::Right) => return KeyOutcome::Turn(field, Turn::Next),
+        (F::Button | F::SignIn | F::Options | F::Field(_) | F::List, KeyCode::Char('q')) => {
+            return KeyOutcome::Quit;
+        }
         (F::Button, KeyCode::Left) => *focus = F::Box,
         (F::Button, KeyCode::Right) => *focus = F::SignIn,
         (F::SignIn, KeyCode::Left) => return KeyOutcome::Change(Turn::Previous),
         (F::SignIn, KeyCode::Right) => return KeyOutcome::Change(Turn::Next),
-        (F::Button | F::SignIn, _) => return type_into_box(focus, text, key, keymap),
+        (F::Button | F::SignIn | F::Options | F::Field(_), _) => {
+            return type_into_box(focus, text, key, keymap);
+        }
         (F::List, KeyCode::Up | KeyCode::Char('k')) if list == ListAt::FirstRow => {
             *focus = F::Box;
         }
@@ -283,6 +379,23 @@ pub(crate) fn handle_key(
         }
     }
     KeyOutcome::Nothing
+}
+
+/// Edit the text that has the keys.
+fn type_in(
+    at: StartFocus,
+    text: &mut LineBox,
+    fields: &mut Fields,
+    key: &Key,
+    keymap: Keymap,
+) -> Applied {
+    match at {
+        StartFocus::Box => text.apply(key, keymap),
+        StartFocus::Field(field) => fields.apply(field, key, keymap),
+        StartFocus::Button | StartFocus::SignIn | StartFocus::Options | StartFocus::List => {
+            Applied::Unbound
+        }
+    }
 }
 
 /// A printable character that is no command goes into the box, at its end.
@@ -380,8 +493,8 @@ enum HelperStage {
 }
 
 enum State {
-    /// With why the last attempt was refused, until the text or the sign-in
-    /// changes.
+    /// With why the last attempt was refused, until the text, the sign-in or a
+    /// field changes.
     Choosing(Option<Refusal>),
     Connecting(Connecting),
 }
@@ -417,6 +530,9 @@ pub struct Start {
     /// What the person last chose on it: what a row that doesn't say gets.
     chosen: Access,
     profiles: Vec<String>,
+    fields: Fields,
+    /// Whether the fields are shown.
+    shown: bool,
     focus: StartFocus,
     saved: Option<Vec<Saved>>,
     scroll: Scroll,
@@ -453,7 +569,7 @@ impl Start {
             let _ = read.send(connect::profile_names().await);
         };
         let _task = spawn_until_cancelled(tasks.0.root_token(), Lost::Query, names);
-        let (asks, unsigned_only) = (opts.clone(), opts.no_sign_request);
+        let asks = opts.clone();
         let connect = move |wanted, gate: HelperGate| -> Attempt {
             let (opts, log, retrier) = (asks.clone(), log.clone(), retrier.clone());
             Box::pin(connect::checked(opts, wanted, log, retrier, gate.pass()))
@@ -464,7 +580,7 @@ impl Start {
             usual_profile: connect::usual_profile(),
             connect: Box::new(connect),
         };
-        let start = Self::over(sources, unsigned_only, keymap, viewport);
+        let start = Self::over(sources, &opts, keymap, viewport);
         let mut start = Start {
             _readings: Some(tasks),
             ..start
@@ -479,29 +595,27 @@ impl Start {
     /// tokio runtime.
     pub(crate) fn open_first(&mut self, text: String) {
         self.text.replace(text);
-        self.open(None);
+        self.open();
     }
 
     pub(crate) fn over(
         sources: Sources,
-        unsigned_only: bool,
+        opts: &GlobalOpts,
         keymap: Keymap,
         viewport: StartViewport,
     ) -> Self {
-        let access = if unsigned_only {
-            Access::Unsigned
-        } else {
-            Access::Usual
-        };
+        let access = Access::of(opts);
         let mut tick = tokio::time::interval_at(Instant::now() + TICK, TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         Start {
             keymap,
-            unsigned_only,
+            unsigned_only: opts.no_sign_request,
             text: LineBox::default(),
             chosen: access.clone(),
             access,
             profiles: Vec::new(),
+            fields: Fields::of(opts),
+            shown: false,
             focus: StartFocus::Box,
             saved: None,
             scroll: Scroll::TOP,
@@ -522,8 +636,26 @@ impl Start {
         self.sources.usual_profile = Some(name.to_owned());
     }
 
+    /// The bucket, or the bucket and the glob.
     pub fn text(&self) -> &LineBox {
         &self.text
+    }
+
+    pub fn text_of(&self, text_box: StartBox) -> &LineBox {
+        match text_box {
+            StartBox::Bucket => &self.text,
+            StartBox::Endpoint => self.fields.endpoint(),
+            StartBox::Region => self.fields.region(),
+        }
+    }
+
+    pub(crate) fn fields(&self) -> &Fields {
+        &self.fields
+    }
+
+    /// Whether the options' fields are shown.
+    pub fn shows_fields(&self) -> bool {
+        self.shown
     }
 
     /// Whether the control has more than one choice.
@@ -540,19 +672,21 @@ impl Start {
         !self.is_connecting() && self.focus == at
     }
 
-    /// Whether `key` types its character into the box, so that an app may let its
-    /// platform compose it: the one decider.
+    /// The text box that has the keys, if one has.
+    pub fn box_with_keys(&self) -> Option<StartBox> {
+        self.focus.text_box().filter(|_| !self.is_connecting())
+    }
+
+    /// Whether `key` types its character into the box that has the keys, so that
+    /// an app may let its platform compose it: the one decider.
     pub fn types_in_box(&self, key: &Key) -> bool {
         let types = matches!(request(key, self.keymap), Some(Edit::Insert(_)));
-        types && self.has_keys(StartFocus::Box)
+        types && self.box_with_keys().is_some()
     }
 
     /// What Copy puts on the clipboard: the one decider.
     pub fn copied(&self) -> Option<String> {
-        if !self.has_keys(StartFocus::Box) {
-            return None;
-        }
-        self.text.selected_text()
+        self.text_of(self.box_with_keys()?).selected_text()
     }
 
     pub(crate) fn access(&self) -> &Access {
@@ -620,6 +754,19 @@ impl Start {
                 helper: !matches!(connecting.helper, HelperStage::None { .. }),
             },
         }
+    }
+
+    /// The control that the refusal which is shown leads to, if one is and does.
+    pub fn remedy(&self) -> Option<Remedy> {
+        match &self.state {
+            State::Choosing(Some(refusal)) => refusal.remedy(self.sign_in_changes()).map(Remedy),
+            State::Choosing(None) | State::Connecting(_) => None,
+        }
+    }
+
+    /// [`Self::remedy`], for the words.
+    pub(crate) fn remedy_kind(&self) -> Option<connect::Remedy> {
+        self.remedy().map(|Remedy(remedy)| remedy)
     }
 
     pub(crate) fn list_at(&self) -> ListAt {
@@ -728,7 +875,7 @@ impl Start {
         self.tick.poll_tick(cx).map(|_| Input::Tick)
     }
 
-    /// Apply `input`: S1 to S19 of ARCHITECTURE.md § The start screen §
+    /// Apply `input`: S1 to S23 of ARCHITECTURE.md § The start screen §
     /// States. Must be called inside a tokio runtime.
     pub fn apply(&mut self, input: Input) -> Flow {
         let before = self.action();
@@ -748,10 +895,14 @@ impl Start {
         match input {
             Input::Key { key, held } => return self.on_key(key, held),
             Input::Click(target) => self.on_click(target),
-            Input::Text(act) => {
-                if !self.is_connecting() {
-                    self.focus = StartFocus::Box;
-                    let applied = self.text.act(act);
+            Input::Text(text_box, act) => {
+                if !self.is_connecting() && self.has(text_box.focus()) {
+                    self.focus = text_box.focus();
+                    let applied = match text_box {
+                        StartBox::Bucket => self.text.act(act),
+                        StartBox::Endpoint => self.fields.act(Field::Endpoint, act),
+                        StartBox::Region => self.fields.act(Field::Region, act),
+                    };
                     return self.on_outcome(edited(applied));
                 }
             }
@@ -786,9 +937,9 @@ impl Start {
             match key.code {
                 _ if key.is_ctrl_c() => return Flow::Quit,
                 KeyCode::Esc => self.stop(),
-                // Pasted into the box, after a line end that opened it, it is
-                // text that comes too late.
-                KeyCode::Char('q') if self.focus != StartFocus::Box => return Flow::Quit,
+                // Pasted into a box, after a line end that opened the bucket, it
+                // is text that comes too late.
+                KeyCode::Char('q') if self.focus.text_box().is_none() => return Flow::Quit,
                 _ => {}
             }
             return Flow::Continue;
@@ -796,9 +947,20 @@ impl Start {
         if key.code == KeyCode::Enter && held == Held::Yes {
             return Flow::Continue;
         }
-        let list = self.list_at();
-        let outcome = handle_key(&mut self.focus, &mut self.text, list, self.keymap, key);
+        let board = Board {
+            list: self.list_at(),
+            has_remedy: self.remedy().is_some(),
+            text: &mut self.text,
+            fields: &mut self.fields,
+            shown: self.shown,
+        };
+        let outcome = handle_key(&mut self.focus, board, self.keymap, key);
         self.on_outcome(outcome)
+    }
+
+    /// Whether `at` is there: a field is only while the fields are shown.
+    fn has(&self, at: StartFocus) -> bool {
+        self.shown || !matches!(at, StartFocus::Field(_))
     }
 
     fn on_outcome(&mut self, outcome: KeyOutcome) -> Flow {
@@ -810,14 +972,14 @@ impl Start {
                     return Flow::Copy(text);
                 }
             }
-            KeyOutcome::Open => self.open(None),
+            KeyOutcome::Open => self.open(),
             KeyOutcome::OpenRow => {
-                if let Some(place) = self.take_row() {
-                    self.open(Some(place));
+                if self.take_row() {
+                    self.open();
                 }
             }
             KeyOutcome::EditRow => {
-                if self.take_row().is_some() {
+                if self.take_row() {
                     self.focus = StartFocus::Box;
                 }
             }
@@ -826,6 +988,13 @@ impl Start {
                 self.scroll_list(|scroll, len, height| scroll.moved(step, len, height));
             }
             KeyOutcome::Change(turn) => self.change(turn),
+            KeyOutcome::Show(shown) => self.shown = shown,
+            KeyOutcome::Turn(field, turn) => self.turn(field, turn),
+            KeyOutcome::Remedy => {
+                if let Some(remedy) = self.remedy() {
+                    self.follow(remedy);
+                }
+            }
             KeyOutcome::Quit => return Flow::Quit,
         }
         Flow::Continue
@@ -844,10 +1013,52 @@ impl Start {
             Target::Row(SavedRef(index)) => {
                 self.focus = StartFocus::List;
                 self.scroll_list(|scroll, len, height| scroll.select(index, len, height));
-                if let Some(place) = self.take_row() {
-                    self.open(Some(place));
+                if self.take_row() {
+                    self.open();
                 }
             }
+            Target::Options => {
+                self.focus = StartFocus::Options;
+                self.shown = !self.shown;
+            }
+            Target::Field(field) | Target::Turn(field, _)
+                if !self.has(StartFocus::Field(field)) => {}
+            Target::Field(field) => self.focus = StartFocus::Field(field),
+            Target::Turn(field, turn) => {
+                self.focus = StartFocus::Field(field);
+                self.turn(field, turn);
+            }
+            // The words may have changed since they were drawn.
+            Target::Remedy(remedy) if Some(&remedy) != self.remedy().as_ref() => {}
+            Target::Remedy(remedy) => self.follow(remedy),
+        }
+    }
+
+    /// S22: give the keys to the control that a refusal names. An endpoint is
+    /// put in its field, where the person sees whom they agree to ask, and
+    /// nothing is opened with it.
+    fn follow(&mut self, Remedy(remedy): Remedy) {
+        let field = match remedy {
+            connect::Remedy::SignIn => {
+                self.focus = StartFocus::SignIn;
+                return;
+            }
+            connect::Remedy::Endpoint => Field::Endpoint,
+            connect::Remedy::Region => Field::Region,
+            connect::Remedy::BucketIn => Field::BucketIn,
+            connect::Remedy::UsePlace(place) => {
+                self.fields.offer(&place);
+                self.state = State::Choosing(None);
+                Field::Endpoint
+            }
+        };
+        self.shown = true;
+        self.focus = StartFocus::Field(field);
+    }
+
+    fn turn(&mut self, field: Field, turn: Turn) {
+        if self.fields.turn(field, turn) {
+            self.state = State::Choosing(None);
         }
     }
 
@@ -862,7 +1073,7 @@ impl Start {
         match action {
             Action::Open => {
                 self.focus = StartFocus::Box;
-                self.open(None);
+                self.open();
             }
             Action::Stop => self.stop(),
         }
@@ -874,24 +1085,20 @@ impl Start {
     }
 
     fn change(&mut self, turn: Turn) {
-        let choices = self.choices();
-        let at = choices.iter().position(|c| *c == self.access).unwrap_or(0);
-        let to = match turn {
-            Turn::Previous => (at + choices.len() - 1) % choices.len(),
-            Turn::Next => (at + 1) % choices.len(),
-        };
-        if to != at
-            && let Some(access) = choices.into_iter().nth(to)
-        {
+        let access = turn.of(&self.choices(), &self.access);
+        if access != self.access {
             self.chosen = access.clone();
             self.access = access;
             self.state = State::Choosing(None);
         }
     }
 
-    /// Put the selected row's text and sign-in in place, and say where it was.
-    fn take_row(&mut self) -> Option<Place> {
-        let row = self.row(self.scroll.selected)?;
+    /// Put the selected row's text and sign-in in place, and expect the store
+    /// that it was at. Whether there is one.
+    fn take_row(&mut self) -> bool {
+        let Some(row) = self.row(self.scroll.selected) else {
+            return false;
+        };
         let (text, place) = (row.text(), row.place.clone());
         // One that doesn't say must not get what an earlier row put there.
         let access = row.access.clone().unwrap_or_else(|| self.chosen.clone());
@@ -901,29 +1108,39 @@ impl Start {
         } else {
             access
         };
+        self.fields.take_row(place, &self.access);
         self.state = State::Choosing(None);
-        Some(place)
+        true
     }
 
-    /// Open what the box has, with what the control shows. `was_at` is where a
-    /// picked row was.
-    fn open(&mut self, was_at: Option<Place>) {
-        let Ok(arg) = split_pattern(self.text.value()) else {
-            self.focus = StartFocus::Box;
-            self.state = State::Choosing(Some(Refusal::NothingNamed));
-            return;
+    /// What the text and the fields ask for, or why they ask for nothing.
+    fn wanted(&self) -> Result<Wanted, Refusal> {
+        let arg = split_pattern(self.text.value()).map_err(|_no_bucket| Refusal::NothingNamed)?;
+        Ok(Wanted {
+            settings: self.fields.read()?,
+            access: self.access.clone(),
+            was_at: self.fields.expects(&arg.bucket).cloned(),
+            arg,
+        })
+    }
+
+    /// Open what the box has, with what the control and the fields show.
+    fn open(&mut self) {
+        let wanted = match self.wanted() {
+            Ok(wanted) => wanted,
+            Err(refusal) => {
+                self.focus = StartFocus::Box;
+                self.state = State::Choosing(Some(refusal));
+                return;
+            }
         };
-        let bucket = arg.bucket.clone();
+        self.fields.agree(&self.access);
+        let bucket = wanted.arg.bucket.clone();
         let (reached, at_helper) = oneshot::channel();
         let (open, may_run) = oneshot::channel();
         let gate = HelperGate {
             reached,
             open: may_run,
-        };
-        let wanted = Wanted {
-            arg,
-            access: self.access.clone(),
-            was_at,
         };
         let attempt = (self.sources.connect)(wanted, gate);
         let (tell, answer) = oneshot::channel();

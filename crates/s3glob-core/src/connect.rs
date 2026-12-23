@@ -14,12 +14,13 @@ use aws_config::{ConfigLoader, SdkConfig};
 use aws_credential_types::provider::SharedCredentialsProvider;
 use aws_runtime::env_config::file::EnvConfigFiles;
 use aws_sdk_s3::Client;
-use aws_sdk_s3::config::endpoint::{DefaultResolver, Params, ResolveEndpoint as _};
+use aws_sdk_s3::config::endpoint::{DefaultResolver, Params, ParamsBuilder, ResolveEndpoint as _};
 use aws_sdk_s3::config::{BehaviorVersion, Region};
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use aws_types::os_shim_internal::{Env, Fs};
 use futures_util::FutureExt as _;
 use tracing::debug;
+use url::Url;
 
 use crate::app::driver::Config;
 use crate::app::line_edit::Keymap;
@@ -31,9 +32,10 @@ use crate::options::{GlobalOpts, PatternArg};
 use crate::query_log::Place;
 use crate::retry::RetryError;
 use crate::session::Clock;
+use crate::settings::{Endpoint, PLAIN_REGION, Settings};
 use crate::{bucket, credential_process, platform_tls, retry};
 use refusal::Asked;
-pub(crate) use refusal::Refusal;
+pub(crate) use refusal::{BadEndpoint, Refusal, Remedy};
 
 mod refusal;
 
@@ -267,7 +269,10 @@ async fn create_s3_client(
         helper: _,
         profiles: _,
     } = load_config(opts, &Access::of(opts)).await;
-    let (client, endpoint) = build_s3_client(&config, opts.force_path_style);
+    // The command line has no other way to say it.
+    let build =
+        |config: &SdkConfig| build_s3_client(config, &Endpoint::AsSet, opts.force_path_style);
+    let (client, endpoint) = build(&config);
 
     let bucket_region = match head(&client, bucket, retrier).await {
         Ok(()) => return Ok((client, endpoint)),
@@ -275,7 +280,7 @@ async fn create_s3_client(
             .ok_or_else(|| anyhow!(err).context("failed to extract bucket region"))?,
     };
     let config = in_region(config, bucket_region);
-    Ok(build_s3_client(&config, opts.force_path_style))
+    Ok(build(&config))
 }
 
 async fn head(
@@ -305,6 +310,8 @@ fn in_region(config: SdkConfig, region: Region) -> SdkConfig {
 pub(crate) struct Wanted {
     pub(crate) arg: PatternArg,
     pub(crate) access: Access,
+    /// What the fields say, which counts over the options.
+    pub(crate) settings: Settings,
     /// Where the log says that a picked search was. It is only compared.
     pub(crate) was_at: Option<Place>,
 }
@@ -327,8 +334,10 @@ pub(crate) async fn checked(
     let Wanted {
         arg,
         access,
+        settings,
         was_at,
     } = wanted;
+    let opts = opts.with(&settings);
     let Loaded {
         config,
         helper,
@@ -341,13 +350,18 @@ pub(crate) async fn checked(
             profile: Some(name.to_owned()),
         });
     }
-    let (client, endpoint) = build_s3_client(&config, opts.force_path_style);
-    let place = resolved(&opts, &config, endpoint.as_deref(), &arg.bucket)?;
+    let build =
+        |config: &SdkConfig| build_s3_client(config, &settings.endpoint, opts.force_path_style);
+    let (client, endpoint) = build(&config);
+    let Resolved {
+        place,
+        bucket_in_host,
+    } = resolved(&settings, &config, endpoint.as_deref(), &arg.bucket)?;
     if let Some(was_at) = was_at
         && was_at.endpoint() != place.endpoint()
     {
         return Err(Refusal::OtherEndpoint {
-            was: was_at.endpoint().map(str::to_owned),
+            was: was_at,
             now: place.endpoint().map(str::to_owned),
         });
     }
@@ -376,12 +390,13 @@ pub(crate) async fn checked(
         uri: format!("s3://{}/{lead}", arg.bucket),
         access: &access,
         endpoint: place.endpoint(),
+        bucket_in_host,
     };
     if !refused.was_refused() {
         return Err(Refusal::of(&refused, &asked));
     }
     let (client, endpoint) = match region_of(&refused) {
-        Some(region) => build_s3_client(&in_region(config, region), opts.force_path_style),
+        Some(region) => build(&in_region(config, region)),
         None => (client, endpoint),
     };
     let first = PageRequest {
@@ -417,70 +432,109 @@ pub(crate) async fn checked(
     Ok(Connected::new(bucket, arg, access, opts, log))
 }
 
-/// Where `bucket` is, once the SDK's own resolver has taken the endpoint that
-/// is set and then the name. The endpoint is asked about with a plain bucket in
-/// a plain region, so that only it can be at fault. Each that passes has a
-/// host, and so a place.
+/// Where a request for a bucket goes.
+struct Resolved {
+    place: Place,
+    /// Whether the bucket's name is part of a host name that isn't AWS's.
+    bucket_in_host: bool,
+}
+
+/// Where `bucket` is, once the SDK's own resolver has taken the endpoint, the
+/// region and the name. Each is asked about with the others plain, so that only
+/// it can be at fault. An endpoint that passes has a host, and so a place.
 fn resolved(
-    opts: &GlobalOpts,
+    settings: &Settings,
     config: &SdkConfig,
     endpoint: Option<&str>,
     bucket: &str,
-) -> Result<Place, Refusal> {
-    let resolves = |bucket: &str, region: &str| -> Result<(), String> {
-        let params = Params::builder()
-            .bucket(bucket)
-            .region(region)
-            .force_path_style(opts.force_path_style)
-            .use_fips(config.use_fips().unwrap_or(false))
-            .use_dual_stack(config.use_dual_stack().unwrap_or(false))
-            .set_endpoint(endpoint.map(str::to_owned))
-            .build()
-            .map_err(|err| err.to_string())?;
+) -> Result<Resolved, Refusal> {
+    let fips = config.use_fips().unwrap_or(false);
+    let dual_stack = config.use_dual_stack().unwrap_or(false);
+    let resolves = |params: ParamsBuilder| -> Result<String, String> {
+        let params = params.build().map_err(|err| err.to_string())?;
         match DefaultResolver::new()
             .resolve_endpoint(&params)
             .now_or_never()
         {
-            Some(Ok(_)) => Ok(()),
+            Some(Ok(found)) => Ok(found.url().to_owned()),
             Some(Err(err)) => Err(err.to_string()),
             None => Err("the SDK's resolver waits".to_owned()),
         }
     };
+    let asked = |bucket: &str, region: &str| {
+        Params::builder()
+            .bucket(bucket)
+            .region(region)
+            .force_path_style(settings.path_style)
+            .use_fips(fips)
+            .use_dual_stack(dual_stack)
+            .set_endpoint(endpoint.map(str::to_owned))
+    };
+    let bad_endpoint = || {
+        Refusal::BadEndpoint(match &settings.endpoint {
+            _ if fips && endpoint.is_some() => BadEndpoint::Fips,
+            Endpoint::Typed(_) => BadEndpoint::Typed,
+            Endpoint::AsSet | Endpoint::Aws => BadEndpoint::Set,
+        })
+    };
     // Its error quotes the endpoint, which can hold a password.
-    resolves("bucket", "us-east-1").map_err(|_quotes| Refusal::BadEndpoint)?;
-    resolves(bucket, &opts.region).map_err(|detail| Refusal::BadName {
+    resolves(asked(PLAIN_BUCKET, PLAIN_REGION)).map_err(|_quotes| bad_endpoint())?;
+    // With the bucket in the path the SDK takes a region with a dot in it, and
+    // so another host.
+    let of_region = Params::builder().bucket(PLAIN_BUCKET);
+    resolves(of_region.region(&settings.region)).map_err(|_detail| Refusal::BadRegion {
+        region: settings.region.clone(),
+    })?;
+    let url = resolves(asked(bucket, &settings.region)).map_err(|detail| Refusal::BadName {
         bucket: bucket.to_owned(),
         detail,
     })?;
-    Place::of(&BucketIdentity {
+    let place = Place::of(&BucketIdentity {
         name: bucket.to_owned(),
         region: None,
         endpoint: endpoint.map(str::to_owned),
+    });
+    let host = |url: &str| Some(Url::parse(url).ok()?.host_str()?.to_owned());
+    Ok(Resolved {
+        place: place.ok_or_else(bad_endpoint)?,
+        bucket_in_host: endpoint.is_some_and(|endpoint| host(endpoint) != host(&url)),
     })
-    .ok_or(Refusal::BadEndpoint)
 }
 
-/// The client, and the bucket identity's endpoint label.
+/// A name that every store could have.
+const PLAIN_BUCKET: &str = "bucket";
+
+/// The client, and the bucket identity's endpoint label: the one decider for
+/// which endpoint is used. It is given to S3's client alone, and last, since the
+/// loader of the settings would let the environment's win over a typed one.
 fn build_s3_client(
     config: &aws_config::SdkConfig,
+    endpoint: &Endpoint,
     force_path_style: bool,
 ) -> (Client, Option<String>) {
-    let endpoint = s3_endpoint_url(config);
     let mut client = aws_sdk_s3::config::Builder::from(config)
         .force_path_style(force_path_style)
         // Every call retries through `retry::Retrier`, which also adapts
         // parallelism to throttling; SDK retries would hide throttling
         // from it.
         .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled());
-    if let Some(endpoint) = &endpoint {
+    let used = match endpoint {
+        Endpoint::AsSet => s3_endpoint_url(config),
+        Endpoint::Aws => {
+            client.set_endpoint_url(None);
+            None
+        }
+        Endpoint::Typed(url) => Some(url.whole().to_owned()),
+    };
+    if let Some(used) = &used {
         // So that the label is what is used.
-        client = client.endpoint_url(endpoint);
+        client = client.endpoint_url(used);
     }
-    (Client::from_conf(client.build()), endpoint)
+    (Client::from_conf(client.build()), used)
 }
 
-/// The endpoint that is set for S3, which the client is given, and the bucket's
-/// identity; `None` means AWS's own.
+/// The endpoint that the environment or the profile sets for S3; `None` means
+/// AWS's own.
 ///
 /// This repeats the precedence the
 /// SDK's S3 config builder applies to `config` when this was written (an

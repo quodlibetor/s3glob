@@ -31,6 +31,7 @@ pub mod query_log;
 pub mod retry;
 pub mod run_control;
 pub mod session;
+mod settings;
 pub mod spawn;
 pub mod stderr_capture;
 pub mod stop;

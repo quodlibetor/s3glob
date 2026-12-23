@@ -5,15 +5,15 @@
 use assert_fs::TempDir;
 use ratatui::buffer::Cell;
 use ratatui::layout::{Position, Rect, Size};
-use ratatui::style::Modifier;
+use ratatui::style::{Color, Modifier};
 
 use super::*;
 use crate::tui::line_view::Columns;
 use crate::tui::screen::viewport;
 use crate::tui::start::{Input as StartInput, StartScreen, viewport as start_viewport};
 use s3glob::app::agreement::{
-    At, BUCKET_NOW, Drawn, Facts, Shows, Text, Which, agrees, hints_in, shows_every_character,
-    value,
+    At, BUCKET_NOW, Drawn, Facts, Shows, Text, Which, agrees, hints_in, options_value,
+    shows_every_character, value,
 };
 use s3glob::app::driver::Viewport;
 use s3glob::app::line_edit::Keymap;
@@ -25,7 +25,7 @@ use s3glob::app::start::{self, Start, StartFocus, StartViewport};
 const SIZE: Size = Size::new(240, 17);
 
 /// Low enough that the searches scroll.
-const START_SIZE: Size = Size::new(240, 11);
+const START_SIZE: Size = Size::new(240, 12);
 
 /// What a terminal shows: the cells, and its cursor.
 struct Seen {
@@ -232,7 +232,71 @@ fn facts(seen: &Seen) -> Facts {
             facts.keys.extend(has_keys);
         }
     }
+    options(seen, &mut facts);
     facts
+}
+
+/// Read the options of a start screen, which are in no frame and at this width
+/// in one row. A `>` before one says that it has the keys.
+fn options(seen: &Seen, facts: &mut Facts) {
+    let area = seen.cells.area;
+    let row = |y| seen.words(0..area.width, y);
+    let is_options = |y: &u16| {
+        row(*y)
+            .chars()
+            .skip(4)
+            .collect::<String>()
+            .starts_with(status::OPTIONS)
+    };
+    let Some(y) = (0..area.height).find(is_options) else {
+        return;
+    };
+    let line = row(y);
+    let shown = cell(&seen.cells, 2, y) == "▾";
+    let keys = |x: u16| cell(&seen.cells, x - 1, y) == ">";
+    let at = At::Start(StartFocus::Options);
+    if keys(2) {
+        facts.keys.push(at);
+    }
+    let after = 4 + u16::try_from(status::OPTIONS.len()).unwrap();
+    if !shown {
+        let words = seen.words(after..area.width, y);
+        facts.values.push((at, options_value(words.trim(), false)));
+        return;
+    }
+    facts.values.push((at, options_value("", true)));
+    let connecting = facts.values.iter().any(|(_, word)| word == "Stop");
+    for field in start::Field::ALL {
+        let label = format!("{} ", status::field_label(field));
+        let before = line[..line.find(&label).unwrap()].chars().count();
+        let x = u16::try_from(before).unwrap();
+        let at = At::Start(StartFocus::Field(field));
+        if keys(x) {
+            facts.keys.push(at);
+        }
+        let from = x + u16::try_from(label.len()).unwrap() + 1;
+        let ends = if field.text_box().is_some() {
+            "]"
+        } else {
+            "▸"
+        };
+        let end = (from..area.width).find(|x| cell(&seen.cells, *x, y) == ends);
+        let end = end.unwrap();
+        if field.text_box().is_some() {
+            let mut text = seen.text(Position::new(from, y), end);
+            // What it means while it is empty is dim, as all is while a bucket
+            // is opened. Then only what nobody types there tells.
+            let dim = seen.cells[(from, y)].fg == Color::DarkGray
+                && (!connecting || field == start::Field::Endpoint);
+            if dim && text.value == status::field_empty(field) {
+                text.value.clear();
+            }
+            facts.texts.push((at, text));
+        } else {
+            let words = seen.words(from - 1..end + 1, y);
+            facts.values.push((at, value_in(&words, ['◂', '▸'])));
+        }
+    }
 }
 
 /// Read the sheet's fields, and say which has the keys: its label is bold.

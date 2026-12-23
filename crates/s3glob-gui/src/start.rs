@@ -11,12 +11,12 @@ use s3glob::app::driver::Held;
 use s3glob::app::key::Key;
 use s3glob::app::line_edit::LineBox;
 use s3glob::app::scroll::Scroll;
-use s3glob::app::start::{Flow, Input, Start, StartFocus, StartViewport, Target};
+use s3glob::app::start::{Field, Flow, Input, Start, StartBox, StartViewport, Target};
 use s3glob::connect::Connected;
 use s3glob::session::Clock;
 
 use crate::clipboard;
-use crate::draw::start::{self as draw, Part, Room};
+use crate::draw::start::{self as draw, Part, Room, TextBoxes};
 use crate::list::{List, Scrolls, Shape};
 use crate::page::{self, BoxAct, Feed, Page, Wires};
 use crate::shell::{Exit, Host};
@@ -58,7 +58,7 @@ pub struct StartScreen {
     /// The room of the last frame, and where the list is in it.
     room: Room,
     list: List,
-    text_box: Entity<TextBox>,
+    text_boxes: TextBoxes,
     wires: Wires,
 }
 
@@ -78,7 +78,11 @@ impl StartScreen {
             open,
             room: Room::new(window.scale_factor()),
             list: List::default(),
-            text_box: page::text_box((), cx),
+            text_boxes: TextBoxes {
+                bucket: page::text_box(StartBox::Bucket, cx),
+                endpoint: page::text_box(StartBox::Endpoint, cx),
+                region: page::text_box(StartBox::Region, cx),
+            },
             wires: Wires::new(Feed::Loop, window, cx),
         }
     }
@@ -141,31 +145,36 @@ impl StartScreen {
 }
 
 impl Page for StartScreen {
-    type Box = ();
-    const BOXES: &'static [()] = &[()];
+    type Box = StartBox;
+    const BOXES: &'static [StartBox] = &[StartBox::Bucket, StartBox::Endpoint, StartBox::Region];
 
     fn wires(&self) -> &Wires {
         &self.wires
     }
 
-    fn text_box(&self, (): ()) -> &Entity<TextBox> {
-        &self.text_box
+    fn text_box(&self, id: StartBox) -> &Entity<TextBox> {
+        self.text_boxes.get(id)
     }
 
-    fn content(&self, (): ()) -> Option<Content> {
-        let has_keys = self.box_with_keys().is_some();
+    fn content(&self, id: StartBox) -> Option<Content> {
+        let line = self.line(id)?;
+        let has_keys = self.box_with_keys() == Some(id);
         // While a bucket is being opened, an input method would compose into a
         // box that drops the text.
         let types = !self.start.is_connecting();
-        Some(page::content(self.start.text(), has_keys, types))
+        Some(page::content(line, has_keys, types))
     }
 
-    fn line(&self, (): ()) -> Option<&LineBox> {
-        Some(self.start.text())
+    fn line(&self, id: StartBox) -> Option<&LineBox> {
+        let shown = match id {
+            StartBox::Bucket => true,
+            StartBox::Endpoint | StartBox::Region => self.start.shows_fields(),
+        };
+        shown.then(|| self.start.text_of(id))
     }
 
-    fn box_with_keys(&self) -> Option<()> {
-        self.start.has_keys(StartFocus::Box).then_some(())
+    fn box_with_keys(&self) -> Option<StartBox> {
+        self.start.box_with_keys()
     }
 
     fn types_in_box(&self, key: &Key) -> bool {
@@ -202,10 +211,14 @@ impl Page for StartScreen {
         self.send(Input::Key { key, held }, window, cx);
     }
 
-    fn on_box(&mut self, (): (), act: BoxAct, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_box(&mut self, id: StartBox, act: BoxAct, window: &mut Window, cx: &mut Context<Self>) {
         let input = match act {
-            BoxAct::Press => Input::Click(Target::Box),
-            BoxAct::Text(act) => Input::Text(act),
+            BoxAct::Press => Input::Click(match id {
+                StartBox::Bucket => Target::Box,
+                StartBox::Endpoint => Target::Field(Field::Endpoint),
+                StartBox::Region => Target::Field(Field::Region),
+            }),
+            BoxAct::Text(act) => Input::Text(id, act),
         };
         self.send(input, window, cx);
     }
@@ -241,11 +254,12 @@ impl Render for StartScreen {
         let look = Rc::new(draw::Look {
             paint: crate::draw::Paint::new(window, cx),
             room: self.room,
+            window_width: window.viewport_size().width,
             hooks: draw::Hooks {
                 start: read,
                 drew: Rc::new(drew),
                 clicked: Rc::new(clicked),
-                text_box: self.text_box.clone(),
+                text_boxes: self.text_boxes.clone(),
                 focus: self.wires.focus.clone(),
                 searches: self.list.handle().clone(),
             },
@@ -276,7 +290,7 @@ impl StartScreen {
         cx.notify();
     }
 
-    pub(crate) fn the_box(&self) -> Entity<TextBox> {
-        self.text_box.clone()
+    pub(crate) fn the_box(&self, id: StartBox) -> Entity<TextBox> {
+        self.text_boxes.get(id).clone()
     }
 }

@@ -7,7 +7,9 @@ use gpui::{
     ScrollDelta, ScrollEvent, Window, point,
 };
 use s3glob::app::line_edit::Keymap;
-use s3glob::app::start::{Input as StartInput, Start, StartFocus, StartViewport, Target};
+use s3glob::app::start::{
+    Field as Setting, Input as StartInput, Start, StartBox, StartFocus, StartViewport, Target,
+};
 use s3glob::app::testing::{Attempted, LOG, START_NOW, StartProbe, at, count_of_refusals, start};
 use s3glob::session::ListedAt;
 
@@ -15,6 +17,8 @@ use super::text::{SYSTEMS, struck};
 use super::*;
 use crate::start::StartScreen;
 use crate::text_box::TextBox;
+
+mod options;
 
 const LINUX: OperatingSystem = OperatingSystem::Linux;
 const PROFILES: [&str; 2] = ["company-production-administrator", "work"];
@@ -206,7 +210,7 @@ impl Choosing {
         act: impl FnOnce(&mut TextBox, &mut Window, &mut Context<TextBox>) -> R,
     ) -> R {
         let screen = self.screen();
-        let the_box = screen.read_with(&self.cx, |screen, _| screen.the_box());
+        let the_box = screen.read_with(&self.cx, |screen, _| screen.the_box(StartBox::Bucket));
         let done = self
             .cx
             .update(|window, cx| the_box.update(cx, |this, cx| act(this, window, cx)));
@@ -258,6 +262,7 @@ async fn the_start_screen_is_drawn() {
             "(Previous)",
             "AWS default",
             "(Next)",
+            "(Options: endpoint, region)",
             "Recent searches · 5",
             "logs/2026-*/*.gz  42 matches · ran 1h ago",
             &format!("{GOES}  24 matches · ran 2h ago · no credentials"),
@@ -276,10 +281,12 @@ async fn the_start_screen_is_drawn() {
     window.strike("right");
     assert_eq!(window.lines()[3], PROFILES[0]);
     window.strike("tab");
+    assert_eq!(Seen::of(&mut window.cx).focused(), "options");
+    window.strike("tab");
     assert_eq!(Seen::of(&mut window.cx).focused(), "open");
     window.strike("tab down");
     assert_eq!(Seen::of(&mut window.cx).focused(), "searches");
-    assert!(window.lines()[7].starts_with(&format!("> {GOES}")));
+    assert!(window.lines()[8].starts_with(&format!("> {GOES}")));
     assert_eq!(
         window.foot(),
         ["↑↓ j k: move · Enter or click: open this search · e: edit · Esc: back · q quit"]
@@ -358,7 +365,7 @@ async fn a_list_with_no_rows_says_why_and_none_is_not_there() {
     let mut window = with(LINUX, Some(""), false, pending()).await;
     let lines = window.lines();
     assert_eq!(
-        lines[5..],
+        lines[6..],
         [
             "Recent searches · 0",
             "No searches yet: they show here once one has matched something",
@@ -374,6 +381,7 @@ async fn a_list_with_no_rows_says_why_and_none_is_not_there() {
             "[]",
             "(Open)",
             "no credentials",
+            "(Options: endpoint, region)",
             "Enter: open what you type · Tab: sign in"
         ]
     );
@@ -482,7 +490,7 @@ async fn a_click_is_on_what_is_under_the_pointer_here() {
     assert_eq!(window.text(), GOES);
     assert_eq!(access(&mut window), "no credentials");
     // The row that was picked shows it, and nothing that is clicked now acts.
-    assert!(window.lines()[7].starts_with(&format!("> {GOES}")));
+    assert!(window.lines()[8].starts_with(&format!("> {GOES}")));
     for part in ["search-0", "next", "bucket"] {
         window.click(part);
         assert!(window.attempted().is_none(), "{part}");

@@ -1,0 +1,392 @@
+//! What the start screen's options ask for, over the real SDK: which endpoint is
+//! used and how, and that a store which only the log named hears nothing before
+//! the person has agreed to it.
+
+use assert2::check;
+use aws_sdk_s3::presigning::PresigningConfig;
+
+use super::*;
+use crate::app::driver::Held;
+use crate::app::input::KeyClass;
+use crate::app::line_edit::TextAct;
+use crate::app::start::{
+    Field, Flow, Input, Start, StartBox, StartConfig, StartViewport, Target, Turn,
+};
+use crate::app::status;
+use crate::app::testing::Chars;
+
+/// The endpoints of [`uris_of_a_child`], one a line.
+const ENDPOINTS: &str = "TEST_ENDPOINTS";
+
+/// Where a client that is given each of the endpoints would send a request,
+/// which nothing does.
+#[tokio::test]
+async fn uris_of_a_child() {
+    let Ok(endpoints) = std::env::var(ENDPOINTS) else {
+        return;
+    };
+    let config = load_config(&options(&[]), &Access::Usual).await.config;
+    let soon = PresigningConfig::expires_in(Duration::from_secs(60)).unwrap();
+    let mut said = Vec::new();
+    for word in endpoints.lines() {
+        let used = match endpoint(word) {
+            Endpoint::Typed(url) => Endpoint::Typed(url.usable().unwrap()),
+            other @ (Endpoint::AsSet | Endpoint::Aws) => other,
+        };
+        for path_style in [false, true] {
+            let (client, label) = build_s3_client(&config, &used, path_style);
+            let request = client.get_object().bucket("bkt").key("k");
+            let request = request.presigned(soon.clone()).await.unwrap();
+            let uri = request.uri().split('?').next().unwrap();
+            said.push(format!("{uri} {}", label.unwrap_or_default()));
+        }
+    }
+    std::fs::write(std::env::var_os("TEST_SAID").unwrap(), said.join("\n")).unwrap();
+}
+
+/// Over both variables and the profile's.
+#[tokio::test]
+async fn a_typed_endpoint_wins() {
+    const SET: &str = "http://set.example:1";
+    let of_profile = format!("[default]\nendpoint_url = {SET}\n");
+    let of_s3 = format!("[default]\nservices = s\n[services s]\ns3 =\n  endpoint_url = {SET}\n");
+    let typed = "http://typed.example:2/store";
+    for (config, env, set) in [
+        ("", vec![("AWS_ENDPOINT_URL_S3", SET)], true),
+        ("", vec![("AWS_ENDPOINT_URL", SET)], true),
+        (&of_profile, vec![], true),
+        (&of_s3, vec![], true),
+        ("", vec![], false),
+    ] {
+        let env: Vec<_> = KEYS.into_iter().chain(env).collect();
+        let home = Home::new(config, &env);
+        let asks = [["-", "AWS", typed].join("\n")];
+        let asks = asks.each_ref().map(String::as_str);
+        let said = home
+            .child("options::uris_of_a_child", &[ENDPOINTS], &asks)
+            .await;
+        let said: Vec<&str> = said.lines().map(str::trim_end).collect();
+        let aws = [
+            "https://bkt.s3.us-east-1.amazonaws.com/k",
+            "https://s3.us-east-1.amazonaws.com/bkt/k",
+        ];
+        let as_set = [
+            format!("http://bkt.set.example:1/k {SET}"),
+            format!("http://set.example:1/bkt/k {SET}"),
+        ];
+        let case = format!("{config:?} {env:?}");
+        check!(
+            said[..2] == if set { as_set } else { aws.map(str::to_owned) },
+            "{case}"
+        );
+        check!(said[2..4] == aws, "{case}");
+        check!(
+            said[4] == format!("http://bkt.typed.example:2/store/k {typed}/"),
+            "{case}"
+        );
+        check!(
+            said[5] == format!("http://typed.example:2/store/bkt/k {typed}/"),
+            "{case}"
+        );
+    }
+}
+
+/// With a dot it would be part of the host's name that AWS doesn't choose.
+#[tokio::test]
+async fn a_region_is_one_label() {
+    let store = Store::new(opens).await;
+    let url = store.url();
+    let home = Home::new("", &KEYS);
+    for region in ["a.b", "us east", "evil.example/", "-a", "é"] {
+        for (endpoint, bucket_in) in [
+            ("-", "host"),
+            ("-", "path"),
+            (url.as_str(), "path"),
+            (&url, "host"),
+        ] {
+            let case = Case {
+                endpoint,
+                region,
+                bucket_in,
+                ..Case::of("b")
+            };
+            let said = store.while_it(home.attempt(&case, "0")).await;
+            check!(
+                said.starts_with("BadRegion {"),
+                "{region} {endpoint}: {said}"
+            );
+            check!(
+                said.contains(&format!("“{region}” is not a region")),
+                "{said}"
+            );
+        }
+    }
+    check!(store.heard().is_empty());
+    let case = Case {
+        endpoint: &url,
+        region: "garage",
+        bucket_in: "path",
+        ..Case::of("b")
+    };
+    let said = store.while_it(home.attempt(&case, "0")).await;
+    check!(said == "opened");
+    check!(store.heard()[0].contains("/garage/s3/aws4_request"));
+}
+
+/// What a typed endpoint is refused for, and when the bucket's place in the host
+/// name may be why nothing answers.
+#[tokio::test]
+async fn a_typed_endpoint_is_refused_for_what_is_wrong_with_it() {
+    let home = Home::new("", &KEYS);
+    for (endpoint, bucket_in, reason, says) in [
+        ("http://a b", "path", "BadEndpoint(Typed)", "Type one like"),
+        (
+            "http://127.0.0.1:1",
+            "host",
+            "Unreachable {",
+            "Connection refused",
+        ),
+        (
+            "http://localhost:1",
+            "path",
+            "Unreachable {",
+            "Connection refused",
+        ),
+        (
+            "http://store.invalid:1",
+            "host",
+            "Unreachable {",
+            "Does the bucket go in the path? See Options (Tab)",
+        ),
+    ] {
+        let case = Case {
+            endpoint,
+            bucket_in,
+            ..Case::of("bkt")
+        };
+        let said = home.attempt(&case, "0").await;
+        check!(said.starts_with(reason), "{said}");
+        check!(said.contains(says), "{said}");
+        let asks = endpoint.contains("invalid");
+        check!(said.contains("See Options (Tab)") == asks, "{said}");
+    }
+    // The environment's own is as the person has it.
+    let fips = [("AWS_USE_FIPS_ENDPOINT", "true")];
+    let home = Home::new("", &fips);
+    let case = Case {
+        endpoint: "http://localhost:1",
+        ..Case::of("b")
+    };
+    let said = home.attempt(&case, "0").await;
+    check!(said.starts_with("BadEndpoint(Fips)"), "{said}");
+}
+
+const STEPS: &str = "TEST_STEPS";
+const FLAGS: &str = "TEST_FLAGS";
+
+/// A whole start screen, over the log and the `~/.aws` of its home, that does
+/// each step and waits for what it began. It says the last message.
+#[tokio::test]
+async fn screen_of_a_child() {
+    let (Ok(steps), Ok(flags)) = (std::env::var(STEPS), std::env::var(FLAGS)) else {
+        return;
+    };
+    let said = std::env::var_os("TEST_SAID").unwrap();
+    let mut args = vec!["--max-retries=0"];
+    args.extend(flags.split_whitespace());
+    let opts = options(&args);
+    let config = StartConfig {
+        retrier: new_retrier(&opts).unwrap(),
+        opts,
+        log: Some(PathBuf::from(&said).with_file_name("log")),
+        keymap: Keymap::Linux,
+        first: None,
+    };
+    let mut start = Start::new(config, StartViewport::default());
+    let mut to_read = 2;
+    while to_read > 0 {
+        let input = start.next_input().await;
+        to_read -= usize::from(matches!(input, Input::Saved(_) | Input::Profiles(_)));
+        start.apply(input);
+    }
+    let press = |start: &mut Start, class: KeyClass| {
+        start.apply(Input::Key {
+            key: class.example(),
+            held: Held::No,
+        })
+    };
+    let mut opened = false;
+    for step in steps.split(", ") {
+        let (act, of) = step.split_once(' ').unwrap_or((step, ""));
+        match act {
+            "click" => {
+                let row = start.row_ref(of.parse().unwrap()).unwrap();
+                start.apply(Input::Click(Target::Row(row)));
+            }
+            "edit" => {
+                press(&mut start, KeyClass::Esc);
+                press(&mut start, KeyClass::Down);
+                for _ in 0..of.parse().unwrap() {
+                    press(&mut start, KeyClass::Down);
+                }
+                press(&mut start, KeyClass::E);
+            }
+            "type" => {
+                let at = start.box_with_keys().unwrap();
+                let end = start.text_of(at).cursor();
+                let act = TextAct::Replace {
+                    range: end..end,
+                    text: of.to_owned(),
+                };
+                start.apply(Input::Text(at, act));
+            }
+            "endpoint" => drop(start.apply(Input::Click(Target::Field(Field::Endpoint)))),
+            "clear" => {
+                let act = TextAct::Replace {
+                    range: 0..usize::MAX,
+                    text: String::new(),
+                };
+                start.apply(Input::Text(start.box_with_keys().unwrap(), act));
+            }
+            "enter" => drop(press(&mut start, KeyClass::Enter)),
+            "tab" => drop(press(&mut start, KeyClass::Tab)),
+            "home" => drop(press(&mut start, KeyClass::Home)),
+            "backspace" => drop(press(&mut start, KeyClass::Backspace)),
+            "sign-in" => {
+                start.apply(Input::Click(Target::Change(Turn::Next)));
+                start.apply(Input::Click(Target::Box));
+            }
+            "bucket-in" => {
+                start.apply(Input::Click(Target::Turn(Field::BucketIn, Turn::Next)));
+            }
+            "options" => drop(start.apply(Input::Click(Target::Options))),
+            "undo" => drop(start.apply(Input::Text(StartBox::Endpoint, TextAct::Undo))),
+            _ => unreachable!("{step}"),
+        }
+        while start.is_connecting() && !opened {
+            let input = start.next_input().await;
+            opened = matches!(start.apply(input), Flow::Open(_));
+        }
+    }
+    let lines = status::start_message(&start, &Chars(1), 200);
+    let lines: Vec<String> = lines.into_iter().map(|said| said.words).collect();
+    let text = if opened {
+        "opened".to_owned()
+    } else {
+        lines.join("\n")
+    };
+    std::fs::write(said, text).unwrap();
+}
+
+impl Home {
+    async fn screen(&self, flags: &str, steps: &str) -> String {
+        let asks = [steps, flags];
+        self.child("options::screen_of_a_child", &[STEPS, FLAGS], &asks)
+            .await
+    }
+}
+
+/// A line of the log for a search of `glob` in a bucket that may not be listed.
+fn line_at(endpoint: &str, glob: &str, sign_in: &str) -> String {
+    format!(
+        r#"{{"at":"2026-12-24T16:02:12Z","bucket":"AccessDenied","endpoint":"{endpoint}","glob":"{glob}","matches":1,"end":"complete","sign_in":{sign_in}}}"#
+    )
+}
+
+const WORK: &str = "[profile work]\naws_access_key_id = WORKKEY\naws_secret_access_key = s\n";
+
+/// The rows are at a store that only the log names, and the person's own is
+/// another. Neither hears anything until the person has agreed, and then the
+/// row's hears what is signed as the control says.
+#[tokio::test]
+async fn a_rows_endpoint_waits_for_the_person() {
+    let (ours, theirs) = (
+        Store::new(refuses_by_name).await,
+        Store::new(refuses_by_name).await,
+    );
+    let (our_url, their_url) = (ours.url(), theirs.url());
+    let mut env = KEYS.to_vec();
+    env.push(("AWS_ENDPOINT_URL", &our_url));
+    let home = Home::new(WORK, &env);
+    // The newest is the last, and the list's first.
+    let log = [
+        line_at("http://127.0.0.1:1", "third/*", r#""none""#),
+        line_at(&their_url, "work/*", r#"{"profile":"work"}"#),
+        line_at(&their_url, "public/*", r#""none""#),
+    ];
+    std::fs::write(home.path("log"), log.join("\n") + "\n").unwrap();
+    let (none, env_key, work) = (None, Some("ENVKEY"), Some("WORKKEY"));
+    for (steps, signed) in [
+        ("click 0", vec![]),
+        ("click 0, enter, enter", vec![]),
+        ("click 0, click 0", vec![]),
+        ("click 0, click 1, click 0", vec![]),
+        ("edit 0, enter, enter", vec![]),
+        ("edit 0, home, type x, backspace, enter", vec![]),
+        ("click 0, tab", vec![]),
+        ("click 0, tab, enter", vec![none]),
+        // Offered, it is not yet agreed to.
+        ("click 0, tab, click 1, enter", vec![]),
+        ("click 0, tab, enter, click 0", vec![none, none]),
+        ("click 0, tab, enter, click 1, enter", vec![none]),
+        ("click 0, tab, enter, click 1, options, undo", vec![none]),
+        ("click 0, tab, enter, click 1, tab, enter", vec![none, work]),
+        ("click 0, tab, type /p, enter, click 1, enter", vec![none]),
+        ("click 0, tab, enter, sign-in, enter", vec![none, env_key]),
+        // A slip in what was offered, corrected, is no address of their own.
+        ("click 0, tab, type 1, backspace, click 1", vec![]),
+        ("click 0, tab, backspace, undo, click 1", vec![]),
+        ("click 0, tab, clear, type THEIRS, click 1", vec![]),
+        ("click 0, tab, clear, type THEIRS/p, click 1", vec![]),
+        ("click 0, tab, type 1, click 2, click 1", vec![]),
+        (
+            "click 0, tab, click 2, tab, clear, type THEIRS, click 1",
+            vec![],
+        ),
+        (
+            "click 0, tab, enter, endpoint, type 1, backspace, click 1",
+            vec![none],
+        ),
+        (
+            "click 0, tab, enter, endpoint, type 1, backspace, click 1, tab, enter",
+            vec![none, work],
+        ),
+    ] {
+        let steps = &steps.replace("THEIRS", &their_url);
+        let said = theirs.while_it(ours.while_it(home.screen("", steps))).await;
+        check!(ours.heard().is_empty(), "{steps}: {said}");
+        // Each attempt is a `HEAD` and a listing.
+        let heard = signed_with(&theirs);
+        let heard: Vec<_> = heard.iter().step_by(2).map(Option::as_deref).collect();
+        check!(heard == signed, "{steps}: {said}");
+    }
+}
+
+/// `--no-sign-request` is a promise that no control and no row undoes.
+#[tokio::test]
+async fn nothing_on_the_screen_signs() {
+    let store = Store::new(refuses_by_name).await;
+    let typed = Store::new(refuses_by_name).await;
+    let (url, typed_url) = (store.url(), typed.url());
+    let mut env = KEYS.to_vec();
+    env.push(("AWS_ENDPOINT_URL", &url));
+    let home = Home::new(WORK, &env);
+    // The newest is the last, and the list's first.
+    let log = [
+        line_at(&url, "work/*", r#"{"profile":"work"}"#),
+        line_at(&url, "usual/*", r#""usual""#),
+        line_at("http://127.0.0.1:1", "elsewhere/*", r#""usual""#),
+    ];
+    std::fs::write(home.path("log"), log.join("\n") + "\n").unwrap();
+    // Each attempt is a `HEAD` and a listing. The typed endpoint has one, and the
+    // set one has the other five.
+    let steps = format!(
+        "type b, enter, sign-in, enter, click 1, click 2, options, bucket-in, enter, \
+         click 0, endpoint, clear, type {typed_url}, enter"
+    );
+    let said = typed
+        .while_it(store.while_it(home.screen("--no-sign-request", &steps)))
+        .await;
+    check!(signed_with(&store) == vec![None; 10], "{said}");
+    check!(signed_with(&typed) == vec![None; 2], "{said}");
+}

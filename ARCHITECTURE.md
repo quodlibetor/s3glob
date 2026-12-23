@@ -4036,7 +4036,7 @@ after it: the box, the list, the attempt to connect, the focus and the words. It
 ```text
 Start::new(StartConfig { opts, retrier, log, keymap, first }, StartViewport) -> Start
 start::Input  = Key { key, held } | Click(start::Target) | Wheel | ScrolledTo
-              | Text(TextAct) | Viewport | TerminalLent | Close | Other
+              | Text(StartBox, TextAct) | Viewport | TerminalLent | Close | Other
               | HelperNext | Answered | Saved | Profiles | Tick     only poll_input makes these
 start::Target = Box | Button(Action) | SignIn | Change(Previous | Next) | Row(SavedRef)
               | Options | Field(Field) | Turn(Field, Previous | Next) | Remedy(Remedy)
@@ -4132,6 +4132,7 @@ Choosing, just started:
 ┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
 ┃▏                                             ┃│ Open ││◂     AWS default    ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
+  ▸ Options  endpoint, region, delimiter
 ┌ Recent searches · 6 ─────────────────────────────────────────────────────────┐
 │  slow/a/*                  2 matches · ran 1m ago · at http://127.0.0.1:19000│
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
@@ -4139,7 +4140,6 @@ Choosing, just started:
 │  logs/2025-12-*/api/**/error-*.json.gz              1204 matches · ran 5h ago│
 │  team-data/exports/**     87 matches · incomplete · ran 1d ago · profile work│
 │  scratch/tmp/*                  3 matches · ran 2d ago · at http://minio:9000│
-│                                                                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │
@@ -4163,6 +4163,7 @@ Choosing, with a profile chosen and then Down, Down:
 ┌ Bucket, or bucket/glob ──────────────────────┐┌──────┐┌ Sign in with ────────┐
 │nosuch/a                                      ││ Open ││◂ company-…nistrator ▸│
 └──────────────────────────────────────────────┘└──────┘└──────────────────────┘
+  ▸ Options  endpoint, region, delimiter
 ┏ Recent searches · 6 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 ┃  slow/a/*                  2 matches · ran 1m ago · at http://127.0.0.1:19000┃
 ┃  logs/2026-*/*.gz                                     42 matches · ran 3m ago┃
@@ -4184,6 +4185,7 @@ Connecting, from the first of them:
 ┌ Bucket, or bucket/glob ──────────────────────┐┌──────┐┌ Sign in with ────────┐
 │slow/a/*                                      ││ Stop ││◂     AWS default    ▸│
 └──────────────────────────────────────────────┘└──────┘└──────────────────────┘
+  ▸ Options  endpoint, region, delimiter
 ┌ Recent searches · 6 ─────────────────────────────────────────────────────────┐
 │> slow/a/*                  2 matches · ran 1m ago · at http://127.0.0.1:19000│
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
@@ -4205,6 +4207,7 @@ Refused, with what was typed kept:
 ┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
 ┃nosuch/a▏                                     ┃│ Open ││◂     AWS default    ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
+  ▸ Options  endpoint, region, delimiter
 ┌ Recent searches · 6 ─────────────────────────────────────────────────────────┐
 │  slow/a/*                  2 matches · ran 1m ago · at http://127.0.0.1:19000│
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
@@ -4226,6 +4229,7 @@ With `--no-history`, the box alone:
 ┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
 ┃▏                                             ┃│ Open ││◂     AWS default    ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
+  ▸ Options  endpoint, region, delimiter
 ┌ s3glob ──────────────────────────────────────────────────────────────────────┐
 │                                                                              │
 │                                                                              │
@@ -4243,6 +4247,7 @@ The frame of the list has its title in it, as every pane of a window has.
 │ ╔════════════════════════════════╗ ╭──────╮ ╭────────────────────────────────╮ │
 │ ║ bucket, or bucket/glob         ║ │ Open │ │ Sign in with ‹  AWS default  › │ │   choosing: the words
 │ ╚════════════════════════════════╝ ╰──────╯ ╰────────────────────────────────╯ │   in the box are dim
+│ › Options   endpoint, region, delimiter                                        │   *The options*
 │ Recent searches · 5                                                            │
 │ ╭────────────────────────────────────────────────────────────────────────────╮ │
 │ │ logs/2026-*/*.gz                                  42 matches · ran 3m ago  ▐ │
@@ -4253,14 +4258,14 @@ The frame of the list has its title in it, as every pane of a window has.
 │ Enter: open what you type · ↓: recent · click: open one · Tab: sign in         │
 ╰────────────────────────────────────────────────────────────────────────────────╯
 
-connecting   the box and the control are dim, and take no keys; the button between them
+connecting   the box, the control and the options are dim, and take no keys; the button
              isn't dim, and says Stop
              Connecting to s3://logs… 4s
              Esc: stop · q quit                    from the box, only Esc: stop
 refused      No AWS credentials were found                              in the alert colour
              Choose a profile, or “no credentials” for a public bucket (Tab, then ←→)
-             Enter: try again · ↓: recent · click: open one · Tab: sign in
-no history   the box, the button, the control and the lines at the foot, with nothing between
+             Enter: try again · ↓: recent · Tab: sign in
+no history   the box, the button, the control, the options and the lines at the foot
 open         the bucket's own screen, in the same window
 ```
 
@@ -4285,9 +4290,10 @@ up the room.** At 80 columns it keeps 48, and some 380 pixels in a window of 800
 that the window asks to be. In a smaller one the box has what is left, as the pattern box does
 on the next screen. The button has a frame, as Download has, and no outline of its own.
 
-**Two things are said otherwise in a window**, by `Start::has_terminal`. The box's hints add
-"click: open one" after "↓: recent"; in the TUI the line would be 83 columns long. And a
-helper is one "which may open a window or a browser page", since it can ask nowhere else.
+**Three things are said otherwise in a window**, by `Start::has_terminal`. The box's hints add
+"click: open one" after "↓: recent", unless Tab leads to what helps with a refusal; in the TUI
+the line would be 83 columns long. On an option with choices they add "q quit", for the same
+reason. And a helper is one "which may open a window or a browser page", since it can ask nowhere else.
 
 **In the control the label stands before the name**, as the TUI has it in the title. It keeps its
 width, and the name is cut.
@@ -4574,7 +4580,7 @@ for each bucket; a region only if it checks the one that is signed for, and most
 
 ```text
 ┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
-┃▏                                             ┃│ Open ││◂    AWS default     ▸│
+┃▏                                             ┃│ Open ││◂     AWS default    ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▸ Options  endpoint, region, delimiter
 ┌ Recent searches · 3 ─────────────────────────────────────────────────────────┐
@@ -4613,7 +4619,7 @@ are dim:
 
 ```text
 ┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
-┃▏                                             ┃│ Open ││◂    AWS default     ▸│
+┃▏                                             ┃│ Open ││◂     AWS default    ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▾ Options  Endpoint [AWS, unless set elsewhere     ]  Region [us-east-1      ]
   Bucket in ◂ auto (host name) ▸  Delimiter [/ ]  ? and [!a] ◂    match it    ▸
@@ -4633,7 +4639,7 @@ Refused, after a click on the last row, in an app that uses AWS. Nothing was sen
 
 ```text
 ┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
-┃scratch/tmp/*▏                                ┃│ Open ││◂    AWS default     ▸│
+┃scratch/tmp/*▏                                ┃│ Open ││◂     AWS default    ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▸ Options  endpoint, region, delimiter
 ┌ Recent searches · 3 ─────────────────────────────────────────────────────────┐
@@ -4652,10 +4658,10 @@ Then Tab, which puts that endpoint in place and gives it the keys. Enter opens t
 
 ```text
 ┌ Bucket, or bucket/glob ──────────────────────┐┌──────┐┌ Sign in with ────────┐
-│scratch/tmp/*                                 ││ Open ││◂    AWS default     ▸│
+│scratch/tmp/*                                 ││ Open ││◂     AWS default    ▸│
 └──────────────────────────────────────────────┘└──────┘└──────────────────────┘
   ▾ Options >Endpoint [http://minio:9000▏            ]  Region [us-east-1      ]
-  Bucket in ◂   auto (path)    ▸  Delimiter [/ ]  ? and [!a] ◂    match it    ▸
+  Bucket in ◂    auto (path)   ▸  Delimiter [/ ]  ? and [!a] ◂    match it    ▸
 ┌ Recent searches · 3 ─────────────────────────────────────────────────────────┐
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
 │  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
@@ -4672,7 +4678,7 @@ The keys on the last field, with other settings, and nothing above or below:
 
 ```text
   ▾ Options  Endpoint [http://minio:9000             ]  Region [garage         ]
-  Bucket in ◂   auto (path)    ▸  Delimiter [| ] >? and [!a] ◂ don't match it ▸
+  Bucket in ◂    auto (path)   ▸  Delimiter [| ] >? and [!a] ◂ don't match it ▸
 ┌ s3glob ──────────────────────────────────────────────────────────────────────┐
 │                                                                              │
 │                                                                              │
@@ -4740,6 +4746,7 @@ sign-in control's arrows with no frame:
   | fewer | five |
 
   A window has two at its default width and at the narrowest that it asks to be, 800 pixels.
+  In one that is too low for them the list goes, and then the last rows.
 - **What has the keys is marked `>`** in the TUI, in the gap before a field or the line, with
   its cursor if it takes text; in a window by its outline, and one with choices gets a frame of
   its own then, in room that it always has.
@@ -4841,8 +4848,9 @@ isn't told the rows, and no key means "the field below".
 `SignIn`, a field, `UsePlace` or nothing, by an exhaustive `match`; the table of refusals has
 it for each. While such a line shows, **Tab in the box goes to that control**, opening the
 fields if it is one of them, and the hint names it ("Tab: region"). For `SignIn` that is where
-Tab goes anyway. In the window a click on the line that says "(Tab" does the same, be it the
-first or the second, and in the TUI a click on either. **The click names the remedy that was
+Tab goes anyway. A click on the line that says what Tab does is the same, be it the first or the
+second: `status::remedy_line` says which, by the refusal and not by its words, since a bucket or
+a key may be named "Tab". **The click names the remedy that was
 drawn**, `Remedy(which)`, `UsePlace` with its `Place`, and `apply` drops one that isn't the
 present one, as for `Button(Action)`. Under `--no-sign-request` no refusal has `SignIn`. Any
 edit takes the line away, and Tab is as before.
@@ -4853,7 +4861,7 @@ These rows continue *States*. While Connecting each does nothing.
 | --- | --- |
 | Enter or a click on the line; Right on it while they are hidden, Left while they are shown | S20: the fields are shown, or not. The refusal's line stays |
 | Tab, an arrow at a text's end, Up, Down, Esc, Right on the open line; a click on a field | S6: only the focus moves, by the table above |
-| a field changes, by a person | S21: the refusal's line goes. An endpoint whose `Place` changes is then the person's own, and ends what a row expects (below) |
+| a field changes, by a person | S21: the refusal's line goes. An endpoint whose `Place` changes ends what a row expects, and is the person's own unless a remedy once put that `Place` there (below) |
 | Tab in the box, or a click on the line at the foot, with a remedy | S22: its control has the keys. For `UsePlace` the row's endpoint is put in the field, as one to agree to, and the line goes. Nothing connects |
 | Enter, or Open, and `Fields::read` refuses | S23: the line says why; the box has the keys. Nothing is sent |
 
@@ -4887,8 +4895,8 @@ brought back by itself:
 - **A pick leaves the endpoint's field alone, or empties it** (`Fields::take_row`). It stays
   only if it says the row's `Place`, and is the person's own or was agreed to for the sign-in
   that the control has after the pick, which covers a line that doesn't say. Else it is
-  emptied, a text that has no `Place` (`minio:9000`) too. Nothing remembers an endpoint that
-  was emptied.
+  emptied, a text that has no `Place` (`minio:9000`) too. Nothing brings back an endpoint
+  that was emptied.
 - **A row's endpoint is used without asking exactly when it is the one that this app would
   use anyway**, for that sign-in: in the field now, set in the profile or the environment, or
   AWS's own with none of these. They are compared as `Place`s, and the person's own is what is
@@ -4900,12 +4908,13 @@ brought back by itself:
   refused, a pasted tab and line end agree to that row's host with the sign-in shown. The window
   takes a paste as text.
 - **The agreement is to the host with what signs the request**, which the control beside it
-  shows. So the field knows whose its endpoint is:
+  shows. So the fields keep each store that a remedy put there, for as long as the app runs, with
+  what was agreed to, and whose the endpoint is follows from what it names now:
 
   ```text
-  Own                       the person typed it, or changed its `Place`
-  Offered                   the remedy put it there; nothing has been opened with it
-  Agreed(Access)            offered, and then opened with this sign-in
+  no such store        the person's own
+  one, not agreed to   the remedy's; nothing has been opened with it since it was put there
+  one, Agreed(Access)  the remedy's, and then opened with this sign-in
   ```
 
   A row at that host that is signed otherwise finds it emptied, and `OtherEndpoint` asks again,
@@ -4914,8 +4923,10 @@ brought back by itself:
   that the person changes by hand is their own act: the next Open agrees with that one instead,
   and asks nothing.
 
-  An edit that leaves the `Place` as it was, such as a path added to it, leaves `Offered` or
-  `Agreed` too: only another `Place` makes the endpoint the person's own.
+  **No edit makes such a store the person's own**: not a slip that is corrected or undone, not
+  the same `Place` typed or pasted anew or spelled otherwise, not another row in between. What
+  the field held before can't be told from an address that the person brought, so who does type
+  that very host is asked once more. Only another `Place` is their own.
 - **The same text asks again** until the person has said otherwise. So a second Enter doesn't
   run the search on another store's bucket of that name. To do that, type `AWS`, or the other
   endpoint.
@@ -4946,19 +4957,19 @@ puts it back to be changed.
 | Whether a click on a refusal's line counts | `Start::on_click`, by the `Remedy` it names |
 | Which endpoint is used | `build_s3_client`, from `Endpoint` |
 | Whether a row's endpoint may be used | `connect::checked`, by `was_at` |
-| What a row still expects | `Start::expects`, given the bucket named at Open |
+| What a row still expects | `Fields::expects`, given the bucket named at Open |
 | Where a refusal leads | `Refusal::remedy` |
 | What is said to be changed | `status::settings_words` |
 
 | Invariant | Test |
 | --- | --- |
 | Every option has a control or a reason | `every_option_has_a_control_or_a_reason`: `GuiOpts`' own list of arguments against the table's |
-| A setting that isn't plain is always said, and no password is | `settings_words` takes `Settings` apart with no `..`; `a_changed_setting_shows`, each alone and all at once, closed and, from part 3 on, in an open bucket; an endpoint with a user name, a path and a query |
-| No request, and no credential, goes to a host that only the log named, until the person agrees to it with that sign-in | `a_rows_endpoint_waits_for_the_person`, against a server that counts what reaches it: each way to pick a row, then Enter twice; a double click; `e` and Enter; the bucket's name changed and put back. Then an unsigned row agreed to and opened, and a second row there whose line names a profile: nothing more arrives until it is agreed to. The same with a path added to the endpoint before it is agreed to. A profile changed by hand asks nothing |
+| A setting that isn't plain is always said, and no password is | `settings_words` takes `Settings` apart with no `..`; `a_changed_setting_shows`, each alone and all at once, closed, and in an open bucket once it shows them; an endpoint with a user name, a path and a query |
+| No request, and no credential, goes to a host that only the log named, until the person agrees to it with that sign-in | `a_rows_endpoint_waits_for_the_person`, against a server that counts what reaches it: each way to pick a row, then Enter twice; a double click; `e` and Enter; the bucket's name changed and put back. Then an unsigned row agreed to and opened, and a second row there whose line names a profile: nothing more arrives until it is agreed to. The same with a path added to the endpoint before it is agreed to, and with a slip in it corrected, undone or typed over. `what_was_offered_is_never_the_persons_own`: each way that the text comes to name the store again. A profile changed by hand asks nothing |
 | `with(s)` lists with exactly `s` | `with_puts_every_setting_over_the_flags`: the region, path style, delimiter and `cross_delim` that come out, for each of `--cross-delim`, `--no-cross-delim`, its variable, `--force-path-style`, `--region` and `--delimiter`, given or not, in every combination |
 | A row pins no default | `an_ordinary_row_leaves_the_bucket_automatic`: a row of AWS's, then a typed endpoint; a row of a store's, with its endpoint typed, offered and set in a profile |
 | No region has a dot | `a_region_is_one_label`: `a.b`, with and without an endpoint, and with the bucket in the path |
-| `--no-sign-request` holds | `nothing_on_the_screen_signs`: every control turned, every row picked, with keys in the environment |
+| `--no-sign-request` holds | `nothing_on_the_screen_signs`: every control turned, every row picked, an endpoint typed, with keys in the environment |
 | No typed password is in a debug text | `a_typed_endpoint_debugs_as_its_place` |
 | A typed endpoint is the one used | `a_typed_endpoint_wins`, over both variables and the profile's; `AWS` too |
 | A row brings back the search that it shows | `a_row_brings_back_its_settings`, over lines that say each, some or none, after a delimiter was set for another bucket |
@@ -5180,27 +5191,24 @@ own, which has a home and an environment of the test's and nothing of the person
 
 #### Its changes
 
-**To come: *The options***, with the words and remedies that *Connecting, and why it fails* has for
-them. The rest is in, with its cases in `app::agreement` (*What the GUI adds § What shows that the
-apps agree*). Four parts, each of which can land alone, brings its states and fields to
-`app::agreement` (its values, which field has the keys, the hints and the order; not the rows, which
-each app's widths decide), and runs the tests that its invariants name:
+**To come: the rest of *The options***. The store's three fields are in, with what
+*Connecting, and why it fails* has for them, and with cases in `app::agreement` (*What the GUI
+adds § What shows that the apps agree*). Until the first part below the delimiter and what `?`
+matches are the flags', the closed line names "endpoint, region", and says the other two if they
+aren't plain. A row brings back its text, its sign-in and, once agreed to, its endpoint; the
+region and where the bucket goes stay as the person last set them. Three parts, each of which can
+land alone, bring their states and fields to `app::agreement` (its values, which field has the
+keys, the hints and the order; not the rows, which each app's widths decide), and run the tests
+that their invariants name:
 
-1. **The store.** The line, with Endpoint, Bucket in and Region; `Settings` under `checked`
-   and `Connected`; the remedies and the new words; `expects` and the agreement. Also one run
-   against versitygw at a host name, with the bucket in the path, and
-   `the_words_fit_80_columns_and_name_keys_that_act` over every refusal. *If nothing follows*: a
-   clicked app reaches every store. The delimiter and what `?` matches are the flags', and the
-   line says them if they aren't plain. A row brings back its text, its sign-in and, once agreed
-   to, its endpoint; the region and where the bucket goes stay as the person last set them.
-2. **The matches.** Delimiter and ? and [!a], and `every_option_has_a_control_or_a_reason`,
-   which holds only from here; at 80 columns part 1 has two rows as well. Through a `Driver`: a
+1. **The matches.** Delimiter and ? and [!a], and `every_option_has_a_control_or_a_reason`,
+   which holds only from here. Through a `Driver`: a
    delimiter that was typed decides what a glob matches. *If nothing follows*: every option
    that needs a control has one, and the start screen shows and can undo each. A row still says
    nothing of them, and an open bucket doesn't show them.
-3. **The open bucket's words**, after its name. *If nothing follows*: a setting is shown wherever
+2. **The open bucket's words**, after its name. *If nothing follows*: a setting is shown wherever
    it is in force. A row is run with what the fields say.
-4. **The row.** The four fields of a log line, and what a picked row brings back. It comes last,
+3. **The row.** The four fields of a log line, and what a picked row brings back. It comes last,
    since what a row sets needs a control that undoes it and words that show it.
 
 Left out: filtering the list by what is typed, which can come later; a way back to the
@@ -6107,7 +6115,7 @@ is no difference: in both it leaves the selection.
 | Closing the window | no such thing; the terminal's end stops downloads | asks while a download runs, as `q` does |
 | A held key while a question is up | answers it: most terminals send a repeat as a press, and one that tells them apart has its repeats dropped | does nothing. gpui can't tell a repeat under X11, so there it answers too |
 | A key held as the start screen becomes another | acts there, since a repeat is a press | does nothing until a key is pressed, but under X11 it acts, for the same reason |
-| What the start screen says | "↓: recent"; a helper "may ask you for something" | in the box also "click: open one"; a helper "may open a window or a browser page" |
+| What the start screen says | "↓: recent"; a helper "may ask you for something" | in the box also "click: open one", but for a refusal that names a control; on an option with choices also "q quit"; a helper "may open a window or a browser page" |
 | A row of the start screen under the mouse | nothing shows it | outlined |
 | A click on the start screen's button | the press | the press and the release on the same word |
 | The second press of a double click that opened a bucket | focuses what it is on | dropped |

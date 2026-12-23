@@ -557,7 +557,8 @@ pub(super) fn at_end(text: &LineBox) -> bool {
     text.selection().is_empty() && text.cursor() == text.value().chars().count()
 }
 
-fn at_start(text: &LineBox) -> bool {
+/// As [`at_end`], at the start.
+pub(super) fn at_start(text: &LineBox) -> bool {
     text.selection().is_empty() && text.cursor() == 0
 }
 

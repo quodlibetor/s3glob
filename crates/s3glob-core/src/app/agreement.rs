@@ -20,14 +20,15 @@ use super::key::{Key, KeyCode, Modifiers};
 use super::line_edit::{Keymap, LineBox, TextAct};
 use super::scroll::Wheel;
 use super::sheet::{self, Field, Sheet};
-use super::start::{self, Start, StartFocus, StartViewport};
+use super::start::{self, Start, StartBox, StartFocus, StartViewport, Target, Turn};
 use super::state::{App, BoxId, Focus};
 use super::status::{self, Fit, StatusWords};
 use super::testing::{
     self, Attempted, Chars, Direct, Drive as _, FIXTURE_NOW, Fixture, LOG, StartProbe, at,
-    five_dirs, glob_options, park_late_p, phase,
+    five_dirs, glob_options, park_late_p, phase, refusals_to_open,
 };
 use crate::cache::Cache;
+use crate::connect::Refusal;
 use crate::listing::fake::FakeKeyspace;
 use crate::listing::parked::Parked;
 use crate::run_control::ErrorPolicy;
@@ -63,8 +64,9 @@ pub struct Facts {
     pub selected: Vec<(At, String)>,
     /// The keys of the rows with a mark.
     pub marked: Vec<String>,
-    /// The words of what has some: a field of the sheet, the sign-in and the
-    /// button, between `‹ ›` when the arrows change them.
+    /// The words of what has some: a field of the sheet, the button, the
+    /// sign-in, the line of the options by [`options_value`] and their fields
+    /// with choices. Between `‹ ›` when the arrows change them.
     pub values: Vec<(At, String)>,
     /// The status line's left side, where a question is asked, or the start
     /// screen's message.
@@ -96,6 +98,12 @@ pub fn value(words: &str, arrows: bool) -> String {
     } else {
         words.to_owned()
     }
+}
+
+/// The words of the line of the options, after whether it shows the fields.
+pub fn options_value(words: &str, shown: bool) -> String {
+    let mark = if shown { "▾" } else { "▸" };
+    format!("{mark} {words}").trim_end().to_owned()
 }
 
 /// An app under test.
@@ -151,6 +159,8 @@ pub struct Says {
     /// Where the keys are as it is shown.
     pub at: &'static [At],
     pub terminal: &'static str,
+    /// Whether it isn't so after a refusal that names a control that helps.
+    pub unless_helped: bool,
     /// Empty when it leaves the hint out.
     pub app: &'static str,
 }
@@ -217,6 +227,18 @@ states!(
     NoSearches,
     /// None is kept, and there is one way to sign in.
     NoHistory,
+    /// The options' fields are shown, as they begin.
+    Options,
+    /// Each was changed, with the cursors inside the texts.
+    OptionsTyped,
+    /// So they were, and are hidden.
+    OptionsChanged,
+    /// A bucket is being opened with the fields shown.
+    OptionsConnecting,
+    /// What refused the bucket leads to the region's field.
+    RefusedByRegion,
+    /// A row's store is another one than is used now.
+    RefusedByPlace,
 );
 
 /// The states of a run. The first four have each state once, so that they run
@@ -250,6 +272,7 @@ impl Which {
                     | State::AskedToQuit
                     | State::MarkRefused
                     | State::StartTyped
+                    | State::OptionsTyped
             ),
             Which::Results | Which::Search | Which::Download | Which::Start => {
                 state.which() == self
@@ -283,7 +306,13 @@ impl State {
             | State::Connecting
             | State::Refused
             | State::NoSearches
-            | State::NoHistory => Which::Start,
+            | State::NoHistory
+            | State::Options
+            | State::OptionsTyped
+            | State::OptionsChanged
+            | State::OptionsConnecting
+            | State::RefusedByRegion
+            | State::RefusedByPlace => Which::Start,
         }
     }
 
@@ -293,6 +322,13 @@ impl State {
             let shown = Focus::ALL.into_iter().filter(move |focus| shown(*focus));
             shown.map(At::Control).collect()
         };
+        let on_start = |there: fn(StartFocus) -> bool| {
+            let there = StartFocus::ALL
+                .into_iter()
+                .filter(move |focus| there(*focus));
+            there.map(At::Start).collect()
+        };
+        use StartFocus as F;
         match self {
             State::Fresh
             | State::Listed
@@ -311,15 +347,21 @@ impl State {
             State::Sheet | State::SheetTyped | State::SheetRefused => {
                 Field::ALL.into_iter().map(At::Field).collect()
             }
-            State::Start
-            | State::StartTyped
-            | State::StartOffScreen
-            | State::Connecting
-            | State::Refused => StartFocus::ALL.into_iter().map(At::Start).collect(),
+            State::Start | State::StartTyped | State::StartOffScreen | State::Refused => {
+                on_start(|focus| !matches!(focus, F::Field(_)))
+            }
+            State::Connecting => {
+                // Enter opens nothing from the line of the options.
+                on_start(|focus| !matches!(focus, F::Field(_) | F::Options))
+            }
             State::NoSearches | State::NoHistory => {
-                let focuses = StartFocus::ALL.into_iter();
-                let focuses = focuses.filter(|focus| *focus != StartFocus::List);
-                focuses.map(At::Start).collect()
+                on_start(|focus| !matches!(focus, F::Field(_) | F::List))
+            }
+            State::Options | State::OptionsTyped => on_start(|_| true),
+            State::OptionsChanged => on_start(|focus| matches!(focus, F::Box | F::Options)),
+            State::OptionsConnecting => on_start(|focus| matches!(focus, F::Box | F::Field(_))),
+            State::RefusedByRegion | State::RefusedByPlace => {
+                on_start(|focus| focus == StartFocus::Box)
             }
         }
     }
@@ -336,7 +378,7 @@ struct Room<'a, A> {
 /// The core in a state, with what must live as long.
 enum Ready {
     Bucket(Box<Direct<Parked>>, CancellationToken),
-    Start(Box<Start>, StartProbe, Option<Attempted>),
+    Start(Box<Start>, StartProbe, Box<Option<Attempted>>),
 }
 
 fn plain(code: KeyCode) -> Key {
@@ -463,7 +505,13 @@ impl<A: Shows> Room<'_, A> {
             | State::Connecting
             | State::Refused
             | State::NoSearches
-            | State::NoHistory => unreachable!("{state:?} has no control"),
+            | State::NoHistory
+            | State::Options
+            | State::OptionsTyped
+            | State::OptionsChanged
+            | State::OptionsConnecting
+            | State::RefusedByRegion
+            | State::RefusedByPlace => unreachable!("{state:?} has no control"),
         }
         h.focus_on(focus).await;
         match state {
@@ -544,11 +592,40 @@ impl<A: Shows> Room<'_, A> {
                 assert!(start.scroll().off_screen());
             }
             State::Connecting => give(&mut start, "logs"),
-            State::Refused => {
+            State::Options | State::OptionsConnecting => {
+                give(&mut start, "logs");
+                start.apply(start::Input::Click(Target::Options));
+            }
+            State::OptionsTyped | State::OptionsChanged => {
+                start.apply(start::Input::Click(Target::Options));
+                for (text_box, text) in [
+                    (StartBox::Endpoint, "http://minio:9000"),
+                    (StartBox::Region, "garage"),
+                ] {
+                    let act = TextAct::Replace {
+                        range: 0..99,
+                        text: text.to_owned(),
+                    };
+                    start.apply(start::Input::Text(text_box, act));
+                    press_start(&mut start, plain(KeyCode::Left));
+                    press_start(&mut start, plain(KeyCode::Left));
+                }
+                let field = start::Field::BucketIn;
+                start.apply(start::Input::Click(Target::Turn(field, Turn::Previous)));
+                if state == State::OptionsChanged {
+                    start.apply(start::Input::Click(Target::Options));
+                }
+            }
+            State::Refused | State::RefusedByRegion | State::RefusedByPlace => {
                 give(&mut start, "logs");
                 press_start(&mut start, plain(KeyCode::Enter));
-                // `NoCredentials`, which another choice of the control helps.
-                probe.attempted().unwrap().refuse(0);
+                let refused = refusals_to_open().iter().position(|refusal| match state {
+                    State::RefusedByRegion => *refusal == Refusal::WrongRegion,
+                    State::RefusedByPlace => matches!(refusal, Refusal::OtherEndpoint { .. }),
+                    // Another choice of the control helps.
+                    _ => matches!(refusal, Refusal::NoCredentials { .. }),
+                });
+                probe.attempted().unwrap().refuse(refused.unwrap());
                 let answered = start.next_input().await;
                 start.apply(answered);
                 assert!(!status::start_message(&start, &Chars(1), 200).is_empty());
@@ -559,12 +636,12 @@ impl<A: Shows> Room<'_, A> {
         while start.focus() != focus {
             press_start(&mut start, plain(KeyCode::BackTab));
         }
-        if state == State::Connecting {
+        if matches!(state, State::Connecting | State::OptionsConnecting) {
             press_start(&mut start, plain(KeyCode::Enter));
             attempt = Some(probe.attempted().unwrap());
         }
         assert_eq!(start.focus(), focus, "{state:?}");
-        Ready::Start(Box::new(start), probe, attempt)
+        Ready::Start(Box::new(start), probe, Box::new(attempt))
     }
 }
 
@@ -610,11 +687,13 @@ fn shown_range(range: Range<usize>) -> Range<usize> {
 }
 
 /// The hints' words where the keys are `at`, as `says` has the app word them.
-fn hints_of(hints: &[Hint], at: At, says: &[Says]) -> Vec<String> {
+/// `helped` is whether a refusal names a control that helps.
+fn hints_of(hints: &[Hint], at: At, helped: bool, says: &[Says]) -> Vec<String> {
     let mut words = Vec::new();
     for hint in hints {
         let other = says
             .iter()
+            .filter(|it| !(helped && it.unless_helped))
             .find(|it| it.terminal == hint.words && it.at.contains(&at));
         words.extend(hints_in(other.map_or(hint.words, |it| it.app)));
     }
@@ -679,7 +758,7 @@ fn facts_of(app: &App, now: ListedAt, says: &[Says]) -> Facts {
     let right: String = right.into_iter().map(|said| said.words).collect();
     let hints = match view.mark_refused() {
         Some(refusal) => hints_in(status::mark_refusal_words(refusal)),
-        None => hints_of(status::current_hints(app), keys, says),
+        None => hints_of(status::current_hints(app), keys, false, says),
     };
     Facts {
         keys: vec![keys],
@@ -695,34 +774,67 @@ fn facts_of(app: &App, now: ListedAt, says: &[Says]) -> Facts {
 
 fn start_facts(start: &Start, says: &[Says]) -> Facts {
     let keys = StartFocus::ALL.into_iter().filter(|at| start.has_keys(*at));
-    let text = text_of(start.text(), start.has_keys(StartFocus::Box));
+    let boxes = [
+        (StartBox::Bucket, StartFocus::Box),
+        (
+            StartBox::Endpoint,
+            StartFocus::Field(start::Field::Endpoint),
+        ),
+        (StartBox::Region, StartFocus::Field(start::Field::Region)),
+    ];
+    let shown = start.shows_fields();
+    let boxes = boxes
+        .into_iter()
+        .filter(|(text_box, _)| shown || *text_box == StartBox::Bucket);
+    let texts = boxes.map(|(text_box, at)| {
+        let has_keys = start.box_with_keys() == Some(text_box);
+        (At::Start(at), text_of(start.text_of(text_box), has_keys))
+    });
+    let (options, _changed) = status::options_words(start, &Chars(1), WIDE);
+    let mut values = vec![
+        (
+            At::Start(StartFocus::Button),
+            status::action_words(start.action()).to_owned(),
+        ),
+        (
+            At::Start(StartFocus::SignIn),
+            value(
+                &status::sign_in_words(start, &Chars(1), WIDE),
+                start.sign_in_changes(),
+            ),
+        ),
+        (
+            At::Start(StartFocus::Options),
+            options_value(&options, shown),
+        ),
+    ];
+    if shown {
+        let field = start::Field::BucketIn;
+        let words = value(status::field_words(start, field), true);
+        values.push((At::Start(StartFocus::Field(field)), words));
+    }
     let scroll = start.scroll();
     // While the row is being opened, too.
-    let shown = start.focus() == StartFocus::List && !scroll.off_screen();
-    let row = start.row(scroll.selected()).filter(|_| shown);
-    let sign_in = status::sign_in_words(start, &Chars(1), WIDE);
+    let selected = start.focus() == StartFocus::List && !scroll.off_screen();
+    let row = start.row(scroll.selected()).filter(|_| selected);
     let said = status::start_message(start, &Chars(1), WIDE);
     Facts {
         keys: keys.map(At::Start).collect(),
-        texts: vec![(At::Start(StartFocus::Box), text)],
+        texts: texts.collect(),
         selected: row
             .map(|row| (At::Start(StartFocus::List), row.text()))
             .into_iter()
             .collect(),
         marked: Vec::new(),
-        values: vec![
-            (
-                At::Start(StartFocus::Button),
-                status::action_words(start.action()).to_owned(),
-            ),
-            (
-                At::Start(StartFocus::SignIn),
-                value(&sign_in, start.sign_in_changes()),
-            ),
-        ],
+        values,
         said: said.into_iter().map(|said| said.words).collect(),
         beside: String::new(),
-        hints: hints_of(status::start_hints(start), At::Start(start.focus()), says),
+        hints: hints_of(
+            &status::start_hints(start),
+            At::Start(start.focus()),
+            start.remedy().is_some(),
+            says,
+        ),
     }
 }
 
@@ -760,12 +872,14 @@ impl<A: Shows> Room<'_, A> {
                 let flow = match does {
                     Does::ByItsKeymap => press_start(&mut start, key),
                     Does::Nothing => start::Flow::Continue,
-                    Does::Cuts => match cut(start.text()) {
-                        Some(act) if start.has_keys(StartFocus::Box) => {
-                            start.apply(start::Input::Text(act))
+                    Does::Cuts => {
+                        let text_box = start.box_with_keys();
+                        let act = text_box.and_then(|it| Some((it, cut(start.text_of(it))?)));
+                        match act {
+                            Some((it, act)) => start.apply(start::Input::Text(it, act)),
+                            None => start::Flow::Continue,
                         }
-                        _ => start::Flow::Continue,
-                    },
+                    }
                     Does::Closes => start.apply(start::Input::Close),
                 };
                 match flow {
@@ -910,7 +1024,7 @@ pub async fn still_differ(app: &impl Shows, dir: &Path, differs: &[Differs], say
             let mut is_said = false;
             for &state in STATES.iter().filter(|state| state.places().contains(&at)) {
                 let hints = match terminal.ready(state, at).await {
-                    Ready::Bucket(h, _release) => status::current_hints(h.app()),
+                    Ready::Bucket(h, _release) => status::current_hints(h.app()).to_vec(),
                     Ready::Start(start, _probe, _attempt) => status::start_hints(&start),
                 };
                 is_said = is_said || hints.iter().any(|hint| hint.words == it.terminal);

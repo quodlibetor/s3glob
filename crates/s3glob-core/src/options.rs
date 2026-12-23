@@ -11,13 +11,14 @@ use crate::bucket;
 use crate::glob_matcher::GlobOptions;
 use crate::messaging::MessageLevel;
 use crate::run_control::ErrorPolicy;
+use crate::settings::{PLAIN_DELIMITER, PLAIN_REGION, Settings};
 
 #[derive(Debug, Clone, Args)]
 pub struct GlobalOpts {
     /// A region to begin bucket region auto-discovery in
     ///
     /// You should be able to ignore this option if you are using AWS S3.
-    #[clap(short, long, default_value = "us-east-1", global = true)]
+    #[clap(short, long, default_value = PLAIN_REGION, global = true)]
     pub(crate) region: String,
 
     /// S3 delimiter to use when listing objects
@@ -40,7 +41,7 @@ pub struct GlobalOpts {
     /// keeps its glob meaning in the pattern; write it in brackets to mean the
     /// delimiter: with `--delimiter '*'`, `logs[*]a*` is what `logs/a*` is with
     /// the default.
-    #[clap(short, long, default_value = "/", global = true)]
+    #[clap(short, long, default_value_t = PLAIN_DELIMITER, global = true)]
     pub(crate) delimiter: char,
 
     /// How verbose to be, specify multiple times to increase verbosity
@@ -291,11 +292,33 @@ impl GlobalOpts {
     /// `--no-cross-delim` and `--cross-delim` use clap's `overrides_with`
     /// so the last one wins on the command line, and at most one of them is
     /// set here. With neither, the variable or the default decides.
-    fn cross_delim(&self) -> bool {
+    pub(crate) fn cross_delim(&self) -> bool {
         if self.no_cross_delim {
             false
         } else {
             self.cross_delim.unwrap_or(self.cross_delim_default)
+        }
+    }
+
+    /// These options with `settings` over the flags and variables: the one way
+    /// that a screen's fields reach what lists. The endpoint has no flag, so
+    /// `connect` takes it beside these.
+    pub(crate) fn with(self, settings: &Settings) -> Self {
+        let Settings {
+            endpoint: _,
+            path_style,
+            region,
+            delimiter,
+            cross_delim,
+        } = settings;
+        GlobalOpts {
+            force_path_style: *path_style,
+            region: region.clone(),
+            delimiter: *delimiter,
+            cross_delim: Some(*cross_delim),
+            // It would win over the other.
+            no_cross_delim: false,
+            ..self
         }
     }
 
@@ -506,6 +529,51 @@ mod tests {
             let command = parse(flags).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
             assert_eq!(command.global.history(), want, "{flags:?}");
             assert_eq!(command.bucket.as_deref(), Some("bucket"), "{flags:?}");
+        }
+    }
+
+    /// In every combination of the flags. The variable is an option of its own.
+    #[test]
+    fn with_puts_every_setting_over_the_flags() {
+        use crate::settings::Endpoint;
+
+        let crosses = [
+            &[][..],
+            &["--cross-delim"],
+            &["--cross-delim=false"],
+            &["--no-cross-delim"],
+            &["--cross-delim-default=false"],
+            &["--cross-delim-default=false", "--cross-delim"],
+        ];
+        for bits in 0..8 {
+            for cross in crosses {
+                let mut args = vec!["s3glob"];
+                let flags = ["--force-path-style", "--region=flag", "--delimiter=:"];
+                let given = flags.into_iter().enumerate();
+                args.extend(
+                    given
+                        .filter(|(i, _)| bits & (1 << i) != 0)
+                        .map(|(_, it)| it),
+                );
+                args.extend(cross);
+                let flags = Command::parse_from(&args).global;
+                for (path_style, cross_delim) in
+                    [(true, true), (true, false), (false, true), (false, false)]
+                {
+                    let with = flags.clone().with(&Settings {
+                        endpoint: Endpoint::AsSet,
+                        path_style,
+                        region: "typed".to_owned(),
+                        delimiter: '|',
+                        cross_delim,
+                    });
+                    let lists = with.glob_options();
+                    assert_eq!(lists.delimiter, '|', "{args:?}");
+                    assert_eq!(lists.cross_delim, cross_delim, "{args:?}");
+                    assert_eq!(with.force_path_style, path_style, "{args:?}");
+                    assert_eq!(with.region, "typed", "{args:?}");
+                }
+            }
         }
     }
 

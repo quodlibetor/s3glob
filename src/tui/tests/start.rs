@@ -11,8 +11,8 @@ use crate::tui::render;
 use crate::tui::start::{Input, StartScreen};
 use s3glob::app::driver::DOUBLE_CLICK;
 use s3glob::app::line_edit::Keymap;
-use s3glob::app::start::{Action, Flow, StartFocus, StartViewport};
-use s3glob::app::testing::start as begin;
+use s3glob::app::start::{Action, Field, Flow, StartBox, StartFocus, StartViewport};
+use s3glob::app::testing::{start as begin, wrong_region};
 
 /// A screen that has read [`LOG`], and has two profiles.
 async fn screen(width: u16, height: u16) -> (StartScreen, StartProbe) {
@@ -48,7 +48,7 @@ fn mouse(screen: &mut StartScreen, kind: MouseEventKind, column: u16, row: u16) 
 async fn a_click_is_on_what_is_drawn_there() {
     let size = Size::new(80, 24);
     // The row of `noaa-goes16`, the second.
-    let (goes, logs) = (5, 4);
+    let (goes, logs) = (6, 5);
     let find = |lines: &[String], what: &str, y: u16| {
         let line = &lines[usize::from(y)];
         let byte = line
@@ -108,7 +108,7 @@ async fn a_click_is_on_what_is_drawn_there() {
         (None, goes),
         (Some(1), goes),
         (Some(20), 20),
-        (Some(3), 3),
+        (Some(4), 4),
     ] {
         if let Some(y) = press {
             mouse(&mut screen, LEFT_DOWN, 10, y);
@@ -149,7 +149,12 @@ async fn the_button_changes_only_its_word() {
     for width in [80, 52] {
         let size = Size::new(width, 24);
         let (mut screen, _probe) = screen(width, 24).await;
-        for code in [KeyCode::Char('b'), KeyCode::Tab, KeyCode::Tab] {
+        for code in [
+            KeyCode::Char('b'),
+            KeyCode::Tab,
+            KeyCode::BackTab,
+            KeyCode::Right,
+        ] {
             let key = Event::Key(press_key(code));
             screen.apply(Input::Terminal(key)).unwrap();
         }
@@ -199,9 +204,9 @@ async fn nothing_that_starts_lies_under_the_button() {
 #[tokio::test(start_paused = true)]
 async fn the_wheel_turns_the_list_under_the_pointer() {
     // Three rows, the last of which counts the rest.
-    let (mut screen, mut probe) = screen(80, 11).await;
-    let size = Size::new(80, 11);
-    let rows = |screen: &StartScreen| drawn(screen, size)[4..7].join("\n");
+    let (mut screen, mut probe) = screen(80, 12).await;
+    let size = Size::new(80, 12);
+    let rows = |screen: &StartScreen| drawn(screen, size)[5..8].join("\n");
     let first = rows(&screen);
     assert!(
         first.contains("logs/2026-*/*.gz") && first.contains("… and 3 older"),
@@ -209,7 +214,7 @@ async fn the_wheel_turns_the_list_under_the_pointer() {
     );
     mouse(&mut screen, MouseEventKind::ScrollDown, 10, 1);
     assert_eq!(rows(&screen), first);
-    mouse(&mut screen, MouseEventKind::ScrollDown, 10, 5);
+    mouse(&mut screen, MouseEventKind::ScrollDown, 10, 6);
     let last = rows(&screen);
     assert!(
         last.contains("scratch/tmp/*") && !last.contains("older"),
@@ -219,7 +224,7 @@ async fn the_wheel_turns_the_list_under_the_pointer() {
         .lines()
         .position(|line| line.contains("team-data"))
         .unwrap();
-    let y = 4 + u16::try_from(line).unwrap();
+    let y = 5 + u16::try_from(line).unwrap();
     mouse(&mut screen, LEFT_DOWN, 10, y);
     mouse(&mut screen, LEFT_UP, 10, y);
     assert!(probe.attempted().is_some());
@@ -230,8 +235,8 @@ async fn the_wheel_turns_the_list_under_the_pointer() {
 /// control, and the rows with what is said of them at the right.
 #[tokio::test(start_paused = true)]
 async fn the_start_screen_is_drawn() {
-    let size = Size::new(80, 14);
-    let (mut screen, mut probe) = screen(80, 14).await;
+    let size = Size::new(80, 15);
+    let (mut screen, mut probe) = screen(80, 15).await;
     for code in [
         KeyCode::Tab,
         KeyCode::Right,
@@ -245,11 +250,11 @@ async fn the_start_screen_is_drawn() {
     }
     let connecting = drawn(&screen, size);
     assert_eq!(
-        connecting[11].trim_matches(['│', ' ']),
+        connecting[12].trim_matches(['│', ' ']),
         "Connecting to s3://noaa-goes16…"
     );
     assert!(
-        connecting[5].starts_with("│> noaa-goes16"),
+        connecting[6].starts_with("│> noaa-goes16"),
         "{connecting:?}"
     );
     // `NoCredentials`.
@@ -265,6 +270,7 @@ async fn the_start_screen_is_drawn() {
 ┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
 ┃…adC/2026/001/*/OR_ABI-L1b-RadC-M6C01_G16*.nc ┃│ Open ││◂   no credentials   ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
+  ▸ Options  endpoint, region                                                   
 ┌ Recent searches · 5 ─────────────────────────────────────────────────────────┐
 │  logs/2026-*/*.gz                                     42 matches · ran 1h ago│
 │  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
@@ -315,15 +321,212 @@ async fn a_low_terminal_keeps_what_is_said() {
         if left > 0 {
             // The core knows of the lines that went.
             for _ in 0..2 {
-                mouse(&mut screen, MouseEventKind::ScrollDown, 10, 4);
+                mouse(&mut screen, MouseEventKind::ScrollDown, 10, 5);
             }
             let last = drawn(&screen, size).join("\n");
             assert!(last.contains("scratch/tmp/*"), "{height}: {last}");
         }
         (choosing, left)
     };
-    assert_eq!(parts(15).await, (5, 5));
-    assert_eq!(parts(13).await, (5, 3));
-    assert_eq!(parts(11).await, (3, 1));
-    assert_eq!(parts(9).await, (1, 0));
+    assert_eq!(parts(16).await, (5, 5));
+    assert_eq!(parts(14).await, (5, 3));
+    assert_eq!(parts(12).await, (3, 1));
+    assert_eq!(parts(10).await, (1, 0));
+}
+
+fn press(screen: &mut StartScreen, code: KeyCode) {
+    let key = Event::Key(press_key(code));
+    screen.apply(Input::Terminal(key)).unwrap();
+}
+
+/// Where `what` begins, by row and column.
+fn place(lines: &[String], what: &str) -> (u16, u16) {
+    let at = lines.iter().enumerate().find_map(|(y, line)| {
+        let before = &line[..line.find(what)?];
+        Some((before.chars().count(), y))
+    });
+    let (x, y) = at.unwrap_or_else(|| panic!("{what} in {lines:?}"));
+    (u16::try_from(x).unwrap(), u16::try_from(y).unwrap())
+}
+
+/// The options closed, open, and closed with something changed.
+#[tokio::test(start_paused = true)]
+async fn two_rows_at_80_columns() {
+    let size = Size::new(80, 24);
+    let (mut screen, _probe) = screen(80, 24).await;
+    for _ in 0..2 {
+        press(&mut screen, KeyCode::Tab);
+    }
+    let rows = |screen: &StartScreen| {
+        let lines = drawn(screen, size);
+        let rows = lines[3..].iter().take_while(|line| !line.starts_with('┌'));
+        rows.map(|line| line.trim_end().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&screen), [" >▸ Options  endpoint, region"]);
+    press(&mut screen, KeyCode::Right);
+    press(&mut screen, KeyCode::Right);
+    assert_eq!(
+        rows(&screen),
+        [
+            "  ▾ Options >Endpoint [AWS, unless set elsewhere     ]  Region [us-east-1      ]",
+            "  Bucket in ◂ auto (host name) ▸",
+        ]
+    );
+    for c in "http://minio:9000".chars() {
+        press(&mut screen, KeyCode::Char(c));
+    }
+    assert_eq!(
+        rows(&screen),
+        [
+            "  ▾ Options >Endpoint [http://minio:9000             ]  Region [us-east-1      ]",
+            "  Bucket in ◂    auto (path)   ▸",
+        ]
+    );
+    let (x, y) = place(&drawn(&screen, size), "Options");
+    mouse(&mut screen, LEFT_DOWN, x, y);
+    assert_eq!(rows(&screen), [" >▸ Options  endpoint http://minio:9000"]);
+}
+
+/// The bucket's place changes only its own words: nothing else of a frame
+/// moves.
+#[tokio::test(start_paused = true)]
+async fn a_choice_changes_only_its_word() {
+    let size = Size::new(80, 24);
+    let (mut screen, _probe) = screen(80, 24).await;
+    let (x, y) = place(&drawn(&screen, size), "Options");
+    mouse(&mut screen, LEFT_DOWN, x, y);
+    let lines = drawn(&screen, size);
+    let (left, y) = place(&lines, "Bucket in");
+    let row = &lines[usize::from(y)];
+    let right = row.chars().position(|c| c == '▸').unwrap();
+    let blank = |screen: &StartScreen| {
+        let mut lines = drawn(screen, size);
+        let line = &mut lines[usize::from(y)];
+        let word = usize::from(left) + "Bucket in ◂".chars().count()..right;
+        *line = line
+            .chars()
+            .enumerate()
+            .map(|(x, c)| if word.contains(&x) { ' ' } else { c })
+            .collect();
+        lines
+    };
+    let right = u16::try_from(right).unwrap();
+    mouse(&mut screen, LEFT_DOWN, right, y);
+    let before = blank(&screen);
+    let mut words = Vec::new();
+    for _ in 0..3 {
+        words.push(status::field_words(screen.state(), Field::BucketIn));
+        mouse(&mut screen, LEFT_DOWN, right, y);
+        assert_eq!(blank(&screen), before);
+    }
+    assert_eq!(words, ["path", "host name", "auto (host name)"]);
+}
+
+/// Every option takes a click on its label and its edges, at each number of
+/// rows, and the list under them is still clicked where it is drawn.
+#[tokio::test(start_paused = true)]
+async fn a_click_on_the_options_is_on_what_is_drawn_there() {
+    for (width, rows) in [(200, 1), (80, 2), (60, 2), (45, 3)] {
+        let size = Size::new(width, 24);
+        let (mut screen, mut probe) = screen(width, 24).await;
+        let (x, y) = place(&drawn(&screen, size), "▸ Options");
+        assert_eq!(y, 3);
+        // All of the closed line is the control.
+        for x in [x, 0, width - 1] {
+            mouse(&mut screen, LEFT_DOWN, x, y);
+            assert!(screen.state().shows_fields(), "{width} {x}");
+            let (x, y) = place(&drawn(&screen, size), "▾ Options");
+            mouse(&mut screen, LEFT_DOWN, x, y);
+            assert!(!screen.state().shows_fields(), "{width} {x}");
+        }
+        mouse(&mut screen, LEFT_DOWN, x, y);
+        let lines = drawn(&screen, size);
+        assert_eq!(place(&lines, "┌ Recent").1, 3 + rows, "{lines:#?}");
+        for (field, ends) in [
+            (Field::Endpoint, ']'),
+            (Field::Region, ']'),
+            (Field::BucketIn, '▸'),
+        ] {
+            let (x, y) = place(&lines, status::field_label(field));
+            let row = lines[usize::from(y)].chars().skip(x.into());
+            let end = row.clone().position(|c| c == ends);
+            let end = x + u16::try_from(end.expect("whole in its row")).unwrap();
+            for x in [x, end] {
+                mouse(&mut screen, LEFT_DOWN, 1, 1);
+                assert_eq!(screen.state().focus(), StartFocus::Box);
+                mouse(&mut screen, LEFT_DOWN, x, y);
+                let focus = screen.state().focus();
+                assert_eq!(focus, StartFocus::Field(field), "{width} {x}");
+            }
+        }
+        let words = |screen: &StartScreen| status::field_words(screen.state(), Field::BucketIn);
+        assert_eq!(words(&screen), "path");
+        let (x, y) = place(&lines, "Bucket in ◂");
+        mouse(&mut screen, LEFT_DOWN, x + 10, y);
+        assert_eq!(words(&screen), "auto (host name)");
+        mouse(&mut screen, LEFT_DOWN, x + 13, y);
+        assert_eq!(words(&screen), "auto (host name)");
+
+        let (x, y) = place(&lines, "noaa-goes16");
+        mouse(&mut screen, LEFT_DOWN, x, y);
+        mouse(&mut screen, LEFT_UP, x, y);
+        assert!(probe.attempted().is_some());
+        assert!(screen.state().text().value().starts_with("noaa-goes16/ABI"));
+    }
+}
+
+/// What the foot says of a control that helps is a click on it, on the line that
+/// names it and nowhere else.
+#[tokio::test(start_paused = true)]
+async fn a_click_on_a_refusal_goes_to_what_helps() {
+    let size = Size::new(80, 24);
+    for (line, helps) in [(0, false), (1, false), (2, true), (3, false), (4, false)] {
+        let (mut screen, mut probe) = screen(80, 24).await;
+        press(&mut screen, KeyCode::Char('b'));
+        press(&mut screen, KeyCode::Enter);
+        probe.attempted().unwrap().refuse(wrong_region());
+        let answered = screen
+            .next_input(
+                &mut futures::stream::pending(),
+                &mut futures::stream::pending(),
+            )
+            .await;
+        screen.apply(answered).unwrap();
+        let (_, foot) = place(&drawn(&screen, size), "┌ s3glob");
+        mouse(&mut screen, LEFT_DOWN, 10, foot + line);
+        let region = StartFocus::Field(Field::Region);
+        assert_eq!(screen.state().focus() == region, helps, "{line}");
+        assert_eq!(
+            screen.state().box_with_keys() == Some(StartBox::Region),
+            helps
+        );
+    }
+}
+
+/// On a low terminal the list goes before the options, and what has the keys is
+/// always drawn.
+#[tokio::test(start_paused = true)]
+async fn what_has_the_keys_is_drawn_on_a_low_terminal() {
+    for height in 7..=24 {
+        let size = Size::new(45, height);
+        let (mut screen, _probe) = screen(45, height).await;
+        mouse(&mut screen, LEFT_DOWN, 5, 3);
+        assert_eq!(screen.state().shows_fields(), height >= 7);
+        for field in Field::ALL {
+            press(&mut screen, KeyCode::Tab);
+            assert_eq!(screen.state().focus(), StartFocus::Field(field));
+            let lines = drawn(&screen, size);
+            let label = format!(">{}", status::field_label(field));
+            let (_, y) = place(&lines, &label);
+            assert!(y >= 3, "{lines:?}");
+            let hidden = Field::ALL.into_iter().any(|field| {
+                !lines
+                    .iter()
+                    .any(|it| it.contains(status::field_label(field)))
+            });
+            let list = lines.iter().any(|line| line.contains("Recent"));
+            assert!(!(hidden && list), "{lines:#?}");
+        }
+    }
 }

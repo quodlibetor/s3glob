@@ -88,6 +88,8 @@ const LEAST_FIELD_HEIGHT: Pixels = px(20.);
 const LABEL_WIDTH: Pixels = px(72.);
 /// From a field's label to its value's text: To's box has an edge and a space.
 const VALUE_INSET: Pixels = px(9.);
+/// Between the window's edge and what is in it.
+const WINDOW_INSET: Pixels = px(12.);
 /// Between a pane's edge and what is in it.
 const INSET: Pixels = px(10.);
 /// What a list's items keep free on the right, where the scrollbar lies.
@@ -414,7 +416,7 @@ fn whole_window(paint: &Paint) -> Div {
         .flex()
         .flex_col()
         .gap(px(10.))
-        .p(px(12.))
+        .p(WINDOW_INSET)
         .bg(paint.colors.background)
         .text_color(paint.colors.text)
         .font_family(paint.words.clone())

@@ -18,12 +18,15 @@ use super::line_view::{Columns, columns};
 use super::render::{control_block, draw_line_box, inside, wrapped};
 use super::stop::Stop;
 use crate::session::ListedAt;
+use options::Options;
 use s3glob::app::driver::Held;
 use s3glob::app::scroll::Wheel;
 use s3glob::app::start::{
     self, Action, Flow, SavedRef, Start, StartConfig, StartFocus, StartViewport, Target, Turn,
 };
 use s3glob::app::status;
+
+mod options;
 
 const BOX_HEIGHT: u16 = 3;
 /// The button's borders, and a space inside each.
@@ -55,11 +58,12 @@ pub(super) enum Input {
 }
 
 /// Where each part is drawn.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Areas {
     text: Rect,
     button: Rect,
     sign_in: Rect,
+    options: Options,
     /// Empty without a list, or without room for one.
     list: Rect,
     foot: Rect,
@@ -81,7 +85,7 @@ pub(super) fn viewport(start: &Start, size: Size) -> StartViewport {
 fn areas_in(start: &Start, area: Rect) -> Areas {
     let message = message_lines(start, area).len();
     let message = u16::try_from(message).unwrap_or(MESSAGE_LINES);
-    layout(area, start.has_list(), message)
+    layout(start, area, message)
 }
 
 fn message_lines(start: &Start, area: Rect) -> Vec<String> {
@@ -92,21 +96,26 @@ fn message_lines(start: &Start, area: Rect) -> Vec<String> {
         .collect()
 }
 
-/// The screen's geometry, for a list or none and a message of so many lines:
-/// the one decider, for drawing, the list's height and the mouse. On a low
-/// screen the foot's empty lines go before the list's last rows.
-fn layout(area: Rect, has_list: bool, message: u16) -> Areas {
+/// The screen's geometry, with a message of so many lines: the one decider, for
+/// drawing, the list's height and the mouse. On a low screen the foot's empty
+/// lines go before the list's last rows, then the list, and then the options.
+fn layout(start: &Start, area: Rect, message: u16) -> Areas {
     let below = area.height.saturating_sub(BOX_HEIGHT);
-    let least = if has_list { LOW_LIST } else { 0 };
+    let options = options::rows(start, area.width);
+    let options = options::kept(start, options, below.saturating_sub(message + 3));
+    let height = u16::try_from(options.len()).unwrap_or(u16::MAX);
+    let below = below.saturating_sub(height);
+    let least = if start.has_list() { LOW_LIST } else { 0 };
     let spare = below.saturating_sub(least + message + 3);
     let foot = message + 3 + spare.min(MESSAGE_LINES.saturating_sub(message));
-    let list = if has_list {
+    let list = if start.has_list() {
         below.saturating_sub(foot)
     } else {
         0
     };
-    let [top, list, foot, _] = Layout::vertical([
+    let [top, rows, list, foot, _] = Layout::vertical([
         Constraint::Length(BOX_HEIGHT),
+        Constraint::Length(height),
         // A border alone says nothing.
         Constraint::Length(if list < LEAST_LIST { 0 } else { list }),
         Constraint::Length(foot),
@@ -125,6 +134,7 @@ fn layout(area: Rect, has_list: bool, message: u16) -> Areas {
         text,
         button,
         sign_in,
+        options: Options::placed(&options, rows),
         list,
         foot,
     }
@@ -293,14 +303,16 @@ impl StartScreen {
         }
     }
 
-    /// The box, the button, the control or one of its arrows.
+    /// The box, the button, the control or one of its arrows, the options, or
+    /// what the foot says of a control that helps.
     fn control_at(&self, at: Position) -> Option<Target> {
         let Areas {
             text,
             button,
             sign_in,
+            options,
             list: _,
-            foot: _,
+            foot,
         } = self.areas();
         if text.contains(at) {
             return Some(Target::Box);
@@ -308,8 +320,14 @@ impl StartScreen {
         if button.contains(at) {
             return Some(Target::Button(self.start.action()));
         }
+        if foot.contains(at) {
+            let line = usize::from(at.y).checked_sub(usize::from(foot.y) + 1)?;
+            let helps = status::remedy_line(&self.start) == Some(line);
+            let remedy = self.start.remedy().filter(|_| helps);
+            return remedy.map(Target::Remedy);
+        }
         if !sign_in.contains(at) {
-            return None;
+            return options.target(at);
         }
         let inner = inside(sign_in);
         Some(if !inner.contains(at) {
@@ -342,6 +360,7 @@ impl StartScreen {
             text,
             button,
             sign_in,
+            options,
             list,
             foot,
         } = areas_in(&self.start, frame.area());
@@ -354,6 +373,7 @@ impl StartScreen {
             .block(control_block(has_keys(StartFocus::Button)));
         frame.render_widget(word, button);
         self.draw_sign_in(frame, has_keys(StartFocus::SignIn), sign_in);
+        options.draw(frame, &self.start);
         if !list.is_empty() {
             self.draw_list(frame, has_keys(StartFocus::List), now, list);
         }

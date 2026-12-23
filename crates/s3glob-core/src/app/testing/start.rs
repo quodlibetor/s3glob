@@ -3,17 +3,19 @@
 
 use std::path::PathBuf;
 
+use clap::Parser as _;
 use tokio::sync::{mpsc, oneshot};
 
 use super::super::line_edit::Keymap;
 use super::super::start::{HelperGate, Input, Sources, Start, StartViewport};
 #[cfg(test)]
 use crate::connect::Access;
-use crate::connect::{Connected, Refusal, Wanted};
+use crate::connect::{BadEndpoint, Connected, Refusal, Wanted};
 use crate::credential_process::HelperFailed;
 use crate::download::fake::FakeS3;
-use crate::options::GlobalOpts;
-use crate::query_log;
+use crate::listing::BucketIdentity;
+use crate::options::{GlobalOpts, GuiOpts};
+use crate::query_log::{self, Place};
 
 /// An hour after the last search of [`LOG`].
 pub const START_NOW: u64 = 1_798_131_732;
@@ -49,6 +51,19 @@ pub fn start(
     keymap: Keymap,
     viewport: StartViewport,
 ) -> (Start, StartProbe) {
+    let unsigned = unsigned_only.then_some("--no-sign-request");
+    let flags: Vec<&str> = unsigned.into_iter().collect();
+    start_with_flags(&flags, history, keymap, viewport)
+}
+
+/// As [`start`], of an app that was started with these flags.
+pub fn start_with_flags(
+    flags: &[&str],
+    history: bool,
+    keymap: Keymap,
+    viewport: StartViewport,
+) -> (Start, StartProbe) {
+    let opts = GuiOpts::parse_from(["s3glob-gui"].iter().chain(flags)).global;
     let (log, saved) = oneshot::channel();
     let (names, profiles) = oneshot::channel();
     let (begun, attempts) = mpsc::unbounded_channel();
@@ -72,7 +87,7 @@ pub fn start(
         saved: history.then_some(log),
         profiles: Some(names),
     };
-    let start = Start::over(sources, unsigned_only, keymap, viewport);
+    let start = Start::over(sources, &opts, keymap, viewport);
     (start, probe)
 }
 
@@ -122,8 +137,10 @@ impl Attempted {
         let Wanted {
             arg,
             access,
+            settings,
             was_at: _,
         } = wanted;
+        let opts = opts.with(&settings);
         let bucket = FakeS3::default().bucket();
         let _ = answer.send(Ok(Connected::new(bucket, arg, access, opts, log)));
     }
@@ -183,11 +200,27 @@ impl WithHelper {
     }
 }
 
+/// The refusal that leads to the region's field, for [`Attempted::refuse`].
+pub fn wrong_region() -> usize {
+    let refusals = refusals_to_open();
+    let mut refusals = refusals.iter();
+    let index = refusals.position(|refusal| *refusal == Refusal::WrongRegion);
+    index.expect("it is one of them")
+}
+
 /// One of every refusal, with texts of ordinary lengths: a new one fails to
 /// compile in [`index_of`].
 pub(crate) fn refusals_to_open() -> Vec<Refusal> {
     let minio = || Some("http://minio.internal.example:9000".to_owned());
     let bucket = || "noaa-goes16".to_owned();
+    let place = |endpoint| {
+        let identity = BucketIdentity {
+            name: bucket(),
+            region: None,
+            endpoint,
+        };
+        Place::of(&identity).unwrap()
+    };
     let detail = || {
         "InvalidAccessKeyId: The AWS Access Key Id you provided does not exist in our records."
             .to_owned()
@@ -202,6 +235,15 @@ pub(crate) fn refusals_to_open() -> Vec<Refusal> {
         Refusal::NoSuchBucket { bucket: bucket() },
         not_allowed(true),
         not_allowed(false),
+        // What the person named has the name of a key in it.
+        Refusal::NotAllowed {
+            uri: "s3://noaa-goes16/Tables/".to_owned(),
+            signed: true,
+        },
+        Refusal::NotAllowed {
+            uri: "s3://Tabs/logs/".to_owned(),
+            signed: false,
+        },
         Refusal::NoCredentials {
             profile: Some("work".to_owned()),
         },
@@ -215,25 +257,32 @@ pub(crate) fn refusals_to_open() -> Vec<Refusal> {
         Refusal::Rejected { detail: detail() },
         Refusal::Unreachable {
             endpoint: None,
+            bucket_in_host: false,
             detail: "failed to lookup address information: Name or service not known".to_owned(),
         },
         Refusal::Unreachable {
             endpoint: minio(),
+            bucket_in_host: true,
             detail: "Connection refused (os error 111) (still failing after 3 retries)".to_owned(),
         },
         Refusal::WrongRegion,
-        Refusal::BadEndpoint,
+        Refusal::BadEndpoint(BadEndpoint::Typed),
+        Refusal::BadEndpoint(BadEndpoint::Set),
+        Refusal::BadEndpoint(BadEndpoint::Fips),
+        Refusal::BadRegion {
+            region: "us east".to_owned(),
+        },
         Refusal::BadName {
             bucket: "arn:aws:s3:::my-bucket".to_owned(),
             detail: "Invalid ARN: Unrecognized format: arn:aws:s3:::my-bucket (type: my-bucket)"
                 .to_owned(),
         },
         Refusal::OtherEndpoint {
-            was: minio(),
+            was: place(minio()),
             now: None,
         },
         Refusal::OtherEndpoint {
-            was: None,
+            was: place(None),
             now: minio(),
         },
         Refusal::Other {
@@ -242,7 +291,7 @@ pub(crate) fn refusals_to_open() -> Vec<Refusal> {
         },
     ];
     let kinds: std::collections::BTreeSet<usize> = all.iter().map(index_of).collect();
-    assert!(kinds.into_iter().eq(0..14));
+    assert!(kinds.into_iter().eq(0..15));
     all
 }
 
@@ -265,10 +314,12 @@ fn index_of(refusal: &Refusal) -> usize {
         Refusal::Rejected { detail: _ } => 7,
         Refusal::Unreachable {
             endpoint: _,
+            bucket_in_host: _,
             detail: _,
         } => 8,
         Refusal::WrongRegion => 9,
-        Refusal::BadEndpoint => 10,
+        Refusal::BadEndpoint(BadEndpoint::Typed | BadEndpoint::Set | BadEndpoint::Fips) => 10,
+        Refusal::BadRegion { region: _ } => 14,
         Refusal::BadName {
             bucket: _,
             detail: _,

@@ -10,7 +10,7 @@ use gpui::{
     UniformListScrollHandle, Window, div, px,
 };
 use s3glob::app::scroll::Scroll;
-use s3glob::app::start::{Action, SavedRef, Start, StartFocus, Target, Turn};
+use s3glob::app::start::{Action, SavedRef, Start, StartBox, StartFocus, Target, Turn};
 use s3glob::app::status::{self, Said, Tone};
 use s3glob::session::ListedAt;
 
@@ -21,6 +21,8 @@ use super::{
 };
 use crate::list::Shape;
 use crate::text_box::{Style, TextBox};
+
+mod options;
 
 /// The button's, with either word.
 const ACTION_WIDTH: Pixels = px(64.);
@@ -108,6 +110,24 @@ pub type ReadStart = Rc<dyn for<'a> Fn(&'a Gpui) -> &'a Start>;
 pub type Drew = Rc<dyn Fn(Part, Size<Pixels>, &mut Window, &mut Gpui)>;
 pub type Clicked = Rc<dyn Fn(Target, &mut Window, &mut Gpui)>;
 
+/// The screen's text boxes, which stay as they are while the options are hidden.
+#[derive(Clone)]
+pub struct TextBoxes {
+    pub bucket: Entity<TextBox>,
+    pub endpoint: Entity<TextBox>,
+    pub region: Entity<TextBox>,
+}
+
+impl TextBoxes {
+    pub fn get(&self, id: StartBox) -> &Entity<TextBox> {
+        match id {
+            StartBox::Bucket => &self.bucket,
+            StartBox::Endpoint => &self.endpoint,
+            StartBox::Region => &self.region,
+        }
+    }
+}
+
 /// What the drawn parts reach of the screen that they are in.
 pub struct Hooks {
     pub start: ReadStart,
@@ -115,7 +135,7 @@ pub struct Hooks {
     pub drew: Drew,
     /// Told what a click is on.
     pub clicked: Clicked,
-    pub text_box: Entity<TextBox>,
+    pub text_boxes: TextBoxes,
     /// What has the window's keys.
     pub focus: FocusHandle,
     /// Where the list is scrolled to.
@@ -125,6 +145,8 @@ pub struct Hooks {
 pub struct Look {
     pub paint: Paint,
     pub room: Room,
+    /// The options go by it before they are drawn.
+    pub window_width: Pixels,
     pub hooks: Hooks,
 }
 
@@ -147,7 +169,9 @@ impl Look {
     /// Let a click on `element` be one on `target`.
     fn clicked(&self, element: Stateful<Div>, target: Target) -> Stateful<Div> {
         let clicked = Rc::clone(&self.hooks.clicked);
-        on_click(element, move |window, cx| clicked(target, window, cx))
+        on_click(element, move |window, cx| {
+            clicked(target.clone(), window, cx)
+        })
     }
 }
 
@@ -155,6 +179,7 @@ impl Look {
 pub fn screen(start: &Start, now: ListedAt, look: &Rc<Look>) -> Div {
     whole_window(&look.paint)
         .child(controls(start, look))
+        .child(in_use(options::options(start, look), start))
         .children(start.has_list().then(|| searches(start, now, look)))
         .child(foot(start, look))
 }
@@ -211,6 +236,7 @@ fn bucket_box(start: &Start, look: &Look) -> Stateful<Div> {
     let Look {
         paint,
         room: _,
+        window_width: _,
         hooks,
     } = look;
     let style = Style {
@@ -220,7 +246,12 @@ fn bucket_box(start: &Start, look: &Look) -> Stateful<Div> {
     let focused = start.has_keys(StartFocus::Box);
     paint
         .box_frame("bucket", status::START_BOX, start.text(), focused)
-        .child(TextBox::element(&hooks.text_box, style, None, &hooks.focus))
+        .child(TextBox::element(
+            &hooks.text_boxes.bucket,
+            style,
+            None,
+            &hooks.focus,
+        ))
 }
 
 fn sign_in(start: &Start, look: &Look) -> Stateful<Div> {
@@ -228,21 +259,7 @@ fn sign_in(start: &Start, look: &Look) -> Stateful<Div> {
     let focused = start.has_keys(StartFocus::SignIn);
     let fit = paint.measure_of(&paint.words, WORDS_SIZE);
     let words = status::sign_in_words(start, &fit, look.width(Part::SignIn));
-    let arrow = |id: &'static str, label: &'static str, arrow: &'static str, turn: Turn| {
-        let arrow = div()
-            .id(id)
-            .debug_selector(|| id.to_owned())
-            .role(Role::Button)
-            .aria_label(label)
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .w(ARROW_WIDTH)
-            .h_full()
-            .child(Text::new_inaccessible(arrow.into()));
-        look.clicked(outlined(arrow, true, paint), Target::Change(turn))
-    };
+    let arrow = |id, turn| arrow(id, turn, ARROW_WIDTH, Target::Change(turn), look);
     let changes = start.sign_in_changes();
     let control = paint.framed("sign-in", Role::Group, focused);
     look.clicked(has_keys(control, focused), Target::SignIn)
@@ -265,7 +282,7 @@ fn sign_in(start: &Start, look: &Look) -> Stateful<Div> {
                 .text_color(paint.colors.dim)
                 .child(Text::new_inaccessible(status::SIGN_IN.into())),
         )
-        .children(changes.then(|| arrow("previous", "Previous", "‹", Turn::Previous)))
+        .children(changes.then(|| arrow("previous", Turn::Previous)))
         .child(
             paint
                 .line("access", words)
@@ -275,7 +292,34 @@ fn sign_in(start: &Start, look: &Look) -> Stateful<Div> {
                 .text_center()
                 .child(look.measured(Part::SignIn)),
         )
-        .children(changes.then(|| arrow("next", "Next", "›", Turn::Next)))
+        .children(changes.then(|| arrow("next", Turn::Next)))
+}
+
+/// One of the two arrows of a control, whose click is one on `target`.
+fn arrow(
+    id: &'static str,
+    turn: Turn,
+    width: Pixels,
+    target: Target,
+    look: &Look,
+) -> Stateful<Div> {
+    let (label, arrow) = match turn {
+        Turn::Previous => ("Previous", "‹"),
+        Turn::Next => ("Next", "›"),
+    };
+    let arrow = div()
+        .id(id)
+        .debug_selector(|| id.to_owned())
+        .role(Role::Button)
+        .aria_label(label)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(width)
+        .h_full()
+        .child(Text::new_inaccessible(arrow.into()));
+    look.clicked(outlined(arrow, true, &look.paint), target)
 }
 
 fn searches(start: &Start, now: ListedAt, look: &Rc<Look>) -> Stateful<Div> {
@@ -376,9 +420,15 @@ fn outlined(element: Stateful<Div>, acts: bool, paint: &Paint) -> Stateful<Div> 
 fn foot(start: &Start, look: &Look) -> Stateful<Div> {
     let paint = &look.paint;
     let said = status::start_message(start, &paint.small(), look.width(Part::Foot));
+    let helps = status::remedy_line(start);
     let mut said = said.into_iter();
     let lines = (0..MESSAGE_LINES).map(|i| {
-        let line = div().h(LINE_HEIGHT);
+        let line = div().id(("message", i)).h(LINE_HEIGHT);
+        let line = line.debug_selector(|| format!("message-{i}"));
+        let line = match start.remedy().filter(|_| Some(i) == helps) {
+            Some(remedy) => look.clicked(line, Target::Remedy(remedy)).cursor_pointer(),
+            None => line,
+        };
         match said.next() {
             Some(Said { words, tone }) => line.child(
                 paint

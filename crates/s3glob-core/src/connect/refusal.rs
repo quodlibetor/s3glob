@@ -10,6 +10,7 @@ use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 
 use super::Access;
 use crate::credential_process::HelperFailed;
+use crate::query_log::Place;
 use crate::retry::RetryError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,24 +44,55 @@ pub(crate) enum Refusal {
     Unreachable {
         /// As a `Place` has it; `None` is AWS.
         endpoint: Option<String>,
+        /// Whether the bucket's name was put in that endpoint's host name, which
+        /// may then have no address.
+        bucket_in_host: bool,
         detail: String,
     },
+    /// The bucket is in one that S3 doesn't name.
     WrongRegion,
-    BadEndpoint,
+    BadEndpoint(BadEndpoint),
+    /// No host of AWS's can have it in its name.
+    BadRegion {
+        region: String,
+    },
     /// The SDK can't make a request for it, whatever store there is.
     BadName {
         bucket: String,
         detail: String,
     },
-    /// A picked search was at another store. Both as a `Place` has them.
+    /// A picked search was at another store than the one that is asked now,
+    /// `None` being AWS.
     OtherEndpoint {
-        was: Option<String>,
+        was: Place,
         now: Option<String>,
     },
     Other {
         bucket: String,
         detail: String,
     },
+}
+
+/// Whose the endpoint is that can't be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BadEndpoint {
+    /// The person's own, in the field.
+    Typed,
+    /// The environment's or the profile's.
+    Set,
+    /// Either, and only since FIPS endpoints are asked for.
+    Fips,
+}
+
+/// The control that a refusal leads to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Remedy {
+    SignIn,
+    Endpoint,
+    Region,
+    BucketIn,
+    /// The endpoint, with this place's put in it.
+    UsePlace(Place),
 }
 
 /// What was asked for, for the words.
@@ -71,6 +103,8 @@ pub(super) struct Asked<'a> {
     pub(super) access: &'a Access,
     /// As a `Place` has it.
     pub(super) endpoint: Option<&'a str>,
+    /// As [`Refusal::Unreachable`] has it.
+    pub(super) bucket_in_host: bool,
 }
 
 impl Refusal {
@@ -84,6 +118,7 @@ impl Refusal {
             uri,
             access,
             endpoint,
+            bucket_in_host,
         } = asked;
         let bucket = (*bucket).to_owned();
         let detail = err.brief();
@@ -127,10 +162,43 @@ impl Refusal {
         if no_answer {
             Refusal::Unreachable {
                 endpoint: endpoint.map(str::to_owned),
+                bucket_in_host: *bucket_in_host,
                 detail,
             }
         } else {
             Refusal::Other { bucket, detail }
+        }
+    }
+
+    /// Which control can help, and so where the person is led: the one decider.
+    /// It is no other sign-in unless they `may_choose`.
+    pub(crate) fn remedy(&self, may_choose: bool) -> Option<Remedy> {
+        let sign_in = may_choose.then_some(Remedy::SignIn);
+        match self {
+            Refusal::NotAllowed { uri: _, signed: _ }
+            | Refusal::NoCredentials { profile: _ }
+            | Refusal::CredentialsFailed { detail: _ }
+            | Refusal::Expired
+            | Refusal::Rejected { detail: _ } => sign_in,
+            Refusal::Unreachable {
+                endpoint: _,
+                bucket_in_host,
+                detail: _,
+            } => bucket_in_host.then_some(Remedy::BucketIn),
+            Refusal::WrongRegion | Refusal::BadRegion { region: _ } => Some(Remedy::Region),
+            Refusal::BadEndpoint(_) => Some(Remedy::Endpoint),
+            Refusal::OtherEndpoint { was, now: _ } => Some(Remedy::UsePlace(was.clone())),
+            Refusal::NothingNamed
+            | Refusal::NoSuchBucket { bucket: _ }
+            | Refusal::HelperFailed(_)
+            | Refusal::BadName {
+                bucket: _,
+                detail: _,
+            }
+            | Refusal::Other {
+                bucket: _,
+                detail: _,
+            } => None,
         }
     }
 

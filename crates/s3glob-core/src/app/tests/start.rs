@@ -1,5 +1,5 @@
 //! The start screen (ARCHITECTURE.md § The start screen): its keys, and S1 to
-//! S19 of § States.
+//! S23 of § States. Its options are in `options`.
 
 use std::time::Duration;
 
@@ -12,14 +12,17 @@ use super::super::key::{Key, KeyCode, Modifiers};
 use super::super::line_edit::{Keymap, LineBox, TextAct};
 use super::super::scroll::{Move, Wheel};
 use super::super::start::{
-    Action, Flow, Input, KeyOutcome, ListAt, Start, StartFocus, StartViewport, Target, Turn,
-    handle_key,
+    Action, Board, Field, Fields, Flow, Input, KeyOutcome, ListAt, Start, StartBox, StartFocus,
+    StartViewport, Target, Turn, handle_key,
 };
 use super::super::status::{self, Fit as _, Tone};
 use super::super::testing::*;
 use crate::connect::{Access, Refusal, Wanted};
 use crate::options::{GuiOpts, split_pattern};
 use crate::session::ListedAt;
+use crate::settings::{Endpoint, Settings};
+
+mod options;
 
 const VIEWPORT: StartViewport = StartViewport {
     rows: 3,
@@ -60,6 +63,14 @@ fn name(flow: &Flow) -> &'static str {
     }
 }
 
+/// The hints, as a terminal's line of them.
+fn line(start: &Start) -> String {
+    let words = status::start_hints(start)
+        .into_iter()
+        .map(|hint| hint.words);
+    words.collect::<Vec<_>>().join(" · ")
+}
+
 /// The message lines.
 fn says(start: &Start) -> Vec<String> {
     let said = status::start_message(start, &Chars(1), 78);
@@ -67,8 +78,14 @@ fn says(start: &Start) -> Vec<String> {
 }
 
 /// The table of ARCHITECTURE.md § The start screen § The keys and the mouse,
-/// in a terminal. The box holds text, with the cursor at its end.
-fn key_row(focus: StartFocus, class: KeyClass, list: ListAt) -> (StartFocus, KeyOutcome) {
+/// and of § The options, in a terminal. The box holds text, with the cursor at
+/// its end.
+fn key_row(
+    focus: StartFocus,
+    class: KeyClass,
+    list: ListAt,
+    shown: bool,
+) -> (StartFocus, KeyOutcome) {
     use KeyClass as K;
     use KeyOutcome as O;
     use StartFocus as F;
@@ -78,10 +95,68 @@ fn key_row(focus: StartFocus, class: KeyClass, list: ListAt) -> (StartFocus, Key
         ListAt::OffScreen => (F::List, O::ShowRow),
         ListAt::NoRows | ListAt::FirstRow | ListAt::Below => (F::List, does),
     };
+    let last = |shown| match shown {
+        true => F::Field(Field::BucketIn),
+        false => F::Options,
+    };
     match (focus, class) {
         (_, K::CtrlC) => (focus, O::Quit),
-        (F::Box, K::Tab) | (F::Button, K::BackTab) => (F::SignIn, O::Nothing),
-        (F::SignIn, K::Tab) | (F::List, K::BackTab) => (F::Button, O::Nothing),
+        (F::Options, class) => match class {
+            K::Tab if shown => (F::Field(Field::Endpoint), O::Nothing),
+            K::Tab => (F::Button, O::Nothing),
+            K::BackTab => (F::SignIn, O::Nothing),
+            K::Enter => (focus, O::Show(!shown)),
+            K::Right | K::RightNotAtEnd | K::CtrlRight if shown => {
+                (F::Field(Field::Endpoint), O::Nothing)
+            }
+            K::Right | K::RightNotAtEnd | K::CtrlRight => (focus, O::Show(true)),
+            K::Left | K::LeftNotAtStart | K::CtrlLeft if shown => (focus, O::Show(false)),
+            _ => beside_box(focus, class, rows),
+        },
+        (F::Field(field), class) => {
+            let (before, after) = match field {
+                Field::Endpoint => (F::Options, F::Field(Field::Region)),
+                Field::Region => (F::Field(Field::Endpoint), F::Field(Field::BucketIn)),
+                Field::BucketIn => (F::Field(Field::Region), F::Button),
+            };
+            match (field.text_box(), class) {
+                (_, K::Tab) => (after, O::Nothing),
+                (_, K::BackTab) => (before, O::Nothing),
+                (_, K::Enter) => (focus, O::Open),
+                (None, K::Left | K::LeftNotAtStart | K::CtrlLeft) => {
+                    (focus, O::Turn(field, Turn::Previous))
+                }
+                (None, K::Right | K::RightNotAtEnd | K::CtrlRight) => {
+                    (focus, O::Turn(field, Turn::Next))
+                }
+                (None, _) => beside_box(focus, class, rows),
+                (Some(_), K::Left | K::CtrlLeft) => (before, O::Nothing),
+                (Some(_), K::Right | K::CtrlRight) => (after, O::Nothing),
+                (Some(_), K::Up | K::ShiftUp | K::Esc | K::Down | K::CtrlDown | K::ShiftDown) => {
+                    beside_box(focus, class, rows)
+                }
+                (
+                    Some(_),
+                    K::R
+                    | K::D
+                    | K::E
+                    | K::X
+                    | K::J
+                    | K::K
+                    | K::Q
+                    | K::Space
+                    | K::Char
+                    | K::Digit
+                    | K::ShiftChar
+                    | K::Backspace,
+                ) => (focus, O::Edited(None)),
+                (Some(_), _) => (focus, O::Nothing),
+            }
+        }
+        (F::Box, K::Tab) => (F::SignIn, O::Nothing),
+        (F::Button, K::BackTab) => (last(shown), O::Nothing),
+        (F::SignIn, K::Tab) => (F::Options, O::Nothing),
+        (F::List, K::BackTab) => (F::Button, O::Nothing),
         (F::SignIn, K::BackTab) | (F::List, K::Tab) => (F::Box, O::Nothing),
         (F::Button, K::Tab) => (if rows { F::List } else { F::Box }, O::Nothing),
         (F::Box, K::BackTab) => (if rows { F::List } else { F::Button }, O::Nothing),
@@ -166,6 +241,39 @@ fn key_row(focus: StartFocus, class: KeyClass, list: ListAt) -> (StartFocus, Key
     }
 }
 
+/// What a key does on the line of the options and on a field with choices,
+/// where it does the same.
+fn beside_box(focus: StartFocus, class: KeyClass, rows: bool) -> (StartFocus, KeyOutcome) {
+    use KeyClass as K;
+    use KeyOutcome as O;
+    match class {
+        K::Up | K::ShiftUp | K::Esc => (StartFocus::Box, O::Nothing),
+        K::Down | K::CtrlDown | K::ShiftDown if rows => (StartFocus::List, O::Move(Move::Home)),
+        K::Q | K::SuperChar => (focus, O::Quit),
+        K::R | K::D | K::E | K::X | K::J | K::K | K::Space | K::Char | K::Digit | K::ShiftChar => {
+            (StartFocus::Box, O::Edited(None))
+        }
+        _ => (focus, O::Nothing),
+    }
+}
+
+/// Fields that hold "ab" in each text, with the cursor `at`.
+fn fields_at(at: usize) -> Fields {
+    let mut fields = Fields::of(&opts(&["--region="]));
+    for field in [Field::Endpoint, Field::Region] {
+        let text = "ab".to_owned();
+        fields.act(field, TextAct::Replace { range: 0..0, text });
+        fields.act(
+            field,
+            TextAct::Select {
+                anchor: at,
+                head: at,
+            },
+        );
+    }
+    fields
+}
+
 #[test]
 fn start_key_table_is_exhaustive() {
     use StartFocus as F;
@@ -174,36 +282,54 @@ fn start_key_table_is_exhaustive() {
         F::Box => 0,
         F::Button => 1,
         F::SignIn => 2,
-        F::List => 3,
+        F::Options => 3,
+        F::Field(Field::Endpoint) => 4,
+        F::Field(Field::Region) => 5,
+        F::Field(Field::BucketIn) => 6,
+        F::List => 7,
     };
-    check!(F::ALL.map(index) == [0, 1, 2, 3]);
-    for focus in F::ALL {
-        for list in [
-            ListAt::NoRows,
-            ListAt::FirstRow,
-            ListAt::Below,
-            ListAt::OffScreen,
-        ] {
-            if focus == F::List && list == ListAt::NoRows {
-                continue;
-            }
-            for &class in KEY_CLASSES {
-                // The box keeps its cursor while the keys are elsewhere, and
-                // what is typed there goes to its end.
-                let at_end = focus == F::Box && class != KeyClass::RightNotAtEnd;
-                let mut text = LineBox::with_cursor("ab", if at_end { 2 } else { 0 });
-                let mut to = focus;
-                let key = class.example();
-                let outcome = handle_key(&mut to, &mut text, list, Keymap::Terminal, key);
-                let case = format!("{focus:?} {class:?} {list:?}");
-                check!(
-                    (to, outcome.clone()) == key_row(focus, class, list),
-                    "{case}"
-                );
-                if outcome == KeyOutcome::Edited(None) && focus != F::Box {
-                    check!(text.value().starts_with("ab"), "{case}");
-                    check!(text.cursor() == 3, "{case}");
-                }
+    check!(F::ALL.map(index) == [0, 1, 2, 3, 4, 5, 6, 7]);
+    let lists = [
+        ListAt::NoRows,
+        ListAt::FirstRow,
+        ListAt::Below,
+        ListAt::OffScreen,
+    ];
+    let boards = lists
+        .into_iter()
+        .flat_map(|list| [(list, false), (list, true)]);
+    for (focus, (list, shown)) in F::ALL
+        .into_iter()
+        .flat_map(|focus| boards.clone().map(move |board| (focus, board)))
+    {
+        if (focus == F::List && list == ListAt::NoRows) || (!shown && matches!(focus, F::Field(_)))
+        {
+            continue;
+        }
+        for &class in KEY_CLASSES {
+            // The box keeps its cursor while the keys are elsewhere, and what is
+            // typed there goes to its end.
+            let at_end = focus == F::Box && class != KeyClass::RightNotAtEnd;
+            let mut text = LineBox::with_cursor("ab", if at_end { 2 } else { 0 });
+            let at_start = [KeyClass::RightNotAtEnd, KeyClass::Left, KeyClass::CtrlLeft];
+            let mut fields = fields_at(if at_start.contains(&class) { 0 } else { 2 });
+            let mut to = focus;
+            let board = Board {
+                text: &mut text,
+                fields: &mut fields,
+                shown,
+                list,
+                has_remedy: false,
+            };
+            let outcome = handle_key(&mut to, board, Keymap::Terminal, class.example());
+            let case = format!("{focus:?} {class:?} {list:?} {shown}");
+            check!(
+                (to, outcome.clone()) == key_row(focus, class, list, shown),
+                "{case}"
+            );
+            if outcome == KeyOutcome::Edited(None) && to == F::Box && focus != F::Box {
+                check!(text.value().starts_with("ab"), "{case}");
+                check!(text.cursor() == 3, "{case}");
             }
         }
     }
@@ -217,6 +343,9 @@ struct Seen {
     focus: StartFocus,
     connecting: bool,
     says: Vec<String>,
+    shown: bool,
+    settings: Settings,
+    bucket_in: &'static str,
 }
 
 fn seen(start: &Start) -> Seen {
@@ -226,6 +355,9 @@ fn seen(start: &Start) -> Seen {
         focus: start.focus(),
         connecting: start.is_connecting(),
         says: says(start),
+        shown: start.shows_fields(),
+        settings: start.fields().said(),
+        bucket_in: status::field_words(start, Field::BucketIn),
     }
 }
 
@@ -235,16 +367,19 @@ fn seen(start: &Start) -> Seen {
 #[tokio::test(start_paused = true)]
 async fn nothing_else_acts_while_it_connects() {
     use StartFocus as F;
-    for from in F::ALL {
+    // No key opens a bucket from the line of the options.
+    for from in F::ALL.into_iter().filter(|from| *from != F::Options) {
+        let types = matches!(from, F::Box | F::Field(Field::Endpoint | Field::Region));
         let connecting = async || {
             let (mut start, mut probe) = screen(Keymap::Terminal).await;
             match from {
                 F::Box => enter("b", &mut start),
-                F::Button | F::SignIn => {
+                F::Button | F::SignIn | F::Options | F::Field(_) => {
                     enter("b", &mut start);
                     press(&mut start, KeyClass::Esc);
-                    press(&mut start, KeyClass::Tab);
-                    if from == F::Button {
+                    start.apply(Input::Click(Target::Options));
+                    press(&mut start, KeyClass::Esc);
+                    while start.focus() != from {
                         press(&mut start, KeyClass::Tab);
                     }
                     press(&mut start, KeyClass::Enter);
@@ -265,7 +400,7 @@ async fn nothing_else_acts_while_it_connects() {
             let flow = press(&mut start, class);
             let case = format!("{from:?} {class:?}");
             let is_q = matches!(class, KeyClass::Q | KeyClass::SuperChar);
-            let quits = class == KeyClass::CtrlC || (is_q && from != F::Box);
+            let quits = class == KeyClass::CtrlC || (is_q && !types);
             check!(
                 name(&flow) == if quits { "Quit" } else { "Continue" },
                 "{case}"
@@ -295,7 +430,11 @@ async fn nothing_else_acts_while_it_connects() {
             Input::Click(Target::SignIn),
             Input::Click(Target::Change(Turn::Next)),
             Input::Click(Target::Row(row)),
-            Input::Text(TextAct::Undo),
+            Input::Click(Target::Options),
+            Input::Click(Target::Field(Field::Region)),
+            Input::Click(Target::Turn(Field::BucketIn, Turn::Next)),
+            Input::Text(StartBox::Bucket, TextAct::Undo),
+            Input::Text(StartBox::Region, TextAct::Undo),
             Input::Wheel(Wheel::Down(1)),
             Input::ScrolledTo { first: 1, whole: 3 },
             Input::Viewport(StartViewport::default()),
@@ -351,7 +490,8 @@ async fn the_button_is_the_keys_it_stands_for() {
         check!(wanted.is_some() == (text == "team/*"));
         for (to, from) in [
             (&[][..], F::Box),
-            (&[KeyClass::Tab, KeyClass::Tab], F::Button),
+            (&[KeyClass::Tab; 3], F::Button),
+            (&[KeyClass::Tab; 2], F::Options),
             (&[KeyClass::Tab], F::SignIn),
             (&[KeyClass::Down], F::List),
         ] {
@@ -368,15 +508,18 @@ async fn the_button_is_the_keys_it_stands_for() {
     for to in [
         &[KeyClass::Enter][..],
         &[KeyClass::Tab, KeyClass::Enter],
-        &[KeyClass::Tab, KeyClass::Tab, KeyClass::Enter],
+        &[KeyClass::Right, KeyClass::Enter],
         &[KeyClass::Down, KeyClass::Enter],
     ] {
         let begun = async || {
             let (mut start, mut probe) = screen(Keymap::Linux).await;
-            start.apply(Input::Text(TextAct::Replace {
-                range: 0..0,
-                text: "b".into(),
-            }));
+            start.apply(Input::Text(
+                StartBox::Bucket,
+                TextAct::Replace {
+                    range: 0..0,
+                    text: "b".into(),
+                },
+            ));
             for &class in to {
                 press(&mut start, class);
             }
@@ -400,10 +543,13 @@ async fn a_click_on_the_button_waits_for_its_action_to_stand() {
     use Action::{Open, Stop};
     let almost = DOUBLE_CLICK - Duration::from_millis(1);
     let (mut start, mut probe) = screen(Keymap::Terminal).await;
-    start.apply(Input::Text(TextAct::Replace {
-        range: 0..0,
-        text: "b".into(),
-    }));
+    start.apply(Input::Text(
+        StartBox::Bucket,
+        TextAct::Replace {
+            range: 0..0,
+            text: "b".into(),
+        },
+    ));
     // Nothing has changed it yet.
     click(&mut start, Stop);
     check!(!start.is_connecting() && probe.attempted().is_none());
@@ -499,7 +645,7 @@ async fn a_refusal_keeps_the_text() {
     check!(probe.attempted().is_none());
 
     // The text, the sign-in and a row put in the box each take it away.
-    start.apply(Input::Text(TextAct::Undo));
+    start.apply(Input::Text(StartBox::Bucket, TextAct::Undo));
     check!(start.text().value() != "team/*" && says(&start).is_empty());
     let (mut start, _probe) = refused().await;
     start.apply(Input::Click(Target::Change(Turn::Next)));
@@ -512,7 +658,7 @@ async fn a_refusal_keeps_the_text() {
     check!(start.text().value() == "logs/2026-*/*.gz");
     check!(probe.attempted().is_none());
     // Undo brings back what was typed.
-    start.apply(Input::Text(TextAct::Undo));
+    start.apply(Input::Text(StartBox::Bucket, TextAct::Undo));
     check!(start.text().value() == "team/*");
 }
 
@@ -541,6 +687,7 @@ async fn the_box_takes_what_the_argument_takes() {
         let want = split_pattern(text).ok().map(|arg| Wanted {
             arg,
             access: Access::Usual,
+            settings: start.fields().said(),
             was_at: None,
         });
         check!(got == want, "{text:?}");
@@ -839,6 +986,14 @@ async fn the_words_fit_80_columns_and_name_keys_that_act() {
             StartFocus::Box => {}
             StartFocus::Button => drop(press(&mut start, KeyClass::Right)),
             StartFocus::SignIn => drop(press(&mut start, KeyClass::Tab)),
+            StartFocus::Options | StartFocus::Field(_) => {
+                start.apply(Input::Click(Target::Options));
+                while start.focus() != focus {
+                    press(&mut start, KeyClass::Tab);
+                }
+                // Right in a text leaves it from the end, and Left changes a
+                // choice.
+            }
             StartFocus::List => drop(press(&mut start, KeyClass::Down)),
         }
         if list == ListAt::Below {
@@ -873,7 +1028,7 @@ async fn the_words_fit_80_columns_and_name_keys_that_act() {
             ] {
                 let state = async || {
                     let (mut start, probe) = at(focus, list, refused, unsigned).await;
-                    if connecting && list == ListAt::OffScreen {
+                    if connecting && (list == ListAt::OffScreen || focus == F::Options) {
                         return None;
                     }
                     if connecting {
@@ -922,7 +1077,8 @@ async fn the_words_fit_80_columns_and_name_keys_that_act() {
                 | Refusal::NoSuchBucket { .. }
                 | Refusal::BadName { .. }
                 | Refusal::WrongRegion
-                | Refusal::BadEndpoint
+                | Refusal::BadEndpoint(_)
+                | Refusal::BadRegion { .. }
                 | Refusal::OtherEndpoint { .. }
         );
         check!((hint == "Enter: open what you type") == anew, "{refusal:?}");
@@ -954,6 +1110,19 @@ async fn the_words_fit_80_columns_and_name_keys_that_act() {
                 | Refusal::BadName { .. }
                 | Refusal::Other { .. }
         );
+        // What asks where the bucket goes stands after what was cut.
+        let asks = matches!(
+            refusal,
+            Refusal::Unreachable {
+                bucket_in_host: true,
+                ..
+            }
+        );
+        check!(
+            asks == lines[1..]
+                .iter()
+                .any(|line| line.ends_with("See Options (Tab)"))
+        );
         let whole = !lines.iter().any(|line| line.ends_with(status::HIDDEN));
         check!(whole || detailed, "{lines:?}");
         check!(!lines[0].ends_with(status::HIDDEN), "{lines:?}");
@@ -964,10 +1133,6 @@ async fn the_words_fit_80_columns_and_name_keys_that_act() {
 /// ask in.
 #[tokio::test(start_paused = true)]
 async fn a_window_says_what_a_terminal_cannot() {
-    let line = |start: &Start| {
-        let words = status::start_hints(start).iter().map(|hint| hint.words);
-        words.collect::<Vec<_>>().join(" · ")
-    };
     for (keymap, hint, asks) in [
         (Keymap::Terminal, "↓: recent · Tab", "ask you for something"),
         (
@@ -989,12 +1154,15 @@ async fn a_window_says_what_a_terminal_cannot() {
         }
         check!(says(&start)[1].words.ends_with(asks), "{keymap:?}");
         press(&mut start, KeyClass::Esc);
-        // Refused, with what may help another time.
+        // Refused, with a control that may help, whose name takes the room.
         enter("ab", &mut start);
         probe.attempted().unwrap().refuse(0);
         let answered = answer(&mut start).await;
         start.apply(answered);
-        check!(line(&start).contains(hint), "{keymap:?}");
+        check!(
+            line(&start).contains("↓: recent · Tab: sign in"),
+            "{keymap:?}"
+        );
     }
 }
 
@@ -1050,25 +1218,37 @@ async fn the_list_says_what_it_is() {
 async fn the_box_types_and_copies_while_it_has_the_keys() {
     let letter = Key::new(KeyCode::Char('a'), Modifiers::NONE);
     let (mut start, mut probe) = screen(Keymap::Linux).await;
-    let has = |start: &Start| {
-        use StartFocus as F;
-        F::ALL.map(|at| start.has_keys(at))
+    let has = |start: &Start| -> Vec<StartFocus> {
+        let all = StartFocus::ALL.into_iter();
+        all.filter(|at| start.has_keys(*at)).collect()
     };
     enter("logs", &mut start);
-    let select = || Input::Text(TextAct::Select { anchor: 0, head: 3 });
+    let select = || Input::Text(StartBox::Bucket, TextAct::Select { anchor: 0, head: 3 });
     // Connecting: nothing has the keys.
     start.apply(select());
-    check!(has(&start) == [false; 4]);
+    check!(has(&start).is_empty());
     check!(!start.types_in_box(&letter) && start.copied() == None);
     probe.attempted().unwrap().refuse(0);
     let answered = answer(&mut start).await;
     start.apply(answered);
-    check!(has(&start) == [true, false, false, false]);
+    check!(has(&start) == [StartFocus::Box]);
     check!(start.types_in_box(&letter) && start.copied() == None);
     check!(!start.types_in_box(&Key::new(KeyCode::Enter, Modifiers::NONE)));
     start.apply(select());
     check!(start.copied().as_deref() == Some("log"));
     start.apply(Input::Click(Target::SignIn));
-    check!(has(&start) == [false, false, true, false]);
+    check!(has(&start) == [StartFocus::SignIn]);
+    check!(!start.types_in_box(&letter) && start.copied() == None);
+    // Of the fields, it is about the one that has the keys.
+    start.apply(Input::Click(Target::Options));
+    start.apply(Input::Click(Target::Field(Field::Region)));
+    check!(start.types_in_box(&letter) && start.copied() == None);
+    let all = TextAct::Select {
+        anchor: 0,
+        head: 99,
+    };
+    start.apply(Input::Text(StartBox::Region, all));
+    check!(start.copied().as_deref() == Some("us-east-1"));
+    start.apply(Input::Click(Target::Field(Field::BucketIn)));
     check!(!start.types_in_box(&letter) && start.copied() == None);
 }

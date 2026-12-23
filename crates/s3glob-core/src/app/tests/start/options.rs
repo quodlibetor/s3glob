@@ -1,0 +1,401 @@
+//! The options (ARCHITECTURE.md § The options): what the line and the fields say
+//! and do, where a refusal leads, and whose endpoint is used. That nothing
+//! reaches a host too early is `connect`'s to test, over a real one.
+
+use assert2::check;
+
+use super::*;
+use crate::app::start::Remedy;
+
+const ENDPOINT: StartFocus = StartFocus::Field(Field::Endpoint);
+const REGION: StartFocus = StartFocus::Field(Field::Region);
+const BUCKET_IN: StartFocus = StartFocus::Field(Field::BucketIn);
+
+/// A screen of an app started with these flags, with the rows of [`LOG`].
+async fn with_flags(flags: &[&str]) -> (Start, StartProbe) {
+    let (mut start, mut probe) =
+        crate::app::testing::start_with_flags(flags, true, Keymap::Linux, VIEWPORT);
+    probe.read(&mut start, LOG, &["work"]).await;
+    (start, probe)
+}
+
+/// Put `text` in place of what `text_box` has.
+fn fill(start: &mut Start, text_box: StartBox, text: &str) {
+    if !start.shows_fields() {
+        start.apply(Input::Click(Target::Options));
+    }
+    let range = 0..start.text_of(text_box).value().chars().count();
+    let text = text.to_owned();
+    start.apply(Input::Text(text_box, TextAct::Replace { range, text }));
+}
+
+async fn refuse(start: &mut Start, probe: &mut StartProbe, refusal: usize) {
+    probe.attempted().unwrap().refuse(refusal);
+    let answered = answer(start).await;
+    start.apply(answered);
+}
+
+/// No refusal asks for a restart, and Tab, or a click on the words, gives the
+/// keys to the control that they name.
+#[tokio::test(start_paused = true)]
+async fn each_remedy_is_where_tab_goes() {
+    for (index, unsigned) in (0..count_of_refusals()).flat_map(|i| [(i, false), (i, true)]) {
+        let refused = async || {
+            let (mut start, mut probe) =
+                crate::app::testing::start(true, unsigned, Keymap::Terminal, VIEWPORT);
+            probe.read(&mut start, LOG, &["work"]).await;
+            enter("ab", &mut start);
+            refuse(&mut start, &mut probe, index).await;
+            (start, probe)
+        };
+        let (mut start, mut probe) = refused().await;
+        let refusal = &refusals_to_open()[index];
+        let case = format!("{refusal:?} {unsigned}");
+        let lines = says(&start).join("\n");
+        check!(
+            !lines.contains("Start ") && !lines.contains("--region"),
+            "{case}"
+        );
+        let (to, hint) = match refusal {
+            Refusal::OtherEndpoint { was, .. } if was.endpoint().is_some() => {
+                (ENDPOINT, "Tab: use that endpoint")
+            }
+            Refusal::OtherEndpoint { .. } => (ENDPOINT, "Tab: use AWS"),
+            Refusal::BadEndpoint(_) => (ENDPOINT, "Tab: endpoint"),
+            Refusal::WrongRegion | Refusal::BadRegion { .. } => (REGION, "Tab: region"),
+            Refusal::Unreachable {
+                bucket_in_host: true,
+                ..
+            } => (BUCKET_IN, "Tab: bucket in"),
+            _ => (StartFocus::SignIn, "Tab: sign in"),
+        };
+        check!(line(&start).contains(hint), "{case}");
+        // Each that is told how to be left has it in its words.
+        let named = lines.contains("(Tab") || lines.contains("press Tab");
+        let remedy = start.remedy();
+        // What the person named may have a key's name in it.
+        let names = |line: &String| line.contains("(Tab") || line.contains("press Tab");
+        let line = status::remedy_line(&start);
+        check!(
+            line == remedy
+                .as_ref()
+                .and_then(|_| says(&start).iter().position(names)),
+            "{case}"
+        );
+        // No credentials are looked for where none may be used.
+        let comes = !(unsigned && matches!(refusal, Refusal::NoCredentials { .. }));
+        check!(remedy.is_some() == (named && comes), "{case}: {lines}");
+        press(&mut start, KeyClass::Tab);
+        check!(start.focus() == to, "{case}");
+        check!(start.shows_fields() == matches!(to, StartFocus::Field(_)));
+        check!(probe.attempted().is_none(), "{case}");
+        let offered = matches!(refusal, Refusal::OtherEndpoint { .. });
+        check!(says(&start).is_empty() == offered, "{case}");
+        if let Refusal::OtherEndpoint { was, .. } = refusal {
+            let text = start.text_of(StartBox::Endpoint);
+            check!(text.value() == was.endpoint().unwrap_or("AWS"));
+            check!(text.cursor() == text.value().chars().count());
+        }
+        let Some(remedy) = remedy else {
+            continue;
+        };
+        let (mut clicked, _probe) = refused().await;
+        clicked.apply(Input::Click(Target::Remedy(remedy.clone())));
+        check!(seen(&clicked) == seen(&start), "{case}");
+        // One for words that have gone does nothing.
+        let (mut start, _probe) = refused().await;
+        start.apply(Input::Click(Target::Remedy(other_than(&remedy).await)));
+        check!(start.focus() == StartFocus::Box && !start.shows_fields());
+        press(&mut start, KeyClass::Char);
+        let before = seen(&start);
+        start.apply(Input::Click(Target::Remedy(remedy)));
+        check!(seen(&start) == before, "{case}");
+        press(&mut start, KeyClass::Tab);
+        check!(start.focus() == StartFocus::SignIn, "{case}");
+    }
+}
+
+/// What another refusal leads to.
+async fn other_than(remedy: &Remedy) -> Remedy {
+    for index in 0..count_of_refusals() {
+        let (mut start, mut probe) = screen(Keymap::Terminal).await;
+        enter("ab", &mut start);
+        refuse(&mut start, &mut probe, index).await;
+        if let Some(other) = start.remedy().filter(|it| it != remedy) {
+            return other;
+        }
+    }
+    unreachable!("they differ")
+}
+
+/// Tab and Shift-Tab undo each other and go everywhere that is shown, and Right
+/// from the line reaches each text and the first choice.
+#[tokio::test(start_paused = true)]
+async fn every_field_is_reached() {
+    for (log, shown) in [(LOG, false), (LOG, true), ("", false), ("", true)] {
+        let (mut start, mut probe) =
+            crate::app::testing::start(true, false, Keymap::Linux, VIEWPORT);
+        probe.read(&mut start, log, &[]).await;
+        if shown {
+            start.apply(Input::Click(Target::Options));
+        }
+        press(&mut start, KeyClass::Esc);
+        let mut walk = vec![start.focus()];
+        loop {
+            press(&mut start, KeyClass::Tab);
+            let to = start.focus();
+            press(&mut start, KeyClass::BackTab);
+            check!(Some(&start.focus()) == walk.last());
+            press(&mut start, KeyClass::Tab);
+            check!(start.focus() == to);
+            if to == StartFocus::Box {
+                break;
+            }
+            walk.push(to);
+        }
+        let there = StartFocus::ALL.into_iter().filter(|focus| match focus {
+            StartFocus::Field(_) => shown,
+            StartFocus::List => !log.is_empty(),
+            StartFocus::Box | StartFocus::Button | StartFocus::SignIn | StartFocus::Options => true,
+        });
+        check!(walk.len() == there.clone().count());
+        check!(there.clone().all(|focus| walk.contains(&focus)));
+    }
+
+    let (mut start, _probe) = screen(Keymap::Linux).await;
+    start.apply(Input::Click(Target::Options));
+    press(&mut start, KeyClass::Left);
+    check!(!start.shows_fields() && start.focus() == StartFocus::Options);
+    // To open them, and to each. A text is left from its end.
+    let mut by_right = Vec::new();
+    for class in [
+        KeyClass::Right,
+        KeyClass::Right,
+        KeyClass::Right,
+        KeyClass::Right,
+    ] {
+        press(&mut start, class);
+        by_right.push(start.focus());
+    }
+    check!(by_right == [StartFocus::Options, ENDPOINT, REGION, BUCKET_IN]);
+    press(&mut start, KeyClass::BackTab);
+    press(&mut start, KeyClass::Home);
+    press(&mut start, KeyClass::Left);
+    check!(start.focus() == ENDPOINT);
+    press(&mut start, KeyClass::Left);
+    check!(start.focus() == StartFocus::Options);
+    // What is hidden takes nothing.
+    press(&mut start, KeyClass::Left);
+    let before = seen(&start);
+    for input in [
+        Input::Click(Target::Field(Field::Region)),
+        Input::Click(Target::Turn(Field::BucketIn, Turn::Next)),
+        Input::Text(StartBox::Region, TextAct::Undo),
+    ] {
+        start.apply(input);
+        check!(seen(&start) == before);
+    }
+}
+
+/// Every field starts with what the flags say, and its words are what is opened
+/// with.
+#[tokio::test(start_paused = true)]
+async fn the_fields_say_what_is_opened_with() {
+    let (mut start, mut probe) = with_flags(&[
+        "--region=eu-west-2",
+        "--force-path-style",
+        "--delimiter=|",
+        "--no-cross-delim",
+    ])
+    .await;
+    enter("b", &mut start);
+    let flags = Settings {
+        endpoint: Endpoint::AsSet,
+        path_style: true,
+        region: "eu-west-2".to_owned(),
+        delimiter: '|',
+        cross_delim: false,
+    };
+    check!(probe.attempted().unwrap().wanted.settings == flags);
+
+    let (mut start, mut probe) = screen(Keymap::Linux).await;
+    enter("b", &mut start);
+    let plain = probe.attempted().unwrap().wanted.settings;
+    check!(plain == Fields::of(&opts(&[])).said());
+    press(&mut start, KeyClass::Esc);
+    let words = |start: &Start| status::field_words(start, Field::BucketIn);
+    // By itself it follows the endpoint, whatever is typed later.
+    check!(words(&start) == "auto (host name)");
+    fill(&mut start, StartBox::Endpoint, " http://minio:9000 ");
+    fill(&mut start, StartBox::Region, " garage ");
+    check!(words(&start) == "auto (path)");
+    let opened = |start: &mut Start, probe: &mut StartProbe| {
+        press(start, KeyClass::Enter);
+        let settings = probe.attempted().unwrap().wanted.settings;
+        press(start, KeyClass::Esc);
+        settings
+    };
+    let typed = opened(&mut start, &mut probe);
+    check!(typed.path_style && typed.region == "garage");
+    let Endpoint::Typed(url) = &typed.endpoint else {
+        panic!("{typed:?}");
+    };
+    check!(url.whole() == "http://minio:9000/");
+    fill(&mut start, StartBox::Region, " ");
+    fill(&mut start, StartBox::Endpoint, "aws");
+    let aws = opened(&mut start, &mut probe);
+    check!(aws.endpoint == Endpoint::Aws && !aws.path_style && aws.region == "us-east-1");
+    for (turn, said, path_style) in [
+        (Turn::Next, "path", true),
+        (Turn::Next, "host name", false),
+        (Turn::Next, "auto (host name)", false),
+        (Turn::Previous, "host name", false),
+    ] {
+        start.apply(Input::Click(Target::Turn(Field::BucketIn, turn)));
+        check!(words(&start) == said && start.focus() == BUCKET_IN);
+        check!(opened(&mut start, &mut probe).path_style == path_style);
+        check!(start.focus() == BUCKET_IN);
+    }
+    let all = status::field_choices(Field::BucketIn);
+    check!(all.contains(&words(&start)));
+
+    // One that is no address sends nothing, and says so where it is.
+    for text in ["minio:9000", "http://me:hunter2@minio", "http://minio/?a=b"] {
+        fill(&mut start, StartBox::Endpoint, text);
+        press(&mut start, KeyClass::Enter);
+        check!(probe.attempted().is_none() && start.focus() == StartFocus::Box);
+        let said = says(&start).join("\n");
+        check!(said.starts_with("The endpoint can't be used\nType one like"));
+        check!(!said.contains("hunter2"));
+        // Toggling the line changes nothing that was asked.
+        start.apply(Input::Click(Target::Options));
+        check!(!says(&start).is_empty());
+        let (words, _) = status::options_words(&start, &Chars(1), 78);
+        check!(
+            !words.contains("hunter2") && !words.contains("a=b"),
+            "{words}"
+        );
+        fill(&mut start, StartBox::Endpoint, "");
+        check!(says(&start).is_empty());
+    }
+}
+
+/// Each setting that isn't plain is said, alone and with the others, and what
+/// has no room is counted.
+#[tokio::test(start_paused = true)]
+async fn a_changed_setting_shows() {
+    let line = |start: &Start, width| status::options_words(start, &Chars(1), width);
+    let (mut start, _probe) = screen(Keymap::Linux).await;
+    check!(line(&start, 78) == ("endpoint, region".to_owned(), false));
+    start.apply(Input::Click(Target::Options));
+    check!(line(&start, 78) == (String::new(), false));
+    for (flags, endpoint, region, says) in [
+        (&["--region=garage"][..], "", "garage", "region garage"),
+        (&["--force-path-style"], "", "", "bucket in the path"),
+        (&["--delimiter=|"], "", "", "delimiter “|”"),
+        (
+            &["--no-cross-delim"],
+            "",
+            "",
+            "? and [!a] don't match the delimiter",
+        ),
+        (&[], "aws", "", "endpoint AWS"),
+        (
+            &[],
+            "http://me:hunter2@minio:9000/hunter2?hunter2",
+            "",
+            "endpoint http://minio:9000",
+        ),
+        (&[], "me:hunter2@minio", "", "endpoint (no address)"),
+        (
+            &["--delimiter=|", "--no-cross-delim"],
+            "http://minio:9000",
+            "garage",
+            "endpoint http://minio:9000 · region garage · delimiter “|” · and 1 more",
+        ),
+    ] {
+        let (mut start, _probe) = with_flags(flags).await;
+        fill(&mut start, StartBox::Endpoint, endpoint);
+        fill(&mut start, StartBox::Region, region);
+        start.apply(Input::Click(Target::Options));
+        check!(line(&start, 78) == (says.to_owned(), true), "{flags:?}");
+    }
+    // The bucket in the host name is what isn't plain at a typed endpoint.
+    let (mut start, _probe) = screen(Keymap::Linux).await;
+    let long = "https://s3.us-east-1.amazonaws.com.a-long-name-in-between.evil.example";
+    fill(&mut start, StartBox::Endpoint, long);
+    start.apply(Input::Click(Target::Turn(Field::BucketIn, Turn::Previous)));
+    start.apply(Input::Click(Target::Options));
+    let (words, _) = line(&start, 60);
+    check!(words == "endpoint https://s3.u…evil.example · bucket in the host name");
+    for width in 0..120 {
+        check!(
+            line(&start, width).0.chars().count() <= width.max(1),
+            "{width}"
+        );
+    }
+}
+
+/// The endpoint that a pick leaves in the field, and whether what is opened then
+/// is compared with where the row was.
+#[tokio::test(start_paused = true)]
+async fn a_pick_keeps_only_the_persons_own_endpoint() {
+    /// The row at `http://minio:9000`, which has the usual sign-in, and one of
+    /// AWS's.
+    const AT_MINIO: usize = 4;
+    const AT_AWS: usize = 2;
+    let pick = |start: &mut Start, probe: &mut StartProbe, index| {
+        let row = start.row_ref(index).unwrap();
+        start.apply(Input::Click(Target::Row(row)));
+        probe.attempted().unwrap()
+    };
+    let field = |start: &Start| start.text_of(StartBox::Endpoint).value().to_owned();
+    let at = |attempt: &Attempted| {
+        let place = attempt.wanted.was_at.as_ref();
+        place.map(|place| place.endpoint().map(str::to_owned))
+    };
+    let minio = || Some(Some("http://minio:9000".to_owned()));
+    for (typed, index, left) in [
+        ("http://minio:9000/store", AT_MINIO, true),
+        ("http://minio:9001", AT_MINIO, false),
+        ("minio:9000", AT_MINIO, false),
+        ("AWS", AT_MINIO, false),
+        ("AWS", AT_AWS, true),
+        ("http://minio:9000", AT_AWS, false),
+        ("minio:9000", AT_AWS, false),
+    ] {
+        let (mut start, mut probe) = screen(Keymap::Linux).await;
+        fill(&mut start, StartBox::Endpoint, typed);
+        let attempt = pick(&mut start, &mut probe, index);
+        check!(at(&attempt).is_some(), "{typed} {index}");
+        check!(
+            field(&start) == if left { typed } else { "" },
+            "{typed} {index}"
+        );
+        press(&mut start, KeyClass::Esc);
+        if !left {
+            // An undo doesn't bring it back.
+            start.apply(Input::Text(StartBox::Endpoint, TextAct::Undo));
+            check!(field(&start).is_empty(), "{typed} {index}");
+        }
+    }
+
+    // The same text is still the row's, however it came about, until the person
+    // says another store.
+    let (mut start, mut probe) = screen(Keymap::Linux).await;
+    check!(at(&pick(&mut start, &mut probe, AT_MINIO)) == minio());
+    press(&mut start, KeyClass::Esc);
+    press(&mut start, KeyClass::Esc);
+    start.apply(Input::Click(Target::Box));
+    press(&mut start, KeyClass::Home);
+    enter("x", &mut start);
+    check!(at(&probe.attempted().unwrap()) == None);
+    press(&mut start, KeyClass::Esc);
+    press(&mut start, KeyClass::Backspace);
+    press(&mut start, KeyClass::Enter);
+    check!(at(&probe.attempted().unwrap()) == minio());
+    press(&mut start, KeyClass::Esc);
+    fill(&mut start, StartBox::Endpoint, "AWS");
+    press(&mut start, KeyClass::Enter);
+    check!(at(&probe.attempted().unwrap()) == None);
+}

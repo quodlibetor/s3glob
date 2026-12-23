@@ -57,8 +57,7 @@ const SAVED_LIMIT: usize = 4096;
 /// its user information, path or query string, so the only one ever written
 /// comes from [`Place::of`]. One read back is only compared with that, and
 /// shown on the start screen if it is what [`Place::of`] would give.
-#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(Debug))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct Place {
     bucket: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -84,6 +83,10 @@ impl Place {
             bucket: name.clone(),
             endpoint,
         })
+    }
+
+    pub(crate) fn bucket(&self) -> &str {
+        &self.bucket
     }
 
     /// `None` is AWS's own.
