@@ -69,6 +69,7 @@ pub fn config<S>(
         log,
         keymap: Keymap::Terminal,
         sheet_settings: SheetSettings::default(),
+        decode: None,
     }
 }
 

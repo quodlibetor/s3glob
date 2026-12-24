@@ -4,7 +4,8 @@
 //! A [`Look`] is one open preview. Its run's one task is [`fetch`], which reads the
 //! first bytes of one object and says what they are: `kind` decides that, by the
 //! bytes alone. A text is a [`Passage`], whose rows are
-//! safe to draw whatever is in it. [`refusal`] turns S3's answer into a
+//! safe to draw whatever is in it. An image is a [`Picture`], which the app's own
+//! [`Decode`] makes. [`refusal`] turns S3's answer into a
 //! [`LookRefusal`], and [`refusal_words`] words it; [`heading`] and [`hints`] word the rest.
 
 #[cfg(any(test, feature = "test-support"))]
@@ -14,13 +15,15 @@ mod passage;
 #[cfg(test)]
 mod tests;
 
+use std::fmt;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use aws_sdk_s3::error::ProvideErrorMetadata as _;
 use aws_sdk_s3::primitives::DateTime;
 use humansize::{DECIMAL, SizeFormatter};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 
 use self::kind::{Kind, kind, unpack};
 use super::input::{Hint, KeyClass};
@@ -28,8 +31,8 @@ use super::status::SEPARATOR;
 use crate::bucket::{Bucket, Start, StartError};
 use crate::object::S3Object;
 use crate::retry;
-use crate::run_control::{ErrorPolicy, Lost, RunControl};
-use crate::spawn::spawn_until_cancelled;
+use crate::run_control::{ErrorPolicy, Lost, RunControl, RunToken};
+use crate::spawn::{run_blocking, spawn_until_cancelled};
 
 pub use self::kind::Format;
 pub use self::passage::{Passage, Place, TAB, Wrapped};
@@ -37,6 +40,9 @@ pub use self::passage::{Passage, Place, TAB, Wrapped};
 /// The most bytes that are read of an object, that become text or are unpacked,
 /// and that come out of a gzip.
 pub(crate) const LOOK_BYTES: usize = 64_000;
+
+/// The most bytes that are read of an image. A larger one is only described.
+pub(crate) const PICTURE_BYTES: usize = 16_000_000;
 
 /// The most characters that are kept of what S3 says of a refusal.
 const SAID_CHARS: usize = 1000;
@@ -74,14 +80,20 @@ impl Drop for Work {
 impl Look {
     /// A preview of `listed`, whose work begins now, and that work's run. Must be
     /// called inside a tokio runtime.
-    pub(crate) fn start(bucket: &Bucket, listed: &S3Object) -> (Self, RunControl) {
+    pub(crate) fn start(
+        bucket: &Bucket,
+        listed: &S3Object,
+        images: Option<&Images>,
+    ) -> (Self, RunControl) {
         let run = RunControl::new(ErrorPolicy::KeepGoing);
         let (tell, answer) = oneshot::channel();
         let work = {
             let (bucket, listed) = (bucket.clone(), listed.clone());
+            let (images, token) = (images.cloned(), run.root_token().clone());
             async move {
+                let looked = fetch(&bucket, &listed, images.as_ref(), &token).await;
                 // An error is that the preview is closed.
-                let _ = tell.send(fetch(&bucket, &listed).await);
+                let _ = tell.send(looked);
             }
         };
         // The preview says what is lost: nobody reads this run's end.
@@ -122,6 +134,17 @@ impl Look {
                 got: Got::Text { passage, .. },
                 ..
             }) => Some(passage),
+            LookState::Found(_) | LookState::Fetching(_) | LookState::Refused(_) => None,
+        }
+    }
+
+    /// The image, once there is one.
+    pub fn picture(&self) -> Option<&Arc<Picture>> {
+        match &self.state {
+            LookState::Found(Found {
+                got: Got::Picture(_, picture),
+                ..
+            }) => Some(picture),
             LookState::Found(_) | LookState::Fetching(_) | LookState::Refused(_) => None,
         }
     }
@@ -212,6 +235,7 @@ pub enum Got {
         unpacked: bool,
         extent: Extent,
     },
+    Picture(Format, Arc<Picture>),
     PictureNotShown(Format, NotShown),
     NotText(NotText),
 }
@@ -230,6 +254,70 @@ pub enum Extent {
 pub enum NotShown {
     /// The app shows none.
     NoImagesHere,
+    /// Its file is: more than [`PICTURE_BYTES`].
+    TooLarge,
+    /// It says that it has this many.
+    TooManyPixels { width: u32, height: u32 },
+    /// Not all of it is there, or it is no image that can be decoded.
+    Broken,
+}
+
+/// An image, as the app that decoded it draws it.
+#[derive(PartialEq, Eq)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    /// Row by row, in the app's own order of colours.
+    pub pixels: Vec<u8>,
+}
+
+impl fmt::Debug for Picture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Picture {
+            width,
+            height,
+            pixels: _,
+        } = self;
+        write!(f, "Picture({width}x{height})")
+    }
+}
+
+/// Makes a picture of an image's bytes, or says why it doesn't. The bytes are
+/// whatever somebody put in the bucket: it must bound the time and the memory
+/// that they cost. It may block, and may panic.
+pub type Decode = Arc<dyn Fn(Format, &[u8]) -> Result<Picture, NotShown> + Send + Sync>;
+
+/// What an app that shows images has for them. Its clones share the permit.
+#[derive(Clone)]
+pub(crate) struct Images {
+    decode: Decode,
+    /// Of the one decode at a time.
+    permit: Arc<Semaphore>,
+}
+
+impl Images {
+    pub(crate) fn new(decode: Decode) -> Self {
+        Images {
+            decode,
+            permit: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    /// Decode `bytes`, once no other decode runs.
+    async fn picture(&self, format: Format, bytes: Vec<u8>, token: &RunToken) -> Got {
+        // It is never closed, so there always is one.
+        let permit = Arc::clone(&self.permit).acquire_owned().await.ok();
+        let decode = Arc::clone(&self.decode);
+        let work = move || {
+            // For as long as it runs, though its preview be closed.
+            let _permit = permit;
+            decode(format, &bytes)
+        };
+        match run_blocking(token, Lost::Query, work).await {
+            Ok(picture) => Got::Picture(format, Arc::new(picture)),
+            Err(why) => Got::PictureNotShown(format, why),
+        }
+    }
 }
 
 /// What an object is that is neither a text nor an image.
@@ -275,41 +363,82 @@ impl LookRefusal {
     }
 }
 
-/// Read the start of `listed`'s object, as it is now, and say what it is.
-async fn fetch(bucket: &Bucket, listed: &S3Object) -> Looked {
-    match bucket.read_start(&listed.key, LOOK_BYTES).await {
-        Ok(start) => Ok(found(start, listed)),
-        Err(e) if has_no_first_byte(&e) => Ok(Found {
-            size: 0,
-            modified: listed.last_modified,
-            changed: listed.size != 0,
-            got: Got::Empty,
-        }),
+/// Read the start of `listed`'s object, as it is now, and say what it is. An image
+/// that an app shows is read again, whole: what is found is of one answer.
+async fn fetch(
+    bucket: &Bucket,
+    listed: &S3Object,
+    images: Option<&Images>,
+    token: &RunToken,
+) -> Looked {
+    let Some(mut start) = read(bucket, listed, LOOK_BYTES).await? else {
+        return Ok(empty(listed));
+    };
+    if images.is_some() && start.more && is_image(&start) && !is_too_large(&start) {
+        match read(bucket, listed, PICTURE_BYTES).await? {
+            Some(all) => start = all,
+            None => return Ok(empty(listed)),
+        }
+    }
+    let Start {
+        bytes,
+        size,
+        more: _,
+        modified,
+        etag,
+    } = &start;
+    Ok(Found {
+        size: size.unwrap_or_else(|| listed_size(listed)),
+        modified: modified.unwrap_or(listed.last_modified),
+        changed: (etag.as_ref())
+            .zip(listed.etag.as_ref())
+            .is_some_and(|(is, was)| is != was),
+        got: match (kind(bytes), images) {
+            // It says that it is, or as much as is read of one is here.
+            (Kind::Image(format), Some(_)) if start.more => {
+                Got::PictureNotShown(format, NotShown::TooLarge)
+            }
+            (Kind::Image(format), Some(images)) => images.picture(format, start.bytes, token).await,
+            (kind, _) => got(kind, bytes, start.more),
+        },
+    })
+}
+
+/// The start of `listed`'s object. `None` is that it is empty.
+async fn read(
+    bucket: &Bucket,
+    listed: &S3Object,
+    most: usize,
+) -> Result<Option<Start>, LookRefusal> {
+    match bucket.read_start(&listed.key, most).await {
+        Ok(start) => Ok(Some(start)),
+        Err(e) if has_no_first_byte(&e) => Ok(None),
         Err(e) => Err(refusal(&e, listed)),
     }
 }
 
-fn found(start: Start, listed: &S3Object) -> Found {
-    let Start {
-        bytes,
-        size,
-        more,
-        modified,
-        etag,
-    } = start;
+fn empty(listed: &S3Object) -> Found {
     Found {
-        size: size.unwrap_or_else(|| listed_size(listed)),
-        modified: modified.unwrap_or(listed.last_modified),
-        changed: etag
-            .zip(listed.etag.as_ref())
-            .is_some_and(|(is, was)| is != *was),
-        got: got(&bytes, more),
+        size: 0,
+        modified: listed.last_modified,
+        changed: listed.size != 0,
+        got: Got::Empty,
     }
 }
 
-/// `more` says that the object goes on after `bytes`.
-fn got(bytes: &[u8], more: bool) -> Got {
-    match kind(bytes) {
+fn is_image(start: &Start) -> bool {
+    matches!(kind(&start.bytes), Kind::Image(_))
+}
+
+/// Whether the object says that it is more than is read of an image.
+fn is_too_large(start: &Start) -> bool {
+    start.size.is_some_and(|size| size > PICTURE_BYTES as u64)
+}
+
+/// What the `kind` that begins with `bytes` is, in an app that shows no images.
+/// `more` says that the object goes on after them.
+fn got(kind: Kind, bytes: &[u8], more: bool) -> Got {
+    match kind {
         Kind::Empty => Got::Empty,
         Kind::Image(format) => Got::PictureNotShown(format, NotShown::NoImagesHere),
         Kind::Gzip => unpacked(bytes, more),
@@ -462,9 +591,17 @@ fn found_words(found: &Found) -> String {
                 Extent::Damaged => parts.push("damaged: only what could be unpacked".to_owned()),
             }
         }
+        Got::Picture(format, _) => parts.push(format!("a {} image", format.name())),
         Got::PictureNotShown(format, why) => {
             let why = match why {
-                NotShown::NoImagesHere => "only the window shows images",
+                NotShown::NoImagesHere => "only the window shows images".to_owned(),
+                NotShown::TooLarge => {
+                    format!("larger than {}", SizeFormatter::new(PICTURE_BYTES, DECIMAL))
+                }
+                NotShown::TooManyPixels { width, height } => {
+                    format!("too large to decode: {width} × {height} pixels")
+                }
+                NotShown::Broken => "it can't be decoded".to_owned(),
             };
             parts.push(format!("a {} image: {why}", format.name()));
         }

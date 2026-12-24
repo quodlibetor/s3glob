@@ -35,6 +35,8 @@ pub enum Reply {
     /// Says that it is longer than what comes: in its `Content-Length`, which the SDK
     /// checks, or only in its `Content-Range`.
     BreaksOff { bytes: Vec<u8>, by_range: bool },
+    /// Each of these to one GET, and the last to all that follow.
+    InTurn(Vec<Reply>),
     /// Panics while the body is read.
     Panics,
     Refuses {
@@ -100,15 +102,23 @@ impl Objects {
             range: header("range"),
             checksum: header("x-amz-checksum-mode").is_some(),
         });
-        let replies = self.replies.lock();
+        let mut replies = self.replies.lock();
         // With the bucket in the host or in the path.
-        let reply = replies
-            .get(key)
-            .or_else(|| replies.get(key.split_once('/')?.1))?;
+        let key = if replies.contains_key(key) {
+            key
+        } else {
+            key.split_once('/')?.1
+        };
+        let reply = match replies.get_mut(key)? {
+            Reply::InTurn(turns) if turns.len() > 1 => turns.remove(0),
+            Reply::InTurn(turns) => turns.first()?.clone(),
+            reply => reply.clone(),
+        };
         let most = header("range")
             .and_then(|range| range.strip_prefix("bytes=0-")?.parse::<usize>().ok())
             .map_or(usize::MAX, |last| last + 1);
-        Some(match reply {
+        Some(match &reply {
+            Reply::InTurn(_) => panic!("a turn is an answer"),
             Reply::Object { bytes, etag } => part(bytes, etag, most, None),
             Reply::Held { bytes } => part(bytes, "e1", most, Some(Arc::clone(&self.release))),
             Reply::IgnoresRange { bytes, says_size } => {

@@ -79,7 +79,7 @@ pub struct Hooks {
     pub text_boxes: TextBoxes,
     /// What has the window's keys.
     pub focus: FocusHandle,
-    /// An open preview's text, once there is one.
+    /// An open preview's text or image, once there is one.
     pub preview: Option<Preview>,
     /// Where each pane's list is scrolled to.
     pub results: UniformListScrollHandle,

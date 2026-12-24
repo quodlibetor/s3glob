@@ -1,10 +1,13 @@
 //! Draws an open preview, in the place of both lists.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Div, InteractiveElement as _, IntoElement as _, ParentElement as _, Stateful, Styled as _, div,
-    px,
+    Div, Img, InteractiveElement as _, IntoElement as _, ObjectFit, ParentElement as _,
+    RenderImage, Role, Stateful, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    div, img, px, relative,
 };
 use gpui_component::button::Button;
 use gpui_component::spinner::Spinner;
@@ -13,6 +16,8 @@ use s3glob::app::driver::Target;
 use s3glob::app::look;
 use s3glob::app::state::App;
 use s3glob::app::status::{Said, Tone};
+
+use crate::preview::Preview;
 
 use super::{
     INSET, KEY_SIZE, Look, SMALL_SIZE, empty, has_keys, marks, pane_with, text, title_button,
@@ -86,15 +91,44 @@ fn inside(open: &look::Look, look: &Look) -> Div {
             .collect();
         return whole.child(empty(&lines, &look.paint));
     }
-    whole.children(look.hooks.preview.as_ref().map(|it| {
-        it.element()
-            .appearance(false)
-            .bordered(false)
-            .small()
-            .h(gpui::relative(1.))
-            .aria_label("The file's text")
-            .font_family(look.paint.keys.clone())
-            .text_size(KEY_SIZE)
-            .line_height(px(18.))
-    }))
+    whole.map(|whole| match &look.hooks.preview {
+        Some(Preview::Text(text)) => whole.child(
+            text.element()
+                .appearance(false)
+                .bordered(false)
+                .small()
+                .h(relative(1.))
+                .aria_label("The file's text")
+                .font_family(look.paint.keys.clone())
+                .text_size(KEY_SIZE)
+                .line_height(px(18.)),
+        ),
+        Some(Preview::Image(image)) => whole.p(INSET).child(
+            div()
+                .id("image")
+                .role(Role::Image)
+                .aria_label("The image")
+                .relative()
+                .size_full()
+                .child(
+                    // No larger than its pixels and the room. In the flow gpui would
+                    // take the height from the image's shape, past the room.
+                    of_pixels(image)
+                        .debug_selector(|| "image".to_owned())
+                        .absolute()
+                        .size_full()
+                        .object_fit(ObjectFit::ScaleDown),
+                ),
+        ),
+        None => whole,
+    })
+}
+
+/// The one use of gpui's image element, which would load and decode a path or a URL too.
+fn of_pixels(image: &Arc<RenderImage>) -> Img {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a RenderImage is pixels, and gpui decodes nothing"
+    )]
+    img(Arc::clone(image))
 }

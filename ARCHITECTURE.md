@@ -10126,7 +10126,7 @@ mouse alone it is two clicks. The button takes no keys and is no stop for Tab.
 | `LOOK_BYTES` | 64,000 | the bytes read of the first answer; of any answer, those that become text or are unpacked; and those that come out of a gzip |
 | `PICTURE_BYTES` | 16,000,000 | the bytes read of an image. A larger one is only described |
 | `PICTURE_PIXELS` | 50,000,000 | the width times the height that is decoded: photographs of 48 megapixels |
-| `PICTURE_DECODED` | 256,000,000 | the bytes that the decoded image takes, by its decoder's `total_bytes` |
+| `PICTURE_DECODED` | 256,000,000 | the bytes that the decoded image takes, by its decoder's `total_bytes`. What a decoder takes beside it isn't held by this: a decode takes up to about 1.2 GB for a moment (*Hostile content*) |
 | `PICTURE_SIDE` | 2,048 | the longer side of what is kept of it. The graphics card limits a texture's side |
 
 `Bucket::read_start(key, most)` is the one request: a GetObject with a `Range` from byte 0,
@@ -10143,8 +10143,8 @@ ETag, unquoted as the listing's is (`bucket::unquote_etag`).
   one that fits and hasn't all of it. Everything shown is then of the second answer alone: bytes,
   size, date, ETag, and `kind`, asked again. So no two versions are ever joined. An app that shows
   no images never asks again.
-- **There are at most two requests.** An image that isn't whole after the second is
-  `PictureNotShown`: `TooLarge` when its size says so, else `Broken`. The object can have been
+- **There are at most two requests.** An image that isn't whole after the second has more than
+  `PICTURE_BYTES`, whatever size it says, and is `PictureNotShown(TooLarge)`. The object can have been
   replaced in between, so the second answer may be 16 MB of text or of a gzip: `Passage::new` and
   the unpacking take at most `LOOK_BYTES` of whatever they are given.
 - It holds a slot of the shared limit until its bytes are read, as a download does.
@@ -10223,22 +10223,43 @@ Whoever can write to the bucket chooses the bytes.
 - **An image is decoded by `picture::decode`, in `s3glob-gui`, and not by gpui**, whose own
   decoding sets no limit to a JPEG's or a GIF's pixels and decodes every frame of an animation.
   `decode`, in this order:
-  1. makes the decoder with `ImageReader::with_format`, of the four formats and never by a guess:
-     gpui builds `image` with more;
-  2. compares width times height with `PICTURE_PIXELS`, and `total_bytes()` with
+  1. refuses a WebP with a chunk that ends past the file (`webp_is_whole`), the chunks in an
+     animation's frames too. Its decoder makes room for the EXIF by the length that the chunk says
+     it has, up to 4 GB, and `image` hands it no limit. A system that refuses the room ends the
+     program, and no `catch_unwind` sees that;
+  2. makes the decoder with `ImageReader::with_format`, of the four formats and never by a guess:
+     gpui builds `image` with more. Its `Limits::max_alloc` is `PICTURE_DECODED`: a GIF's frame has
+     a size of its own, which can be larger than the image's, and room is made for it;
+  3. compares width times height with `PICTURE_PIXELS`, and `total_bytes()` with
      `PICTURE_DECODED`. `image::Limits` can't: reading the turn needs `into_decoder`, and
      `set_limits` on that checks only the sides;
-  3. reads the turn from the EXIF, then decodes the first frame alone;
-  4. shrinks it with `thumbnail` if a side is longer than `PICTURE_SIDE`, and only then turns it.
+  4. compares the pixels of each lossy frame of a WebP too (`lossy_frames`), whose decoder makes
+     room for them before it finds that they aren't the image's;
+  5. reads the turn from the EXIF, then decodes the first frame alone;
+  6. shrinks it with `thumbnail` if a side is longer than `PICTURE_SIDE`, and only then turns it.
      `resize` would take many times the memory for a picture that is one pixel high.
+- A JPEG that is cut shows as far as it goes, with grey for the rest: its decoder takes that for no
+  error. A cut PNG is `Broken`.
 - gpui is given the finished pixels (`RenderImage`), so its decoders, its SVG renderer and its
-  loader of paths and URLs never see the object. clippy's `disallowed-methods` has
-  `gpui::Image::from_bytes`, `image::load_from_memory`, and `image::ImageReader`'s `new` and
-  `with_format`; the one `#[expect]` is in `picture::decode`.
+  loader of paths and URLs never see the object. clippy bans the ways past that. Of `image` these
+  are `open`, `load`, `load_from_memory`, `DynamicImage::from_decoder` and `ImageReader`'s ways to
+  make one, with `#[expect]` in `picture::decode` alone. Of gpui they are the type `Image` and the
+  element `img`, which takes a path, a URL or an `Image` as well as pixels, with `#[expect]` where
+  the preview's pixels are drawn. Clippy doesn't see a decoder of `image::codecs` that is used by
+  itself, nor a widget of gpui-component's that takes an image's source.
 - It runs through `spawn::run_blocking`, so neither the window nor the runtime waits for it, and a
-  decoder that panics is `LookRefusal::Lost`. A progressive JPEG's decoder has buffers beside its
-  output that only the number of pixels bounds, so a decode can hold some hundreds of MB for a
-  moment.
+  decoder that panics is `LookRefusal::Lost`.
+- **A decode takes up to about 1.2 GB for a moment**, and gives it back. That is accepted: a photo of
+  50 megapixels from a phone has to open, and one decode runs at a time, so two never add up. The
+  decoders have buffers beside their output, which only the number of pixels and the file's 16 MB
+  bound. The worst that was measured, by what is allocated at the peak:
+
+  | File | Peak |
+  |---|---|
+  | A WebP of 15 MB with 65,536 groups of Huffman codes, 7,071 × 7,071 pixels | 1,179 MB |
+  | The same groups for an image of 1 × 1 pixel | 823 MB |
+  | A CMYK JPEG of 1.5 kB with 99 scans, 50 megapixels | 950 MB |
+  | Other crafted JPEGs, PNGs, GIFs and WebPs of 50 megapixels | up to 750 MB |
 
 #### Its states
 
@@ -10249,10 +10270,10 @@ LookState    = Fetching(Work) | Found(Found) | Refused(LookRefusal)
 Work         = { run: RunControl, answer: oneshot::Receiver<Result<Found, LookRefusal>> }     dropping it cancels the run
 Found        = { size, modified, changed: bool, got: Got }
 Got          = Empty | Text { passage: Passage, unpacked: bool, extent: Whole | Beginning | Damaged }
-             | Picture(Arc<Picture>) | PictureNotShown(Format, NotShown) | NotText(Binary | Gzip | Other(name))
+             | Picture(Format, Arc<Picture>) | PictureNotShown(Format, NotShown) | NotText(Binary | Gzip | Other(name))
 Picture      = { width, height, pixels: Vec<u8> }          at most PICTURE_SIDE a side
 NotShown     = NoImagesHere | TooLarge | TooManyPixels { width, height } | Broken
-Config      += pictures: Option<Decode>                    the window's `picture::decode`; the TUI has none
+Config      += decode: Option<Decode>                      the window's `picture::decode`, by `showing_images`; the TUI has none
 Input       += Looked(Result<Found, LookRefusal>)
 Target      += Look | CloseLook
 Flow        += Scroll(Move)                                the preview's text moves; the app has where it is
@@ -10334,11 +10355,11 @@ heading, and a gpui-component `Button` "Close". Text is gpui-component's `Textar
 in the fixed font, which wraps, scrolls and selects. It takes no edit, paste or
 drop. Its search and its menu are off: the page would have the keys of the search's box, and the menu
 offers Cut and Paste. The module `preview` is the only one that names its state,
-and frees it when the preview closes. An image is gpui's `img`, no larger than its pixels and the room;
-while it fetches there is a gpui-component `Spinner`. It is no gpui-component `Dialog`, which
-keeps for itself whether it is open and takes Esc first. When it closes, the image is taken out of
-the graphics memory by `App::drop_image`, and `Wires::uncovered` makes the second click of a double
-click on Close do nothing to what was under it.
+and frees it when the preview closes. An image is gpui's `img`, no larger than its pixels and the
+room (`ObjectFit::ScaleDown`); while it fetches there is a gpui-component `Spinner`. It is no gpui-component `Dialog`, which
+keeps for itself whether it is open and takes Esc first. When it closes, nothing holds the
+image any more, and gpui takes one that nothing holds out of the graphics memory. `Wires::uncovered`
+makes the second click of a double click on Close do nothing to what was under it.
 
 #### Why it can't be shown
 
@@ -10385,21 +10406,21 @@ be read, and S3 knows.
 | Invariant | Enforced by |
 | --- | --- |
 | Nothing is fetched unless Ctrl-L or a click on Preview asked | `only_ctrl_l_and_its_click_fetch`: every `KeyClass` from every focus, and the strings of `only_the_listed_strings_start_a_download`, against an S3 that counts GETs |
-| At most `LOOK_BYTES` are read, and for an image `PICTURE_BYTES` more, whatever the server sends | `a_preview_reads_no_more_than_it_says`: a server that ignores the range and never ends, an object that has grown since it was listed, and an image of one byte too many. In the TUI, and for an image of under 64 kB, one request |
+| At most `LOOK_BYTES` are read, and for an image `PICTURE_BYTES` more, whatever the server sends | `a_preview_reads_no_more_than_it_says`: a server that ignores the range and never ends, an object that has grown since it was listed. `an_image_is_read_whole_or_only_described`: to the byte, one request for an image of at most 64 kB, for one that says it is too large, and in the TUI; else two |
 | What shows is of one version of the object | type: a `Found` is made of one answer. `an_image_replaced_between_two_requests_is_the_second`: by another image, by 16 MB of text, which is a `Beginning` of at most 64,000 bytes, and by a server that ignores the range |
 | An answer shows only under the key it was asked for | type: the receiver is in the `Look`. `a_late_answer_is_never_shown`: an answer held, closed, another file opened, the first released |
-| Whatever closes a preview stops its work, and nothing of a closed bucket's runs on | type: dropping `Work` cancels. `every_way_out_of_a_preview_stops_it`: V8 and V11, with the body held and with a decode held; `Driver::close`'s future ends only once each is over |
+| Whatever closes a preview stops its work, and nothing of a closed bucket's runs on | type: dropping `Work` cancels. `every_way_out_of_a_preview_stops_it`: V8 and V11, with the body held, and in `text_opens_while_a_decode_is_held` with a decode; `Driver::close`'s future ends only once each is over |
 | At most one decode runs, and nothing else waits for it | `text_opens_while_a_decode_is_held`: the first image's decode held, it is closed; a text opens, and a second image's decode begins only once the first has ended |
 | A held key that closes a preview does nothing more | `a_held_key_closes_a_preview_and_nothing_more`: Esc and its repeats as `Held::Yes`, with marks and without; and a held `q` does nothing at all |
 | No raw byte of a file reaches a terminal or the window | type: `Passage`'s text is private. `prop_a_passage_is_drawn_whole_and_safe`: over arbitrary bytes, tabs, tag characters and long runs of accents, and widths from the widest symbol up: every symbol is visible and of at most `SYMBOL_CHARS`, no row is wider than the room, and each symbol is in one row, in order. In less room each row has one symbol. The unwrapped text has the same symbols |
 | The window's text takes no key and no edit | `the_text_takes_no_key_and_no_edit`: after a press in it, letters, the keys of edits, of the clipboard and of the library's search, a middle and a right click |
 | A small gzip can't become a large text, and a part is never shown as the whole | `a_gzip_is_unpacked_no_further_than_it_says`: tens of MB of zeros in 64 kB; two members; an empty first one; one cut by the range; one damaged in the middle, and one at its start |
-| A small image can't become a large one | `a_hostile_image_is_refused_or_small`, by refusal or by the peak of what is allocated: a PNG of 7,000 × 7,000 with 16 bits a channel, one of 50,000,000 × 1, for each format a header of 60,000 × 60,000, a GIF of thousands of frames, a cut file, and a decoder that panics |
-| Only `picture::decode` decodes | clippy `disallowed-methods` |
+| An image's sides, pixels and lengths of chunks are checked before room is made by them, and what is kept is at most 2,048 pixels a side. A decode's peak is only as small as *Hostile content* says | `a_hostile_image_is_refused_or_small`, by refusal or by the peak of what is allocated: a PNG of 7,000 × 7,000 with 16 bits a channel, one of 50,000,000 × 1, for each format a header of 60,000 × 60,000, a GIF of thousands of frames, a GIF and a WebP whose frame is larger than they say, a WebP whose chunk says it is longer than the file, and a cut file. `a_preview_whose_task_panics_says_so` has a decoder that panics |
+| Only `picture::decode` decodes, and gpui's image element is given only its pixels | clippy `disallowed-methods` and `disallowed-types`, for the ways that *Hostile content* names. A codec's own decoder and a widget that takes an image's source are left to the review |
 | Each answer of S3's has its words | `every_look_refusal_has_words`, through `FakeS3`, at 80 columns |
 | Every state decides every event | `look_table_is_exhaustive`: `LookState` with each `Got` × `KeyClass` × the click targets, through exhaustive `match`es; and each hint names a key that does something |
 | A preview is of the file it was opened on, whatever the rows do | `new_rows_leave_the_preview_alone`: another query's rows, an emptied list and a tick while it is open |
-| A closed preview leaves nothing in the window | `rounds_leave_nothing_behind`, with an image looked at in each round, its pixels by a weak handle |
+| A closed preview leaves nothing in the window | `a_closed_preview_leaves_nothing_in_the_window`: a text and an image in turn, closed by the key and the button, by weak handles |
 
 **What it adds.** The core gets [`flate2`](https://crates.io/crates/flate2) with its Rust backend,
 and with it `miniz_oxide`, `crc32fast` and `adler2`: MIT, Apache-2.0, Zlib and 0BSD, all approved.
@@ -10407,19 +10428,13 @@ and with it `miniz_oxide`, `crc32fast` and `adler2`: MIT, Apache-2.0, Zlib and 0
 features `png`, `jpeg`, `gif` and `webp`; gpui already builds that version with those.
 `licences/generate.sh` writes the lists again.
 
-#### In what order it is built
-
-Each leaves both apps whole:
-
-1. The preview of text, in both apps.
-2. Images: `picture::decode`, `Config::pictures`, the second request and the semaphore.
-
 #### What a preview leaves out
 
 Following the selection, or going from file to file while it is open; more than the beginning, or
 the end of a log; finding text in it; a menu on its text; downloading or
 marking from inside it; colours, of the terminal's escapes or of syntax; UTF-16; zstd and what is
-in a zip or a Parquet file; animation; images in a terminal; an earlier version of the object;
+in a zip or a Parquet file; animation; images in a terminal; saying that a JPEG is cut, which its
+decoder only logs and `image` doesn't pass on; an earlier version of the object;
 restoring an archived one.
 
 ### Results and history scrolling
@@ -11728,7 +11743,7 @@ core*), here `app::…`, and its `stop`, the stop signals; what needs the termin
   control's number, over a `LineBox`.
 - `app::sheet`: `Sheet`, its fields and keys, `plan` with `Plan` and
   `StartRequest`, `refusal_words`, `what_words`, `destination` and `hints`.
-- `app::look`: `Look`, its states, `fetch`, `kind`, `Passage` and `Wrapped`, `LookRefusal` with its words, and
+- `app::look`: `Look`, its states, `fetch`, `kind`, `Passage` and `Wrapped`, `Picture` and `Decode`, `LookRefusal` with its words, and
   `hints`: a preview of a file.
 - `app::downloads`: `Download`, `Feed`, `SetOf`, `DownloadOutcome` and
   `of_entry`.
@@ -11781,7 +11796,8 @@ In `s3glob-gui`, whose `main` starts the runtime and gpui:
 - `draw`: draws an `App`, and tells the room and what a click is on; `items_in`,
   `item_height`, `Columns` and `Colors`.
   It reads state only. `draw::start` does the same for a `Start`, with its own `Room`.
-- `preview`: `Preview`, the text of an open preview: its scrolling, its selection and its text area.
+- `preview`: `Preview`, the text or the image of an open preview: its text area, with its scrolling
+  and its selection, or its pixels.
 - `picture`: `decode`, an image's bytes to the pixels that gpui draws, within limits.
 - `text_box`: `TextBox`, where a person types, points and composes, behind the
   interface in *The text box*. All of gpui's text input is in it.

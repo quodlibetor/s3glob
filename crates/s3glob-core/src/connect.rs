@@ -107,6 +107,7 @@ impl Connected {
             log,
             keymap,
             sheet_settings: SheetSettings::default(),
+            decode: None,
         }
     }
 }

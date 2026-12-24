@@ -1,27 +1,63 @@
-//! The text of an open preview: gpui-component's text area, read-only, over what
-//! the core's `Passage` gives (ARCHITECTURE.md § TUI § Previewing a file). It
-//! wraps, scrolls, and selects with the mouse. The keys never reach it: the page
-//! has them first, and what they do to the text is said here.
+//! What an open preview shows (ARCHITECTURE.md § TUI § Previewing a file): the
+//! text of a file, or an image.
+//!
+//! The text is gpui-component's text area, read-only, over what the core's `Passage`
+//! gives. It wraps, scrolls, and selects with the mouse. The keys never reach it: the
+//! page has them first, and what they do to the text is said here.
 #![expect(
     clippy::disallowed_types,
     reason = "nobody types in this text, and Passage has made it safe to draw"
 )]
 
-use gpui::{App as Gpui, AppContext as _, Entity, Pixels, Window};
+use std::sync::Arc;
+
+use gpui::{App as Gpui, AppContext as _, Entity, Pixels, RenderImage, Window};
 use gpui_component::input::{TabSize, Textarea, TextareaState};
-use s3glob::app::look::{Passage, TAB};
+use image::{Frame, RgbaImage};
+use s3glob::app::look::{Look, Passage, Picture, TAB};
 use s3glob::app::scroll::Move;
 use s3glob::app::status::Fit;
+
+/// What is made of a preview's answer. Its clones are the same one. When the last
+/// is dropped, gpui frees an image's place in the graphics memory with it.
+#[derive(Clone)]
+pub enum Preview {
+    Text(Text),
+    Image(Arc<RenderImage>),
+}
+
+impl Preview {
+    /// Of what `look` has found, if that is more than words.
+    pub fn of(look: &Look, fit: &impl Fit, window: &mut Window, cx: &mut Gpui) -> Option<Self> {
+        if let Some(passage) = look.passage() {
+            return Some(Preview::Text(Text::new(passage, fit, window, cx)));
+        }
+        render(look.picture()?).map(Preview::Image)
+    }
+
+    pub fn text(&self) -> Option<&Text> {
+        match self {
+            Preview::Text(text) => Some(text),
+            Preview::Image(_) => None,
+        }
+    }
+}
+
+/// `picture`, whose pixels are in gpui's order already.
+fn render(picture: &Picture) -> Option<Arc<RenderImage>> {
+    let pixels = RgbaImage::from_raw(picture.width, picture.height, picture.pixels.clone())?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(pixels)])))
+}
 
 /// A preview's text, and where it is scrolled to and what is selected in it. It is
 /// freed when the last of these is dropped.
 #[derive(Clone)]
-pub struct Preview {
+pub struct Text {
     area: Entity<TextareaState>,
 }
 
-impl Preview {
-    pub fn new(passage: &Passage, fit: &impl Fit, window: &mut Window, cx: &mut Gpui) -> Self {
+impl Text {
+    fn new(passage: &Passage, fit: &impl Fit, window: &mut Window, cx: &mut Gpui) -> Self {
         let text = passage.unwrapped(fit);
         let tabs = TabSize {
             tab_size: TAB,
@@ -37,7 +73,7 @@ impl Preview {
                 .tab_size(tabs)
                 .default_value(text)
         });
-        Preview { area }
+        Text { area }
     }
 
     /// It, to be drawn. It takes no edit.
@@ -91,7 +127,7 @@ impl Preview {
 }
 
 #[cfg(test)]
-impl Preview {
+impl Text {
     /// How far it is scrolled, in rows, how many it has, and whether it can be edited.
     pub fn drawn(&self, cx: &Gpui) -> (f64, f64, bool) {
         let area = self.area.read(cx);
@@ -99,11 +135,22 @@ impl Preview {
         let (at, rows) = (-area.scroll_y_f64() / row, area.content_height_f64() / row);
         (at, rows, area.is_editable())
     }
+}
 
-    /// Whether what this gives still has a text.
-    pub fn is_freed(&self) -> impl Fn() -> bool + use<> {
-        let area = self.area.downgrade();
-        move || area.upgrade().is_none()
+#[cfg(test)]
+impl Preview {
+    /// Tells whether the text or the pixels are still held.
+    pub fn is_freed(&self) -> Box<dyn Fn() -> bool> {
+        match self {
+            Preview::Text(text) => {
+                let area = text.area.downgrade();
+                Box::new(move || area.upgrade().is_none())
+            }
+            Preview::Image(image) => {
+                let image = Arc::downgrade(image);
+                Box::new(move || image.upgrade().is_none())
+            }
+        }
     }
 }
 

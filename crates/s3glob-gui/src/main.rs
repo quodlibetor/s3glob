@@ -6,7 +6,8 @@
 //! [`page`] is what the two do alike: the loop, and the keys, which [`keys`]
 //! translates. [`draw`] draws the core's state, and [`fit`] measures text for
 //! it. [`text_box`] is where a person types, points and composes, [`preview`] the
-//! text of a file that is looked at, and [`clipboard`] the one way to the system's.
+//! text or the image of a file that is looked at, whose bytes [`picture`] decodes, and
+//! [`clipboard`] the one way to the system's.
 
 // Started by a click, it opens no console.
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -23,6 +24,7 @@ mod keys;
 mod launch;
 mod list;
 mod page;
+mod picture;
 mod preview;
 mod screen;
 mod shell;

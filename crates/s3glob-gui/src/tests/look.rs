@@ -4,6 +4,7 @@
 //! nothing stays.
 
 use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, point};
+use image::ImageEncoder as _;
 use s3glob::app::driver::Question;
 use s3glob::app::look::fake::Reply;
 use s3glob::app::scroll::Move;
@@ -38,7 +39,7 @@ impl<S: PageSource + 'static> Harness<S> {
     fn scrolled(&mut self) -> (f64, f64) {
         self.act(|cx, screen| {
             screen.read_with(cx, |screen, cx| {
-                let (at, rows, can_be_edited) = screen.preview().drawn(cx);
+                let (at, rows, can_be_edited) = screen.preview().text().unwrap().drawn(cx);
                 // An input method would reach it past the page.
                 assert!(!can_be_edited);
                 (at, rows)
@@ -303,7 +304,7 @@ async fn the_keys_and_the_wheel_scroll_the_text() {
     // Two keys before the next frame.
     h.act(|cx, screen| {
         let preview = screen.read_with(cx, |screen, _| screen.preview().clone());
-        cx.update(|_, cx| [Move::Up; 2].map(|step| preview.scroll(step, cx)));
+        cx.update(|_, cx| [Move::Up; 2].map(|step| preview.text().unwrap().scroll(step, cx)));
     });
     near(h.scrolled(), end - 2.);
     h.strike("home");
@@ -345,14 +346,55 @@ async fn whatever_a_file_or_a_server_says_is_safe_to_draw() {
     assert!(h.preview()[2].starts_with("a prefix, not a file"));
 }
 
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let (mut bytes, color) = (Vec::new(), image::ExtendedColorType::L8);
+    let grey = vec![90; (width * height) as usize];
+    image::codecs::png::PngEncoder::new(&mut bytes)
+        .write_image(&grey, width, height, color)
+        .unwrap();
+    bytes
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_image_shows_or_the_reason_why_not() {
+    let mut h = listed().await;
+    h.answers("d/a", png(40, 20));
+    h.look_at("d/a").await;
+    let len = png(40, 20).len();
+    let heading = format!("{len} B · {SAID} · a PNG image");
+    assert_eq!(h.preview(), ["d/a", "(Close)", &heading]);
+    assert!(h.see().0.to_string().contains("The image"));
+    // No key moves it, and there is nothing to copy.
+    let before = h.lines();
+    h.strike("down end ctrl-a ctrl-/ ctrl-c");
+    assert_eq!(h.lines(), before);
+    assert_eq!(h.clipboard(), None);
+    h.strike("escape");
+
+    // Its shape makes no room.
+    for (width, height) in [(1500, 1400), (40, 2000), (2000, 40)] {
+        h.answers("d/a", png(width, height));
+        h.look_at("d/a").await;
+        let (image, room) = (h.at("image"), h.at("preview-text"));
+        assert!(image.bottom() <= room.bottom(), "{image:?} {room:?}");
+        assert!(image.right() <= room.right(), "{image:?} {room:?}");
+        h.strike("escape");
+    }
+
+    h.answers("d/b", b"\x89PNG\r\n\x1a\nno more".to_vec());
+    h.look_at("d/b").await;
+    assert!(h.preview()[2].ends_with("a PNG image: it can't be decoded"));
+}
+
 /// Looked at again and again, whichever way it is closed.
 #[tokio::test(start_paused = true)]
 async fn a_closed_preview_leaves_nothing_in_the_window() {
     let mut h = listed().await;
     h.answers("d/a", "x".repeat(64_000));
     let mut texts = Vec::new();
-    for round in 0..4 {
-        h.look_at("d/a").await;
+    h.answers("d/b", png(40, 20));
+    for round in 0..8 {
+        h.look_at(["d/a", "d/b"][round / 2 % 2]).await;
         h.lines();
         texts.push(h.act(|cx, screen| screen.read_with(cx, |it, _| it.preview().is_freed())));
         assert!(!texts[round]());

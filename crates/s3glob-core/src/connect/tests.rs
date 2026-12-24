@@ -63,6 +63,7 @@ fn an_app_starts_with_what_was_asked_for() {
         log,
         keymap,
         sheet_settings,
+        decode,
     } = connected(Access::Profile("work".to_owned()));
     assert_eq!((bucket.as_str(), glob.as_str()), ("bkt", "a/*"));
     assert_eq!(cache.identity(), objects.identity());
@@ -79,6 +80,7 @@ fn an_app_starts_with_what_was_asked_for() {
     assert_eq!(log, Some(PathBuf::from("a-log")));
     assert_eq!(keymap, Keymap::Mac);
     assert_eq!(sheet_settings, SheetSettings::default());
+    assert!(decode.is_none());
     assert_eq!(Access::of(&options(&[])), Access::Usual);
     assert_eq!(
         Access::of(&options(&["--no-sign-request"])),

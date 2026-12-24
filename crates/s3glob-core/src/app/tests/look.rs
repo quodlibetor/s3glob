@@ -7,7 +7,8 @@ use super::*;
 use crate::app::driver::{DOUBLE_CLICK, Question, QuitBy, STOP_WAIT};
 use crate::app::input::Says;
 use crate::app::look::fake::Reply;
-use crate::app::look::{Got, Look, NotShown, NotText, heading, refusal_words};
+use crate::app::look::{Decode, Got, Look, NotShown, NotText, Picture, heading, refusal_words};
+use crate::cache::Cache;
 
 const LOOK: KeyClass = KeyClass::CtrlL;
 const ESC: KeyClass = KeyClass::Esc;
@@ -80,6 +81,56 @@ async fn listed() -> Harness<FakeKeyspace> {
     let mut h = Harness::listing(&["d/a", "d/b", "d/c/x"], "d/*").await;
     h.focus_on(Focus::Results).await;
     h
+}
+
+/// As [`listed`], in an app that shows images.
+async fn listed_with(decode: Decode) -> Harness<FakeKeyspace> {
+    let keys = ["d/a", "d/b", "d/c/x"].map(str::to_owned);
+    let fixture = Fixture::over(|clock| Cache::new(FakeKeyspace::new(keys, 100), clock));
+    let Fixture {
+        clock: _,
+        cache,
+        s3,
+    } = &fixture;
+    let policy = ErrorPolicy::KeepGoing;
+    let config = config(cache, s3, "bkt", "d/*", glob_options(100), policy, None);
+    let mut h = Harness::on(fixture, config.showing_images(decode));
+    h.run_to_end().await;
+    h.focus_on(Focus::Results).await;
+    h
+}
+
+const GIF: &[u8] = b"GIF89a\x01\0";
+
+/// Decodes that wait to be let go, one for each message.
+struct HeldDecodes {
+    begun: Arc<AtomicUsize>,
+    go: std::sync::mpsc::Sender<()>,
+}
+
+impl HeldDecodes {
+    fn new() -> (Self, Decode) {
+        let (go, wait) = std::sync::mpsc::channel();
+        let begun = Arc::new(AtomicUsize::new(0));
+        let (wait, counts) = (parking_lot::Mutex::new(wait), Arc::clone(&begun));
+        let decode = move |_, _: &[u8]| {
+            counts.fetch_add(1, Ordering::SeqCst);
+            // An error is that the test is over.
+            let _ = wait.lock().recv();
+            Err(NotShown::Broken)
+        };
+        (HeldDecodes { begun, go }, Arc::new(decode))
+    }
+
+    fn begun(&self) -> usize {
+        self.begun.load(Ordering::SeqCst)
+    }
+
+    async fn until_begun(&self, n: usize) {
+        while self.begun() < n {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
 }
 
 /// Any request that a key has begun has been sent by then.
@@ -180,7 +231,8 @@ async fn what_is_no_file_on_screen_is_not_fetched() {
     assert!(h.look_says().unwrap().ends_with("\nof b"));
 }
 
-/// Every state that an open preview can be in.
+/// Every state that an open preview can be in. An app that shows images has
+/// what [`decode_of`] makes of [`GIF`].
 fn states() -> Vec<(&'static str, Reply)> {
     let refuses = Reply::Refuses {
         status: 403,
@@ -190,7 +242,11 @@ fn states() -> Vec<(&'static str, Reply)> {
         ("fetching", Reply::Held { bytes: vec![b'x'] }),
         ("empty", bytes(b"")),
         ("text", bytes(b"one\ntwo\n")),
-        ("image", bytes(b"GIF89a\x01\0")),
+        ("no images", bytes(GIF)),
+        ("picture", bytes(GIF)),
+        ("too large", bytes(GIF)),
+        ("too many pixels", bytes(GIF)),
+        ("broken", bytes(GIF)),
         ("binary", bytes(b"a\0b")),
         ("gzip", bytes(b"\x1f\x8b\0")),
         ("zip", bytes(b"PK\x03\x04")),
@@ -198,12 +254,33 @@ fn states() -> Vec<(&'static str, Reply)> {
     ]
 }
 
+fn decode_of(state: &'static str) -> Option<Decode> {
+    let (width, height) = (1, 1);
+    let made = move || match state {
+        "picture" => Ok(Picture {
+            width,
+            height,
+            pixels: vec![0; 4],
+        }),
+        "too large" => Err(NotShown::TooLarge),
+        "too many pixels" => Err(NotShown::TooManyPixels { width, height }),
+        _ => Err(NotShown::Broken),
+    };
+    (state != "no images").then(|| Arc::new(move |_, _: &[u8]| made()) as Decode)
+}
+
 /// Which of [`states`] `look` is in: a new `Got` fails to compile here.
 fn state_of(got: Option<&Got>, look: &Look) -> &'static str {
     match got {
         Some(Got::Empty) => "empty",
         Some(Got::Text { .. }) => "text",
-        Some(Got::PictureNotShown(_, NotShown::NoImagesHere)) => "image",
+        Some(Got::Picture(..)) => "picture",
+        Some(Got::PictureNotShown(_, why)) => match why {
+            NotShown::NoImagesHere => "no images",
+            NotShown::TooLarge => "too large",
+            NotShown::TooManyPixels { .. } => "too many pixels",
+            NotShown::Broken => "broken",
+        },
         Some(Got::NotText(NotText::Binary)) => "binary",
         Some(Got::NotText(NotText::Gzip)) => "gzip",
         Some(Got::NotText(NotText::Other(_))) => "zip",
@@ -269,7 +346,10 @@ fn look_row(class: KeyClass, state: &str) -> Does {
 #[tokio::test(start_paused = true)]
 async fn look_table_is_exhaustive() {
     for (state, reply) in states() {
-        let mut h = listed().await;
+        let mut h = match decode_of(state) {
+            Some(decode) => listed_with(decode).await,
+            None => listed().await,
+        };
         h.holds("d/a", reply);
         let row = h.app().view().row_ref(Pane::Results, 1).unwrap();
         let open = async |h: &mut Harness<_>| {
@@ -469,6 +549,41 @@ async fn every_way_out_of_a_preview_stops_it() {
     }
 }
 
+/// The invariant's name in ARCHITECTURE.md. Not on a paused clock, which stands
+/// still while blocking work runs. Of `every_way_out_of_a_preview_stops_it`, it has
+/// what a decode adds.
+#[tokio::test]
+async fn text_opens_while_a_decode_is_held() {
+    let (held, decode) = HeldDecodes::new();
+    let mut h = listed_with(decode).await;
+    h.holds("d/a", bytes(GIF));
+    h.holds("d/b", bytes(b"text"));
+    h.feed(press(LOOK));
+    held.until_begun(1).await;
+    h.feed(press(ESC));
+    h.look_at("d/b").await;
+    assert!(h.look_says().unwrap().ends_with("\ntext"));
+    h.feed(press(ESC));
+
+    // A second image waits for the first, which goes on though it is closed.
+    h.select_row("d/a").await;
+    h.feed(press(LOOK));
+    h.pass(Duration::from_millis(20)).await;
+    assert_eq!((held.begun(), h.gets()), (1, 3));
+    assert_eq!(h.driver().runs().len(), 2);
+    held.go.send(()).unwrap();
+    held.until_begun(2).await;
+    assert!(h.app().look().unwrap().is_fetching());
+
+    // The driver waits for the one that has begun.
+    let mut closing = std::pin::pin!(h.driver_mut().close());
+    let soon = Duration::from_millis(20);
+    assert!(tokio::time::timeout(soon, &mut closing).await.is_err());
+    held.go.send(()).unwrap();
+    closing.await;
+    assert_eq!(h.driver().runs().len(), 0);
+}
+
 /// The invariant's name in ARCHITECTURE.md.
 #[tokio::test(start_paused = true)]
 async fn a_held_key_closes_a_preview_and_nothing_more() {
@@ -527,4 +642,16 @@ async fn a_preview_whose_task_panics_says_so() {
     h.look_at("d/a").await;
     let says = h.look_says().unwrap();
     assert!(says.ends_with("\ns3glob failed while reading it"), "{says}");
+
+    // A decoder that does is no different, and another can run after it.
+    let mut h = listed_with(Arc::new(|_, _| {
+        panic!("a decode panicked, as the test asked")
+    }))
+    .await;
+    h.holds("d/a", bytes(GIF));
+    for _ in 0..2 {
+        h.look_at("d/a").await;
+        assert_eq!(h.look_says(), Some(says.clone()));
+        h.feed(press(ESC));
+    }
 }

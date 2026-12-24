@@ -7749,6 +7749,7 @@ dependencies = [
  "gpui-component",
  "gpui-kit-assets",
  "gpui_platform",
+ "image",
  "libc",
  "proptest",
  "rustix",

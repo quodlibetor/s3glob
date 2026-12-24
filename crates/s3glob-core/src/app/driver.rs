@@ -28,7 +28,7 @@ use super::input::{
 use super::key::Key;
 use super::limit::LimitBox;
 use super::line_edit::{Applied, Keymap, LineBox, TextAct};
-use super::look::{Look, Looked};
+use super::look::{Decode, Images, Look, Looked};
 use super::marks::{ListId, Mark, MarkRefusal, MarkedList, Marking, Marks, Source, can_mark};
 use super::scroll::{Height, Move, Scroll, Wheel};
 use super::sheet::{self, About, BoxHolds, Opener, Sheet, SheetSettings, StartRequest};
@@ -1110,6 +1110,8 @@ pub struct Config<S> {
     pub(crate) keymap: Keymap,
     /// What the first download sheet opens with.
     pub(crate) sheet_settings: SheetSettings,
+    /// How previews make an image, in an app that shows them.
+    pub(crate) decode: Option<Decode>,
 }
 
 impl<S> Config<S> {
@@ -1122,6 +1124,12 @@ impl<S> Config<S> {
     /// [`sheet::HERE`] without this.
     pub fn saving_to(mut self, to: String) -> Self {
         self.sheet_settings.set_to(&to);
+        self
+    }
+
+    /// With images in previews, which `decode` makes.
+    pub fn showing_images(mut self, decode: Decode) -> Self {
+        self.decode = Some(decode);
         self
     }
 }
@@ -1282,6 +1290,8 @@ pub struct Driver<S: PageSource> {
     log: Option<RunControl>,
     /// The previews' runs, the closed ones' too, until they are over.
     looks: Vec<RunControl>,
+    /// What previews make images with, in an app that shows them.
+    images: Option<Images>,
     /// Polled only while a download runs.
     progress: Interval,
     tick: Interval,
@@ -1310,6 +1320,7 @@ impl<S: PageSource> Driver<S> {
             log,
             keymap,
             sheet_settings,
+            decode,
         } = config;
         let session = Session::new(
             Arc::clone(&cache),
@@ -1354,6 +1365,7 @@ impl<S: PageSource> Driver<S> {
             past,
             log,
             looks: Vec::new(),
+            images: decode.map(Images::new),
             progress: every(PROGRESS_EVERY),
             tick: every(TICK),
             answered: false,
@@ -1451,6 +1463,7 @@ impl<S: PageSource> Driver<S> {
             past,
             log: _,
             looks: _,
+            images: _,
             progress,
             tick,
             answered: _,
@@ -1957,7 +1970,7 @@ impl<S: PageSource> Driver<S> {
         };
         let look = match file {
             Ok(object) => {
-                let (look, run) = Look::start(&self.objects, object);
+                let (look, run) = Look::start(&self.objects, object, self.images.as_ref());
                 self.looks.retain(|run| !run.is_over());
                 self.looks.push(run);
                 look

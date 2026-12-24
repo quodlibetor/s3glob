@@ -54,6 +54,7 @@ mod look;
 mod menu;
 mod model;
 mod mouse;
+mod picture;
 mod start;
 #[cfg(unix)]
 mod terminal;

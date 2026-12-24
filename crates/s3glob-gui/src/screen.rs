@@ -15,7 +15,6 @@ use s3glob::app::driver::{Config, Driver, Flow, Held, Input, PressOn, Selected, 
 use s3glob::app::input::Pane;
 use s3glob::app::key::Key;
 use s3glob::app::line_edit::{LineBox, selects_all};
-use s3glob::app::look::Look;
 use s3glob::app::state::BoxId;
 use s3glob::listing::PageSource;
 use s3glob::session::Clock;
@@ -27,7 +26,7 @@ use crate::page::{self, BoxAct, Feed, Page, Wires};
 use crate::preview::Preview;
 use crate::shell::{Entered, Exit, Host};
 use crate::text_box::{Content, TextBox};
-use crate::{clipboard, draw};
+use crate::{clipboard, draw, picture};
 
 /// A part of the window whose size decides what is drawn in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,7 +162,7 @@ pub struct Screen<S: PageSource> {
     panes: Panes,
     text_boxes: TextBoxes,
     answers: draw::AnswersAt,
-    /// An open preview's text, once there is one.
+    /// An open preview's text or image, once there is one.
     preview: Option<Preview>,
     /// Set once the bucket is left, by either way. From then on nothing that a
     /// person does is applied, and the driver isn't polled. Only a new size still
@@ -190,7 +189,9 @@ impl<S: PageSource + 'static> Screen<S> {
         let room = Room::new(window.scale_factor());
         let driver = {
             let _entered = host.runtime.enter();
-            let config = config.saving_to(host.first_to.as_ref().to_owned());
+            let config = config
+                .saving_to(host.first_to.as_ref().to_owned())
+                .showing_images(Arc::new(picture::decode));
             Driver::new(config, room.viewport())
         };
         let at_quit = cx.on_app_quit(|this, _| {
@@ -236,8 +237,8 @@ impl<S: PageSource + 'static> Screen<S> {
         match flow {
             Flow::Continue => {}
             Flow::Scroll(step) => {
-                if let Some(preview) = &self.preview {
-                    preview.scroll(step, cx);
+                if let Some(text) = self.preview.as_ref().and_then(Preview::text) {
+                    text.scroll(step, cx);
                 }
             }
             Flow::Copy(text) => clipboard::write(text, cx),
@@ -246,8 +247,8 @@ impl<S: PageSource + 'static> Screen<S> {
         }
     }
 
-    /// Make the text of a preview that has got one, and free that of a closed one.
-    /// A preview has none when it opens, so a text is never another file's.
+    /// Make the text or the image of a preview that has got one, and free that of a
+    /// closed one. A preview has none when it opens, so it is never another file's.
     fn follow_look(&mut self, was_open: bool, window: &mut Window, cx: &mut Context<Self>) {
         let look = self.driver.app().look();
         if was_open && look.is_none() {
@@ -255,13 +256,13 @@ impl<S: PageSource + 'static> Screen<S> {
             // A press in the text took them there.
             window.focus(&self.wires.focus, cx);
         }
-        let Some(passage) = look.and_then(Look::passage) else {
+        let Some(look) = look.filter(|look| !look.is_fetching()) else {
             self.preview = None;
             return;
         };
         if self.preview.is_none() {
             let fit = draw::Paint::new(window, cx).small();
-            self.preview = Some(Preview::new(passage, &fit, window, cx));
+            self.preview = Preview::of(look, &fit, window, cx);
         }
     }
 
@@ -395,7 +396,7 @@ impl<S: PageSource + 'static> Page for Screen<S> {
 
     fn copied(&self, cx: &gpui::App) -> Option<String> {
         match &self.preview {
-            Some(preview) => preview.selected(cx),
+            Some(preview) => preview.text()?.selected(cx),
             None => self.driver.app().copied(),
         }
     }
@@ -442,10 +443,10 @@ impl<S: PageSource + 'static> Page for Screen<S> {
         };
         self.send_by_hand(key, window, cx);
         // To the core it is no key of a preview's.
-        if let Some(preview) = &self.preview
+        if let Some(text) = self.preview.as_ref().and_then(Preview::text)
             && selects_all
         {
-            preview.select_all(window, cx);
+            text.select_all(window, cx);
         }
     }
 

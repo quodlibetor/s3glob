@@ -56,6 +56,13 @@ gpui-component = "=1.1.0"
 gpui-base = "=1.1.0"
 # The icons that its widgets draw, which are blank without this.
 gpui-kit-assets = "=1.1.0"
+# The version and the formats that gpui builds.
+image = { version = "0.25", default-features = false, features = [
+  "gif",
+  "jpeg",
+  "png",
+  "webp",
+] }
 tokio.workspace = true
 tracing.workspace = true
 unicode-segmentation = "1.13"

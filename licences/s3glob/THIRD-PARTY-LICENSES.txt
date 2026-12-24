@@ -326,6 +326,7 @@ license each is offered under. The license it is used under follows.
   http-body: MIT
   http: MIT OR Apache-2.0
   httparse: MIT OR Apache-2.0
+  httpdate: MIT OR Apache-2.0
   humansize: MIT OR Apache-2.0
   hybrid-array: MIT OR Apache-2.0
   hyper-rustls: Apache-2.0 OR ISC OR MIT
@@ -1261,7 +1262,7 @@ Used by: anstyle, anstyle-parse, anstyle-query, anstyle-wincon, colorchoice, crc
 ================================================================================
 Apache-2.0
 
-Used by: arc-swap, arrayvec, atomic-waker, base64, bitflags, block-buffer, bytemuck, bytes-utils, camino, cfg-if, cmov, const-oid, core-foundation, core-foundation-sys, cpufeatures, crc-fast, critical-section, crypto-common, ctutils, digest, displaydoc, either, encode_unicode, equivalent, errno, fastrand, flate2, fnv, form_urlencoded, hashbrown, heck, hmac, httparse, humansize, hybrid-array, hyper-rustls, idna, idna_adapter, indexmap, itertools, lazy_static, linux-raw-sys, lock_api, log, md-5, miette, mime, num-traits, once_cell, openssl-probe, parking_lot, parking_lot_core, percent-encoding, regex, regex-automata, regex-lite, regex-syntax, rustix, rustls, rustls-native-certs, rustls-platform-verifier, scopeguard, security-framework, security-framework-sys, self-replace, sha1, sha2, signal-hook, signal-hook-mio, signal-hook-registry, smallvec, socket2, stable_deref_trait, static_assertions, tempfile, thread_local, unicode-segmentation, unicode-truncate, unicode-width, url, utf8_iter, utf_types, uuid, xmlparser, zeroize
+Used by: arc-swap, arrayvec, atomic-waker, base64, bitflags, block-buffer, bytemuck, bytes-utils, camino, cfg-if, cmov, const-oid, core-foundation, core-foundation-sys, cpufeatures, crc-fast, critical-section, crypto-common, ctutils, digest, displaydoc, either, encode_unicode, equivalent, errno, fastrand, flate2, fnv, form_urlencoded, hashbrown, heck, hmac, httparse, httpdate, humansize, hybrid-array, hyper-rustls, idna, idna_adapter, indexmap, itertools, lazy_static, linux-raw-sys, lock_api, log, md-5, miette, mime, num-traits, once_cell, openssl-probe, parking_lot, parking_lot_core, percent-encoding, regex, regex-automata, regex-lite, regex-syntax, rustix, rustls, rustls-native-certs, rustls-platform-verifier, scopeguard, security-framework, security-framework-sys, self-replace, sha1, sha2, signal-hook, signal-hook-mio, signal-hook-registry, smallvec, socket2, stable_deref_trait, static_assertions, tempfile, thread_local, unicode-segmentation, unicode-truncate, unicode-width, url, utf8_iter, utf_types, uuid, xmlparser, zeroize
 
                                  Apache License
                            Version 2.0, January 2004

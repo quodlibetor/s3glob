@@ -69,6 +69,16 @@ disallowed-methods = [
   { path = "gpui::App::write_to_primary", reason = "the clipboard is reached through clipboard::write and clipboard::read alone (ARCHITECTURE.md § The shared app core § The clipboard)", allow-invalid = true },
   { path = "gpui::App::read_from_find_pasteboard", reason = "the clipboard is reached through clipboard::write and clipboard::read alone (ARCHITECTURE.md § The shared app core § The clipboard)", allow-invalid = true },
   { path = "gpui::App::write_to_find_pasteboard", reason = "the clipboard is reached through clipboard::write and clipboard::read alone (ARCHITECTURE.md § The shared app core § The clipboard)", allow-invalid = true },
+  { path = "gpui::img", reason = "gpui decodes a file, a URL or a gpui::Image with no limit: draw the RenderImage that preview::render makes of picture::decode's pixels (ARCHITECTURE.md § TUI § Previewing a file)", allow-invalid = true },
+  { path = "gpui::Image::from_bytes", reason = "an image is a stranger's: picture::decode checks its size before it decodes it (ARCHITECTURE.md § TUI § Previewing a file)", allow-invalid = true },
+  { path = "image::load_from_memory", reason = "an image is a stranger's: picture::decode checks its size before it decodes it (ARCHITECTURE.md § TUI § Previewing a file)", allow-invalid = true },
+  { path = "image::load_from_memory_with_format", reason = "an image is a stranger's: picture::decode checks its size before it decodes it (ARCHITECTURE.md § TUI § Previewing a file)", allow-invalid = true },
+  { path = "image::load", reason = "an image is a stranger's: picture::decode checks its size before it decodes it (ARCHITECTURE.md § TUI § Previewing a file)", allow-invalid = true },
+  { path = "image::open", reason = "an image is a stranger's: picture::decode checks its size before it decodes it (ARCHITECTURE.md § TUI § Previewing a file)", allow-invalid = true },
+  { path = "image::DynamicImage::from_decoder", reason = "an image is a stranger's: picture::decode checks its size before it decodes it (ARCHITECTURE.md § TUI § Previewing a file)", allow-invalid = true },
+  { path = "image::ImageReader::new", reason = "an image is a stranger's: picture::decode checks its size before it decodes it (ARCHITECTURE.md § TUI § Previewing a file)", allow-invalid = true },
+  { path = "image::ImageReader::open", reason = "an image is a stranger's: picture::decode checks its size before it decodes it (ARCHITECTURE.md § TUI § Previewing a file)", allow-invalid = true },
+  { path = "image::ImageReader::with_format", reason = "an image is a stranger's: picture::decode checks its size before it decodes it (ARCHITECTURE.md § TUI § Previewing a file)", allow-invalid = true },
   { path = "proptest::test_runner::Config::with_cases", reason = "build a config with s3glob::proptest_support::config, which honours PROPTEST_CASES" },
 ]
 
@@ -88,6 +98,7 @@ disallowed-macros = [
 # methods above are.
 disallowed-types = [
   { path = "gpui::ElementInputHandler", reason = "gpui's text input is the text box's alone: use text_box::TextBox (ARCHITECTURE.md § The shared app core § The text box)", allow-invalid = true },
+  { path = "gpui::Image", reason = "an image is a stranger's: picture::decode checks its size before it decodes it (ARCHITECTURE.md § TUI § Previewing a file)", allow-invalid = true },
   { path = "gpui::UTF16Selection", reason = "gpui's text input is the text box's alone: use text_box::TextBox (ARCHITECTURE.md § The shared app core § The text box)", allow-invalid = true },
   { path = "gpui_component::input::InputState", reason = "the app's text box is text_box::TextBox, which shows every character and leaves the text to the core (ARCHITECTURE.md § The shared app core § The text box)", allow-invalid = true },
   { path = "gpui_component::input::TextareaState", reason = "the app's text box is text_box::TextBox, which shows every character and leaves the text to the core (ARCHITECTURE.md § The shared app core § The text box)", allow-invalid = true },

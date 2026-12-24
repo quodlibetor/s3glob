@@ -75,8 +75,9 @@ afresh. In the desktop app "Back" is beside the pattern box, and on a Mac the ke
 
 To look inside a file before you download it, select it in the results and press Ctrl-L,
 or click "Preview" beside the results. The first 64 kB of a text show, and of a
-gzip's text, unpacked; of any other file, what it is, its size and its date. Each look sends
-S3 one request, and nothing of the file is kept. The arrows, Page Up, Page Down, Home, End and the
+gzip's text, unpacked; of any other file, what it is, its size and its date. The desktop app
+also shows a PNG, JPEG, GIF (its first frame) or WebP of up to 16 MB. Each look sends S3 one
+request, or two for an image of more than 64 kB, and nothing of the file is kept. The arrows, Page Up, Page Down, Home, End and the
 wheel scroll, and Esc or a click on "Close" goes back. In the desktop app you can select the
 text with the mouse and copy it.
 

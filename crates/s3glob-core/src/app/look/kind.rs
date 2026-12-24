@@ -18,7 +18,7 @@ pub enum Format {
 }
 
 impl Format {
-    pub(super) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Format::Png => "PNG",
             Format::Jpeg => "JPEG",

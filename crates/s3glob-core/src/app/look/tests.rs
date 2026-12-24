@@ -48,8 +48,45 @@ fn listed(key: &str, size: usize) -> S3Object {
 
 /// What is found at a key with this answer, listed with 5 bytes.
 async fn look_at(s3: &FakeS3, reply: Reply) -> Result<Found, LookRefusal> {
+    look_as(s3, reply, None).await
+}
+
+/// As an app that has `images`.
+async fn look_as(s3: &FakeS3, reply: Reply, images: Option<&Images>) -> Looked {
     s3.objects.put("d/key", reply);
-    fetch(&s3.bucket(), &listed("d/key", 5)).await
+    fetched(s3, &listed("d/key", 5), images).await
+}
+
+async fn fetched(s3: &FakeS3, listed: &S3Object, images: Option<&Images>) -> Looked {
+    let run = RunControl::new(ErrorPolicy::KeepGoing);
+    fetch(&s3.bucket(), listed, images, run.root_token()).await
+}
+
+/// A decoder that takes anything, and says how many bytes it was given.
+fn counting() -> Images {
+    Images::new(Arc::new(|_, bytes| {
+        Ok(Picture {
+            width: u32::try_from(bytes.len()).unwrap(),
+            height: 1,
+            pixels: vec![],
+        })
+    }))
+}
+
+/// A PNG of `len` bytes, as far as [`kind`] looks.
+fn png(len: usize) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.resize(len, 0);
+    bytes
+}
+
+/// The format and the bytes that [`counting`] was given, or why there is no image.
+fn decoded(found: &Found) -> Result<(Format, usize), NotShown> {
+    match &found.got {
+        Got::Picture(format, picture) => Ok((*format, picture.width as usize)),
+        Got::PictureNotShown(_, why) => Err(*why),
+        got => panic!("no image: {got:?}"),
+    }
 }
 
 async fn look_at_bytes(bytes: impl Into<Vec<u8>>) -> Found {
@@ -328,13 +365,80 @@ async fn a_preview_reads_no_more_than_it_says() {
     check!(text(&one_more).2 == Extent::Beginning);
 }
 
+/// Of images, what `a_preview_reads_no_more_than_it_says` is of the rest.
+#[tokio::test]
+async fn an_image_is_read_whole_or_only_described() {
+    let images = counting();
+    let to = |last: &str| Some(format!("bytes=0-{last}"));
+    let (first, second) = (to("63999"), to("15999999"));
+    for (len, shows, want, asks) in [
+        (LOOK_BYTES, true, Ok((Format::Png, LOOK_BYTES)), 1),
+        (LOOK_BYTES + 1, true, Ok((Format::Png, LOOK_BYTES + 1)), 2),
+        (PICTURE_BYTES, true, Ok((Format::Png, PICTURE_BYTES)), 2),
+        (PICTURE_BYTES + 1, true, Err(NotShown::TooLarge), 1),
+        (LOOK_BYTES + 1, false, Err(NotShown::NoImagesHere), 1),
+    ] {
+        let s3 = FakeS3::default();
+        let (bytes, etag) = (png(len), "e1");
+        let reply = Reply::Object { bytes, etag };
+        let found = look_as(&s3, reply, shows.then_some(&images)).await.unwrap();
+        check!(decoded(&found) == want, "{len}");
+        check!(found.size == len as u64);
+        let ranges: Vec<_> = s3.objects.gets().into_iter().map(|get| get.range).collect();
+        check!(ranges == [first.clone(), second.clone()][..asks]);
+    }
+    // Only the body says that it is too large.
+    let bytes = png(PICTURE_BYTES + 1);
+    let (s3, reply) = (FakeS3::default(), Reply::UnknownSize { bytes });
+    let found = look_as(&s3, reply, Some(&images));
+    check!(decoded(&found.await.unwrap()) == Err(NotShown::TooLarge));
+}
+
+/// The invariant's name in ARCHITECTURE.md.
+#[tokio::test]
+async fn an_image_replaced_between_two_requests_is_the_second() {
+    let images = counting();
+    let after_an_image = async |second: Reply| {
+        let first = Reply::Object {
+            bytes: png(100_000),
+            etag: "e1",
+        };
+        let s3 = FakeS3::default();
+        let found = look_as(&s3, Reply::InTurn(vec![first, second]), Some(&images)).await;
+        check!(s3.objects.gets().len() == 2);
+        found.unwrap()
+    };
+    let object = |bytes: Vec<u8>| Reply::Object { bytes, etag: "e2" };
+
+    let mut gif = b"GIF89a".to_vec();
+    gif.resize(70_000, 0);
+    let found = after_an_image(object(gif)).await;
+    check!(decoded(&found) == Ok((Format::Gif, 70_000)));
+    check!((found.size, found.changed) == (70_000, true));
+
+    // 16 MB of text are no more than any other, whether the range is heeded.
+    let long = vec![b'x'; PICTURE_BYTES + 5];
+    let ignores = Reply::IgnoresRange {
+        bytes: long.clone(),
+        says_size: true,
+    };
+    for reply in [object(long), ignores] {
+        let found = after_an_image(reply).await;
+        let (rows, _, extent) = text(&found);
+        check!((rows.concat().len(), extent) == (LOOK_BYTES, Extent::Beginning));
+    }
+    let packed = gzip(&noise(200_000));
+    check!(text(&after_an_image(object(packed)).await).0.concat().len() <= LOOK_BYTES);
+    check!(after_an_image(object(vec![])).await.got == Got::Empty);
+}
+
 /// The fake sends each object with the checksum of another, as S3 may send a part
 /// with the checksum of the whole. A download, which asks for it, finds that out.
 #[tokio::test]
 async fn a_part_is_not_checked_against_the_checksum_of_the_whole() {
     let s3 = FakeS3::default();
     s3.objects.put_bytes("d/key", "text");
-    let found = fetch(&s3.bucket(), &listed("d/key", 4)).await.unwrap();
+    let found = fetched(&s3, &listed("d/key", 4), None).await.unwrap();
     check!(text(&found).0 == ["text"]);
 
     let (output, _slot) = s3.bucket().get_object("d/key").await.unwrap();
@@ -350,6 +454,32 @@ async fn what_is_no_text_is_named() {
     check!(!found.changed);
     let named = "8 B · 2026-01-02T03:04:06Z · a PNG image: only the window shows images";
     check!(found_words(&found) == named);
+    for (made, words) in [
+        (
+            Ok(Picture {
+                width: 1,
+                height: 1,
+                pixels: vec![0; 4],
+            }),
+            "a PNG image",
+        ),
+        (Err(NotShown::TooLarge), "a PNG image: larger than 16 MB"),
+        (
+            Err(NotShown::TooManyPixels {
+                width: 60_000,
+                height: 6,
+            }),
+            "a PNG image: too large to decode: 60000 × 6 pixels",
+        ),
+        (Err(NotShown::Broken), "a PNG image: it can't be decoded"),
+    ] {
+        let made = parking_lot::Mutex::new(Some(made));
+        let images = Images::new(Arc::new(move |_, _| made.lock().take().unwrap()));
+        let (bytes, etag) = (png(9), "e1");
+        let reply = Reply::Object { bytes, etag };
+        let found = look_as(&FakeS3::default(), reply, Some(&images)).await;
+        check!(found_words(&found.unwrap()) == format!("9 B · 2026-01-02T03:04:06Z · {words}"));
+    }
     for (bytes, name) in [
         (&b"a\0b"[..], "not text"),
         (b"\x1f\x8b", "gzip"),
@@ -441,7 +571,7 @@ async fn every_look_refusal_has_words() {
             }),
             ..listed("d/key", 5)
         };
-        check!(fetch(&s3.bucket(), &listed).await == Err(archived(in_progress)));
+        check!(fetched(&s3, &listed, None).await == Err(archived(in_progress)));
     }
 }
 
@@ -491,8 +621,9 @@ async fn a_server_that_falls_silent_is_given_up_on(#[case] answer: &str, #[case]
         None,
     );
     let listed = listed("d/key", 100);
+    let run = RunControl::new(ErrorPolicy::KeepGoing);
     let looked = tokio::select! {
-        looked = fetch(&bucket, &listed) => looked,
+        looked = fetch(&bucket, &listed, None, run.root_token()) => looked,
         () = falls_silent(listener, answer) => panic!("it was never given up"),
     };
     check!(looked == Err(LookRefusal::Failed(want.to_owned())));
