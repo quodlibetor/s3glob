@@ -38,7 +38,7 @@ impl<S: PageSource> Harness<S> {
         self.feed(Input::Click(Target::Answer(answer)))
     }
 
-    fn marks(&self) -> usize {
+    pub(super) fn marks(&self) -> usize {
         self.app().view().marks().total().objects
     }
 }

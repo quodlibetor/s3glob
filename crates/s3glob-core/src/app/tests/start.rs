@@ -207,6 +207,7 @@ fn key_row(
             | K::End
             | K::Esc
             | K::CtrlO
+            | K::CtrlL
             | K::CtrlChar
             | K::AltChar
             | K::SuperChar
@@ -224,6 +225,7 @@ fn key_row(
             | K::Home
             | K::End
             | K::CtrlO
+            | K::CtrlL
             | K::CtrlChar
             | K::AltChar
             | K::Backspace
@@ -238,6 +240,7 @@ fn key_row(
             | K::RightNotAtEnd
             | K::CtrlRight
             | K::CtrlO
+            | K::CtrlL
             | K::CtrlChar
             | K::AltChar
             | K::Backspace

@@ -19,10 +19,11 @@ const D: KeyCode = KeyCode::Char('d');
 const KEY_LEFT: u16 = 32;
 
 impl<S: PageSource> Harness<S> {
-    /// The words on the bottom border of the results' place.
+    /// The words on the bottom border of the results' place, but for Preview.
     fn border(&self) -> String {
         let line = row(&self.screen(), HEIGHT - 5);
         let results: String = line.chars().take(80).collect();
+        let results = results.replace("Preview: Ctrl-L", "");
         results.trim_matches(|c| "┗━┛└─┘ ".contains(c)).to_owned()
     }
 

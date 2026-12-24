@@ -57,9 +57,9 @@ impl Window {
     }
 }
 
-/// A selection move, from a key.
+/// A move of a selection, or of a text that is scrolled, from a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Move {
+pub enum Move {
     Up,
     Down,
     PageUp,

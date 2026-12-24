@@ -23,15 +23,16 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 use super::downloads::{self, Download, DownloadOf, EntryDownload, SetOf};
 use super::input::{
     Click, HistoryAt, KeyOutcome, Pane, Panes, Quit, ResultsAt, ResultsShow, Says, Then, answers,
-    handle_click, handle_key, handle_sheet_key, pattern_outcome,
+    handle_click, handle_key, handle_look_key, handle_sheet_key, look, pattern_outcome,
 };
 use super::key::Key;
 use super::limit::LimitBox;
 use super::line_edit::{Applied, Keymap, LineBox, TextAct};
+use super::look::{Look, Looked};
 use super::marks::{ListId, Mark, MarkRefusal, MarkedList, Marking, Marks, Source, can_mark};
 use super::scroll::{Height, Move, Scroll, Wheel};
 use super::sheet::{self, About, BoxHolds, Opener, Sheet, SheetSettings, StartRequest};
-use super::state::{App, BoxId};
+use super::state::{App, BoxId, Over};
 use crate::bucket::Bucket;
 use crate::cache::Cache;
 use crate::connect::{self, Access};
@@ -542,6 +543,10 @@ pub enum Target {
     Mark(RowRef),
     /// The control that goes back to the start screen.
     Back,
+    /// The control that previews the selected row.
+    Look,
+    /// The one that closes the preview, which takes no other click.
+    CloseLook,
     /// An answer to a question. It takes a click whatever covers the rest.
     Answer(AnswerRef),
 }
@@ -1206,6 +1211,8 @@ pub enum Input {
     Finished(Finished),
     /// The query log has been read, once: what earlier apps ran here.
     Past(Vec<Past>),
+    /// What the open preview's fetch came to.
+    Looked(Looked),
     /// Time to read the running downloads.
     Progress,
     Tick,
@@ -1220,6 +1227,8 @@ pub enum Flow {
     /// [`Driver::close`] this bucket, then show the start screen with this text in
     /// its box, `Start::again`.
     Back(String),
+    /// Move the preview's text, whose place the app has.
+    Scroll(Move),
     Quit,
 }
 
@@ -1271,6 +1280,8 @@ pub struct Driver<S: PageSource> {
     past: Option<oneshot::Receiver<Vec<Past>>>,
     /// The query log's task, if there is a log.
     log: Option<RunControl>,
+    /// The previews' runs, the closed ones' too, until they are over.
+    looks: Vec<RunControl>,
     /// Polled only while a download runs.
     progress: Interval,
     tick: Interval,
@@ -1342,6 +1353,7 @@ impl<S: PageSource> Driver<S> {
             finishing: FuturesUnordered::new(),
             past,
             log,
+            looks: Vec::new(),
             progress: every(PROGRESS_EVERY),
             tick: every(TICK),
             answered: false,
@@ -1378,6 +1390,7 @@ impl<S: PageSource> Driver<S> {
             .filter_map(Download::live_run);
         let mut runs = self.session.runs();
         runs.extend(downloads.cloned());
+        runs.extend(self.looks.iter().cloned());
         runs.retain(|run| !run.is_over());
         runs
     }
@@ -1437,6 +1450,7 @@ impl<S: PageSource> Driver<S> {
             finishing,
             past,
             log: _,
+            looks: _,
             progress,
             tick,
             answered: _,
@@ -1463,6 +1477,11 @@ impl<S: PageSource> Driver<S> {
             if let Ok(read) = read {
                 return Poll::Ready(Input::Past(read));
             }
+        }
+        if let Over::Look(look) = &mut app.over
+            && let Poll::Ready(looked) = look.poll_answer(cx)
+        {
+            return Poll::Ready(Input::Looked(looked));
         }
         if app.view.live_downloads() > 0 && progress.poll_tick(cx).is_ready() {
             return Poll::Ready(Input::Progress);
@@ -1555,17 +1574,21 @@ impl<S: PageSource> Driver<S> {
                     focus,
                     pattern,
                     cache_bytes: _,
-                    sheet,
+                    over,
                     view,
                 } = &mut self.app;
-                let outcome = if let Some(open) = sheet {
-                    let plan = sheet::plan(open, view);
-                    let choices = open.choices(view);
-                    handle_sheet_key(focus, pattern, sheet, choices, plan, *keymap, key)
-                } else {
-                    let panes = view.panes();
-                    let limit = view.limit_box_mut(pattern.value());
-                    handle_key(focus, pattern, limit, panes, *keymap, key)
+                let outcome = match over {
+                    Over::Sheet(sheet) => {
+                        let plan = sheet::plan(sheet, view);
+                        let choices = sheet.choices(view);
+                        handle_sheet_key(focus, pattern, over, choices, plan, *keymap, key)
+                    }
+                    Over::Look(look) => handle_look_key(look, key),
+                    Over::Nothing => {
+                        let panes = view.panes();
+                        let limit = view.limit_box_mut(pattern.value());
+                        handle_key(focus, pattern, limit, panes, *keymap, key)
+                    }
                 };
                 return self.apply_outcome(outcome, before);
             }
@@ -1627,6 +1650,11 @@ impl<S: PageSource> Driver<S> {
             Input::Finished(done) => self.on_finished(done),
             // Row 49.
             Input::Past(past) => self.session.adopt(past),
+            Input::Looked(looked) => {
+                if let Over::Look(look) = &mut self.app.over {
+                    look.arrive(looked);
+                }
+            }
             Input::Progress => {
                 let view = &mut self.app.view;
                 for download in &mut view.downloads {
@@ -1821,6 +1849,13 @@ impl<S: PageSource> Driver<S> {
                 }
             }
             KeyOutcome::StartDownload(request) => self.start_download(request),
+            KeyOutcome::Look => self.open_look(),
+            KeyOutcome::CloseLook => {
+                self.app.over = Over::Nothing;
+                // Its repeats would clear the marks, or ask to.
+                self.answered = true;
+            }
+            KeyOutcome::Scroll(step) => return Flow::Scroll(step),
             // Rows D6 and D8.
             KeyOutcome::CancelDownloads => {
                 let view = &mut self.app.view;
@@ -1846,7 +1881,7 @@ impl<S: PageSource> Driver<S> {
     }
 
     /// Do what the app's box did to the text that it draws. A text that isn't
-    /// shown, or is under the open sheet, stays as it is.
+    /// shown, or is under the open sheet or preview, stays as it is.
     fn on_text(&mut self, text_box: BoxId, act: TextAct) -> Flow {
         let App {
             keymap: _,
@@ -1857,17 +1892,19 @@ impl<S: PageSource> Driver<S> {
             focus: _,
             pattern,
             cache_bytes: _,
-            sheet,
+            over,
             view,
         } = &mut self.app;
-        let applied = match (text_box, sheet) {
-            (BoxId::To, Some(sheet)) => sheet.act(act),
-            (BoxId::Pattern, None) => pattern.act(act),
-            (BoxId::Limit, None) => match view.limit_box_mut(pattern.value()) {
+        let applied = match (text_box, over) {
+            (BoxId::To, Over::Sheet(sheet)) => sheet.act(act),
+            (BoxId::Pattern, Over::Nothing) => pattern.act(act),
+            (BoxId::Limit, Over::Nothing) => match view.limit_box_mut(pattern.value()) {
                 Some(limit) => limit.act(act),
                 None => return Flow::Continue,
             },
-            (BoxId::To, None) | (BoxId::Pattern | BoxId::Limit, Some(_)) => return Flow::Continue,
+            (BoxId::To, Over::Nothing)
+            | (BoxId::Pattern | BoxId::Limit, Over::Sheet(_))
+            | (_, Over::Look(_)) => return Flow::Continue,
         };
         match applied {
             // As a key does. A press that only selects has done it already.
@@ -1907,7 +1944,27 @@ impl<S: PageSource> Driver<S> {
                 self.app.view.debounce.clear();
             }
         }
-        self.app.sheet = Some(Sheet::open(&self.sheet_settings, offer, self.app.keymap));
+        let sheet = Sheet::open(&self.sheet_settings, offer, self.app.keymap);
+        self.app.over = Over::Sheet(sheet);
+    }
+
+    /// Rows V1, V2 and V4: preview the selected row, if there is one.
+    fn open_look(&mut self) {
+        let file = match self.app.view.selected_row() {
+            Some(ResultsRow::Match(row)) => can_mark(row).map_err(|_| row),
+            Some(ResultsRow::Marked(mark)) => Ok(&mark.object),
+            None => return,
+        };
+        let look = match file {
+            Ok(object) => {
+                let (look, run) = Look::start(&self.objects, object);
+                self.looks.retain(|run| !run.is_over());
+                self.looks.push(run);
+                look
+            }
+            Err(prefix) => Look::of_prefix(ResultsRow::Match(prefix).key()),
+        };
+        self.app.over = Over::Look(look);
     }
 
     /// Row D1.
@@ -1937,8 +1994,8 @@ impl<S: PageSource> Driver<S> {
 
     /// Close the bucket, to go back or to end the app (rows B7 and D11). Now:
     /// clear the debounce, so that no search begins; close the query log, with
-    /// the search that still lists; and cancel every download and every query,
-    /// the replaced ones too. A second call cancels nothing more, and waits for
+    /// the search that still lists; and cancel every download, every preview's work
+    /// and every query, the replaced ones too. A second call cancels nothing more, and waits for
     /// what is left.
     ///
     /// The future waits, for at most [`STOP_WAIT`] in all, until those have
@@ -1954,6 +2011,10 @@ impl<S: PageSource> Driver<S> {
             runs.extend(download.live_run().cloned());
             download.cancel();
         }
+        for run in &self.looks {
+            run.cancel();
+        }
+        runs.extend(self.looks.iter().cloned());
         runs.extend(self.session.cancel_all());
         let log = self.log.clone();
         async move {
@@ -1975,17 +2036,35 @@ impl<S: PageSource> Driver<S> {
         }
     }
 
-    /// Apply a click: M8, M16, M18 and M20 to M22 of the table in ARCHITECTURE.md §
+    /// Apply a click: M8, M16, M18 and M20 to M24 of the table in ARCHITECTURE.md §
     /// TUI § The mouse. One on a control or a row that is gone does nothing.
     fn on_click(&mut self, target: Target) -> Flow {
-        match (&mut self.app.sheet, target) {
+        match (&mut self.app.over, target) {
             (_, Target::Answer(answer)) => return self.on_answer(answer),
-            (Some(sheet), Target::To) => {
+            (Over::Sheet(sheet), Target::To) => {
                 sheet.go_to_to();
                 return Flow::Continue;
             }
-            (Some(_), _) => return Flow::Continue,
-            (None, _) => {}
+            (Over::Look(_), Target::CloseLook) => {
+                self.app.over = Over::Nothing;
+                return Flow::Continue;
+            }
+            (Over::Sheet(_) | Over::Look(_), _) => return Flow::Continue,
+            (Over::Nothing, _) => {}
+        }
+        // A question that is up has its own targets, which are handled above: a click on
+        // anything else is no key that answers it, and no Esc. It can still ask one, as
+        // Back does.
+        let before = Before {
+            asked: None,
+            esc: EscDoes::Nothing,
+            held: Held::No,
+        };
+        if target == Target::Look {
+            if !self.app.offers_look() {
+                return Flow::Continue;
+            }
+            return self.apply_outcome(look(self.app.view.panes()), before);
         }
         let App {
             keymap: _,
@@ -1996,7 +2075,7 @@ impl<S: PageSource> Driver<S> {
             focus,
             pattern,
             cache_bytes: _,
-            sheet: _,
+            over: _,
             view,
         } = &mut self.app;
         let click = match target {
@@ -2008,7 +2087,9 @@ impl<S: PageSource> Driver<S> {
             Target::Download => Click::Download(pattern),
             // It is no place for the keys.
             Target::Back => return self.back_or_ask(),
-            Target::To | Target::Answer(_) => return Flow::Continue,
+            Target::To | Target::Look | Target::CloseLook | Target::Answer(_) => {
+                return Flow::Continue;
+            }
             Target::Row(row) => match view.select_row(row) {
                 Some(pane) => Click::Row(pane),
                 None => return Flow::Continue,
@@ -2021,12 +2102,6 @@ impl<S: PageSource> Driver<S> {
             },
         };
         let outcome = handle_click(focus, click);
-        // No click on these asks a question or answers one.
-        let before = Before {
-            asked: None,
-            esc: EscDoes::Nothing,
-            held: Held::No,
-        };
         self.apply_outcome(outcome, before)
     }
 

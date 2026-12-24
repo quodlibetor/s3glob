@@ -68,6 +68,12 @@ afresh. In the desktop app "Back" is beside the pattern box, and on a Mac the ke
 
 ![s3glob tui in action](./static/s3glob-tui.gif)
 
+To look inside a file before you download it, select it in the results and press Ctrl-L,
+or click "Preview" on the results' bottom border. The first 64 kB of a text show, and of a
+gzip's text, unpacked; of any other file, what it is, its size and its date. Each look sends
+S3 one request, and nothing of the file is kept. The arrows, Page Up, Page Down, Home, End and the
+wheel scroll, and Esc or a click on "Close" goes back. The desktop app has no preview.
+
 To download what matched, press Tab then Enter in the pattern box, `d` in the
 results or the history, or click the Download button. A sheet opens with what
 will be saved, where, and the first local paths; Enter starts. While a listing

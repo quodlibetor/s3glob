@@ -13,6 +13,7 @@
 mod clipboard;
 mod keys;
 mod line_view;
+mod look;
 mod reader;
 mod render;
 mod screen;

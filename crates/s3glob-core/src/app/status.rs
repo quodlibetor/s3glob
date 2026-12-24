@@ -20,9 +20,10 @@ use super::driver::{
 use super::input::{self, HasMarks, LiveDownload, ResultsShow, Says};
 use super::limit::{LimitBox, NotALimit};
 use super::line_edit::MAX_BYTES;
+use super::look;
 use super::marks::MarkRefusal;
 use super::sheet::{self, PlannedSet, set_words};
-use super::state::{App, LimitShown};
+use super::state::{App, LimitShown, Over};
 use crate::session::history::RanAt;
 use crate::session::{Ended, HistoryEntry, ListedAt, Partial, RunState};
 
@@ -1016,13 +1017,14 @@ pub fn current_hints(app: &App) -> &'static [input::Hint] {
     if app.view.asked().is_some() {
         return &[];
     }
-    match &app.sheet {
-        Some(sheet) => sheet::hints(
+    match &app.over {
+        Over::Look(look) => look::hints(look),
+        Over::Sheet(sheet) => sheet::hints(
             sheet.field(),
             sheet::plan(sheet, &app.view).is_ok(),
             sheet.choices(&app.view),
         ),
-        None => input::hints(
+        Over::Nothing => input::hints(
             app.focus(),
             LimitShown::of(app.limit_box()),
             app.view.panes(),

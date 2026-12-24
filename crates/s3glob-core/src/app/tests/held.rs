@@ -9,7 +9,7 @@ use crate::app::driver::{Question, QuitBy};
 impl<S: PageSource> Harness<S> {
     /// Let `time` pass, with all that the driver does by itself. How the app
     /// ended, if it did.
-    async fn pass(&mut self, time: Duration) -> Flow {
+    pub(super) async fn pass(&mut self, time: Duration) -> Flow {
         let until = tokio::time::Instant::now() + time;
         while let Ok(step) = tokio::time::timeout_at(until, self.step()).await {
             if step.flow != Flow::Continue {

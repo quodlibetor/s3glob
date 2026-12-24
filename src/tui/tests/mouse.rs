@@ -897,6 +897,130 @@ async fn a_click_on_back_goes_back() {
     assert_eq!(h.app().view().asked(), None);
 }
 
+/// Preview's row, the results' bottom border, and its columns.
+const PREVIEW_ROW: u16 = HEIGHT - 5;
+const PREVIEW: std::ops::Range<u16> = WIDTH - 40 - 18..WIDTH - 40 - 1;
+/// Close's columns, on the row above [`RESULTS_TOP`].
+const CLOSE: std::ops::Range<u16> = WIDTH - 13..WIDTH - 1;
+
+/// M23 and M24: each of their cells, and none beside them.
+#[tokio::test(start_paused = true)]
+async fn a_click_previews_and_a_click_closes() {
+    let (mut h, _fake) = everything().await;
+    h.fixture.s3.objects.put_bytes("k/00", "text");
+    let close = |x| (x, RESULTS_TOP - 1);
+    for at in (0..WIDTH - 40).flat_map(|x| [PREVIEW_ROW - 1, PREVIEW_ROW].map(|y| (x, y))) {
+        h.focus_on(Focus::Results).await;
+        h.press(KeyCode::Home).await;
+        let on = at.1 == PREVIEW_ROW && PREVIEW.contains(&at.0);
+        h.click(at).await;
+        assert_eq!(h.app().look().is_some(), on, "{at:?}");
+        if on {
+            h.click(close(CLOSE.start)).await;
+            assert!(h.app().look().is_none());
+        }
+    }
+    let preview = (PREVIEW.start, PREVIEW_ROW);
+    for held in HELD {
+        h.focus_on(Focus::Results).await;
+        h.hold(held).await;
+        let scrolls = h.scrolls();
+        h.click(preview).await;
+        assert!(h.app().look().is_some());
+        assert_eq!((h.held(), h.scrolls()), ("None", scrolls), "{held:?}");
+        h.click(close(CLOSE.start)).await;
+    }
+    h.click(preview).await;
+    for (x, y) in (0..WIDTH).flat_map(|x| [RESULTS_TOP - 1, RESULTS_TOP].map(|y| (x, y))) {
+        let on = y == RESULTS_TOP - 1 && CLOSE.contains(&x);
+        h.mouse(LEFT_DOWN, (x, y)).await;
+        assert_eq!(h.app().look().is_none(), on, "{x} {y}");
+        h.mouse(LEFT_UP, (x, y)).await;
+        assert_eq!((h.app().focus(), h.held()), (Focus::Results, "None"));
+        if on {
+            h.click(preview).await;
+        }
+    }
+    h.click(close(CLOSE.start)).await;
+
+    // It is there only while the results have the keys.
+    let shows = |h: &Harness<_>| row(&h.drawn(), PREVIEW_ROW).contains(" Preview: Ctrl-L ┛");
+    for focus in Focus::ALL {
+        h.focus_on(focus).await;
+        assert_eq!(shows(&h), focus == Focus::Results, "{focus:?}");
+        h.click(preview).await;
+        assert_eq!(h.app().look().is_some(), focus == Focus::Results);
+        h.click(close(CLOSE.start)).await;
+    }
+
+    // The row that the wheel left off screen is shown first.
+    h.focus_on(Focus::Results).await;
+    h.press(KeyCode::Home).await;
+    h.mouse(MouseEventKind::ScrollDown, (KEY_LEFT, RESULTS_TOP))
+        .await;
+    assert!(h.app().view().results_scroll().off_screen());
+    h.click(preview).await;
+    assert!(!h.app().view().results_scroll().off_screen());
+    assert!(h.app().look().is_none());
+    h.click(preview).await;
+    assert!(h.app().look().is_some());
+}
+
+/// M25 and M26.
+#[tokio::test(start_paused = true)]
+async fn an_open_preview_takes_the_wheel_and_nothing_else() {
+    use MouseEventKind as K;
+    let (mut h, _fake) = everything().await;
+    let text: String = (0..100).map(|i| format!("line {i}\n")).collect();
+    h.fixture.s3.objects.put_bytes("k/00", text);
+    h.focus_on(Focus::Results).await;
+    h.press(KeyCode::Home).await;
+    h.class(KeyClass::CtrlL).await;
+    h.step_until(|h| h.app().look().unwrap().passage().is_some())
+        .await;
+    let first = |h: &Harness<_>| {
+        let line = row(&h.drawn(), RESULTS_TOP + 2);
+        let words = line.trim_matches(['┃', ' ']);
+        words
+            .strip_prefix("line ")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
+    let in_it = [(5, RESULTS_TOP + 4), (WIDTH - 5, PREVIEW_ROW - 1)];
+    for at in in_it {
+        for (kind, line) in [
+            (K::ScrollUp, 0),
+            (K::ScrollDown, 3),
+            (K::ScrollDown, 6),
+            (K::ScrollUp, 3),
+            (K::ScrollUp, 0),
+        ] {
+            assert_eq!(h.mouse(kind, at).await, Flow::Continue);
+            assert_eq!(first(&h), line, "{at:?}");
+        }
+    }
+
+    let before = (h.scrolls(), h.app().focus(), h.drawn());
+    let mut kinds = vec![K::Moved, K::ScrollLeft, K::ScrollRight];
+    for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+        kinds.extend([K::Down(button), K::Drag(button), K::Up(button)]);
+    }
+    let beside = [(5, 1), (WIDTH - 5, 1), (5, HEIGHT - 2), BACK_AT];
+    let turns = [K::ScrollUp, K::ScrollDown];
+    let turned = beside.iter().flat_map(|at| turns.map(|kind| (*at, kind)));
+    let pressed = beside
+        .iter()
+        .chain(&in_it)
+        .flat_map(|at| kinds.iter().map(|kind| (*at, *kind)));
+    for (at, kind) in turned.chain(pressed) {
+        assert_eq!(h.mouse(kind, at).await, Flow::Continue);
+        let after = (h.scrolls(), h.app().focus(), h.drawn());
+        assert_eq!(after, before, "{kind:?} {at:?}");
+        assert_eq!(h.held(), "None", "{kind:?} {at:?}");
+    }
+}
+
 /// M22: every cell of the question's line, and none of another. Under the sheet, a
 /// press beside the answers does nothing.
 #[tokio::test(start_paused = true)]
@@ -1235,6 +1359,11 @@ enum Place {
     /// Anywhere, with the download sheet open. A text selection can't be:
     /// what opens the sheet drops it.
     UnderSheet,
+    PreviewButton,
+    /// An open preview's.
+    CloseButton,
+    /// Over an open preview's text. No text selection can be, as under the sheet.
+    UnderLook,
     /// Over a pane the wheel moves, or can't move further that way.
     PaneMoves,
     PaneAtEnd,
@@ -1253,25 +1382,30 @@ fn places(kind: MouseEventKind) -> &'static [Place] {
             Place::BackButton,
             Place::Answer,
             Place::UnderSheet,
+            Place::PreviewButton,
+            Place::CloseButton,
+            Place::UnderLook,
         ],
         K::Drag(MouseButton::Left) | K::Up(MouseButton::Left) => &[
             Place::Pressed,
             Place::PressedMark,
             Place::OtherCell,
             Place::UnderSheet,
+            Place::UnderLook,
         ],
         K::ScrollUp | K::ScrollDown => &[
             Place::PaneMoves,
             Place::PaneAtEnd,
             Place::NotAPane,
             Place::UnderSheet,
+            Place::UnderLook,
         ],
         K::Down(MouseButton::Right | MouseButton::Middle)
         | K::Drag(MouseButton::Right | MouseButton::Middle)
         | K::Up(MouseButton::Right | MouseButton::Middle)
         | K::Moved
         | K::ScrollLeft
-        | K::ScrollRight => &[Place::OtherCell, Place::UnderSheet],
+        | K::ScrollRight => &[Place::OtherCell, Place::UnderSheet, Place::UnderLook],
     }
 }
 
@@ -1282,6 +1416,13 @@ fn mouse_row(kind: MouseEventKind, place: Place, held: Held) -> (Held, &'static 
     use Place as P;
     match (kind, place, held) {
         (_, P::UnderSheet, _) => (H::Nothing, "the_open_sheet_ignores_the_mouse"),
+        (_, P::UnderLook, _) => (
+            H::Nothing,
+            "an_open_preview_takes_the_wheel_and_nothing_else",
+        ),
+        (K::Down(MouseButton::Left), P::PreviewButton | P::CloseButton, _) => {
+            (H::Nothing, "a_click_previews_and_a_click_closes")
+        }
         (K::Down(MouseButton::Left), P::DownloadButton, _) => {
             (H::Nothing, "a_click_on_the_button_opens_the_sheet")
         }
@@ -1357,7 +1498,8 @@ async fn mouse_table_is_exhaustive() {
     for kind in kinds {
         for &place in places(kind) {
             for held in HELD {
-                if place == Place::UnderSheet && held != Held::Nothing {
+                let covered = [Place::UnderSheet, Place::CloseButton, Place::UnderLook];
+                if covered.contains(&place) && held != Held::Nothing {
                     continue;
                 }
                 let case = format!("{kind:?} {place:?} {held:?}");
@@ -1384,6 +1526,10 @@ async fn mouse_table_is_exhaustive() {
                     h.press(KeyCode::Char('d')).await;
                     assert!(h.app().sheet().is_some());
                 }
+                if matches!(place, Place::CloseButton | Place::UnderLook) {
+                    h.class(KeyClass::CtrlL).await;
+                    assert!(h.app().look().is_some());
+                }
                 let at = match place {
                     Place::Answer => {
                         h.feed(driver::Input::Click(Target::Back));
@@ -1392,7 +1538,11 @@ async fn mouse_table_is_exhaustive() {
                         let column = status[..before].chars().count();
                         (u16::try_from(column).unwrap(), HEIGHT - 3)
                     }
-                    Place::Pressed | Place::UnderSheet => (KEY_LEFT, RESULTS_TOP),
+                    Place::Pressed | Place::UnderSheet | Place::UnderLook => {
+                        (KEY_LEFT, RESULTS_TOP)
+                    }
+                    Place::PreviewButton => (PREVIEW.start, PREVIEW_ROW),
+                    Place::CloseButton => (CLOSE.start, RESULTS_TOP - 1),
                     Place::PressedMark => mark,
                     Place::OtherCell | Place::PaneMoves | Place::PaneAtEnd => {
                         (KEY_LEFT + 2, RESULTS_TOP)
@@ -1421,7 +1571,9 @@ async fn mouse_table_is_exhaustive() {
                 );
                 let opens = matches!(place, Place::DownloadButton | Place::UnderSheet);
                 assert_eq!(h.app().sheet().is_some(), opens, "{case}");
-                if opens {
+                let looks = matches!(place, Place::PreviewButton | Place::UnderLook);
+                assert_eq!(h.app().look().is_some(), looks, "{case}");
+                if opens || looks {
                     h.press(KeyCode::Esc).await;
                 }
                 if place == Place::Answer {

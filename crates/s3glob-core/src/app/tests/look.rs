@@ -1,0 +1,530 @@
+//! A preview of a file, as the driver has it (ARCHITECTURE.md § TUI § Previewing
+//! a file). What its bytes are is `look::tests`'s.
+
+use assert_fs::TempDir;
+
+use super::*;
+use crate::app::driver::{DOUBLE_CLICK, Question, QuitBy, STOP_WAIT};
+use crate::app::input::Says;
+use crate::app::look::fake::Reply;
+use crate::app::look::{Got, Look, NotShown, NotText, heading, refusal_words};
+
+const LOOK: KeyClass = KeyClass::CtrlL;
+const ESC: KeyClass = KeyClass::Esc;
+
+fn key(class: KeyClass, held: Held) -> Input {
+    Input::Key {
+        key: class.example(),
+        held,
+        selected: Selected::Nothing,
+    }
+}
+
+fn press(class: KeyClass) -> Input {
+    key(class, Held::No)
+}
+
+fn bytes(bytes: &[u8]) -> Reply {
+    Reply::Object {
+        bytes: bytes.to_vec(),
+        etag: "e1",
+    }
+}
+
+/// All that a preview says, and its text, one line a row.
+fn said(look: &Look) -> String {
+    let mut lines = vec![look.key().to_owned()];
+    lines.extend(heading(look));
+    if let Some(refusal) = look.refusal() {
+        lines.push(refusal_words(refusal).to_owned());
+        lines.extend(refusal.said().map(str::to_owned));
+    }
+    if let Some(passage) = look.passage() {
+        let text = passage.wrap(usize::MAX, &Chars(1));
+        lines.extend((0..text.len()).map(|i| text.row(i).unwrap().to_owned()));
+    }
+    lines.join("\n")
+}
+
+impl<S: PageSource> Harness<S> {
+    fn gets(&self) -> usize {
+        self.fixture().s3.objects.gets().len()
+    }
+
+    fn holds(&self, key: &str, reply: Reply) {
+        self.fixture().s3.objects.put(key, reply);
+    }
+
+    /// What the open preview says.
+    fn look_says(&self) -> Option<String> {
+        self.app().look().map(said)
+    }
+
+    async fn looked(&mut self) {
+        self.step_until(|h| h.app().look().is_none_or(|look| !look.is_fetching()))
+            .await;
+    }
+
+    /// Preview the row of `key`, and wait for its answer.
+    async fn look_at(&mut self, key: &str) {
+        self.focus_on(Focus::Results).await;
+        self.select_row(key).await;
+        self.feed(press(LOOK));
+        self.looked().await;
+        assert_eq!(self.app().look().map(Look::key), Some(key));
+    }
+}
+
+/// Two files and a common prefix, listed, with the keys in the results.
+async fn listed() -> Harness<FakeKeyspace> {
+    let mut h = Harness::listing(&["d/a", "d/b", "d/c/x"], "d/*").await;
+    h.focus_on(Focus::Results).await;
+    h
+}
+
+/// Any request that a key has begun has been sent by then.
+const SENT: Duration = Duration::from_millis(1);
+
+/// The invariant's name in ARCHITECTURE.md. Typed text is
+/// `only_the_listed_strings_start_a_download`'s.
+#[tokio::test(start_paused = true)]
+async fn only_ctrl_l_and_its_click_fetch() {
+    let at = async |focus| {
+        let mut h = listed().await;
+        let hit = PrefixLimit::at(small(2), "*", 5);
+        h.issue("d/*").await;
+        h.feed(Input::Query(QueryEvent::LimitReached(hit)));
+        h.run_to_end().await;
+        h.focus_on(focus).await;
+        h
+    };
+    let view = at(Focus::Results).await;
+    let row = view.app().view().row_ref(Pane::Results, 0).unwrap();
+    let clicks = [
+        Target::Pattern,
+        Target::Limit,
+        Target::Download,
+        Target::To,
+        Target::Row(row),
+        Target::Mark(row),
+        Target::Back,
+        Target::Look,
+        Target::CloseLook,
+    ];
+    let mut fetched = 0;
+    for focus in Focus::ALL {
+        let keys = KEY_CLASSES.iter().map(|&class| (Some(class), None));
+        let clicks = clicks.iter().map(|&click| (None, Some(click)));
+        for (class, click) in keys.chain(clicks) {
+            let mut h = at(focus).await;
+            h.feed(match (class, click) {
+                (Some(class), _) => press(class),
+                (None, Some(click)) => Input::Click(click),
+                (None, None) => unreachable!(),
+            });
+            h.pass(SENT).await;
+            let asks = class == Some(LOOK) || click == Some(Target::Look);
+            let want = usize::from(asks && focus == Focus::Results);
+            assert_eq!(h.gets(), want, "{focus:?} {class:?} {click:?}");
+            assert_eq!(h.app().look().is_some(), want == 1, "{focus:?} {class:?}");
+            fetched += want;
+        }
+    }
+    assert_eq!(fetched, 2);
+}
+
+/// Rows V2 to V4: a common prefix, no row, and one that the wheel left off screen.
+#[tokio::test(start_paused = true)]
+async fn what_is_no_file_on_screen_is_not_fetched() {
+    for act in [|| press(LOOK), || Input::Click(Target::Look)] {
+        let mut h = listed().await;
+        h.select_row("d/c/").await;
+        h.feed(act());
+        h.pass(SENT).await;
+        let words = "d/c/\na prefix, not a file · Esc, then Tab: list what is under it";
+        assert_eq!(h.look_says().as_deref(), Some(words));
+        assert_eq!(h.gets(), 0);
+
+        let mut h = Harness::listing(&["a"], "b*").await;
+        h.focus_on(Focus::Results).await;
+        h.feed(act());
+        h.pass(SENT).await;
+        assert!(h.app().look().is_none());
+
+        let mut h = listed().await;
+        h.feed(Input::Viewport(Viewport {
+            results: 2,
+            history: 1,
+            count_line: true,
+        }));
+        let (pane, wheel) = (Pane::Results, Wheel::Down(3));
+        h.feed(Input::Wheel { pane, wheel });
+        assert!(h.app().view().results_scroll().off_screen());
+        h.feed(act());
+        h.pass(SENT).await;
+        assert!(!h.app().view().results_scroll().off_screen());
+        assert_eq!((h.app().look().is_some(), h.gets()), (false, 0));
+        h.feed(act());
+        h.pass(SENT).await;
+        assert_eq!((h.app().look().is_some(), h.gets()), (true, 1));
+    }
+
+    // A file of the marked list.
+    let mut h = listed().await;
+    h.holds("d/b", bytes(b"of b"));
+    h.mark("d/b").await;
+    h.search("d/a").await;
+    h.show_marked().await;
+    h.feed(press(LOOK));
+    h.looked().await;
+    assert!(h.look_says().unwrap().ends_with("\nof b"));
+}
+
+/// Every state that an open preview can be in.
+fn states() -> Vec<(&'static str, Reply)> {
+    let refuses = Reply::Refuses {
+        status: 403,
+        says: Some(("AccessDenied", "Not you")),
+    };
+    vec![
+        ("fetching", Reply::Held { bytes: vec![b'x'] }),
+        ("empty", bytes(b"")),
+        ("text", bytes(b"one\ntwo\n")),
+        ("image", bytes(b"GIF89a\x01\0")),
+        ("binary", bytes(b"a\0b")),
+        ("gzip", bytes(b"\x1f\x8b\0")),
+        ("zip", bytes(b"PK\x03\x04")),
+        ("refused", refuses),
+    ]
+}
+
+/// Which of [`states`] `look` is in: a new `Got` fails to compile here.
+fn state_of(got: Option<&Got>, look: &Look) -> &'static str {
+    match got {
+        Some(Got::Empty) => "empty",
+        Some(Got::Text { .. }) => "text",
+        Some(Got::PictureNotShown(_, NotShown::NoImagesHere)) => "image",
+        Some(Got::NotText(NotText::Binary)) => "binary",
+        Some(Got::NotText(NotText::Gzip)) => "gzip",
+        Some(Got::NotText(NotText::Other(_))) => "zip",
+        None if look.refusal().is_some() => "refused",
+        None => "fetching",
+    }
+}
+
+/// What a key or a click does to an open preview.
+#[derive(Debug, PartialEq, Eq)]
+enum Does {
+    Nothing,
+    Closes,
+    Scrolls(Move),
+    Quits,
+}
+
+/// The table of ARCHITECTURE.md § TUI § Previewing a file § Its states, written
+/// out.
+fn look_row(class: KeyClass, state: &str) -> Does {
+    use KeyClass as K;
+    let step = match class {
+        K::CtrlC => return Does::Quits,
+        K::Esc => return Does::Closes,
+        K::Up | K::ShiftUp | K::K => Move::Up,
+        K::Down | K::ShiftDown | K::CtrlDown | K::J => Move::Down,
+        K::PageUp => Move::PageUp,
+        K::PageDown | K::Space => Move::PageDown,
+        K::Home => Move::Home,
+        K::End => Move::End,
+        K::CtrlO
+        | K::CtrlL
+        | K::Tab
+        | K::BackTab
+        | K::Right
+        | K::RightNotAtEnd
+        | K::CtrlRight
+        | K::Left
+        | K::LeftNotAtStart
+        | K::CtrlLeft
+        | K::Enter
+        | K::Q
+        | K::R
+        | K::D
+        | K::E
+        | K::X
+        | K::Char
+        | K::Digit
+        | K::ShiftChar
+        | K::CtrlChar
+        | K::AltChar
+        | K::SuperChar
+        | K::Backspace
+        | K::Unused => return Does::Nothing,
+    };
+    match state {
+        "text" => Does::Scrolls(step),
+        _ => Does::Nothing,
+    }
+}
+
+/// The invariant's name in ARCHITECTURE.md: V6 to V10 and V17.
+#[tokio::test(start_paused = true)]
+async fn look_table_is_exhaustive() {
+    for (state, reply) in states() {
+        let mut h = listed().await;
+        h.holds("d/a", reply);
+        let row = h.app().view().row_ref(Pane::Results, 1).unwrap();
+        let open = async |h: &mut Harness<_>| {
+            if state == "fetching" {
+                h.select_row("d/a").await;
+                h.feed(press(LOOK));
+                h.pass(SENT).await;
+            } else {
+                h.look_at("d/a").await;
+            }
+        };
+        open(&mut h).await;
+        let look = h.app().look().unwrap();
+        assert_eq!(state_of(look.got(), look), state);
+        let before = h.look_says();
+        let pattern = h.app().pattern().value().to_owned();
+
+        let mut did = async |input: Input| {
+            let gets = h.gets();
+            let flow = h.feed(input);
+            h.pass(SENT).await;
+            assert_eq!(h.app().focus(), Focus::Results);
+            assert_eq!(h.app().pattern().value(), pattern);
+            assert_eq!(h.gets(), gets);
+            assert_eq!((h.marks(), h.selected_file()), (0, 0));
+            if h.app().look().is_none() {
+                assert_eq!(flow, Flow::Continue);
+                open(&mut h).await;
+                return Does::Closes;
+            }
+            assert_eq!(h.look_says(), before);
+            match flow {
+                Flow::Continue => Does::Nothing,
+                Flow::Scroll(step) => Does::Scrolls(step),
+                Flow::Quit => Does::Quits,
+                flow @ (Flow::Copy(_) | Flow::Back(_)) => panic!("{flow:?}"),
+            }
+        };
+        for &class in KEY_CLASSES {
+            let want = look_row(class, state);
+            assert_eq!(did(press(class)).await, want, "{state} {class:?}");
+        }
+        for target in [
+            Target::Pattern,
+            Target::Limit,
+            Target::Download,
+            Target::To,
+            Target::Row(row),
+            Target::Mark(row),
+            Target::Back,
+            Target::Look,
+        ] {
+            let does = did(Input::Click(target)).await;
+            assert_eq!(does, Does::Nothing, "{state} {target:?}");
+        }
+        let close = Input::Click(Target::CloseLook);
+        assert_eq!(did(close).await, Does::Closes, "{state}");
+        let (pane, wheel) = (Pane::Results, Wheel::Down(1));
+        for (name, input) in [
+            ("press", Input::Press(PressOn::Elsewhere)),
+            ("wheel", Input::Wheel { pane, wheel }),
+            ("paste", Input::Paste("\u{c}d".to_owned())),
+            ("tick", Input::Tick),
+        ] {
+            assert_eq!(did(input).await, Does::Nothing, "{state} {name}");
+        }
+        if state != "fetching" {
+            // V17: it has its answer.
+            let late = Input::Looked(Err(LookRefusal::Lost));
+            assert_eq!(did(late).await, Does::Nothing, "{state}");
+        }
+
+        let hints = status::current_hints(h.app());
+        let words: Vec<&str> = hints.iter().map(|hint| hint.words).collect();
+        let want = match state {
+            "fetching" => "Esc: stop",
+            "text" => "↑↓ PgUp PgDn: scroll · Esc: back",
+            _ => "Esc: back",
+        };
+        assert_eq!(words.join(" · "), want);
+        for class in hints.iter().flat_map(|hint| hint.keys) {
+            assert_ne!(look_row(*class, state), Does::Nothing, "{state} {class:?}");
+        }
+    }
+
+    // With none open.
+    let mut h = listed().await;
+    h.feed(Input::Looked(Err(LookRefusal::Lost)));
+    assert!(h.app().look().is_none());
+}
+
+/// Rows V13 to V16.
+#[tokio::test(start_paused = true)]
+async fn a_question_is_answered_over_a_preview() {
+    let dir = TempDir::new().unwrap();
+    let mut h = Harness::half_saved(dir.path()).await;
+    h.holds("d/whole-1", bytes(b"one\ntwo\n"));
+    h.look_at("d/whole-1").await;
+    let asked = Some(Question::Quit(QuitBy::Window));
+    for (input, flow) in [
+        (press(ESC), Flow::Continue),
+        (press(KeyClass::Char), Flow::Continue),
+        (press(KeyClass::Down), Flow::Scroll(Move::Down)),
+    ] {
+        h.feed(Input::Close);
+        assert_eq!(h.asked(), asked);
+        assert_eq!(h.feed(Input::Press(PressOn::Elsewhere)), Flow::Continue);
+        assert_eq!(h.asked(), asked, "a press withdraws nothing");
+        assert_eq!(h.feed(input), flow);
+        assert_eq!(h.asked(), None);
+        assert!(h.app().look().is_some());
+    }
+    // Nor does the rest of an Esc that is held as it says no.
+    h.feed(Input::Close);
+    for held in [Held::No, Held::Yes] {
+        h.feed(key(ESC, held));
+        assert!(h.app().look().is_some());
+    }
+
+    h.feed(Input::Close);
+    tokio::time::advance(DOUBLE_CLICK).await;
+    let yes = h.app().view().answer(Says::Yes).unwrap();
+    // Close is none of its answers.
+    h.feed(Input::Click(Target::CloseLook));
+    assert!(h.app().look().is_none());
+    assert_eq!(h.asked(), asked);
+    h.feed(press(ESC));
+    h.look_at("d/whole-1").await;
+    h.feed(Input::Close);
+    let next = h.app().view().answer(Says::Yes).unwrap();
+    assert_ne!(yes, next);
+    tokio::time::advance(DOUBLE_CLICK).await;
+    h.feed(Input::Press(PressOn::Answer));
+    assert_eq!(h.feed(Input::Click(Target::Answer(next))), Flow::Quit);
+}
+
+/// The invariant's name in ARCHITECTURE.md.
+#[tokio::test(start_paused = true)]
+async fn a_late_answer_is_never_shown() {
+    let mut h = listed().await;
+    let first = b"first".to_vec();
+    h.holds("d/a", Reply::Held { bytes: first });
+    h.holds("d/b", bytes(b"second"));
+    h.feed(press(LOOK));
+    h.pass(SENT).await;
+    let reading = "d/a\n0 B · 1970-01-01T00:00:00Z · reading";
+    assert_eq!(h.look_says().as_deref(), Some(reading));
+    h.feed(press(ESC));
+    h.feed(press(KeyClass::Down));
+    h.feed(press(LOOK));
+    h.fixture().s3.objects.release.notify_waiters();
+    h.looked().await;
+    let second = h.look_says().unwrap();
+    assert!(second.starts_with("d/b\n"), "{second}");
+    assert!(second.ends_with("\nsecond"), "{second}");
+    h.fixture().s3.objects.release.notify_waiters();
+    h.pass(STOP_WAIT).await;
+    assert_eq!(h.look_says(), Some(second));
+}
+
+/// The invariant's name in ARCHITECTURE.md: V8 and V11.
+#[tokio::test(start_paused = true)]
+async fn every_way_out_of_a_preview_stops_it() {
+    let held = || Reply::Held { bytes: vec![b'x'] };
+    for way in [press(ESC), Input::Click(Target::CloseLook)] {
+        let mut h = listed().await;
+        h.holds("d/a", held());
+        h.feed(press(LOOK));
+        h.pass(SENT).await;
+        assert_eq!(h.driver().runs().len(), 1);
+        h.feed(way);
+        h.pass(SENT).await;
+        assert_eq!(h.driver().runs().len(), 0);
+    }
+
+    // The driver waits for one that is slow to end, closed before or not.
+    for closed_before in [false, true] {
+        let mut h = listed().await;
+        h.holds("d/a", held());
+        h.feed(press(LOOK));
+        h.pass(SENT).await;
+        let runs = h.driver().runs();
+        let slow = runs[0].hold_task();
+        if closed_before {
+            h.feed(press(ESC));
+            // Another one drops no run that still goes on.
+            h.feed(press(LOOK));
+            h.feed(press(ESC));
+        }
+        let began = tokio::time::Instant::now();
+        h.driver_mut().close().await;
+        assert_eq!(began.elapsed(), STOP_WAIT, "{closed_before}");
+        drop(slow);
+        h.driver_mut().close().await;
+        assert_eq!(began.elapsed(), STOP_WAIT, "{closed_before}");
+        assert_eq!(h.driver().runs().len(), 0);
+    }
+}
+
+/// The invariant's name in ARCHITECTURE.md.
+#[tokio::test(start_paused = true)]
+async fn a_held_key_closes_a_preview_and_nothing_more() {
+    for marks in [0, 1] {
+        let mut h = listed().await;
+        if marks > 0 {
+            h.mark("d/b").await;
+        }
+        h.holds("d/a", bytes(b"text"));
+        h.look_at("d/a").await;
+        for held in [Held::No, Held::Yes, Held::Yes] {
+            assert_eq!(h.feed(key(KeyClass::Q, held)), Flow::Continue);
+            assert!(h.app().look().is_some());
+        }
+        for held in [Held::No, Held::Yes, Held::Yes, Held::Yes] {
+            assert_eq!(h.feed(key(ESC, held)), Flow::Continue);
+            assert!(h.app().look().is_none());
+            assert_eq!((h.asked(), h.marks()), (None, marks));
+        }
+        // A new press is the results' again.
+        h.feed(press(ESC));
+        let asks = (marks > 0).then_some(Question::ClearMarks);
+        assert_eq!((h.asked(), h.marks()), (asks, marks));
+    }
+}
+
+/// The invariant's name in ARCHITECTURE.md.
+#[tokio::test(start_paused = true)]
+async fn new_rows_leave_the_preview_alone() {
+    let mut h = listed().await;
+    h.holds("d/a", bytes(b"text"));
+    // What was typed is searched for once the preview is open.
+    h.type_text("zz").await;
+    assert!(h.app().view().typing());
+    h.look_at("d/a").await;
+    let says = h.look_says();
+    let seen = h
+        .step_until(|h| !h.app().view().typing() && phase(h) == "Ended")
+        .await;
+    assert!(seen.contains(&"deadline"), "{seen:?}");
+    assert_eq!(h.app().view().results_len(), 0);
+    h.feed(Input::Tick);
+    assert_eq!(h.look_says(), says);
+    h.feed(press(ESC));
+    assert_eq!(
+        (h.app().look().is_none(), h.app().focus()),
+        (true, Focus::Results)
+    );
+}
+
+/// Row V7. Nothing else ends with it.
+#[tokio::test(start_paused = true)]
+async fn a_preview_whose_task_panics_says_so() {
+    let mut h = listed().await;
+    h.holds("d/a", Reply::Panics);
+    h.look_at("d/a").await;
+    let says = h.look_says().unwrap();
+    assert!(says.ends_with("\ns3glob failed while reading it"), "{says}");
+}

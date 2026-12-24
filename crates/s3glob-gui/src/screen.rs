@@ -226,7 +226,8 @@ impl<S: PageSource + 'static> Screen<S> {
             window.focus(&self.wires.focus, cx);
         }
         match flow {
-            Flow::Continue => {}
+            // No preview is open here.
+            Flow::Continue | Flow::Scroll(_) => {}
             Flow::Copy(text) => clipboard::write(text, cx),
             Flow::Quit => self.end(Exit::Quit, window, cx),
             Flow::Back(text) => self.close(Then::Back(text), window, cx),
@@ -398,6 +399,10 @@ impl<S: PageSource + 'static> Page for Screen<S> {
     }
 
     fn on_key(&mut self, key: Key, held: Held, window: &mut Window, cx: &mut Context<Self>) {
+        // It opens a preview, which would have the keys, and none is drawn here.
+        if key.is_ctrl_l() {
+            return;
+        }
         let selected = Selected::Nothing;
         let key = Input::Key {
             key,

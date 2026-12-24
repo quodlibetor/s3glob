@@ -627,7 +627,7 @@ async fn an_open_bucket_says_its_settings() {
         let mut terminal = Terminal::new(TestBackend::new(size.width, size.height)).unwrap();
         let (app, text) = (driver.app(), TextSelection::default());
         terminal
-            .draw(|frame| draw(frame, app, text, at(0)))
+            .draw(|frame| draw(frame, app, text, None, at(0)))
             .unwrap();
         let line = row(terminal.backend().buffer(), size.height - 4);
         assert!(

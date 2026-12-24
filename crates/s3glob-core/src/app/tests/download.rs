@@ -1558,6 +1558,7 @@ fn sheet_row(field: Field, class: KeyClass, startable: bool, choices: &[What]) -
             K::PageUp
             | K::PageDown
             | K::CtrlO
+            | K::CtrlL
             | K::CtrlChar
             | K::AltChar
             | K::SuperChar
@@ -1782,6 +1783,8 @@ async fn only_the_listed_strings_start_a_download() {
             // character that led to the pattern box is typed there, which
             // the strings from the pattern box have.
             let typed = h.app().focus() == Focus::Pattern && h.app().sheet().is_none();
+            // Nor is a file looked into.
+            assert_eq!(h.fixture().s3.objects.gets(), [], "{case}");
             if !quit {
                 h.press(KeyCode::Enter).await;
                 let starts = !h.app().view().downloads().is_empty();

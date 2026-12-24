@@ -9942,7 +9942,8 @@ zstd isn't unpacked: its window can be large, and the usual crate is C.
 
 **The heading** is the key in the border, then a line: the size and date of the answer, what it
 is, "only the first 64 kB" when there is more, and "changed since it was listed" when the
-answer's ETag isn't the listed one. Until there is an answer it has the listing's size and date.
+answer's ETag isn't the listed one. Until there is an answer it
+has the listing's size and date, and "reading".
 
 #### Hostile content
 
@@ -10052,8 +10053,9 @@ Source: [`docs/diagrams/look.d2`](docs/diagrams/look.d2).
 | any other, `q` included | nothing: typed text neither closes it nor reaches a box | `Nothing` |
 
 **The app has where the text is scrolled to**, unlike a list's place: no key's meaning turns on
-it. The TUI's `Screen` keeps the first row, and after a resize the row that has the same
-character; the window has gpui's own `uniform_list`. The wheel over the preview moves it by 3
+it. The TUI's `Screen` keeps the place in the text that the last scroll put first, and finds its
+row again at each size (`tui::look::Scrolled`), so that a resize of many steps ends where it began;
+the window has gpui's own `uniform_list`. The wheel over the preview moves it by 3
 rows, or by pixels in the window.
 
 #### In place of the lists
@@ -11496,6 +11498,8 @@ screen to screen:
   when it is told to, and can be waited for.
 - `tui::stop`: `Stop` and `Stops`: the core's stop signals and the ended input,
   which end the TUI.
+- `tui::look`: a preview's place, its Close button and its drawing, and
+  `Scrolled`, its text as rows of the drawn width with the first one shown.
 - `tui::render`: `layout`, the screen's geometry, `shown`, the panes'
   lines, and `draw`, which draws an `App` and the `TextSelection` over it into a
   frame. It reads state

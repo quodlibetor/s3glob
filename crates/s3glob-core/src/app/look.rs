@@ -1,10 +1,11 @@
 //! What a file holds, without downloading it (ARCHITECTURE.md § TUI § Previewing
 //! a file).
 //!
-//! [`fetch`] reads the first bytes of one object and says what they are:
-//! `kind` decides that, by the bytes alone. A text is a [`Passage`], whose rows are
+//! A [`Look`] is one open preview. Its run's one task is [`fetch`], which reads the
+//! first bytes of one object and says what they are: `kind` decides that, by the
+//! bytes alone. A text is a [`Passage`], whose rows are
 //! safe to draw whatever is in it. [`refusal`] turns S3's answer into a
-//! [`LookRefusal`], and [`refusal_words`] words it; [`found_words`] words the rest.
+//! [`LookRefusal`], and [`refusal_words`] words it; [`heading`] and [`hints`] word the rest.
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
@@ -13,15 +14,22 @@ mod passage;
 #[cfg(test)]
 mod tests;
 
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
 use aws_sdk_s3::error::ProvideErrorMetadata as _;
 use aws_sdk_s3::primitives::DateTime;
 use humansize::{DECIMAL, SizeFormatter};
+use tokio::sync::oneshot;
 
 use self::kind::{Kind, kind, unpack};
+use super::input::{Hint, KeyClass};
 use super::status::SEPARATOR;
 use crate::bucket::{Bucket, Start, StartError};
 use crate::object::S3Object;
 use crate::retry;
+use crate::run_control::{ErrorPolicy, Lost, RunControl};
+use crate::spawn::spawn_until_cancelled;
 
 pub use self::kind::Format;
 pub use self::passage::{Passage, Place, Wrapped};
@@ -33,6 +41,156 @@ pub(crate) const LOOK_BYTES: usize = 64_000;
 /// The most characters that are kept of what S3 says of a refusal.
 const SAID_CHARS: usize = 1000;
 
+/// What a fetch comes to.
+pub(crate) type Looked = Result<Found, LookRefusal>;
+
+/// An open preview, of the file that it was opened on whatever the lists do.
+pub struct Look {
+    key: String,
+    /// As the listing had it. A common prefix has none.
+    listed: Option<S3Object>,
+    state: LookState,
+}
+
+enum LookState {
+    Fetching(Work),
+    Found(Found),
+    Refused(LookRefusal),
+}
+
+/// The work of a preview that has no answer yet. Dropping it cancels the run.
+struct Work {
+    run: RunControl,
+    /// Its sender is dropped unused only by a task that panicked, or was cancelled.
+    answer: oneshot::Receiver<Looked>,
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        self.run.cancel();
+    }
+}
+
+impl Look {
+    /// A preview of `listed`, whose work begins now, and that work's run. Must be
+    /// called inside a tokio runtime.
+    pub(crate) fn start(bucket: &Bucket, listed: &S3Object) -> (Self, RunControl) {
+        let run = RunControl::new(ErrorPolicy::KeepGoing);
+        let (tell, answer) = oneshot::channel();
+        let work = {
+            let (bucket, listed) = (bucket.clone(), listed.clone());
+            async move {
+                // An error is that the preview is closed.
+                let _ = tell.send(fetch(&bucket, &listed).await);
+            }
+        };
+        // The preview says what is lost: nobody reads this run's end.
+        let _task = spawn_until_cancelled(run.root_token(), Lost::Query, work);
+        run.seal();
+        let look = Look {
+            key: listed.key.clone(),
+            listed: Some(listed.clone()),
+            state: LookState::Fetching(Work {
+                run: run.clone(),
+                answer,
+            }),
+        };
+        (look, run)
+    }
+
+    /// One of a common prefix, which only says so.
+    pub(crate) fn of_prefix(prefix: &str) -> Self {
+        Look {
+            key: prefix.to_owned(),
+            listed: None,
+            state: LookState::Refused(LookRefusal::Prefix),
+        }
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn is_fetching(&self) -> bool {
+        matches!(self.state, LookState::Fetching(_))
+    }
+
+    /// The text, once there is one.
+    pub fn passage(&self) -> Option<&Passage> {
+        match &self.state {
+            LookState::Found(Found {
+                got: Got::Text { passage, .. },
+                ..
+            }) => Some(passage),
+            LookState::Found(_) | LookState::Fetching(_) | LookState::Refused(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn got(&self) -> Option<&Got> {
+        match &self.state {
+            LookState::Found(found) => Some(&found.got),
+            LookState::Fetching(_) | LookState::Refused(_) => None,
+        }
+    }
+
+    pub fn refusal(&self) -> Option<&LookRefusal> {
+        match &self.state {
+            LookState::Refused(refusal) => Some(refusal),
+            LookState::Fetching(_) | LookState::Found(_) => None,
+        }
+    }
+
+    /// The answer, once it is there. Pending when none is waited for.
+    pub(crate) fn poll_answer(&mut self, cx: &mut Context<'_>) -> Poll<Looked> {
+        match &mut self.state {
+            LookState::Fetching(work) => Pin::new(&mut work.answer)
+                .poll(cx)
+                .map(|looked| looked.unwrap_or(Err(LookRefusal::Lost))),
+            LookState::Found(_) | LookState::Refused(_) => Poll::Pending,
+        }
+    }
+
+    /// Rows V6 and V7. Nothing, if no answer is waited for.
+    pub(crate) fn arrive(&mut self, looked: Looked) {
+        if self.is_fetching() {
+            self.state = match looked {
+                Ok(found) => LookState::Found(found),
+                Err(refusal) => LookState::Refused(refusal),
+            };
+        }
+    }
+}
+
+/// What an open preview says of the file above what it holds. Of a common prefix,
+/// nothing.
+pub fn heading(look: &Look) -> Option<String> {
+    let listed = look.listed.as_ref();
+    let as_listed = listed.map(|listed| size_and_date(listed_size(listed), listed.last_modified));
+    match &look.state {
+        LookState::Fetching(_) => as_listed.map(|words| format!("{words}{SEPARATOR}reading")),
+        LookState::Found(found) => Some(found_words(found)),
+        LookState::Refused(_) => as_listed,
+    }
+}
+
+/// The key hints while a preview is open.
+pub(crate) fn hints(look: &Look) -> &'static [Hint] {
+    use KeyClass as K;
+    const SCROLL: Hint = Hint::acts(
+        &[K::Up, K::Down, K::PageUp, K::PageDown],
+        "↑↓ PgUp PgDn: scroll",
+    );
+    const BACK: Hint = Hint::acts(&[K::Esc], "Esc: back");
+    if look.is_fetching() {
+        const { &[Hint::acts(&[K::Esc], "Esc: stop")] }
+    } else if look.passage().is_some() {
+        const { &[SCROLL, BACK] }
+    } else {
+        const { &[BACK] }
+    }
+}
+
 /// What was found, all of it from one answer: so of one version of the object.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Found {
@@ -42,12 +200,6 @@ pub struct Found {
     /// It is another version than was listed.
     pub(crate) changed: bool,
     pub(crate) got: Got,
-}
-
-impl Found {
-    pub fn got(&self) -> &Got {
-        &self.got
-    }
 }
 
 /// What the object is.
@@ -124,8 +276,7 @@ impl LookRefusal {
 }
 
 /// Read the start of `listed`'s object, as it is now, and say what it is.
-#[cfg_attr(not(test), expect(dead_code, reason = "no app shows it yet"))]
-pub(crate) async fn fetch(bucket: &Bucket, listed: &S3Object) -> Result<Found, LookRefusal> {
+async fn fetch(bucket: &Bucket, listed: &S3Object) -> Looked {
     match bucket.read_start(&listed.key, LOOK_BYTES).await {
         Ok(start) => Ok(found(start, listed)),
         Err(e) if has_no_first_byte(&e) => Ok(Found {
@@ -283,8 +434,7 @@ pub fn refusal_words(refusal: &LookRefusal) -> &'static str {
 }
 
 /// What is said of a file above what it holds: its size, its date and what it is.
-#[cfg_attr(not(test), expect(dead_code, reason = "no app shows it yet"))]
-pub(crate) fn found_words(found: &Found) -> String {
+fn found_words(found: &Found) -> String {
     let Found {
         size,
         modified,

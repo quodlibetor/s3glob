@@ -769,6 +769,18 @@ async fn the_bucket_is_named_whole() {
 // Keys
 // ---------------------------------------------------------------------
 
+/// No preview is drawn here, so its key must open none: that would have the keys.
+#[tokio::test(start_paused = true)]
+async fn ctrl_l_opens_no_preview() {
+    let mut h = Harness::listing(&["a/b", "a/c"], "a/*").await;
+    h.focus_on(Focus::Results).await;
+    h.send_key(s3glob::app::input::KeyClass::CtrlL.example());
+    // The next key is still the results'.
+    h.press(KeyCode::Down).await;
+    h.step_until(|h| h.selected_file() == 1).await;
+    assert!(h.app().look().is_none());
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_limit_is_raised_from_its_box() {
     let (mut h, _fake) = Harness::limited();

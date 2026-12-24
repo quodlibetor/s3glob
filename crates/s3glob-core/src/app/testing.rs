@@ -179,6 +179,7 @@ pub fn input_name(input: &Input) -> &'static str {
         Input::StreamEnded => "stream_ended",
         Input::Finished(_) => "finished",
         Input::Past(_) => "past",
+        Input::Looked(_) => "looked",
         Input::Progress => "progress",
         Input::Tick => "tick",
     }

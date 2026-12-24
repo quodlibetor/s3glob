@@ -17,6 +17,7 @@ use tui_panel_select::ClipboardMode;
 
 use super::clipboard;
 use super::keys;
+use super::look::{self, Scrolled};
 use super::render::{self, Control, Shown, TextSelection};
 use super::select::{Act, Button, PaneText, Selection};
 use super::stop::Stop;
@@ -63,6 +64,8 @@ pub(crate) struct Screen<S: PageSource> {
     size: Size,
     /// The text selected with the mouse, checked after every input.
     selection: Option<Selection>,
+    /// The text of the open preview, checked after every input.
+    scrolled: Option<Scrolled>,
     /// What decides how a copy reaches the clipboard.
     clipboard: clipboard::Env,
 }
@@ -79,6 +82,7 @@ impl<S: PageSource> Screen<S> {
             driver,
             size,
             selection: None,
+            scrolled: None,
             clipboard,
         }
     }
@@ -92,7 +96,7 @@ impl<S: PageSource> Screen<S> {
             size: self.size,
             selection: self.selection.as_ref(),
         };
-        render::draw(frame, self.app(), text, now);
+        render::draw(frame, self.app(), text, self.scrolled.as_ref(), now);
     }
 
     /// As [`Driver::close`].
@@ -121,7 +125,7 @@ impl<S: PageSource> Screen<S> {
     }
 
     /// Apply `input`, then check the text selection against the lines as
-    /// they are now.
+    /// they are now, and the preview's text against what is open.
     pub(crate) fn apply(&mut self, input: Input) -> io::Result<Flow> {
         let flow = match input {
             Input::Stop(stop) => return Err(io::Error::other(stop)),
@@ -131,6 +135,9 @@ impl<S: PageSource> Screen<S> {
             Input::Driver(input) => self.send(input),
         };
         self.check_selection();
+        let area = self.look_area();
+        let open = self.driver.app().look();
+        self.scrolled = open.and_then(|open| Scrolled::check(self.scrolled.take(), open, area));
         Ok(flow)
     }
 
@@ -139,6 +146,12 @@ impl<S: PageSource> Screen<S> {
             driver::Flow::Continue => Flow::Continue,
             driver::Flow::Back(text) => Flow::Back(text),
             driver::Flow::Quit => Flow::Quit,
+            driver::Flow::Scroll(step) => {
+                if let Some(scrolled) = &mut self.scrolled {
+                    scrolled.step(step);
+                }
+                Flow::Continue
+            }
             // None of a terminal's keys gives it.
             driver::Flow::Copy(text) => Flow::Copy {
                 mode: clipboard::mode(&self.clipboard, &text),
@@ -210,12 +223,17 @@ impl<S: PageSource> Screen<S> {
             self.send(driver::Input::Press(PressOn::Answer));
             return self.send(driver::Input::Click(Target::Answer(answer)));
         }
+        if self.app().look().is_some() {
+            return self.on_look_mouse(kind, at);
+        }
         if !self.app().takes_mouse() {
             return self.send(driver::Input::Other);
         }
+        let preview = render::preview_in(self.app(), pane_area(self.size, Pane::Results));
         let limit = LimitShown::of(self.app().limit_box());
         // A control that takes no drag acts on the press.
         let (pane, control) = match areas(self.size, limit).control_at(at) {
+            _ if preview.is_some_and(|preview| preview.contains(at)) => (None, Some(Target::Look)),
             Some(Control::Focus(focus)) => match focus {
                 Focus::Results => (Some(Pane::Results), None),
                 Focus::History => (Some(Pane::History), None),
@@ -245,6 +263,43 @@ impl<S: PageSource> Screen<S> {
             | MouseEventKind::ScrollLeft
             | MouseEventKind::ScrollRight => self.send(driver::Input::Other),
         }
+    }
+
+    /// Apply a mouse event that is on no answer while a preview is open.
+    fn on_look_mouse(&mut self, kind: MouseEventKind, at: Position) -> Flow {
+        let area = self.look_area();
+        let mut turn = |wheel: fn(usize) -> Wheel| {
+            if area.contains(at)
+                && let Some(scrolled) = &mut self.scrolled
+            {
+                scrolled.wheel(wheel(usize::from(WHEEL_ROWS)));
+            }
+        };
+        let input = match kind {
+            MouseEventKind::Down(MouseButton::Left) if look::close_at(area, at) => {
+                driver::Input::Click(Target::CloseLook)
+            }
+            MouseEventKind::ScrollUp => {
+                turn(Wheel::Up);
+                driver::Input::Other
+            }
+            MouseEventKind::ScrollDown => {
+                turn(Wheel::Down);
+                driver::Input::Other
+            }
+            MouseEventKind::Down(_)
+            | MouseEventKind::Drag(_)
+            | MouseEventKind::Up(_)
+            | MouseEventKind::Moved
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => driver::Input::Other,
+        };
+        self.send(input)
+    }
+
+    /// Where an open preview is.
+    fn look_area(&self) -> Rect {
+        areas(self.size, LimitShown::No).look()
     }
 
     /// The answer whose words are at `at`.

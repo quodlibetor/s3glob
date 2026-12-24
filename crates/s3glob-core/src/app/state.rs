@@ -7,6 +7,7 @@ use super::input::{StoredFocus, answers};
 use super::key::Key;
 use super::limit::LimitBox;
 use super::line_edit::{Edit, Keymap, LineBox, request};
+use super::look::Look;
 use super::sheet::{Field, Sheet};
 use crate::connect::Asked;
 use crate::settings::Settings;
@@ -97,6 +98,14 @@ pub enum BoxId {
     To,
 }
 
+/// What covers the lists: one thing. It has the keys, and of the mouse only what is
+/// in it.
+pub(crate) enum Over {
+    Nothing,
+    Sheet(Sheet),
+    Look(Look),
+}
+
 pub struct App {
     /// Whose keys edit the texts.
     pub(super) keymap: Keymap,
@@ -115,9 +124,7 @@ pub struct App {
     pub(super) pattern: LineBox,
     /// `CacheStats::stored_bytes`, as of the last read.
     pub(super) cache_bytes: usize,
-    /// The download sheet, while it is open: keys go to it, and the mouse
-    /// does nothing.
-    pub(super) sheet: Option<Sheet>,
+    pub(super) over: Over,
     /// The queries' and the downloads' state: written only by
     /// `Driver::apply`.
     pub(super) view: QueryView,
@@ -140,7 +147,7 @@ impl App {
             focus: StoredFocus::new(Focus::Pattern),
             pattern: LineBox::default(),
             cache_bytes: 0,
-            sheet: None,
+            over: Over::Nothing,
             view: QueryView::default(),
         }
     }
@@ -157,7 +164,24 @@ impl App {
 
     /// The download sheet, while it is open.
     pub fn sheet(&self) -> Option<&Sheet> {
-        self.sheet.as_ref()
+        match &self.over {
+            Over::Sheet(sheet) => Some(sheet),
+            Over::Nothing | Over::Look(_) => None,
+        }
+    }
+
+    /// The preview of a file, while it is open.
+    pub fn look(&self) -> Option<&Look> {
+        match &self.over {
+            Over::Look(look) => Some(look),
+            Over::Nothing | Over::Sheet(_) => None,
+        }
+    }
+
+    /// Whether the control that previews the selected row is there: the results
+    /// have the keys and a row, on screen or not.
+    pub fn offers_look(&self) -> bool {
+        self.has_keys(Focus::Results) && self.view.results_len() > 0
     }
 
     /// The queries' and the downloads' state.
@@ -171,9 +195,10 @@ impl App {
     }
 
     /// Whether `control` has the keys, and so is drawn as focused. While the
-    /// sheet is open its opener keeps the focus, but the keys go to the sheet.
+    /// sheet or a preview is open its opener keeps the focus, but the keys go to
+    /// what is open.
     pub fn has_keys(&self, control: Focus) -> bool {
-        self.sheet.is_none() && self.focus() == control
+        matches!(self.over, Over::Nothing) && self.focus() == control
     }
 
     /// The text of a box, while it is shown.
@@ -187,11 +212,12 @@ impl App {
 
     /// The box that has the keys, if one does.
     pub fn box_with_keys(&self) -> Option<BoxId> {
-        match (self.sheet(), self.focus()) {
-            (Some(sheet), _) => (sheet.field() == Field::To).then_some(BoxId::To),
-            (None, Focus::Pattern) => Some(BoxId::Pattern),
-            (None, Focus::Limit) => Some(BoxId::Limit),
-            (None, Focus::Download | Focus::Results | Focus::History) => None,
+        match (&self.over, self.focus()) {
+            (Over::Sheet(sheet), _) => (sheet.field() == Field::To).then_some(BoxId::To),
+            (Over::Look(_), _) => None,
+            (Over::Nothing, Focus::Pattern) => Some(BoxId::Pattern),
+            (Over::Nothing, Focus::Limit) => Some(BoxId::Limit),
+            (Over::Nothing, Focus::Download | Focus::Results | Focus::History) => None,
         }
     }
 
@@ -236,11 +262,11 @@ impl App {
         self.at_entry().filter(|_| self.view.asked().is_none())
     }
 
-    /// Whether a press, a click or the wheel does anything. The open sheet
-    /// covers the rows, and a click elsewhere would move the focus from under
-    /// it.
+    /// Whether a press, a click or the wheel does anything to the lists and the
+    /// controls beside them. The open sheet or preview covers the rows, and a click
+    /// elsewhere would move the focus from under it.
     pub fn takes_mouse(&self) -> bool {
-        self.sheet.is_none()
+        matches!(self.over, Over::Nothing)
     }
 
     /// The limit control, while it is shown.

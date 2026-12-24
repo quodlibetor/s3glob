@@ -30,7 +30,7 @@ impl<S: PageSource> Harness<S> {
         }
     }
 
-    fn asked(&self) -> Option<Question> {
+    pub(super) fn asked(&self) -> Option<Question> {
         self.app().view().asked()
     }
 }

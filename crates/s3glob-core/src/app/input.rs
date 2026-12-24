@@ -1,5 +1,6 @@
 //! Keys and clicks to state changes. [`handle_key`] is the one decider for
 //! what a key does, [`handle_sheet_key`] while the download sheet is open,
+//! [`handle_look_key`] while a preview is, [`look`] for the click that opens one,
 //! and [`handle_click`] for what a click on a control does. Nothing else
 //! writes the focus: [`StoredFocus::set`] is private to this module.
 
@@ -10,10 +11,11 @@ use super::driver::{Question, QuitBy};
 use super::key::{Key, KeyCode, Modifiers};
 use super::limit::LimitBox;
 use super::line_edit::{Applied, Keymap, LineBox};
+use super::look::Look;
 use super::marks::Marking;
 use super::scroll::Move;
-use super::sheet::{self, Plan, Sheet, SheetOutcome, StartRefusal, StartRequest, What};
-use super::state::{Focus, LimitShown};
+use super::sheet::{self, Plan, SheetOutcome, StartRefusal, StartRequest, What};
+use super::state::{Focus, LimitShown, Over};
 
 /// The focus as last set. The limit control can go while it has focus, so
 /// the focus is read only through [`StoredFocus::get`], which knows whether
@@ -149,6 +151,12 @@ pub(crate) enum KeyOutcome {
     OpenSheetForEntry,
     /// Enter in the sheet.
     StartDownload(StartRequest),
+    /// Preview the selected row of the results.
+    Look,
+    /// Close the preview.
+    CloseLook,
+    /// Move the preview's text.
+    Scroll(Move),
     /// `x` in the history: stop the selected entry's downloads.
     CancelDownloads,
     Quit(Quit),
@@ -160,6 +168,7 @@ impl KeyOutcome {
     fn needs_row(&self) -> Option<Pane> {
         match self {
             KeyOutcome::Pick(Then::Run | Then::Edit)
+            | KeyOutcome::Look
             | KeyOutcome::Mark(Marking::ToggleAndDown | Marking::RunDown | Marking::RunUp) => {
                 Some(Pane::Results)
             }
@@ -186,7 +195,17 @@ impl KeyOutcome {
             | KeyOutcome::OpenMarkedSheet
             | KeyOutcome::OpenSheet
             | KeyOutcome::StartDownload(_)
+            | KeyOutcome::CloseLook
+            | KeyOutcome::Scroll(_)
             | KeyOutcome::Quit(_) => None,
+        }
+    }
+
+    /// This, or only to show the row it acts on, if that is off screen.
+    fn on_screen(self, panes: Panes) -> Self {
+        match self.needs_row() {
+            Some(pane) if panes.off_screen(pane) => KeyOutcome::Show(pane),
+            Some(_) | None => self,
         }
     }
 }
@@ -261,15 +280,18 @@ pub(crate) fn handle_key(
     key: Key,
 ) -> KeyOutcome {
     let at = focus.get(LimitShown::of(limit.as_deref()));
-    let outcome = key_outcome(focus, pattern, limit, panes, keymap, key);
-    match outcome.needs_row() {
-        Some(pane) if panes.off_screen(pane) => {
-            // All that such an outcome has changed.
-            focus.set(at);
-            KeyOutcome::Show(pane)
-        }
-        Some(_) | None => outcome,
+    let outcome = key_outcome(focus, pattern, limit, panes, keymap, key).on_screen(panes);
+    if let KeyOutcome::Show(_) = outcome {
+        // All that such an outcome has changed.
+        focus.set(at);
     }
+    outcome
+}
+
+/// Preview the selected row of the results: for Ctrl-L there, and for the click that
+/// does what it does.
+pub(super) fn look(panes: Panes) -> KeyOutcome {
+    KeyOutcome::Look.on_screen(panes)
 }
 
 /// What `key` does with every selected row on screen.
@@ -362,6 +384,7 @@ fn key_outcome(
             return KeyOutcome::Mark(Marking::RunUp);
         }
         (Focus::Results, KeyCode::Esc) => return KeyOutcome::Back,
+        (Focus::Results, _) if key.is_ctrl_l() => return look(panes),
         (Focus::Results, code) => {
             let up = matches!(code, KeyCode::Up | KeyCode::Char('k'));
             if up && results_at == ResultsAt::FirstRow {
@@ -428,7 +451,7 @@ fn key_outcome(
 }
 
 /// Whether `key` goes back to the start screen, from every control. In the open
-/// sheet, which Esc closes first, no key does. A Mac's menu has a key for it, so
+/// sheet or preview, which Esc closes first, no key does. A Mac's menu has a key for it, so
 /// with those keys this is none.
 fn goes_back(key: Key, keymap: Keymap) -> bool {
     match keymap {
@@ -442,13 +465,13 @@ fn goes_back(key: Key, keymap: Keymap) -> bool {
 pub(crate) fn handle_sheet_key(
     focus: &mut StoredFocus,
     pattern: &mut LineBox,
-    open: &mut Option<Sheet>,
+    over: &mut Over,
     choices: &[What],
     plan: Result<Plan, StartRefusal>,
     keymap: Keymap,
     key: Key,
 ) -> KeyOutcome {
-    let Some(sheet) = open else {
+    let Over::Sheet(sheet) = over else {
         return KeyOutcome::Nothing;
     };
     let outcome = match sheet::handle_key(sheet, choices, plan, keymap, key) {
@@ -464,8 +487,25 @@ pub(crate) fn handle_sheet_key(
         }
         SheetOutcome::Type => type_into_pattern(focus, pattern, key, keymap),
     };
-    *open = None;
+    *over = Over::Nothing;
     outcome
+}
+
+/// What `key` does while `look` is open: V8 to V10 of ARCHITECTURE.md § TUI §
+/// Previewing a file. It leaves the focus where it was.
+pub(crate) fn handle_look_key(look: &Look, key: Key) -> KeyOutcome {
+    if key.is_ctrl_c() {
+        return KeyOutcome::Quit(Quit::Now);
+    }
+    let step = match key.code {
+        KeyCode::Esc => return KeyOutcome::CloseLook,
+        KeyCode::Char(' ') if key.modifiers.at_most_shift() => Some(Move::PageDown),
+        code => selection_move(code),
+    };
+    match step {
+        Some(step) if look.passage().is_some() => KeyOutcome::Scroll(step),
+        Some(_) | None => KeyOutcome::Nothing,
+    }
 }
 
 /// The move a key makes in a pane with a selection.
@@ -613,6 +653,7 @@ macro_rules! key_classes {
 key_classes!(
     CtrlC,
     CtrlO,
+    CtrlL,
     Tab,
     BackTab,
     Right,
@@ -663,6 +704,7 @@ impl KeyClass {
         match self {
             KeyClass::CtrlC => ctrl(KeyCode::Char('c')),
             KeyClass::CtrlO => ctrl(KeyCode::Char('o')),
+            KeyClass::CtrlL => ctrl(KeyCode::Char('l')),
             KeyClass::ShiftChar => Key::new(KeyCode::Char('X'), Modifiers::SHIFT),
             KeyClass::CtrlChar => ctrl(KeyCode::Char('x')),
             KeyClass::AltChar => Key::new(KeyCode::Char('x'), Modifiers::ALT),

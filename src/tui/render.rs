@@ -15,7 +15,7 @@
 //!
 //! While the limit control is shown it sits between the pattern box and the
 //! Download button, in columns the pattern box gives up. The open download
-//! sheet is drawn in the results' place.
+//! sheet is drawn in the results' place, and an open preview in both lists'.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect, Size};
@@ -24,6 +24,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 
 use super::line_view::{Columns, LineView, columns, graphemes};
+use super::look::{self, Scrolled};
 use super::select::{Selection, copy_words, runs};
 use crate::session::ListedAt;
 use s3glob::app::downloads;
@@ -50,6 +51,8 @@ const MARK_WIDTH: u16 = 2;
 const STATUS_HEIGHT: u16 = 4;
 /// Goes back to the start screen, in the status block's top border.
 const BACK: &str = " ◂ Back: Ctrl-O ";
+/// Previews the selected row, in the results' bottom border.
+const PREVIEW: &str = " Preview: Ctrl-L ";
 /// What the bucket's name has at the least, beside [`BACK`].
 const LEAST_NAME: u16 = 12;
 
@@ -106,6 +109,11 @@ impl Areas {
             Pane::History => self.history,
         }
     }
+
+    /// What an open preview takes: the place of both lists.
+    pub(crate) fn look(&self) -> Rect {
+        self.results.union(self.history)
+    }
 }
 
 /// The screen's geometry: the one decider, for drawing, and for the pane
@@ -153,6 +161,35 @@ fn back_in(status: Rect) -> Rect {
         width,
         height: 1,
     }
+}
+
+/// `words` at the right end of a frame's border, whose line is the top one of
+/// `border`, when that has `beside` columns more between its corners.
+pub(super) fn at_right_end(words: &str, border: Rect, beside: usize) -> Option<Rect> {
+    let width = columns(words);
+    if border.height == 0 || usize::from(border.width) < width + beside + 2 {
+        return None;
+    }
+    let width = u16::try_from(width).ok()?;
+    Some(Rect {
+        x: border.right() - 1 - width,
+        width,
+        height: 1,
+        ..border
+    })
+}
+
+/// Where [`PREVIEW`] is in the bottom border of the results, drawn in `area`:
+/// `None` while there is nothing for it to preview, and where the marks' count
+/// leaves it no room.
+pub(crate) fn preview_in(app: &App, area: Rect) -> Option<Rect> {
+    if !app.offers_look() {
+        return None;
+    }
+    // A bit of the border stays, to tell the two apart.
+    let beside = marks_title(app).map_or(0, |marks| columns(&marks) + 1);
+    let bottom = area.rows().next_back()?;
+    at_right_end(PREVIEW, bottom, beside)
 }
 
 /// Which answer `at` is on, of the question on the status line, whose block is in
@@ -327,7 +364,14 @@ pub(crate) struct TextSelection<'a> {
     pub(crate) selection: Option<&'a Selection>,
 }
 
-pub(crate) fn draw(frame: &mut Frame, app: &App, text: TextSelection, now: ListedAt) {
+/// Draw `app`. `scrolled` is the text of the open preview, if it has one.
+pub(crate) fn draw(
+    frame: &mut Frame,
+    app: &App,
+    text: TextSelection,
+    scrolled: Option<&Scrolled>,
+    now: ListedAt,
+) {
     let limit_box = app.limit_box();
     let Areas {
         pattern,
@@ -338,19 +382,25 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, text: TextSelection, now: Liste
         status: bottom,
         back,
     } = layout(frame.area(), LimitShown::of(limit_box));
+    let lists = results.union(history);
 
     draw_pattern(frame, app, pattern);
     if let Some(limit_box) = limit_box {
         draw_limit(frame, app, limit_box, limit);
     }
     draw_download(frame, app, download);
-    match app.sheet() {
-        Some(sheet) => draw_sheet(frame, app, sheet, results),
-        None => draw_results(frame, app, text, results),
+    if let Some(open) = app.look() {
+        let block = results_block(app, true);
+        look::draw(frame, open, scrolled, block, lists);
+    } else {
+        match app.sheet() {
+            Some(sheet) => draw_sheet(frame, app, sheet, results),
+            None => draw_results(frame, app, text, results),
+        }
+        draw_history(frame, app, text, now, history);
     }
-    draw_history(frame, app, text, now, history);
-    // Esc closes the sheet first.
-    let back = app.sheet().is_none().then_some(back);
+    // Esc closes the sheet or the preview first.
+    let back = app.takes_mouse().then_some(back);
     draw_status(frame, app, text, now, bottom, back.unwrap_or_default());
 }
 
@@ -358,10 +408,15 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, text: TextSelection, now: Liste
 /// bottom border.
 fn results_block(app: &App, focused: bool) -> Block<'static> {
     let block = control_block(focused);
-    match status::marks_words(app.view().marks().total()) {
-        Some(words) => block.title_bottom(format!(" {words} ")),
+    match marks_title(app) {
+        Some(words) => block.title_bottom(words),
         None => block,
     }
+}
+
+fn marks_title(app: &App) -> Option<String> {
+    let words = status::marks_words(app.view().marks().total())?;
+    Some(format!(" {words} "))
 }
 
 /// The rows, as `ls` shows them, after their marks; dim while they are an
@@ -402,6 +457,9 @@ fn draw_results(frame: &mut Frame, app: &App, text: TextSelection, area: Rect) {
         paragraph = paragraph.dark_gray();
     }
     frame.render_widget(paragraph, area);
+    if let Some(preview) = preview_in(app, area) {
+        frame.render_widget(PREVIEW, preview);
+    }
 }
 
 /// The marked files' entry, then the session's history, newest first, two

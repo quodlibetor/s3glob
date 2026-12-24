@@ -441,7 +441,7 @@ async fn the_sheet_and_the_result_fit_80_columns() {
     let drawn = |app: &App| {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
-            .draw(|frame| draw(frame, app, TextSelection::default(), at(1000)))
+            .draw(|frame| draw(frame, app, TextSelection::default(), None, at(1000)))
             .unwrap();
         terminal.backend().buffer().clone()
     };

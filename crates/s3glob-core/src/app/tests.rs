@@ -11,6 +11,7 @@ mod answers;
 mod back;
 mod download;
 mod held;
+mod look;
 mod marks;
 mod past;
 mod start;
@@ -39,6 +40,7 @@ use super::input::{
 use super::key::{Key, KeyCode, Modifiers};
 use super::limit::LimitBox;
 use super::line_edit::{Keymap, LineBox, TextAct};
+use super::look::LookRefusal;
 use super::marks::Marking;
 use super::scroll::{Move, Scroll, Wheel};
 use super::sheet::{self, Field, StartRequest, refusal_words};
@@ -1038,7 +1040,7 @@ fn key_row(
     };
     // A selected row that the wheel left off screen is only shown.
     match (focus, class) {
-        (F::Results, K::Tab | K::Enter | K::Space | K::ShiftUp | K::ShiftDown)
+        (F::Results, K::Tab | K::Enter | K::Space | K::ShiftUp | K::ShiftDown | K::CtrlL)
             if panes.results_at == ResultsAt::OffScreen =>
         {
             return (focus, O::Show(Pane::Results));
@@ -1052,6 +1054,8 @@ fn key_row(
     match (focus, class) {
         (_, K::CtrlC) => (focus, O::Quit(Quit::Now)),
         (_, K::CtrlO) => (focus, O::Leave),
+        (F::Results, K::CtrlL) => (focus, O::Look),
+        (F::Pattern | F::Limit | F::Download | F::History, K::CtrlL) => (focus, O::Nothing),
         (F::Results, K::Tab) => (F::Results, O::Pick(Then::Run)),
         (F::Pattern, K::Tab) => (F::Download, O::Nothing),
         (F::Download, K::Tab) => (past_download, O::Nothing),
@@ -1247,6 +1251,7 @@ fn did(focus: Focus, class: KeyClass, panes: Panes, shown: LimitShown, limit_tex
         KeyClass::Left | KeyClass::CtrlLeft => limit_text.len(),
         KeyClass::CtrlC
         | KeyClass::CtrlO
+        | KeyClass::CtrlL
         | KeyClass::Tab
         | KeyClass::BackTab
         | KeyClass::RightNotAtEnd
@@ -1469,6 +1474,9 @@ enum Case {
     EntrySheetEmpty,
     StartDownload,
     CancelDownloads,
+    /// One that opens a preview, or that it has while it is open.
+    LookKey,
+    Looked,
     Leave,
     LeaveAsks,
     Quit,
@@ -1496,7 +1504,7 @@ enum Case {
     Tick,
 }
 
-fn key_outcomes() -> [KeyOutcome; 26] {
+fn key_outcomes() -> [KeyOutcome; 29] {
     [
         KeyOutcome::Nothing,
         KeyOutcome::Edited,
@@ -1521,6 +1529,9 @@ fn key_outcomes() -> [KeyOutcome; 26] {
         KeyOutcome::OpenSheetForEntry,
         KeyOutcome::StartDownload(StartRequest::sample()),
         KeyOutcome::CancelDownloads,
+        KeyOutcome::Look,
+        KeyOutcome::CloseLook,
+        KeyOutcome::Scroll(Move::Down),
         KeyOutcome::Leave,
         KeyOutcome::Quit(Quit::Now),
         KeyOutcome::Quit(Quit::Ask),
@@ -1551,6 +1562,7 @@ fn key_cases(outcome: KeyOutcome) -> Vec<Case> {
         KeyOutcome::OpenSheetForEntry => vec![Case::EntrySheetNonEmpty, Case::EntrySheetEmpty],
         KeyOutcome::StartDownload(_) => vec![Case::StartDownload],
         KeyOutcome::CancelDownloads => vec![Case::CancelDownloads],
+        KeyOutcome::Look | KeyOutcome::CloseLook | KeyOutcome::Scroll(_) => vec![Case::LookKey],
         KeyOutcome::Leave => vec![Case::Leave, Case::LeaveAsks],
         KeyOutcome::Quit(Quit::Now) => vec![Case::Quit],
         KeyOutcome::Quit(Quit::Ask) => vec![Case::Quit, Case::QuitAsks],
@@ -1599,6 +1611,7 @@ fn input_cases(input: &Input) -> Vec<Case> {
         Input::StreamEnded => vec![Case::StreamEnded],
         Input::Finished(done) => finished_cases(done.status()),
         Input::Past(_) => vec![Case::Past],
+        Input::Looked(_) => vec![Case::Looked],
         Input::Progress => vec![Case::Progress],
         Input::Tick => vec![Case::Tick],
     }
@@ -1653,6 +1666,7 @@ fn sample_inputs() -> Vec<Input> {
             message: String::new(),
         })),
         Input::Past(Vec::new()),
+        Input::Looked(Err(LookRefusal::Lost)),
         Input::Progress,
         Input::Tick,
     ]
@@ -1867,6 +1881,9 @@ fn classified() -> Vec<(PhaseKind, Case, &'static str)> {
         C::Other,
         "in the TUI: other_terminal_events_change_nothing",
     );
+    for case in [C::LookKey, C::Looked] {
+        each(&all, case, "look_table_is_exhaustive");
+    }
     each(&all, C::Leave, "going_back_leaves_nothing_running");
     each(&all, C::LeaveAsks, "going_back_asks_about_what_it_loses");
     each(&all, C::Mouse, "in the TUI: mouse_table_is_exhaustive");
