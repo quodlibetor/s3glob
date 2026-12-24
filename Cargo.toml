@@ -113,7 +113,7 @@ assert2.workspace = true
 proptest.workspace = true
 regex.workspace = true
 rstest.workspace = true
-testcontainers = "0.28"
+testcontainers = "0.29"
 tokio = { workspace = true, features = ["test-util"] }
 bytes.workspace = true
 futures.workspace = true
