@@ -299,6 +299,12 @@ pub(crate) fn refusals_to_open() -> Vec<Refusal> {
             detail: "Invalid ARN: Unrecognized format: arn:aws:s3:::my-bucket (type: my-bucket)"
                 .to_owned(),
         },
+        Refusal::NotInPath {
+            bucket: "evil--use1-az4--x-s3".to_owned(),
+        },
+        Refusal::NotInPath {
+            bucket: format!("{}--op-s3", "a".repeat(56)),
+        },
         Refusal::OtherEndpoint {
             was: place(minio()),
             now: None,
@@ -313,7 +319,7 @@ pub(crate) fn refusals_to_open() -> Vec<Refusal> {
         },
     ];
     let kinds: std::collections::BTreeSet<usize> = all.iter().map(index_of).collect();
-    assert!(kinds.into_iter().eq(0..16));
+    assert!(kinds.into_iter().eq(0..17));
     all
 }
 
@@ -343,6 +349,7 @@ fn index_of(refusal: &Refusal) -> usize {
         Refusal::BadEndpoint(BadEndpoint::Typed | BadEndpoint::Set | BadEndpoint::Fips) => 10,
         Refusal::BadRegion { region: _ } => 14,
         Refusal::BadDelimiter => 15,
+        Refusal::NotInPath { bucket: _ } => 16,
         Refusal::BadName {
             bucket: _,
             detail: _,

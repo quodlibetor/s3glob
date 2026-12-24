@@ -4494,7 +4494,7 @@ later for Tab than it is drawn. Left and Right go by what is drawn.
 #### The list
 
 **One row for each search**: a bucket, where it is, and a glob. The newest line of the
-log that has all three gives its words and its sign-in. The row that ran last is first,
+log that has all three gives its words, its sign-in and its settings. The row that ran last is first,
 and there are `PAST_SHOWN` at most. A row for each bucket would lose the globs.
 
 - The words are the history's (`status`: "42 matches · incomplete · ran 1d ago"), then the
@@ -4970,11 +4970,14 @@ that it shows. Nothing is remembered for the app itself: there is no configurati
 the next start has the flags' values or the plain ones.
 
 - Every new line says all four, the plain values too, so that a line keeps its meaning if a
-  default changes.
+  default changes. The region is the one that was asked first, and not where S3 said that the
+  bucket is.
 - **A line that doesn't say** `region` or `path_style` gets what the person last set in that
-  field, or where it started, as with `sign_in`: they are about reaching a store. One that
-  doesn't say `delimiter` or `cross_delim` puts those two back to **where the field started**:
-  a `|` that was set for another bucket would change what an old search matches.
+  field, or where it started, as with `sign_in`: they are about reaching a store. A region is
+  the person's if it differs from what the last pick left there, so a slip that is corrected
+  isn't. One that doesn't say `delimiter` or `cross_delim` puts those two back to **where the
+  field started**: a `|` that was set for another bucket would change what an old search
+  matches.
 - They are no part of the `Place`, nor of what makes two lines one search. A row for each
   delimiter would show the same words twice. The newest line counts.
 - **A region from the log can't choose a host.** `BadRegion` lets only one DNS label through,
@@ -5028,11 +5031,46 @@ brought back by itself:
 - **The same text asks again** until the person has said otherwise. So a second Enter doesn't
   run the search on another store's bucket of that name. To do that, type `AWS`, or the other
   endpoint.
-- **Where the bucket goes comes back as auto if that gives the same**, with the endpoint's
-  field as the pick leaves it, and again as the remedy fills it, unless the person has set the
-  field since. So an ordinary row of AWS's pins nothing for an endpoint that is typed later,
-  and one whose store has the bucket in the path keeps that where a profile names the endpoint,
-  for which auto is the host name.
+- **Where the bucket goes comes back as the path, or not at all** (`Fields::follow_path_style`),
+  with the endpoint's field as the pick leaves it, and again as the remedy fills it, unless the
+  person has set the field since:
+
+  ```text
+  the row's bucket was   the person's own setting   the field
+  in the host's name     any                        the person's own
+  in the path            gives the path             the person's own
+  in the path            doesn't                    the path
+  ```
+
+  - **A row never puts its bucket in the host's name.** Its bucket is the log's as well, so the
+    two together would choose the host: with `evil` in the line, a request signed for
+    `http://localhost:9000` would go to `evil.localhost:9000`. `was_at` can't tell, since a
+    `Place` has the endpoint without the bucket. So a search that ran with "host name" chosen at
+    a typed endpoint comes back with auto, the path, and the person chooses it again if the store
+    needs it.
+  - **That is only the default. What decides is the address that the SDK resolved**
+    (`connect::resolved`), for some names take no notice of the path style: a directory bucket's
+    (`evil--use1-az4--x-s3`) goes before the endpoint's host, and the alias of an access point on
+    an Outpost (`…--op-s3`) there or to a host of AWS's, whatever the endpoint is. With an
+    endpoint, whoever set it, and the bucket in the path, the address has to have the endpoint's
+    scheme, host and port, and the bucket after its path. Else it is `NotInPath`, before anything
+    is sent and before a helper runs. No list of names is kept, since the SDK may add more. AWS
+    itself, with no endpoint, is asked as the SDK does it. A typed endpoint of AWS's own for
+    directory buckets needs "host name" too.
+  - **Nor does it take a bucket out of the path** that the person's own setting, or
+    `--force-path-style`, puts it in. AWS takes both, so an ordinary row opens all the same.
+  - **"Host name", chosen by the person, holds for a row's bucket too, and at whichever endpoint
+    is then used**: one typed later, or one that a row offered and the person agreed to. It is
+    their word that a bucket's name is a host's, whichever bucket is opened, and the field or the
+    closed line says it.
+  - **So does an endpoint that the environment or a profile names**, with no path style set:
+    auto is the host name there, as for `s3glob ls`, and a row's bucket goes before that host, or
+    an Outposts alias to a host of AWS's, if the row was in the host's name or doesn't say. The
+    endpoint and the way to ask it are the
+    person's own configuration, and it is the same for a bucket that they type.
+  - An ordinary row of AWS's pins nothing for an endpoint that is typed later, and one whose
+    store has the bucket in the path keeps that where a profile names the endpoint, for which
+    auto is the host name.
 - **It holds for one run of the app.** The log can't say who agreed, since whoever can write
   the endpoint into it could write that too. A person who uses such a store daily puts
   `endpoint_url` in its profile, and is never asked.
@@ -5050,10 +5088,12 @@ bucket*).
 | Which fields share a row | `start::flow`, over each app's widths |
 | What a flag or variable starts a field with | `Fields::of`, from `GlobalOpts` |
 | What a run lists with | `GlobalOpts::with`, which puts a `Settings` over the flags; `glob_options` and the client read that. It sets `cross_delim` and clears `no_cross_delim`, which would win over it |
-| What a pick does to the fields | `Fields::take_row` |
+| What a line says of the settings | `SavedSettings::of`, from what the bucket was opened with |
+| What a pick does to the fields | `Fields::take_row`; where the bucket goes, there and as a remedy fills the endpoint, `Fields::follow_path_style` |
 | Whether a click on a refusal's line counts | `Start::on_click`, by the `Remedy` it names |
 | Which endpoint is used | `build_s3_client`, from `Endpoint` |
 | Whether a row's endpoint may be used | `connect::checked`, by `was_at` |
+| Whether a bucket may be asked for at an endpoint with the path style | `connect::resolved`, by the address that the SDK gives |
 | What a row still expects | `Fields::expects`, given the bucket named at Open |
 | Where a refusal leads | `Refusal::remedy` |
 | What is said to be changed | `status::settings_words` |
@@ -5062,6 +5102,7 @@ bucket*).
 | --- | --- |
 | Every option has a control or a reason | `every_option_has_a_control_or_a_reason`: `GuiOpts`' own list of arguments against the table's |
 | A setting that isn't plain is always said, and no password is | `settings_words` takes `Settings` apart with no `..`; `a_changed_setting_shows`, each alone and all at once, on the closed line and after an open bucket's name; an endpoint with a user name, a path and a query. `a_typed_delimiter_decides_what_a_glob_matches`: the environment's endpoint, after an open bucket's name |
+| With an endpoint, no bucket that only the log named chooses the host that is asked. The exception is its name before the person's own host, or, for an Outposts alias, a host of AWS's, where they chose "host name", or where the environment or a profile names the endpoint and no path style is set | The decider, `connect::resolved`: `a_name_that_leaves_the_path_is_never_asked_for`, by rows whose names the SDK keeps out of the path: a server hears nothing, and no helper runs; `only_the_endpoints_own_host_gets_a_bucket_in_the_path`, each kind of such a name, and ordinary ones. The default, `Fields`: `a_rows_bucket_stays_out_of_the_host`, by the `Host` that a server hears: the endpoint typed before the pick and after it, offered, typed and undone, one row after another, an attempt after a refusal, and one in the environment with `--force-path-style`. `no_row_puts_the_bucket_in_the_host`: every order of four acts on the fields, under each setting of the person's |
 | No request, and no credential, goes to a host that only the log named, until the person agrees to it with that sign-in | `a_rows_endpoint_waits_for_the_person`, against a server that counts what reaches it: each way to pick a row, then Enter twice; a double click; `e` and Enter; the bucket's name changed and put back. Then an unsigned row agreed to and opened, and a second row there whose line names a profile: nothing more arrives until it is agreed to. The same with a path added to the endpoint before it is agreed to, and with a slip in it corrected, undone or typed over. `what_was_offered_is_never_the_persons_own`: each way that the text comes to name the store again. A profile changed by hand asks nothing |
 | `with(s)` lists with exactly `s` | `with_puts_every_setting_over_the_flags`: the region, path style, delimiter and `cross_delim` that come out, for each of `--cross-delim`, `--no-cross-delim`, its variable, `--force-path-style`, `--region` and `--delimiter`, given or not, in every combination |
 | A row pins no default | `an_ordinary_row_leaves_the_bucket_automatic`: a row of AWS's, then a typed endpoint; a row of a store's, with its endpoint typed, offered and set in a profile |
@@ -5069,7 +5110,7 @@ bucket*).
 | `--no-sign-request` holds | `nothing_on_the_screen_signs`: every control turned, every row picked, an endpoint typed, with keys in the environment |
 | No typed password is in a debug text | `a_typed_endpoint_debugs_as_its_place` |
 | A typed endpoint is the one used | `a_typed_endpoint_wins`, over both variables and the profile's; `AWS` too |
-| A row brings back the search that it shows | `a_row_brings_back_its_settings`, over lines that say each, some or none, after a delimiter was set for another bucket |
+| A row brings back the search that it shows | `a_row_brings_back_its_settings`, over lines that say each, some or none, after a delimiter was set for another bucket; `a_typed_delimiter_decides_what_a_glob_matches`, from the fields through the log to another app's results |
 | A line of either age reads | `a_line_of_either_age_reads`, `a_line_holds_only_its_fields` |
 | No refusal asks for a restart, and each control that one names has the keys after Tab | `each_remedy_is_where_tab_goes`, for every `Refusal` and both values of `sign_in_changes` |
 | Every field is reached, Tab and Shift-Tab undo each other, and no hidden field has the keys | `every_field_is_reached`: a walk from each focus, by Tab and by the arrows, closed and open, with and without rows |
@@ -5135,6 +5176,7 @@ refused before anything is sent is `checked`'s. `status` has the words.
 | `BadRegion` | the resolver refuses the region | "“us east” is not a region" | "Correct it in Options (Tab): us-east-1, eu-west-2" | Region |
 | `BadDelimiter` | the field has more than one character | "The delimiter is one character" | "Correct it in Options (Tab). Most buckets use /" | Delimiter |
 | `BadName` | the resolver takes the endpoint and refuses the name: the SDK reads it as an ARN | "“arn:aws:s3:::my-bucket” is not a bucket s3glob can open" | the detail | none |
+| `NotInPath` | there is an endpoint and the bucket is to go in the path, but the resolver gives another host for this name, as for a directory bucket | "“data--use1-az4--x-s3” can't go in the path at this endpoint", the name cut in its middle | "If the server wants it in its host name, set Bucket in to host name (Tab)" | Bucket in |
 | `OtherEndpoint` | a picked row's isn't the present one | "That search was at http://minio:9000, and s3glob now uses AWS" | "To search there, press Tab to use that endpoint, then Enter". For a row of AWS's, "press Tab to use AWS". Each endpoint is cut in its middle, never at its end, so that `https://s3.us-east-1.amazonaws.com.….evil.com` shows its end too | `UsePlace`, the row's |
 | `Other` | anything else, throttling, a clock that is wrong and a panic among them | "Could not open s3://logs" | the detail | none |
 
@@ -5521,8 +5563,7 @@ nothing more, and waits for what is left.
 #### Its changes
 
 **To come: *Back from an open bucket***, in this order. Each lands alone, with its own tests, and
-rewrites what the rest of this document says of its part. Both come after the rest of *The
-options*:
+rewrites what the rest of this document says of its part:
 
 1. **The core, and the TUI over it.** In the core `Driver::close` in place of
    `stop_downloads`, for quitting too; `Kept`, `Opened` and `Start::again`; `pattern_text`;
@@ -5534,17 +5575,12 @@ options*:
 2. **The window**: the button, the Mac's menu, `Then`, no polling while it ends, and `State::Open`
    with its `Kept`. It adds a column to *In the GUI § Ending*.
 
-**To come: the rest of *The options***. The line and its five fields are in, with what
-*Connecting, and why it fails* has for them, and an open bucket shows what was set. Until the part
-below, a row says nothing of it: it brings back its text, its sign-in and, once agreed to,
-its endpoint, and the other fields stay as the person last set them.
+#### What is left out
 
-1. **The row.** The four fields of a log line, and what a picked row brings back. It comes last,
-   since what a row sets needs a control that undoes it and words that show it.
-
-Left out: filtering the list by what is typed, which can come later; typing a key; a configuration file, and so an endpoint that is trusted from one
-run to the next, or a history that stays off; `--endpoint-url` and `--profile` for the command line;
-removing a row; `aws login`'s sessions, whose feature adds crates.
+Filtering the list by what is typed, which can come later; typing a key; a configuration file, and
+so an endpoint that is trusted from one run to the next, or a history that stays off;
+`--endpoint-url` and `--profile` for the command line; removing a row; `aws login`'s sessions, whose
+feature adds crates.
 
 ### Tests
 
@@ -7912,6 +7948,10 @@ exactly the fields above, built field by field. The core gains `serde_json` and
   **A line without it, or with a value that the reader doesn't know, doesn't say, and is
   shown all the same** if it is good JSON, as every line has to be: `None`, which isn't `"usual"`. It is no part of the `Place`, so
   an app shows its bucket's lines however they were signed in to.
+- `region`, `path_style`, `delimiter` and `cross_delim` are the settings that the bucket was
+  opened with (*The options*). Each is read as `sign_in` is, by itself: one that is missing or
+  isn't known doesn't say, and the line and the others stand. Nor does a region of more than
+  63 bytes, the most that a label of a host's name has: each frame measures what it cuts.
 - `at` is when the run ended or was replaced, by the session's clock, in whole
   seconds. It only gives the words their age; one in the future reads "just now".
   **Which line is newer is its place in the log**, so a clock that steps back
@@ -8025,7 +8065,7 @@ it is too big, then writes what is queued, one call at a time, each in
 | --- | --- |
 | Once closed, a glob has a line from this app exactly when some run of it here added a match to its entry (H4) before the close, the bound and a failed write aside | H13 and H14; `prop_a_restart_shows_what_was_logged` |
 | A glob has one entry, and a past one is below all that have run | `adopt` and `begin` look the glob up under the lock; `None < Some`; the same property |
-| The log holds no key, size, listing or credential, beyond a glob's own text and a profile's name | type: `LogLine`'s fields, `SignIn`, and `Place`, whose fields are private; `a_line_holds_only_its_fields`, on an endpoint with a user name, a password, a path and a query string |
+| The log holds no key, size, listing or credential, beyond a glob's own text and a profile's name | type: `LogLine`'s fields, `SignIn`, `SavedSettings`, and `Place`, whose fields are private; `a_line_holds_only_its_fields`, on an endpoint with a user name, a password, a path and a query string |
 | No app loses another's line but to the bound | one write call for each append, and rotation's two checks; `appends_and_a_rotation_lose_nothing`, `a_log_is_rotated_once` |
 | No call on the log is made by the app's thread or an async worker | `query_log`'s file functions are private to it, and its task calls them in `run_blocking`; `a_log_that_hangs_delays_nothing` |
 | No test or tape reaches the person's log | below |
@@ -8034,8 +8074,8 @@ it is too big, then writes what is queued, one call at a time, each in
 
 - In `query_log`: `a_line_holds_only_its_fields`, which compares the line's text;
   `a_line_names_the_profile_that_was_chosen`, each access in each environment;
-  `a_line_of_either_age_reads`, lines without `sign_in` and with values it doesn't
-  know, and new lines through a copy of the `LogLine` without it; and
+  `a_line_of_either_age_reads`, lines without `sign_in` and the settings and with values of
+  each that it doesn't know, and new lines through a copy of the `LogLine` without them; and
   `the_log_is_where_the_system_keeps_state`, a table over each system, whose name is an
   argument.
 - `prop_the_log_is_the_newest_line_of_each_query`: steps of an append, a torn

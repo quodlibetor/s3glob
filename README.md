@@ -57,7 +57,9 @@ the searches of earlier runs. Press Enter or click Open to open what you typed; 
 connects, Esc or the same button, which then says Stop, gives up. To run an earlier search
 again, click it, or go to it with the arrows and press Enter. "Sign in with" (Tab, then ← and →)
 chooses the credentials: AWS's default ones, a profile of `~/.aws`, or none, for a public
-bucket. A search you pick brings back the sign-in it was run with.
+bucket. "Options" has the rest: the endpoint of an S3-compatible store, the region, and the
+delimiter. A search you pick brings back the sign-in and the options it was run with, but
+s3glob asks before it sends anything to an endpoint that you haven't chosen yourself.
 
 ![s3glob tui in action](./static/s3glob-tui.gif)
 
@@ -84,8 +86,9 @@ results clears every mark. Downloading leaves them marked.
 The history starts with the queries you ran on the same bucket before, newest
 first, below the ones of this session. Enter puts one in the pattern box and `r`
 runs it, which asks S3 again: what a query found isn't stored. Each query that
-matched something is, with its bucket, endpoint, time and match count, and how you
-signed in, a profile's name included, but never a credential. A query you picked from a
+matched something is, with its bucket, endpoint, region, delimiter, time and match count,
+whether the bucket went in the path or the host name, whether `?` matches the delimiter,
+and how you signed in, a profile's name included, but never a credential. A query you picked from a
 result holds that file's key. They are in
 `s3glob/queries.jsonl`, under `$XDG_STATE_HOME`, or else `~/.local/state` on Linux,
 `~/Library/Application Support` on macOS and `%LOCALAPPDATA%` on Windows. Delete

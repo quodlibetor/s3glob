@@ -1004,8 +1004,8 @@ pub struct Config<S> {
     pub(crate) error_policy: ErrorPolicy,
     /// How `objects` signs its requests, for the query log.
     pub(crate) access: Access,
-    /// What the bucket was opened with, for the words: `objects` and
-    /// `glob_options` are made of it.
+    /// What the bucket was opened with, for the words and the query log:
+    /// `objects` and `glob_options` are made of it.
     pub(crate) settings: Settings,
     /// The query log, `query_log::path`; `None` keeps no history across runs.
     pub(crate) log: Option<PathBuf>,
@@ -1207,7 +1207,7 @@ impl<S: PageSource> Driver<S> {
         let endpoint = place.as_ref().and_then(Place::endpoint).map(str::to_owned);
         let (past, log) = match log.zip(place) {
             Some((path, place)) => {
-                let (log, task) = query_log::start(path, place, access, cache.clock());
+                let (log, task) = query_log::start(path, place, access, &settings, cache.clock());
                 session.log_to(log);
                 let QueryLog { past, run } = task;
                 (Some(past), Some(run))

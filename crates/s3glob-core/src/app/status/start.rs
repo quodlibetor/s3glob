@@ -380,6 +380,7 @@ pub fn remedy_line(start: &Start) -> Option<usize> {
                 bucket: _,
                 detail: _,
             }
+            | Refusal::NotInPath { bucket: _ }
             | Refusal::OtherEndpoint { was: _, now: _ }
             | Refusal::Other {
                 bucket: _,
@@ -562,6 +563,15 @@ fn refusal_words(
             format!("“{bucket}” is not a bucket s3glob can open"),
             detail.clone(),
         ),
+        Refusal::NotInPath { bucket } => {
+            let words = |bucket: &str| format!("“{bucket}” can't go in the path at this endpoint");
+            let room = width.saturating_sub(fit.width(&words("")));
+            two(
+                words(&middle_cut(bucket, fit, room)),
+                "If the server wants it in its host name, set Bucket in to host name (Tab)"
+                    .to_owned(),
+            )
+        }
         Refusal::OtherEndpoint { was, now } => {
             let was = was.endpoint();
             two(
@@ -609,6 +619,7 @@ fn again_can_help(refusal: &Refusal) -> bool {
         | Refusal::BadEndpoint(_)
         | Refusal::BadRegion { .. }
         | Refusal::BadDelimiter
+        | Refusal::NotInPath { .. }
         | Refusal::OtherEndpoint { .. } => false,
         Refusal::NotAllowed { .. }
         | Refusal::NoCredentials { .. }

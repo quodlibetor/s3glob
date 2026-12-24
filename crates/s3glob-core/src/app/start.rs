@@ -1138,13 +1138,13 @@ impl Start {
         self.state = State::Choosing(None);
     }
 
-    /// Put the selected row's text and sign-in in place, and expect the store
-    /// that it was at. Whether there is one.
+    /// Put the selected row's text, sign-in and settings in place, and expect
+    /// the store that it was at. Whether there is one.
     fn take_row(&mut self) -> bool {
         let Some(row) = self.row(self.scroll.selected) else {
             return false;
         };
-        let (text, place) = (row.text(), row.place.clone());
+        let (text, place, settings) = (row.text(), row.place.clone(), row.settings.clone());
         // One that doesn't say must not get what an earlier row put there.
         let access = row.access.clone().unwrap_or_else(|| self.chosen.clone());
         self.text.replace(text);
@@ -1153,7 +1153,7 @@ impl Start {
         } else {
             access
         };
-        self.fields.take_row(place, &self.access);
+        self.fields.take_row(place, settings, &self.access);
         self.state = State::Choosing(None);
         true
     }

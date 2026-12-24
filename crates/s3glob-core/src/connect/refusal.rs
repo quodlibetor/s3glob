@@ -63,6 +63,11 @@ pub(crate) enum Refusal {
         bucket: String,
         detail: String,
     },
+    /// The bucket is to go in the path, and with this name the SDK would ask
+    /// another host than the endpoint's. Nothing was sent.
+    NotInPath {
+        bucket: String,
+    },
     /// A picked search was at another store than the one that is asked now,
     /// `None` being AWS.
     OtherEndpoint {
@@ -188,6 +193,7 @@ impl Refusal {
                 bucket_in_host,
                 detail: _,
             } => bucket_in_host.then_some(Remedy::BucketIn),
+            Refusal::NotInPath { bucket: _ } => Some(Remedy::BucketIn),
             Refusal::WrongRegion | Refusal::BadRegion { region: _ } => Some(Remedy::Region),
             Refusal::BadEndpoint(_) => Some(Remedy::Endpoint),
             Refusal::BadDelimiter => Some(Remedy::Delimiter),

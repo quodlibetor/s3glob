@@ -72,7 +72,8 @@ async fn each_remedy_is_where_tab_goes() {
             Refusal::Unreachable {
                 bucket_in_host: true,
                 ..
-            } => (BUCKET_IN, "Tab: bucket in"),
+            }
+            | Refusal::NotInPath { .. } => (BUCKET_IN, "Tab: bucket in"),
             _ => (StartFocus::SignIn, "Tab: sign in"),
         };
         check!(line(&start).contains(hint), "{case}");
@@ -493,6 +494,149 @@ async fn a_changed_setting_shows() {
     for width in 10..160 {
         let words = status::bucket_words(&app, &Chars(1), width);
         check!(words.chars().count() <= width, "{width}: {words}");
+    }
+}
+
+/// A search of `bkt` at `endpoint`, with these fields at the line's end.
+fn line_of(endpoint: Option<&str>, more: &str) -> String {
+    let endpoint = endpoint.map(|url| format!(r#""endpoint":"{url}","#));
+    let endpoint = endpoint.unwrap_or_default();
+    format!(
+        r#"{{"at":"2026-12-24T16:02:12Z","bucket":"bkt",{endpoint}"glob":"a/*","matches":1,"end":"complete"{more}}}"#
+    )
+}
+
+/// The settings that a click on the row at `index` opens its search with, which
+/// the fields then show. The attempt is stopped.
+async fn picked(start: &mut Start, probe: &mut StartProbe, index: usize) -> Settings {
+    let row = start.row_ref(index).unwrap();
+    start.apply(Input::Click(Target::Row(row)));
+    let settings = probe.attempted().unwrap().wanted.settings;
+    check!(Some(&settings) == start.fields().read().ok().as_ref());
+    press(start, KeyClass::Esc);
+    settings
+}
+
+/// A row is run with what its line says. What that doesn't say of how to reach a
+/// store is as the person last set it, and of what a glob matches as the app
+/// began, whatever another row had put there.
+#[tokio::test(start_paused = true)]
+async fn a_row_brings_back_its_settings() {
+    let of = |glob: &str, more: &str| line_of(None, more).replace("a/*", glob);
+    let log = [
+        of("none", ""),
+        of("some", r#","region":"some","cross_delim":false"#),
+        of(
+            "plain",
+            r#","region":"us-east-1","path_style":false,"delimiter":"/","cross_delim":true"#,
+        ),
+        of(
+            "all",
+            r#","region":"garage","path_style":true,"delimiter":";","cross_delim":false"#,
+        ),
+    ];
+    // The newest is the last, and the list's first.
+    let (all, plain, some, none) = (0, 1, 2, 3);
+    let settings = |region: &str, path_style, delimiter, cross_delim| Settings {
+        endpoint: Endpoint::AsSet,
+        path_style,
+        region: region.to_owned(),
+        delimiter,
+        cross_delim,
+    };
+    let says_all = settings("garage", true, ';', false);
+    let flags = ["--region=flag", "--force-path-style", "--delimiter=:"];
+    for (flags, begins) in [
+        (&[][..], settings("us-east-1", false, '/', true)),
+        (&flags, settings("flag", true, ':', true)),
+    ] {
+        let (mut start, mut probe) =
+            crate::app::testing::start_with_flags(flags, true, Keymap::Linux, VIEWPORT);
+        probe.read(&mut start, &log.join("\n"), &[]).await;
+        let (start, probe) = (&mut start, &mut probe);
+        check!(picked(start, probe, all).await == says_all);
+        check!(picked(start, probe, none).await == begins, "{flags:?}");
+        // It takes no bucket out of the path that the person put it in.
+        let of_plain = Settings {
+            path_style: begins.path_style,
+            ..Settings::plain()
+        };
+        check!(picked(start, probe, plain).await == of_plain, "{flags:?}");
+
+        // For another bucket.
+        fill(start, StartBox::Region, "mine");
+        fill(start, StartBox::Delimiter, "|");
+        start.apply(Input::Click(Target::Turn(Field::CrossDelim, Turn::Next)));
+        while status::field_words(start, Field::BucketIn) != "host name" {
+            start.apply(Input::Click(Target::Turn(Field::BucketIn, Turn::Next)));
+        }
+        let mine = Settings {
+            region: "mine".to_owned(),
+            path_style: false,
+            ..begins
+        };
+        check!(picked(start, probe, none).await == mine, "{flags:?}");
+        check!(picked(start, probe, all).await == says_all);
+        let of_some = Settings {
+            region: "some".to_owned(),
+            cross_delim: false,
+            ..mine.clone()
+        };
+        check!(picked(start, probe, some).await == of_some, "{flags:?}");
+        check!(picked(start, probe, none).await == mine, "{flags:?}");
+        // A slip in what a row brought, corrected, doesn't make it theirs.
+        check!(picked(start, probe, some).await == of_some);
+        fill(start, StartBox::Region, "somex");
+        fill(start, StartBox::Region, "some");
+        check!(picked(start, probe, none).await == mine, "{flags:?}");
+        // What a row brought is undone as what was typed is.
+        check!(picked(start, probe, all).await == says_all);
+        start.apply(Input::Text(StartBox::Region, TextAct::Undo));
+        check!(start.text_of(StartBox::Region).value() == "mine");
+    }
+}
+
+/// A row says where the bucket goes only if that isn't so by itself, at the
+/// endpoint that the pick leaves and then at the one that is agreed to, and only
+/// until the person has said it.
+#[tokio::test(start_paused = true)]
+async fn an_ordinary_row_leaves_the_bucket_automatic() {
+    const MINIO: &str = "http://minio:9000";
+    let bucket_in = |start: &Start| status::field_words(start, Field::BucketIn);
+    let row_with = async |endpoint, path_style: bool, typed: &str| {
+        let log = line_of(endpoint, &format!(r#","path_style":{path_style}"#));
+        let (mut start, mut probe) =
+            crate::app::testing::start(true, false, Keymap::Linux, VIEWPORT);
+        probe.read(&mut start, &log, &[]).await;
+        fill(&mut start, StartBox::Endpoint, typed);
+        picked(&mut start, &mut probe, 0).await;
+        (start, probe)
+    };
+    let (mut start, _probe) = row_with(None, false, "").await;
+    check!(bucket_in(&start) == "auto (host name)");
+    fill(&mut start, StartBox::Endpoint, MINIO);
+    check!(bucket_in(&start) == "auto (path)");
+
+    for (path_style, own, as_set, agreed) in [
+        (true, "auto (path)", "path", "auto (path)"),
+        (false, "auto (path)", "auto (host name)", "auto (path)"),
+    ] {
+        let (start, _probe) = row_with(Some(MINIO), path_style, MINIO).await;
+        check!(bucket_in(&start) == own);
+        for (said, then) in [(false, agreed), (true, "host name")] {
+            // The profile's or the environment's, or the row is refused.
+            let (mut start, mut probe) = row_with(Some(MINIO), path_style, "").await;
+            check!(bucket_in(&start) == as_set);
+            while said && bucket_in(&start) != "host name" {
+                start.apply(Input::Click(Target::Turn(Field::BucketIn, Turn::Next)));
+            }
+            start.apply(Input::Click(Target::Box));
+            press(&mut start, KeyClass::Enter);
+            refuse(&mut start, &mut probe, other_endpoint()).await;
+            press(&mut start, KeyClass::Tab);
+            check!(start.focus() == ENDPOINT);
+            check!(bucket_in(&start) == then, "{path_style} {said}");
+        }
     }
 }
 

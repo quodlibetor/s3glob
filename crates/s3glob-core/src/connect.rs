@@ -529,11 +529,37 @@ fn resolved(
         region: None,
         endpoint: endpoint.map(str::to_owned),
     });
+    let place = place.ok_or_else(bad_endpoint)?;
+    if let Some(endpoint) = endpoint
+        && settings.path_style
+        && !is_in_path(&url, endpoint)
+    {
+        return Err(Refusal::NotInPath {
+            bucket: bucket.to_owned(),
+        });
+    }
     let host = |url: &str| Some(Url::parse(url).ok()?.host_str()?.to_owned());
     Ok(Resolved {
-        place: place.ok_or_else(bad_endpoint)?,
+        place,
         bucket_in_host: endpoint.is_some_and(|endpoint| host(endpoint) != host(&url)),
     })
+}
+
+/// Whether `url`, which the SDK gave for a bucket at `endpoint`, is that very
+/// server with the bucket after the endpoint's own path. For some names the SDK
+/// takes no notice of the path style: it puts them before the host, or leaves the
+/// endpoint for one of AWS's. Which names those are is the SDK's to say.
+fn is_in_path(url: &str, endpoint: &str) -> bool {
+    let (Ok(url), Ok(endpoint)) = (Url::parse(url), Url::parse(endpoint)) else {
+        return false;
+    };
+    // The SDK puts no `/` between them, if a path that the environment has ends
+    // without one.
+    let of_bucket = url
+        .path()
+        .strip_prefix(endpoint.path().trim_end_matches('/'));
+    url.origin() == endpoint.origin()
+        && of_bucket.is_some_and(|bucket| !bucket.trim_matches('/').is_empty())
 }
 
 /// A name that every store could have.

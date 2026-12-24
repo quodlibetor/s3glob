@@ -298,7 +298,10 @@ async fn matches(connected: Connected) -> String {
     let rows = (0..view.results_len()).filter_map(|index| view.results_row(index));
     let rows: String = rows.map(|row| format!(" {}", row.key())).collect();
     let words = status::bucket_words(driver.app(), &Chars(1), 200);
-    format!("{rows}\n{words}")
+    let said = format!("{rows}\n{words}");
+    // It writes the log to its end.
+    driver.stop_downloads().await;
+    said
 }
 
 impl Home {
@@ -312,7 +315,7 @@ impl Home {
 /// A line of the log for a search of `glob` in a bucket that may not be listed.
 fn line_at(endpoint: &str, glob: &str, sign_in: &str) -> String {
     format!(
-        r#"{{"at":"2026-12-24T16:02:12Z","bucket":"AccessDenied","endpoint":"{endpoint}","glob":"{glob}","matches":1,"end":"complete","sign_in":{sign_in}}}"#
+        r#"{{"at":"2026-12-24T16:02:12Z","bucket":"AccessDenied","endpoint":"{endpoint}","glob":"{glob}","matches":1,"end":"complete","sign_in":{sign_in},"region":"garage","path_style":true,"delimiter":"|","cross_delim":false}}"#
     )
 }
 
@@ -385,6 +388,212 @@ async fn a_rows_endpoint_waits_for_the_person() {
     }
 }
 
+/// Nor does a host whose name begins with a bucket that only the log named: the
+/// store is one that the person has agreed to, and the last row there had its
+/// bucket in the host's name.
+#[tokio::test]
+async fn a_rows_bucket_stays_out_of_the_host() {
+    let store = Store::new(refuses_by_name).await;
+    // With numbers for its host the SDK never puts a bucket before it.
+    let url = store.url().replace("127.0.0.1", "localhost");
+    let host = url.strip_prefix("http://").unwrap();
+    let named = Home::new("", &KEYS);
+    let mut env = KEYS.to_vec();
+    env.push(("AWS_ENDPOINT_URL", &url));
+    let set = Home::new("", &env);
+    let row = |bucket: &str, path_style: bool| {
+        let line = line_at(&url, "a/*", r#""usual""#);
+        let line = line.replace("AccessDenied", bucket);
+        line.replace(
+            r#""path_style":true"#,
+            &format!(r#""path_style":{path_style}"#),
+        )
+    };
+    // The newest is the last, and the list's first.
+    let log = [row("good", true), row("evil", false)].join("\n") + "\n";
+    for home in [&named, &set] {
+        std::fs::write(home.path("log"), &log).unwrap();
+    }
+    let path = "--force-path-style";
+    for (home, flags, steps, buckets) in [
+        (
+            &named,
+            "",
+            "options, endpoint, type STORE, click 0",
+            &["evil"][..],
+        ),
+        (
+            &named,
+            "",
+            "click 1, tab, enter, click 0",
+            &["good", "evil"],
+        ),
+        (&named, "", "click 0, tab, enter", &["evil"]),
+        (&named, "", "click 0, tab, enter, enter", &["evil", "evil"]),
+        (
+            &named,
+            "",
+            "click 0, options, endpoint, type STORE, enter",
+            &["evil"],
+        ),
+        (
+            &named,
+            "",
+            "options, endpoint, type STORE, clear, undo, click 0, click 1, click 0",
+            &["evil", "good", "evil"],
+        ),
+        // The path is the person's own, and their endpoint is in the environment.
+        (&set, path, "click 0", &["evil"]),
+        (
+            &set,
+            path,
+            "options, endpoint, type STORE, click 1, endpoint, clear, enter",
+            &["good", "good"],
+        ),
+    ] {
+        let steps = &steps.replace("STORE", &url);
+        let said = store.while_it(home.screen(flags, steps)).await;
+        // Each attempt is a `HEAD` and a listing.
+        let heard = store.heard();
+        let heard: Vec<_> = heard
+            .iter()
+            .step_by(2)
+            .map(|head| {
+                let at = head.lines().find_map(|line| line.strip_prefix("host: "));
+                (at.unwrap(), bucket_in(head))
+            })
+            .collect();
+        let asked: Vec<_> = buckets.iter().map(|bucket| (host, *bucket)).collect();
+        check!(heard == asked, "{steps}: {said}");
+    }
+}
+
+/// The SDK takes no notice of the path style for the names of some of AWS's own
+/// kinds of buckets, whoever's the endpoint is. They are refused before anything
+/// is sent, and before a helper runs.
+#[tokio::test]
+async fn a_name_that_leaves_the_path_is_never_asked_for() {
+    let store = Store::new(refuses_by_name).await;
+    let url = store.url().replace("127.0.0.1", "localhost");
+    let home = Home::new("", &KEYS);
+    for bucket in ["evil--x-s3", "evil--use1-az4--x-s3"] {
+        for path_style in [true, false] {
+            let line = line_at(&url, "a/*", r#""usual""#);
+            let line = line.replace("AccessDenied", bucket).replace(
+                r#""path_style":true"#,
+                &format!(r#""path_style":{path_style}"#),
+            );
+            std::fs::write(home.path("log"), line + "\n").unwrap();
+            for steps in [
+                "options, endpoint, type STORE, click 0",
+                "click 0, tab, enter",
+                "click 0, tab, enter, enter",
+            ] {
+                let steps = &steps.replace("STORE", &url);
+                let said = store.while_it(home.screen("", steps)).await;
+                let case = format!("{bucket} {path_style} {steps}");
+                check!(store.heard().is_empty(), "{case}: {said}");
+                // AWS, which is asked first when the endpoint isn't typed, has
+                // no directory bucket without a zone.
+                let bad = bucket == "evil--x-s3" && steps.starts_with("click");
+                let says = match bad {
+                    true => "is not a bucket s3glob can open",
+                    false => "can't go in the path at this endpoint",
+                };
+                let says = format!("“{bucket}” {says}");
+                check!(said.starts_with(&says), "{case}: {said}");
+            }
+        }
+    }
+    // A helper runs only once the name has passed.
+    let runs = home.path("runs");
+    let config = format!(
+        "[profile p]\ncredential_process = echo ran >> {}\n",
+        std::path::Path::display(&runs)
+    );
+    for set in [false, true] {
+        let env = [("AWS_ENDPOINT_URL", url.as_str())];
+        let home = Home::new(&config, if set { &env } else { &[] });
+        for (bucket, ran) in [("evil--x-s3", false), ("evil", true)] {
+            let case = Case {
+                access: "=p",
+                endpoint: if set { "-" } else { &url },
+                bucket_in: "path",
+                ..Case::of(bucket)
+            };
+            let said = store.while_it(home.attempt(&case, "0")).await;
+            check!(said.starts_with("NotInPath") != ran, "{set}: {said}");
+            check!(runs.exists() == ran, "{set} {bucket}: {said}");
+            check!(store.heard().is_empty(), "{set} {bucket}: {said}");
+        }
+        std::fs::remove_file(&runs).unwrap();
+    }
+}
+
+/// Which names go where they may, by the address that the SDK gives for each.
+#[test]
+fn only_the_endpoints_own_host_gets_a_bucket_in_the_path() {
+    let config = SdkConfig::builder().build();
+    let goes = |endpoint: Option<&str>, path_style, bucket: &str| {
+        let settings = Settings {
+            path_style,
+            ..Settings::plain()
+        };
+        match resolved(&settings, &config, endpoint, bucket) {
+            Ok(_) => "goes".to_owned(),
+            Err(refusal) => format!("{refusal:?}"),
+        }
+    };
+    let on_ec2 = "test-accessp-e0b1d075431d83bebde8xz5w8ijx1qzlbp3i3ebeta0--op-s3";
+    let on_outpost = "test-accessp-o0b1d075431d83bebde8xz5w8ijx1qzlbp3i3kuse10--op-s3";
+    let to_beta = "test-accessp-o0b1d075431d83bebde8xz5w8ijx1qzlbp3i3ebeta0--op-s3";
+    let directory = "evil--use1-az4--x-s3";
+    let special = ["evil--x-s3", directory, on_ec2, on_outpost, to_beta];
+    let store = "http://store:9000/";
+    for bucket in special {
+        let refused = format!("NotInPath {{ bucket: {bucket:?} }}");
+        for endpoint in [store, "http://store:9000", "https://store/a/b/"] {
+            check!(goes(Some(endpoint), true, bucket) == refused, "{endpoint}");
+        }
+        // The host's name is what was asked for.
+        check!(goes(Some(store), false, bucket) == "goes");
+    }
+    // AWS's own are open there, whatever is said of the path.
+    for bucket in [directory, on_outpost, "evil", "a.b"] {
+        for path_style in [false, true] {
+            check!(goes(None, path_style, bucket) == "goes", "{bucket}");
+        }
+    }
+    for bucket in ["evil", "a.b", "Upper_Case", "with space", "é", "x-s3"] {
+        for endpoint in [
+            store,
+            "http://store:9000",
+            "https://store/a/b",
+            "https://store/a%20b/",
+            "HTTP://STORE:80",
+            "http://127.0.0.1:9000",
+            "http://[::1]:9000",
+            "http://me:hunter2@store",
+        ] {
+            let said = goes(Some(endpoint), true, bucket);
+            check!(said == "goes", "{endpoint} {bucket}");
+        }
+    }
+    // Whatever else a later SDK gives: the scheme, the host and the port have to
+    // be the endpoint's, and a bucket has to be in the path.
+    for (url, ok) in [
+        ("http://store:9000/a/evil", true),
+        ("https://store:9000/a/evil", false),
+        ("http://evil.store:9000/a/evil", false),
+        ("http://store:9001/a/evil", false),
+        ("http://store:9000/a/", false),
+        ("http://store:9000/evil", false),
+        ("http://store:9000/aevil", true),
+    ] {
+        check!(is_in_path(url, "http://store:9000/a") == ok, "{url}");
+    }
+}
+
 /// `--no-sign-request` is a promise that no control and no row undoes.
 #[tokio::test]
 async fn nothing_on_the_screen_signs() {
@@ -435,7 +644,7 @@ fn lists_two(request: &str) -> (u16, &'static str, String) {
 }
 
 /// The one that was typed decides what a glob matches in the bucket, which says
-/// so.
+/// so, and in an app that picks the search later.
 #[tokio::test]
 async fn a_typed_delimiter_decides_what_a_glob_matches() {
     let store = Store::new(lists_two).await;
@@ -452,6 +661,11 @@ async fn a_typed_delimiter_decides_what_a_glob_matches() {
         (
             &format!("type bkt/a*x, options, tab, type {url}, tab, tab, tab, key |, enter"),
             format!("opened a/x\ns3://bkt · at {url} · delimiter “|”"),
+        ),
+        // The environment has the endpoint now.
+        (
+            "click 0",
+            format!("opened a/x\ns3://bkt · at {url} · bucket in the path · delimiter “|”"),
         ),
     ] {
         let said = store.while_it(home.screen("", steps)).await;

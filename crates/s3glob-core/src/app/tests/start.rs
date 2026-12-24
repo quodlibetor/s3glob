@@ -1087,6 +1087,7 @@ async fn the_words_fit_80_columns_and_name_keys_that_act() {
                 | Refusal::BadEndpoint(_)
                 | Refusal::BadRegion { .. }
                 | Refusal::BadDelimiter
+                | Refusal::NotInPath { .. }
                 | Refusal::OtherEndpoint { .. }
         );
         check!((hint == "Enter: open what you type") == anew, "{refusal:?}");

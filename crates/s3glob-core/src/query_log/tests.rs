@@ -9,6 +9,7 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::session::ListedAt;
+use crate::settings::{Endpoint, TypedUrl};
 
 fn ran_at(secs: u64) -> RanAt {
     RanAt::from_clock(ListedAt::from_clock(
@@ -37,6 +38,10 @@ fn past(glob: &str, matches: usize) -> Past {
     }
 }
 
+fn plain() -> SavedSettings {
+    SavedSettings::of(&Settings::plain())
+}
+
 /// Rotated above `limit`.
 fn files(dir: &TempDir, limit: u64) -> Files {
     Files {
@@ -46,7 +51,7 @@ fn files(dir: &TempDir, limit: u64) -> Files {
 }
 
 fn append(files: &Files, place: &Place, past: Past) {
-    let added = files.append(&LogLine::new(place, SignIn::Usual, past));
+    let added = files.append(&LogLine::new(place, SignIn::Usual, plain(), past));
     check!(added.map_err(|f| f.error.to_string()) == Ok(()));
 }
 
@@ -69,9 +74,17 @@ fn a_line_holds_only_its_fields() {
         ran_at: ran_at(1_798_128_132),
         ..past("2026-*/*.gz", 42)
     };
-    let text = serde_json::to_string(&LogLine::new(&minio, SignIn::Usual, run.clone())).unwrap();
+    let asked = SavedSettings::of(&Settings {
+        endpoint: Endpoint::Typed(TypedUrl::of(secret)),
+        path_style: true,
+        region: "garage".to_owned(),
+        delimiter: '|',
+        cross_delim: false,
+    });
+    let line = LogLine::new(&minio, SignIn::Usual, asked, run.clone());
+    let text = serde_json::to_string(&line).unwrap();
     check!(
-        text == r#"{"at":"2026-12-24T16:02:12Z","bucket":"logs","endpoint":"http://minio:9000","glob":"2026-*/*.gz","matches":42,"end":"complete","sign_in":"usual"}"#
+        text == r#"{"at":"2026-12-24T16:02:12Z","bucket":"logs","endpoint":"http://minio:9000","glob":"2026-*/*.gz","matches":42,"end":"complete","sign_in":"usual","region":"garage","path_style":true,"delimiter":"|","cross_delim":false}"#
     );
     let work = SignIn::Profile("work".to_owned());
     for (ended, sign_in, says) in [
@@ -95,11 +108,11 @@ fn a_line_holds_only_its_fields() {
             ended,
             ..run.clone()
         };
-        let line = LogLine::new(&place("logs"), sign_in.clone(), run.clone());
+        let line = LogLine::new(&place("logs"), sign_in.clone(), plain(), run.clone());
         let text = serde_json::to_string(&line).unwrap();
         check!(
             text == format!(
-                r#"{{"at":"2026-12-24T16:02:12Z","bucket":"logs","glob":"2026-*/*.gz","matches":42,"end":{says}}}"#
+                r#"{{"at":"2026-12-24T16:02:12Z","bucket":"logs","glob":"2026-*/*.gz","matches":42,"end":{says},"region":"us-east-1","path_style":false,"delimiter":"/","cross_delim":true}}"#
             )
         );
         check!(newest(&place("logs"), b"", text.as_bytes(), 1) == [run]);
@@ -132,7 +145,7 @@ fn a_line_names_the_profile_that_was_chosen() {
 }
 
 /// Several versions of s3glob can share a log. The history shows every line,
-/// whatever it says of the sign-in, or if it doesn't.
+/// whatever it says of the sign-in and the settings, or if it doesn't.
 #[test]
 fn a_line_of_either_age_reads() {
     const OLD: &str = r#"{"at":"2026-12-24T16:02:12Z","bucket":"logs","endpoint":"http://minio:9000","glob":"a/*","matches":42,"end":"failed"}"#;
@@ -147,9 +160,10 @@ fn a_line_of_either_age_reads() {
             newest(&minio, b"", line.as_bytes(), 1) == std::slice::from_ref(&run),
             "{line}"
         );
-        LogLine::read(line.as_bytes()).unwrap().sign_in
+        LogLine::read(line.as_bytes()).unwrap()
     };
-    check!(shows(OLD) == None);
+    let old = shows(OLD);
+    check!(old.sign_in == None && old.asked == SavedSettings::default());
     for unknown in [
         r#""keychain""#,
         r#""Usual""#,
@@ -160,10 +174,59 @@ fn a_line_of_either_age_reads() {
         "null",
     ] {
         let line = OLD.replace('}', &format!(r#","sign_in":{unknown}}}"#));
-        check!(shows(&line) == None, "{line}");
+        check!(shows(&line).sign_in == None, "{line}");
+    }
+    // One that isn't known is as if the line didn't say it, and it alone.
+    let new = LogLine::new(&minio, SignIn::Usual, plain(), run.clone());
+    let new = serde_json::to_string(&new).unwrap();
+    let long = format!(r#""{}""#, "a".repeat(64));
+    for (field, plainly, unknown, left) in [
+        (
+            "region",
+            r#""us-east-1""#,
+            &["7", "null", r#"["a"]"#, &long][..],
+            SavedSettings {
+                region: None,
+                ..plain()
+            },
+        ),
+        (
+            "path_style",
+            "false",
+            &[r#""auto""#, "0", "null"],
+            SavedSettings {
+                path_style: None,
+                ..plain()
+            },
+        ),
+        (
+            "delimiter",
+            r#""/""#,
+            &[r#""::""#, r#""""#, "47", "null"],
+            SavedSettings {
+                delimiter: None,
+                ..plain()
+            },
+        ),
+        (
+            "cross_delim",
+            "true",
+            &[r#""only ?""#, "{}", "null"],
+            SavedSettings {
+                cross_delim: None,
+                ..plain()
+            },
+        ),
+    ] {
+        for unknown in unknown {
+            let from = format!(r#""{field}":{plainly}"#);
+            check!(new.contains(&from), "{new}");
+            let line = new.replace(&from, &format!(r#""{field}":{unknown}"#));
+            check!(shows(&line).asked == left, "{line}");
+        }
     }
 
-    /// `LogLine` as it was before it had `sign_in`.
+    /// `LogLine` as it was before it had `sign_in` and the settings.
     #[derive(Serialize, Deserialize)]
     struct Older {
         #[serde(with = "rfc3339")]
@@ -179,7 +242,8 @@ fn a_line_of_either_age_reads() {
         SignIn::Unsigned,
         SignIn::Profile("work".to_owned()),
     ] {
-        let new = serde_json::to_string(&LogLine::new(&minio, sign_in, run.clone())).unwrap();
+        let new =
+            serde_json::to_string(&LogLine::new(&minio, sign_in, plain(), run.clone())).unwrap();
         let read: Older = serde_json::from_str(&new).unwrap();
         check!(serde_json::to_string(&read).unwrap() == OLD, "{new}");
     }
@@ -285,6 +349,7 @@ impl Written {
             let line = Saved {
                 place: places[*place].clone(),
                 access: Some(Access::Usual),
+                settings: plain(),
                 past: past.clone(),
             };
             saved.retain(|s| s.text() != line.text());
@@ -302,7 +367,7 @@ impl Written {
     }
 }
 
-const LIMIT: u64 = 400;
+const LIMIT: u64 = 700;
 const SHOWN: usize = 3;
 
 fn what_is_written_is_read(steps: &[Do]) -> Result<(), TestCaseError> {
@@ -327,7 +392,12 @@ fn what_is_written_is_read(steps: &[Do]) -> Result<(), TestCaseError> {
                 written.current.push((*p, past));
             }
             Do::Torn(g, at) => {
-                let line = LogLine::new(&places[0], SignIn::Usual, past(&format!("g{g}"), i + 1));
+                let line = LogLine::new(
+                    &places[0],
+                    SignIn::Usual,
+                    plain(),
+                    past(&format!("g{g}"), i + 1),
+                );
                 let line = serde_json::to_vec(&line).unwrap();
                 raw(b"\n");
                 raw(&line[..at.index(line.len())]);
@@ -392,7 +462,7 @@ proptest! {
         let mut log = Vec::new();
         for (bucket, glob, endpoint) in &lines {
             let place = Place { bucket: bucket.clone(), endpoint: endpoint.clone() };
-            let line = LogLine::new(&place, SignIn::Unsigned, past(glob, 1));
+            let line = LogLine::new(&place, SignIn::Unsigned, plain(), past(glob, 1));
             log.push(b'\n');
             serde_json::to_writer(&mut log, &line).unwrap();
         }
@@ -421,6 +491,7 @@ fn a_search_too_long_to_have_been_typed_is_skipped() {
         let line = LogLine::new(
             &place(&"b".repeat(bucket)),
             SignIn::Unsigned,
+            plain(),
             past(&"g".repeat(glob), 1),
         );
         saved(b"", &serde_json::to_vec(&line).unwrap(), usize::MAX).len()
@@ -508,7 +579,7 @@ fn appends_and_a_rotation_lose_nothing() {
 fn a_log_is_rotated_once() {
     let dir = TempDir::new().unwrap();
     // One line is smaller, and two are larger.
-    let files = files(&dir, 150);
+    let files = files(&dir, 250);
     let here = place("b");
     let fill = |globs: [&str; 2]| globs.map(|glob| append(&files, &here, past(glob, 1)));
     let globs = || -> Vec<String> { shown(&files, &here).into_iter().map(|p| p.glob).collect() };

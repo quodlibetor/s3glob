@@ -7,7 +7,7 @@ use super::super::key::Key;
 use super::super::line_edit::{Applied, Keymap, LineBox, TextAct};
 use crate::connect::{Access, BadEndpoint, Refusal};
 use crate::options::GlobalOpts;
-use crate::query_log::Place;
+use crate::query_log::{Place, SavedSettings};
 use crate::settings::{Endpoint, PLAIN_DELIMITER, PLAIN_REGION, Settings, TypedUrl};
 
 /// What stands for AWS itself in the endpoint's field, in either case.
@@ -78,6 +78,14 @@ struct Offer {
     agreed: Option<Access>,
 }
 
+/// What is kept of the row that was picked last.
+struct Expected {
+    place: Place,
+    /// Whether its bucket was in the path, until the person has set the field.
+    /// `None` when its line doesn't say.
+    path_style: Option<bool>,
+}
+
 /// Which store the text in the endpoint's field names, to tell whether another
 /// one is meant.
 #[derive(PartialEq)]
@@ -100,25 +108,50 @@ pub(crate) struct Fields {
     addressing: Addressing,
     delimiter: LineBox,
     cross_delim: bool,
-    /// Where the row that was picked last was, until the person has said that
-    /// another store is meant, or agreed to this one.
-    expects: Option<Place>,
+    /// What the person last set, or what it started with: what a row that
+    /// doesn't say gets, whatever an earlier one had put there.
+    own_region: String,
+    /// What the last pick left in its field, or what that started with. A text
+    /// that differs is the person's own, so a slip that was corrected isn't.
+    picked_region: String,
+    /// As `own_region`.
+    own_addressing: Addressing,
+    /// What these started with. A row that doesn't say gets this, and not what
+    /// was set for another bucket.
+    first_delimiter: char,
+    first_cross_delim: bool,
+    /// Until the person has said that another store is meant, or agreed to this
+    /// one.
+    expects: Option<Expected>,
+}
+
+/// Put `value` in `text`, unless it is there.
+fn put(text: &mut LineBox, value: &str) {
+    if text.value() != value {
+        text.replace(value.to_owned());
+    }
 }
 
 impl Fields {
     /// What the flags and variables start them with.
     pub(crate) fn of(opts: &GlobalOpts) -> Self {
+        let addressing = if opts.force_path_style {
+            Addressing::Path
+        } else {
+            Addressing::Auto
+        };
         Fields {
             endpoint: LineBox::default(),
             offers: Vec::new(),
             region: LineBox::new(opts.region.clone()),
-            addressing: if opts.force_path_style {
-                Addressing::Path
-            } else {
-                Addressing::Auto
-            },
+            addressing,
             delimiter: LineBox::new(opts.delimiter.to_string()),
             cross_delim: opts.cross_delim(),
+            own_region: opts.region.clone(),
+            picked_region: opts.region.clone(),
+            own_addressing: addressing,
+            first_delimiter: opts.delimiter,
+            first_cross_delim: opts.cross_delim(),
             expects: None,
         }
     }
@@ -243,21 +276,55 @@ impl Fields {
     /// Where the picked row was, if `bucket` is that row's. What the text was in
     /// between doesn't matter.
     pub(crate) fn expects(&self, bucket: &str) -> Option<&Place> {
-        self.expects.as_ref().filter(|it| it.bucket() == bucket)
+        let place = &self.expects.as_ref()?.place;
+        (place.bucket() == bucket).then_some(place)
     }
 
-    /// A picked row was at `place`, and the control has `access` now. An
-    /// endpoint stays only if it names that store and is the person's own, or
-    /// was agreed to for that sign-in. Else it goes, with what an undo could
-    /// bring back.
-    pub(crate) fn take_row(&mut self, place: Place, access: &Access) {
+    /// A picked row was at `place` and ran with `settings`, and the control has
+    /// `access` now. An endpoint stays only if it names that store and is the
+    /// person's own, or was agreed to for that sign-in. Else it goes, with what
+    /// an undo could bring back.
+    pub(crate) fn take_row(&mut self, place: Place, settings: SavedSettings, access: &Access) {
         let mut offers = self.offers.iter();
         let offer = offers.find(|offer| self.names_store(offer.endpoint.as_deref()));
         let may_stay = offer.is_none_or(|offer| offer.agreed.as_ref() == Some(access));
         if !(may_stay && self.names_store(place.endpoint())) {
             self.endpoint = LineBox::default();
         }
-        self.expects = Some(place);
+        let SavedSettings {
+            region,
+            path_style,
+            delimiter,
+            cross_delim,
+        } = settings;
+        if self.region.value() != self.picked_region {
+            self.own_region = self.region.value().to_owned();
+        }
+        self.picked_region = region.unwrap_or_else(|| self.own_region.clone());
+        put(&mut self.region, &self.picked_region);
+        let delimiter = delimiter.unwrap_or(self.first_delimiter);
+        put(&mut self.delimiter, &delimiter.to_string());
+        self.cross_delim = cross_delim.unwrap_or(self.first_cross_delim);
+        self.addressing = self.own_addressing;
+        self.expects = Some(Expected { place, path_style });
+        self.follow_path_style();
+    }
+
+    /// Put the bucket in the path if the expected row's was, unless the person's
+    /// own setting does that at the endpoint that is there now: then nothing is
+    /// pinned for one that is typed later. Else it is where the person has it, and
+    /// never in the host's name because of a row: the name is the row's too, and
+    /// would choose the host that a signed request goes to.
+    fn follow_path_style(&mut self) {
+        let expected = self.expects.as_ref();
+        let Some(path_style) = expected.and_then(|it| it.path_style) else {
+            return;
+        };
+        self.addressing = if !path_style || self.path_style_of(self.own_addressing) {
+            self.own_addressing
+        } else {
+            Addressing::Path
+        };
     }
 
     /// Put the endpoint of `place` in its field, for the person to agree to.
@@ -269,6 +336,7 @@ impl Fields {
             endpoint,
             agreed: None,
         });
+        self.follow_path_style();
     }
 
     /// The person opens a bucket with what the fields and the control show.
@@ -306,8 +374,13 @@ impl Fields {
         self.edit(field, |text| text.act(act))
     }
 
+    /// The person says where the bucket goes.
     pub(crate) fn set_addressing(&mut self, addressing: Addressing) {
         self.addressing = addressing;
+        self.own_addressing = addressing;
+        if let Some(expected) = &mut self.expects {
+            expected.path_style = None;
+        }
     }
 
     pub(crate) fn set_cross_delim(&mut self, cross_delim: bool) {
@@ -352,6 +425,53 @@ mod tests {
         fields.act(Field::Endpoint, act);
     }
 
+    /// Whatever is done and in whatever order, a row puts a bucket in the host's
+    /// name only where the person's own setting does so by itself.
+    #[test]
+    fn no_row_puts_the_bucket_in_the_host() {
+        const STORE: &str = "http://minio";
+        let opts = GuiOpts::parse_from(["s3glob-gui"]).global;
+        let steps: [&dyn Fn(&mut Fields); 10] = [
+            &|fields| write(fields, STORE),
+            &|fields| write(fields, ""),
+            &|fields| write(fields, AWS),
+            &|fields| drop(fields.act(Field::Endpoint, TextAct::Undo)),
+            &|fields| fields.offer(&place(STORE)),
+            &|fields| fields.offer(&place(AWS)),
+            &|fields| fields.agree(&Access::Usual),
+            &|fields| row(fields, STORE, false),
+            &|fields| row(fields, STORE, true),
+            &|fields| row(fields, AWS, false),
+        ];
+        fn row(fields: &mut Fields, at: &str, path_style: bool) {
+            let settings = SavedSettings {
+                path_style: Some(path_style),
+                ..SavedSettings::default()
+            };
+            fields.take_row(place(at), settings, &Access::Usual);
+        }
+        let mut in_the_host = 0;
+        for own in Addressing::ALL {
+            // Each way to do four of them.
+            for number in 0..steps.len().pow(4) {
+                let mut fields = Fields::of(&opts);
+                fields.set_addressing(own);
+                let digits = (0..4).map(|place| number / steps.len().pow(place) % steps.len());
+                for step in digits.clone() {
+                    steps[step](&mut fields);
+                    let host = !fields.path_style();
+                    in_the_host += usize::from(host);
+                    check!(
+                        !host || !fields.path_style_of(own),
+                        "{own:?} {:?}",
+                        digits.clone().collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+        check!(in_the_host > 0);
+    }
+
     /// However the text came to name an offered store again, a row there keeps it
     /// only for the sign-in that was agreed to.
     #[test]
@@ -387,7 +507,9 @@ mod tests {
                 for step in *steps {
                     match step.split_once(' ') {
                         Some(("offer", other)) => fields.offer(&place(other)),
-                        Some(("row", other)) => fields.take_row(place(other), &work),
+                        Some(("row", other)) => {
+                            fields.take_row(place(other), SavedSettings::default(), &work);
+                        }
                         _ => write(&mut fields, step),
                     }
                 }
@@ -395,7 +517,7 @@ mod tests {
                 check!(fields.names_store(place(at).endpoint()), "{steps:?}");
                 for (access, stays) in [(Access::Unsigned, agreed), (work.clone(), false)] {
                     write(&mut fields, &text);
-                    fields.take_row(place(at), &access);
+                    fields.take_row(place(at), SavedSettings::default(), &access);
                     let left = fields.endpoint().value();
                     check!(
                         left == if stays { &text } else { "" },
@@ -409,7 +531,7 @@ mod tests {
         let mut fields = Fields::of(&opts);
         fields.offer(&place("http://minio"));
         write(&mut fields, "http://minio1");
-        fields.take_row(place("http://minio1"), &work);
+        fields.take_row(place("http://minio1"), SavedSettings::default(), &work);
         check!(fields.endpoint().value() == "http://minio1");
     }
 }
