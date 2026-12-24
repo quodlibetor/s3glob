@@ -294,7 +294,13 @@ async fn quitting_stops_downloads_and_leaves_no_partial_file() {
     let ctrl_c = || Ok(Event::Key(event_of(KeyClass::CtrlC.example())));
     run_until_end(vec![ctrl_c()], false).await.unwrap();
     let q = || Ok(Event::Key(press_key(KeyCode::Char('q'))));
-    run_until_end(vec![q(), q()], false).await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let mut h = Harness::half_saved(dir.path()).await;
+    h.press(KeyCode::Char('q')).await;
+    tokio::time::advance(SECOND_PRESS).await;
+    run_from(h, &dir, &["whole-1"], vec![q()], false)
+        .await
+        .unwrap();
 
     // One whose listing still runs.
     let dir = TempDir::new().unwrap();
@@ -606,7 +612,13 @@ async fn q_asks_before_stopping_a_download_and_ctrl_c_does_not() {
             h.until_ended().await;
             assert!(h.says().starts_with("saved 5 files"), "{}", h.says());
         }
-        assert_eq!(h.press(q).await.flow, Flow::Quit, "{kind:?}");
+        // The question has gone with the last download.
+        let flow = if kind == PhaseKind::Ended {
+            h.press(q).await.flow
+        } else {
+            h.press_again(q).await
+        };
+        assert_eq!(flow, Flow::Quit, "{kind:?}");
     }
 
     let dir = TempDir::new().unwrap();

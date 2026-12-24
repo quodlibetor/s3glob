@@ -377,11 +377,18 @@ pub enum QuitBy {
 }
 
 /// A question that is up.
-#[derive(Debug, Clone, Copy)]
 struct Asked {
     question: Question,
     since: Instant,
+    /// Set while a yes by the key that asked waits: see [`REPEAT_GAP`].
+    answer: Timer,
 }
+
+/// The repeats of a held key come closer together than this, but for the first,
+/// which comes after the keyboard's delay as a second press would. So where a
+/// repeat looks like a press, an answer by the key that asked waits for this
+/// long: if the key comes again meanwhile, it is held.
+const REPEAT_GAP: Duration = Duration::from_millis(100);
 
 /// No second click of a double click comes later than this, by most systems'
 /// settings. So a click that means another thing than the last one did, on the
@@ -412,10 +419,10 @@ enum IfMarked {
 
 /// What was there before a key press dropped it, for the keys that act on
 /// it.
-#[derive(Debug, Clone, Copy)]
 struct Before {
     asked: Option<Asked>,
     esc: EscDoes,
+    held: Held,
 }
 
 /// Which item the history's selection is on. An entry that is no longer
@@ -532,7 +539,8 @@ pub struct QueryView {
     next_list: ListId,
     /// Why the last key, click or paste did nothing, until the next press.
     refused: Option<Refused>,
-    debounce: Debounce,
+    /// Set to the last edit plus [`DEBOUNCE`].
+    debounce: Timer,
     /// A query finished since the cache size was read.
     size_stale: bool,
     viewport: Viewport,
@@ -563,7 +571,7 @@ impl Default for QueryView {
             marked_list: None,
             next_list: ListId(0),
             refused: None,
-            debounce: Debounce::default(),
+            debounce: Timer::default(),
             size_stale: false,
             viewport: Viewport::default(),
             downloads: Vec::new(),
@@ -702,13 +710,14 @@ impl QueryView {
 
     /// The question on the screen.
     pub fn asked(&self) -> Option<Question> {
-        self.asked.map(|asked| asked.question)
+        self.asked.as_ref().map(|asked| asked.question)
     }
 
     fn ask(&mut self, question: Question) {
         self.asked = Some(Asked {
             question,
             since: Instant::now(),
+            answer: Timer::default(),
         });
     }
 
@@ -721,7 +730,7 @@ impl QueryView {
 
     /// Whether the debounce deadline is set.
     pub fn typing(&self) -> bool {
-        self.debounce.typing()
+        self.debounce.is_set()
     }
 
     /// Whether the current query stopped at the prefix limit, whatever the
@@ -1099,9 +1108,11 @@ impl Finished {
 /// Whether a key press is the repeat of a key that is held down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Held {
-    /// The first press, or the app can't tell.
+    /// The first press.
     No,
     Yes,
+    /// The app can't tell.
+    Unknown,
 }
 
 /// What the app did, or the driver waited for.
@@ -1142,6 +1153,8 @@ pub enum Input {
     Close,
     /// An event of the app's that means nothing here.
     Other,
+    /// The time that an answer waited for is over.
+    AnswerDue,
     /// The debounce deadline passed.
     Deadline,
     /// An event of the current query.
@@ -1168,22 +1181,22 @@ pub enum Flow {
     Quit,
 }
 
-/// The debounce deadline: the last edit plus [`DEBOUNCE`], while set. It holds
-/// the timer, so a poll that finds it pending leaves its wake-up in place.
+/// A deadline, while set. It holds the timer, so a poll that finds it pending
+/// leaves its wake-up in place.
 #[derive(Default)]
-struct Debounce(Option<Pin<Box<Sleep>>>);
+struct Timer(Option<Pin<Box<Sleep>>>);
 
-impl Debounce {
+impl Timer {
     /// Set it afresh. Must be called inside a tokio runtime.
-    fn arm(&mut self) {
-        self.0 = Some(Box::pin(tokio::time::sleep(DEBOUNCE)));
+    fn arm(&mut self, after: Duration) {
+        self.0 = Some(Box::pin(tokio::time::sleep(after)));
     }
 
     fn clear(&mut self) {
         self.0 = None;
     }
 
-    fn typing(&self) -> bool {
+    fn is_set(&self) -> bool {
         self.0.is_some()
     }
 
@@ -1221,6 +1234,8 @@ pub struct Driver<S: PageSource> {
     tick: Interval,
     /// The last press answered a question, so its repeats do nothing.
     answered: bool,
+    /// The last key and when it came, whatever it did.
+    last_key: Option<(Key, Instant)>,
     /// Who waits for the next input, when the last poll found none.
     waker: Option<Waker>,
 }
@@ -1286,6 +1301,7 @@ impl<S: PageSource> Driver<S> {
             progress: every(PROGRESS_EVERY),
             tick: every(TICK),
             answered: false,
+            last_key: None,
             waker: None,
         };
         // Row 38: the startup glob is issued as Enter would, cursor at its end.
@@ -1380,8 +1396,14 @@ impl<S: PageSource> Driver<S> {
             progress,
             tick,
             answered: _,
+            last_key: _,
             waker: _,
         } = self;
+        if let Some(asked) = &mut app.view.asked
+            && asked.answer.poll(cx).is_ready()
+        {
+            return Poll::Ready(Input::AnswerDue);
+        }
         if app.view.debounce.poll(cx).is_ready() {
             return Poll::Ready(Input::Deadline);
         }
@@ -1434,28 +1456,49 @@ impl<S: PageSource> Driver<S> {
         self.answered || self.app.view.asked.is_some()
     }
 
+    /// Whether this key press is the repeat of a key that is held: the app says
+    /// so, or, where it can't tell, the same key came just before, or its answer
+    /// waits.
+    fn is_repeat(&mut self, key: Key, held: Held) -> bool {
+        let now = Instant::now();
+        let last = self.last_key.replace((key, now));
+        match held {
+            Held::No => false,
+            Held::Yes => true,
+            Held::Unknown => {
+                let asked = self.app.view.asked.as_ref();
+                let waits = asked.is_some_and(|asked| asked.answer.is_set());
+                last.is_some_and(|(last, at)| last == key && (waits || now - at < REPEAT_GAP))
+            }
+        }
+    }
+
     fn apply_input(&mut self, input: Input) -> Flow {
         match input {
-            Input::Key {
-                key: _,
-                held: Held::Yes,
-                selected: _,
-            } if self.drops_repeats() => {}
             Input::Key {
                 key,
                 held,
                 selected,
             } => {
+                let repeat = self.is_repeat(key, held);
+                if repeat && self.drops_repeats() {
+                    if let Some(asked) = &mut self.app.view.asked {
+                        asked.answer.clear();
+                    }
+                    return Flow::Continue;
+                }
+                let esc = self.app.view.esc_does(selected);
                 let before = Before {
-                    asked: self.app.view.asked,
-                    esc: self.app.view.esc_does(selected),
+                    asked: self.app.view.asked.take(),
+                    esc,
+                    held,
                 };
-                if held == Held::No {
+                if !repeat {
                     self.answered = false;
                 }
-                self.app.view.asked = None;
                 self.app.view.refused = None;
-                match before.asked.and_then(|asked| answers(asked.question, &key)) {
+                let asked = before.asked.as_ref();
+                match asked.and_then(|asked| answers(asked.question, &key)) {
                     Some(Answer::Quit) => return Flow::Quit,
                     Some(Answer::GoBack) => return self.back(),
                     Some(Answer::Stay) => {
@@ -1516,8 +1559,12 @@ impl<S: PageSource> Driver<S> {
                 }
             }
             Input::Viewport(viewport) => self.app.view.set_viewport(viewport),
-            Input::Close => return self.quit_or_ask(QuitBy::Window, self.app.view.asked),
+            Input::Close => {
+                let asked = self.app.view.asked.take();
+                return self.quit_or_ask(QuitBy::Window, asked, Held::No);
+            }
             Input::Other => {}
+            Input::AnswerDue => return self.answer_due(),
             Input::Deadline => {
                 self.app.view.debounce.clear();
                 let pattern = self.app.pattern.value();
@@ -1557,30 +1604,60 @@ impl<S: PageSource> Driver<S> {
         Flow::Continue
     }
 
-    /// Quit, or ask first: while a download runs, unless `asked` is that
-    /// question already, whichever way it was asked. Closing the window says
-    /// nothing to it before [`DOUBLE_CLICK`].
-    fn quit_or_ask(&mut self, by: QuitBy, asked: Option<Asked>) -> Flow {
-        if self.app.view.live_downloads() == 0 {
-            return Flow::Quit;
-        }
-        match asked {
-            Some(Asked {
-                question: Question::Quit(_),
-                since,
-            }) => match by {
-                QuitBy::Window if since.elapsed() < DOUBLE_CLICK => Flow::Continue,
-                QuitBy::Window | QuitBy::Key => Flow::Quit,
-            },
-            Some(Asked {
-                question: Question::ClearMarks | Question::Leave,
-                since: _,
-            })
-            | None => {
-                self.app.view.ask(Question::Quit(by));
+    /// The key that asked `asked` came again, which says yes: at once, or, where it
+    /// may be held, once [`REPEAT_GAP`] has passed without another.
+    fn again(&mut self, mut asked: Asked, held: Held) -> Flow {
+        match held {
+            Held::No => self.say_yes(asked.question),
+            // A repeat never comes here: it does nothing while a question is up.
+            Held::Unknown | Held::Yes => {
+                asked.answer.arm(REPEAT_GAP);
+                self.app.view.asked = Some(asked);
                 Flow::Continue
             }
         }
+    }
+
+    /// An answer has waited for long enough.
+    fn answer_due(&mut self) -> Flow {
+        match self.app.view.asked.take() {
+            Some(asked) => self.say_yes(asked.question),
+            None => Flow::Continue,
+        }
+    }
+
+    /// What a yes to `question` does.
+    fn say_yes(&mut self, question: Question) -> Flow {
+        match question {
+            Question::Quit(_) => Flow::Quit,
+            Question::ClearMarks => {
+                self.app.view.marks.clear();
+                Flow::Continue
+            }
+            Question::Leave => self.back(),
+        }
+    }
+
+    /// `q` or closing the window: quit, or ask first while a download runs. With that
+    /// question up already, whichever way it was asked, it says yes. `q`'s own may be
+    /// `q` that is held, and closing says nothing to it before [`DOUBLE_CLICK`].
+    fn quit_or_ask(&mut self, by: QuitBy, asked: Option<Asked>, held: Held) -> Flow {
+        if self.app.view.live_downloads() == 0 {
+            return Flow::Quit;
+        }
+        if let Some(asked) = asked {
+            match (asked.question, by) {
+                (Question::Quit(QuitBy::Key), QuitBy::Key) => return self.again(asked, held),
+                (Question::Quit(_), QuitBy::Window) if asked.since.elapsed() < DOUBLE_CLICK => {
+                    self.app.view.asked = Some(asked);
+                    return Flow::Continue;
+                }
+                (Question::Quit(_), _) => return self.say_yes(asked.question),
+                (Question::ClearMarks | Question::Leave, _) => {}
+            }
+        }
+        self.app.view.ask(Question::Quit(by));
+        Flow::Continue
     }
 
     /// Go back to the start screen, or ask first: while something is at stake.
@@ -1603,12 +1680,18 @@ impl<S: PageSource> Driver<S> {
     fn apply_outcome(&mut self, outcome: KeyOutcome, before: Before) -> Flow {
         match outcome {
             KeyOutcome::Quit(Quit::Now) => return Flow::Quit,
-            KeyOutcome::Quit(Quit::Ask) => return self.quit_or_ask(QuitBy::Key, before.asked),
+            KeyOutcome::Quit(Quit::Ask) => {
+                return self.quit_or_ask(QuitBy::Key, before.asked, before.held);
+            }
             KeyOutcome::Leave => return self.back_or_ask(),
             KeyOutcome::Mark(marking) => self.app.view.mark(marking),
             KeyOutcome::ShowMarked => self.app.view.show_marked(),
             KeyOutcome::Back => match before.esc {
-                EscDoes::Clear => self.app.view.marks.clear(),
+                EscDoes::Clear => {
+                    if let Some(asked) = before.asked {
+                        return self.again(asked, before.held);
+                    }
+                }
                 EscDoes::LeaveList => self.app.view.marked_list = None,
                 EscDoes::Ask => self.app.view.ask(Question::ClearMarks),
                 // The press has taken it away already.
@@ -1622,7 +1705,7 @@ impl<S: PageSource> Driver<S> {
             KeyOutcome::Recall => {
                 if let Some(glob) = self.app.view.take_selected_glob() {
                     self.app.pattern.replace(glob);
-                    self.app.view.debounce.arm();
+                    self.app.view.debounce.arm(DEBOUNCE);
                 }
             }
             KeyOutcome::Rerun => {
@@ -1690,7 +1773,7 @@ impl<S: PageSource> Driver<S> {
         if self.app.pattern.value().is_empty() {
             self.clear();
         } else {
-            self.app.view.debounce.arm();
+            self.app.view.debounce.arm(DEBOUNCE);
         }
     }
 
@@ -1736,6 +1819,7 @@ impl<S: PageSource> Driver<S> {
         let before = Before {
             asked: None,
             esc: EscDoes::Nothing,
+            held: Held::No,
         };
         self.apply_outcome(outcome, before)
     }
@@ -1868,6 +1952,7 @@ impl<S: PageSource> Driver<S> {
         let before = Before {
             asked: None,
             esc: EscDoes::Nothing,
+            held: Held::No,
         };
         self.apply_outcome(outcome, before)
     }

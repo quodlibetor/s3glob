@@ -157,7 +157,7 @@ impl<S: PageSource> Screen<S> {
                 self.selection = None;
                 self.send(driver::Input::Key {
                     key,
-                    held: driver::Held::No,
+                    held: driver::Held::Unknown,
                     selected,
                 })
             }

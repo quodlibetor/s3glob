@@ -3864,7 +3864,7 @@ with the same options while the app runs.
 `Driver::apply` is the one decider for what it does.
 
 ```text
-Input = Key { key: Key, selected: Selected }       a key press
+Input = Key { key: Key, held: Held, selected }     a key press
       | Paste(String)                              text pasted, for the box that has the keys
       | Press                                      the left button went down anywhere
       | Click(Target)                              a control or a row was clicked
@@ -3875,7 +3875,8 @@ Input = Key { key: Key, selected: Selected }       a key press
                                                    "… and N more" takes one of them
       | Close                                      the person closes the app's window
       | Other                                      an app event with no meaning here
-      | Deadline | Finished | Past | Progress | Query | StreamEnded | Tick
+      | AnswerDue | Deadline | Finished | Past | Progress | Query | StreamEnded | Tick
+Held     = No | Yes | Unknown                     the first press, a repeat, or the app can't tell
 Selected = Nothing | InPane
 Target   = Pattern | Limit | Download | Row(RowRef) | Mark(RowRef)
 Flow     = Continue | Quit
@@ -3900,8 +3901,10 @@ among its arguments.
   rest. `Modifiers` has Shift, Ctrl, Alt, Super, Meta and Hyper, since the
   line edits match modifiers exactly.
 - A key release is no `Key`. The TUI's function drops the repeats that a
-  terminal marks too, and *A key acts once* is its rule. The GUI sends a
-  repeat as a `Key` that is `Held`.
+  terminal marks too, and *A key acts once* is its rule. But most terminals send a
+  repeat as a press, so each of its keys is `Held::Unknown`. The GUI sends a repeat as
+  `Held::Yes` and a press as `Held::No`, but for X11, where gpui marks no repeat and
+  each key is `Unknown`.
 - `Selected::InPane` says that the app holds a selection of a pane's text (in the
   TUI, a `Selection`), a press or a drag still in progress included, which Esc
   takes away first (E2). The app owns that selection, and drops it itself.
@@ -4096,8 +4099,8 @@ borrows the entity for one poll at a time.
 
 Four things follow from polling and not awaiting:
 
-- **Timers outlive a poll.** `Debounce` owns the deadline's `Sleep` and is the
-  only thing that knows of a deadline: `arm`, `clear`, `typing` (what
+- **Timers outlive a poll.** `Timer` owns the deadline's `Sleep` and is the
+  only thing that knows of a deadline: `arm`, `clear`, `is_set` (what
   `QueryView::typing` asks) and `poll`. `sleep_until`, rebuilt each pass, would
   lose its wake-up when a poll that left it pending returned.
 - **`apply` wakes the waker the last poll left.** A key that arms the
@@ -5688,6 +5691,7 @@ feature adds crates.
 | How high a GUI list's items are | `draw::item_height` |
 | Whether the app may end now or must ask first, and whether closing again is an answer yet | `Driver::quit_or_ask`, for `q` and `Close` |
 | Whether a held key's repeat does anything | `Driver::apply`, for what `Held` says; before it, in a window, `page::route`, with `Wires::pressed`: one that was pressed for another screen is dropped |
+| Whether a key that may be a repeat is one, and when an answer by the key that asked acts | `Driver::is_repeat` and `Driver::again` |
 | Whether hints are shown | `status::current_hints` |
 | Which key answers that question, and how | `input::answers` |
 | What a stop signal does to the process | `stop::StopSignals`, for both apps |
@@ -5695,7 +5699,7 @@ feature adds crates.
 | Which row a click means, and whether it is still there | `App`, which makes each `RowRef` and resolves it |
 | Which core event comes first | `Driver::poll_input` |
 | Whether a text changed | `Applied`, from `LineBox::apply` and `act` |
-| Whether a deadline is set, and when it has passed | `Debounce` |
+| Whether a deadline is set, and when it has passed | `Timer` |
 | What a line gives up to fit | `status::fitted`, over the app's `Fit` |
 
 | Invariant | Enforced by |
@@ -5721,6 +5725,7 @@ feature adds crates.
 | A GUI frame makes only the rows in view | `only_the_rows_in_view_are_drawn`, with 100,000 |
 | Every way out of the GUI that the process outlives leaves no unfinished file, and the query log whole, unless a disk outlasts `STOP_WAIT` | `every_way_out_leaves_whole_files_and_the_log` |
 | No question is answered by the act that asked it: a held key, a double click on the close button | `no_question_is_answered_by_the_act_that_asked_it`; from gpui's events `a_held_key_asks_and_never_answers` |
+| Nor, where a repeat looks like a press, by a key that is held | `a_held_key_that_looks_like_presses_answers_nothing`, `an_answer_that_waits_goes_with_its_question` |
 | While a question is up there are no hints, and the GUI's lists keep their room | `a_question_takes_the_hints_away`, `asking_brings_the_window_forward_and_moves_nothing` |
 | A stop signal reaches the GUI, connected or not, and is the reason it gives | `a_stop_signal_ends_the_app_and_is_its_reason`; what `StopSignals` does to a process, `tests/tui_pty.rs` on the TUI |
 
@@ -6500,7 +6505,7 @@ needs no row and no reason. The wheel is no difference: in both it leaves the se
 | `C-k` in a text box | fills the kill buffer | also copies what it took |
 | Going back to the start screen | Ctrl-O, or a click on the status frame's border | a button beside the pattern box; its key is Ctrl-O, and on macOS Cmd-O, by a menu |
 | Closing the window | no such thing; the terminal's end stops downloads | asks while a download runs, as `q` does |
-| A held key while a question is up | answers it: most terminals send a repeat as a press, and one that tells them apart has its repeats dropped | does nothing. gpui can't tell a repeat under X11, so there it answers too |
+| A held key while a question is up | does nothing. An answer by the key that asked takes 100 ms, since a terminal's repeat looks like a press (*Focus, `d`, `x` and `q`*) | does nothing, and a second press answers at once, but under X11 it is as in a terminal |
 | A key held as the start screen becomes another | acts there, since a repeat is a press | does nothing until a key is pressed, but under X11 it acts, for the same reason |
 | What the start screen says | "↓: recent"; a helper "may ask you for something" | in the box also "click: open one", but for a refusal that names a control; on an option with choices also "q quit"; a helper "may open a window or a browser page" |
 | A row of the start screen under the mouse | nothing shows it | outlined |
@@ -7216,7 +7221,7 @@ or `ParseError { message }`, mapped from `TerminalStatus` field by
 field. The status's `limit` is not mapped: for the current query its
 `LimitReached` event has already put the `LimitBox` in its phase, the
 one place the view keeps it. The debounce deadline is a second,
-independent part of the state: a `Debounce`, set by an edit and
+independent part of the state: a `Timer`, set by an edit and
 cleared by issuing, by Enter and by an edit that empties the pattern.
 
 **Finishing.** Every handle is finished: a superseded or emptied query's
@@ -7305,6 +7310,7 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 42 | any | `OpenSheetForEntry` | the history is empty | nothing | unchanged | `recall_and_rerun_on_an_empty_history_do_nothing` |
 | 43 | any | `StartDownload`, `CancelDownloads`, progress frame | — | D1, D6 or D8, and D3 to D7 (*Downloading § A download's lifecycle*); no query effect | unchanged | those rows' |
 | 44 | any | `Quit(Ask)` | a download is live and the question is not asked | asks it; the next key press of any other outcome, a press of the left button anywhere, or the last live download ending, withdraws it. `n` only withdraws it | unchanged | `q_asks_before_stopping_a_download_and_ctrl_c_does_not`; `n_and_esc_stay_and_change_nothing` |
+| 44a | any | the same, by `q` again, where a repeat looks like a press | the question is asked by `q` | waits for `REPEAT_GAP`, then as row 27 (*Downloading § Focus, `d`, `x` and `q`*) | unchanged | `a_held_key_that_looks_like_presses_answers_nothing` |
 | 45 | any | `Mark(m)` | — | K1 to K4 (*Marking files*); no query effect | unchanged | `mark_table_is_exhaustive` and the tests named there; `marks_and_esc_change_no_query` |
 | 46 | any | `ShowMarked` | (the Marked entry is selected) | shows the marked list; no query effect | unchanged | `the_marked_list_shows_unmarked_files_until_it_is_left`; `marks_and_esc_change_no_query` |
 | 47 | any | `Back` | — | what `QueryView::esc_does` answered, E1 to E5 (*Marking files*); no query effect | unchanged | `esc_table_is_exhaustive`; `marks_and_esc_change_no_query` |
@@ -8976,9 +8982,40 @@ themselves, and the core stops both:
 - *A held key.* `Input::Key` says whether it is a repeat (`Held`). While any
   question is up a repeat does nothing, Esc's to "clear marks?" included. The press
   that answers a question is over too: until the next press its repeats do nothing,
-  so a held `n` types nothing and a held Esc closes no sheet.
+  so a held `n` types nothing and a held Esc closes no sheet. Where the app can't tell
+  (`Held::Unknown`), the driver finds out by the time between presses, as below.
 - *A double click on the close button.* `Close` says yes only `DOUBLE_CLICK`, 500
   ms, or more after the question came up. Before that it does nothing.
+
+**An answer by the key that asked waits, where a repeat looks like a press.** Esc
+answers `ClearMarks` and `q` answers its own `Quit`, and those are the keys that asked.
+Held down, a key comes again after the keyboard's delay (some 200 to 700 ms) and then
+every 30 to 50 ms. Its first repeat looks just like a second press, and only the next
+one tells the two apart. So with `Held::Unknown`:
+
+| A question is up, and this comes | Then |
+| --- | --- |
+| the key that asked it, `REPEAT_GAP` (100 ms) or more after the last press of that key | the answer waits `REPEAT_GAP`, and the question stays up |
+| the same key while its answer waits, or less than `REPEAT_GAP` after that key's last press, whatever that one did | it is held: an answer that waits is dropped, and the question stays |
+| nothing, until the time is over (`Input::AnswerDue`) | the answer acts |
+| another key, a press of the mouse, a changed text | what it does as ever. A question that it withdraws or replaces takes the answer that waits with it |
+| the end of what the question is about | the question goes, and the answer with it |
+
+- The answer that waits is `Asked`'s own (`Asked::answer`), so there is none without its
+  question. Its deadline is a `Timer`, as the debounce's is, and the first that
+  `Driver::poll_input` looks at.
+- `Held::No` answers at once: two presses are two presses there.
+- `q` under closing's question answers at once too: it is not what asked. Nothing else
+  that answers can be a repeat of what asked: `y` and `n` ask nothing, Ctrl-O asks
+  `Leave` again, and Ctrl-C asks nothing.
+- What remains. A held key answers when its second repeat comes `REPEAT_GAP` or more
+  after its first, or never: from a keyboard set to repeat so slowly, over a slow link
+  (SSH) that spreads the repeats, or if the key is let go between the two. Under X11 it
+  can also answer when the window's thread stalls for that long and an input method has
+  the keys: each goes to it and back, and the deadline can be seen meanwhile. Without
+  one gpui takes all the keys that wait after each frame and each task, so before the
+  deadline, and in a terminal the loop looks at the keys first. And the first repeat of a held `n` or Esc, the answers that
+  lose nothing, does what a press does then.
 
 **While a question is up there are no key hints** (`status::current_hints`), in
 either app: the question names its own keys, and Esc and typing don't do what the
@@ -9939,7 +9976,8 @@ order (`Driver::poll_input`):
 1. `Stops`: a stop signal, or the terminal's input having ended (*The
    terminal § Ending without a key*);
 2. the terminal, through `Reader`;
-3. the debounce deadline, `Debounce`, only while it is set;
+3. the deadline of an answer that waits, then the debounce's, each a `Timer`, only
+   while it is set;
 4. `finishing.next()`, only while it is non-empty, then the past queries, once,
    when the query log has been read (*History § History across runs*);
 5. the progress clock, every 100 ms, only while a download is live
@@ -10636,7 +10674,7 @@ core*), here `app::…`, and its `stop`, the stop signals; what needs the termin
   `show`, `window`, `moved`, `select`, `scrolled` and `off_screen`. Pure, with no ratatui
   types, so its property test needs no terminal.
 - `app::driver`: `Driver`, the session, the current and finishing
-  queries; `poll_input`, `next_input` and `apply`; `Debounce`; and `QueryView` (`Phase`, `Rows` with
+  queries; `poll_input`, `next_input` and `apply`; `Timer`; and `QueryView` (`Phase`, `Rows` with
   their scroll, the history snapshot with its
   scroll and selected entry, the marks and the marked list, the question asked,
   the panes' heights, the

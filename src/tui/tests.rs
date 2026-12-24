@@ -14,6 +14,7 @@ mod start;
 mod wheel;
 
 use std::io;
+use std::time::Duration;
 
 use aws_sdk_s3::primitives::DateTime;
 use futures::FutureExt as _;
@@ -269,7 +270,23 @@ impl<S: PageSource> Drive for Harness<S> {
     }
 }
 
+/// A person's second press of a key comes about this long after the first.
+const SECOND_PRESS: Duration = Duration::from_millis(200);
+
 impl<S: PageSource> Harness<S> {
+    /// Press the key that asked the question again, and wait until that answers.
+    async fn press_again(&mut self, code: KeyCode) -> Flow {
+        tokio::time::advance(SECOND_PRESS).await;
+        self.key(code);
+        loop {
+            let Step { input, flow } = self.step().await;
+            if input == "answer_due" {
+                return flow;
+            }
+            assert_eq!(flow, Flow::Continue, "{input}");
+        }
+    }
+
     fn send(&self, event: Event) {
         self.keys.unbounded_send(Ok(event)).unwrap();
     }

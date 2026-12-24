@@ -9,6 +9,7 @@
 
 mod back;
 mod download;
+mod held;
 mod marks;
 mod past;
 mod start;
@@ -1470,6 +1471,7 @@ enum Case {
     Viewport,
     Other,
     Mouse,
+    AnswerDue,
     DeadlineSamePattern,
     DeadlineOtherPattern,
     MatchesRowsOwnedByAnother,
@@ -1577,6 +1579,7 @@ fn input_cases(input: &Input) -> Vec<Case> {
         Input::Close => vec![Case::CloseQuits, Case::CloseAsks],
         Input::Viewport(_) => vec![Case::Viewport],
         Input::Other => vec![Case::Other],
+        Input::AnswerDue => vec![Case::AnswerDue],
         Input::Deadline => vec![Case::DeadlineSamePattern, Case::DeadlineOtherPattern],
         Input::Query(event) => match event {
             QueryEvent::Matches(_) => vec![
@@ -1623,6 +1626,7 @@ fn sample_inputs() -> Vec<Input> {
         Input::Close,
         Input::Viewport(Viewport::default()),
         Input::Other,
+        Input::AnswerDue,
         Input::Deadline,
         Input::Query(QueryEvent::Matches(Vec::new())),
         Input::Query(QueryEvent::ListingFailed {
@@ -1929,6 +1933,11 @@ fn classified() -> Vec<(PhaseKind, Case, &'static str)> {
     for case in [C::CloseQuits, C::CloseAsks] {
         each(&all, case, "closing_the_window_asks_what_q_asks");
     }
+    each(
+        &all,
+        C::AnswerDue,
+        "a_held_key_that_looks_like_presses_answers_nothing",
+    );
     each(&all, C::Quit, "ctrl_c_quits_from_the_download_button");
     table
 }

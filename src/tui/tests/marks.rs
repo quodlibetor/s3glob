@@ -338,7 +338,7 @@ async fn esc_asks_before_it_clears_the_marks() {
     }
     h.until_ended().await;
     assert_eq!(h.says(), ASKED);
-    h.press(KeyCode::Esc).await;
+    h.press_again(KeyCode::Esc).await;
     assert_eq!((h.marked().len(), h.border().as_str()), (0, ""));
     h.press(KeyCode::Esc).await;
     assert_eq!(h.app().view().asked(), None, "nothing is left to clear");
@@ -654,7 +654,7 @@ async fn a_marked_download_lives_on_the_marked_entry() {
     // Cleared, the entry stays, since it is where they are followed.
     h.focus_on(Focus::Results).await;
     h.press(KeyCode::Esc).await;
-    h.press(KeyCode::Esc).await;
+    h.press_again(KeyCode::Esc).await;
     assert_eq!(h.first_entry(), ["Marked: no files", "✓ saved 3 files"]);
 
     // One fails.

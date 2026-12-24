@@ -481,6 +481,15 @@ fn route_of_press<P: Page>(page: &P, stroke: &Keystroke, os: OperatingSystem, cx
     }
 }
 
+/// Whether a key that gpui calls held, or doesn't, is: under X11 it calls none so.
+fn held_of(is_held: bool, compositor: &str) -> Held {
+    match (is_held, compositor) {
+        (true, _) => Held::Yes,
+        (false, "X11") => Held::Unknown,
+        (false, _) => Held::No,
+    }
+}
+
 /// Do what the route of a key says. A key that is let through comes here too,
 /// and nothing is done.
 fn on_key_down<P: Page>(
@@ -494,11 +503,11 @@ fn on_key_down<P: Page>(
         is_held,
         prefer_character_input: _,
     } = event;
-    let held = if *is_held { Held::Yes } else { Held::No };
+    let held = held_of(*is_held, cx.compositor_name());
     let os = cx.platform_info().os;
     // An error is that the page is gone.
     let Ok(route) = this.read_with(cx, |this, cx| {
-        if held == Held::No {
+        if held != Held::Yes {
             this.wires().pressed.set(true);
         }
         route(this, stroke, held, os, cx)
@@ -565,4 +574,22 @@ pub fn from_outside<P: Page>(
         window.focus(&this.wires().focus, cx);
         act(this, window, cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The names are gpui's own for its clients.
+    #[test]
+    fn only_x11_does_not_tell_a_repeat_from_a_press() {
+        for (is_held, compositor, held) in [
+            (false, "X11", Held::Unknown),
+            (false, "Wayland", Held::No),
+            (false, "", Held::No),
+            (true, "Wayland", Held::Yes),
+        ] {
+            assert_eq!(held_of(is_held, compositor), held, "{compositor}");
+        }
+    }
 }

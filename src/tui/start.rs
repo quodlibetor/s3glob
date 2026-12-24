@@ -247,7 +247,7 @@ impl StartScreen {
                     self.pressed = None;
                     start::Input::Key {
                         key,
-                        held: Held::No,
+                        held: Held::Unknown,
                     }
                 }
                 None => start::Input::Other,
