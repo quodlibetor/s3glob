@@ -1,6 +1,7 @@
 //! The window. It holds the [`StartScreen`], which opens the bucket that the
-//! app was given at once, or lets the person choose one. Once a bucket is open
-//! it holds the [`Screen`].
+//! app was given at once, or lets the person choose one. While a bucket is open
+//! it holds the [`Screen`], and a new [`StartScreen`] once the person goes back
+//! from it.
 
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -13,9 +14,8 @@ use gpui::{
     ParentElement as _, Render, Styled as _, Subscription, Task, Window, actions, div,
 };
 use gpui_component::Theme;
-use s3glob::app::start::{Start, StartConfig, StartViewport};
+use s3glob::app::start::{Kept, Opened, Start, StartConfig, StartViewport};
 use s3glob::bucket::Bucket;
-use s3glob::connect::Connected;
 use s3glob::options::GlobalOpts;
 use s3glob::retry::Retrier;
 use s3glob::session::{Clock, WallClock};
@@ -97,12 +97,9 @@ impl<F: Future> Future for Entered<F> {
     }
 }
 
-/// The app over the bucket.
-fn open(connected: Connected, host: Host, window: &mut Window, cx: &mut Context<Shell>) -> State {
-    let clock: Arc<dyn Clock> = Arc::new(WallClock);
-    let config = connected.into_config(Arc::clone(&clock), keymap(cx.platform_info().os));
-    State::Open(cx.new(|cx| Screen::new(config, clock, host, Feed::Loop, window, cx)))
-}
+/// Makes the start screen after a bucket, with this text in its box:
+/// [`Start::again`]. It is called with the runtime entered.
+pub type Again = Box<dyn Fn(Kept, String) -> Start>;
 
 enum State {
     Start(Entity<StartScreen>),
@@ -112,6 +109,9 @@ enum State {
 pub struct Shell {
     state: State,
     host: Host,
+    /// What the searches' ages on the start screen are counted to.
+    clock: Arc<dyn Clock>,
+    again: Again,
     /// Waits for a stop signal.
     _stopping: Task<()>,
     _subscriptions: [Subscription; 1],
@@ -124,6 +124,8 @@ actions!(
         Quit,
         /// Close the window, and so end the app: Cmd-W's name for it.
         Close,
+        /// Go back from an open bucket to the start screen.
+        OpenAnother,
         Hide,
         Minimize
     ]
@@ -154,34 +156,23 @@ impl Shell {
             };
             Start::new(config, StartViewport::default())
         };
-        Self::choosing(start, Arc::new(WallClock), stopped, host, window, cx)
+        let again = |kept, text| Start::again(kept, text, StartViewport::default());
+        let again = Box::new(again);
+        Self::choosing(start, again, Arc::new(WallClock), stopped, host, window, cx)
     }
 
     /// The window on this start screen, and after. Once `stopped` is ready the
     /// app ends without a question.
     pub(crate) fn choosing(
         start: Start,
+        again: Again,
         clock: Arc<dyn Clock>,
         stopped: impl Future<Output = StopSignal> + 'static,
         host: Host,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (this, of_screen) = (cx.weak_entity(), host.clone());
-        let open = move |connected, window: &mut Window, cx: &mut App| {
-            let (this, host) = (this.clone(), of_screen.clone());
-            // Afterwards: the start screen is being updated, and goes with it.
-            window.defer(cx, move |window, cx| {
-                // An error is that the window has closed.
-                let _ = this.update(cx, |this, cx| {
-                    this.state = open(connected, host, window, cx);
-                    cx.notify();
-                });
-            });
-        };
-        let of_screen = host.clone();
-        let start =
-            cx.new(|cx| StartScreen::new(start, clock, of_screen, Box::new(open), window, cx));
+        let state = Self::start(start, Arc::clone(&clock), host.clone(), window, cx);
         let stopping = cx.spawn_in(window, async move |this, cx| {
             let signal = stopped.await;
             // An error is that the window has closed, and the app is ending.
@@ -200,8 +191,10 @@ impl Shell {
             Self::add_menu(window, cx);
         }
         Shell {
-            state: State::Start(start),
+            state,
             host,
+            clock,
+            again,
             _stopping: stopping,
             _subscriptions: [cx.observe_window_appearance(window, |_, window, cx| {
                 Theme::sync_system_appearance(Some(window), cx);
@@ -209,25 +202,79 @@ impl Shell {
         }
     }
 
-    /// The menus of a Mac app. Without them Cmd-Q, Cmd-W, Cmd-H and Cmd-M do
-    /// nothing.
+    /// The window with this start screen in it.
+    fn start(
+        start: Start,
+        clock: Arc<dyn Clock>,
+        host: Host,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> State {
+        let this = cx.weak_entity();
+        let open = move |opened, window: &mut Window, cx: &mut App| {
+            let this = this.clone();
+            // Afterwards: the start screen is being updated, and goes with it.
+            window.defer(cx, move |window, cx| {
+                // An error is that the window has closed.
+                let _ = this.update(cx, |this, cx| this.open(opened, window, cx));
+            });
+        };
+        State::Start(cx.new(|cx| StartScreen::new(start, clock, host, Box::new(open), window, cx)))
+    }
+
+    /// Show the bucket that answered, until the person goes back from it.
+    fn open(&mut self, opened: Opened, window: &mut Window, cx: &mut Context<Self>) {
+        let Opened { connected, kept } = opened;
+        let this = cx.weak_entity();
+        let back = move |text, window: &mut Window, cx: &mut App| {
+            // An error is that the window has closed.
+            let _ = this.update(cx, |this, cx| this.choose_again(kept, text, window, cx));
+        };
+        let clock: Arc<dyn Clock> = Arc::new(WallClock);
+        let config = connected.into_config(Arc::clone(&clock), keymap(cx.platform_info().os));
+        let (host, back) = (self.host.clone(), Box::new(back));
+        let screen = cx.new(|cx| Screen::new(config, clock, host, back, Feed::Loop, window, cx));
+        self.state = State::Open(screen);
+        cx.notify();
+    }
+
+    /// Show the start screen after a bucket, which has been closed.
+    fn choose_again(
+        &mut self,
+        kept: Kept,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start = {
+            let _entered = self.host.runtime.enter();
+            (self.again)(kept, text)
+        };
+        let (clock, host) = (Arc::clone(&self.clock), self.host.clone());
+        self.state = Self::start(start, clock, host, window, cx);
+        cx.notify();
+    }
+
+    /// The menus of a Mac app. Without them Cmd-O, Cmd-Q, Cmd-W, Cmd-H and Cmd-M
+    /// do nothing.
     fn add_menu(window: &Window, cx: &mut Context<Self>) {
         let (window, this) = (window.window_handle(), cx.weak_entity());
-        let close = move |cx: &mut App| {
+        let act = move |act: fn(&Self, &mut Window, &mut Context<Self>), cx: &mut App| {
             let this = this.clone();
             // The window may be the one that is passing the action on.
             cx.defer(move |cx| {
                 // An error is that the window is gone, and the app with it.
                 let _ = window.update(cx, |_, window, cx| {
-                    this.update(cx, |this, cx| this.close(window, cx))
+                    this.update(cx, |this, cx| act(this, window, cx))
                 });
             });
         };
-        App::on_action(cx, {
-            let close = close.clone();
-            move |_: &Quit, cx: &mut App| close(cx)
+        let (quit, close, back) = (act.clone(), act.clone(), act);
+        App::on_action(cx, move |_: &Quit, cx: &mut App| quit(Self::close, cx));
+        App::on_action(cx, move |_: &Close, cx: &mut App| close(Self::close, cx));
+        App::on_action(cx, move |_: &OpenAnother, cx: &mut App| {
+            back(Self::go_back, cx);
         });
-        App::on_action(cx, move |_: &Close, cx: &mut App| close(cx));
         App::on_action(cx, |_: &Hide, cx: &mut App| cx.hide());
         App::on_action(cx, move |_: &Minimize, cx: &mut App| {
             cx.defer(move |cx| {
@@ -237,6 +284,7 @@ impl Shell {
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-w", Close, None),
+            KeyBinding::new("cmd-o", OpenAnother, None),
             KeyBinding::new("cmd-h", Hide, None),
             KeyBinding::new("cmd-m", Minimize, None),
         ]);
@@ -246,6 +294,7 @@ impl Shell {
                 MenuItem::separator(),
                 MenuItem::action("Quit s3glob", Quit),
             ]),
+            Menu::new("File").items([MenuItem::action("Open Another Bucket…", OpenAnother)]),
             Menu::new("Window").items([
                 MenuItem::action("Minimize", Minimize),
                 MenuItem::action("Close", Close),
@@ -258,6 +307,17 @@ impl Shell {
         match &self.state {
             State::Start(screen) => page::close(&screen.downgrade(), window, cx),
             State::Open(screen) => page::close(&screen.downgrade(), window, cx),
+        }
+    }
+
+    /// Go back from the open bucket, as its button does. On the start screen this
+    /// does nothing.
+    fn go_back(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.state {
+            State::Start(_) => {}
+            State::Open(screen) => {
+                page::from_outside(&screen.downgrade(), window, cx, Screen::go_back);
+            }
         }
     }
 }
@@ -279,6 +339,14 @@ impl Shell {
         match &self.state {
             State::Start(screen) => Some(screen.clone()),
             State::Open(_) => None,
+        }
+    }
+
+    /// The bucket's, while one is open.
+    pub(crate) fn bucket_screen(&self) -> Option<Entity<Screen<Bucket>>> {
+        match &self.state {
+            State::Start(_) => None,
+            State::Open(screen) => Some(screen.clone()),
         }
     }
 }

@@ -10,7 +10,9 @@ use s3glob::app::line_edit::Keymap;
 use s3glob::app::start::{
     Field as Setting, Input as StartInput, Start, StartBox, StartFocus, StartViewport, Target,
 };
-use s3glob::app::testing::{Attempted, LOG, START_NOW, StartProbe, at, count_of_refusals, start};
+use s3glob::app::testing::{
+    Attempted, LOG, START_NOW, StartProbe, at, count_of_refusals, start, start_again, start_given,
+};
 use s3glob::session::ListedAt;
 
 use super::text::{SYSTEMS, struck};
@@ -21,7 +23,7 @@ use crate::text_box::TextBox;
 mod choices;
 mod options;
 
-const LINUX: OperatingSystem = OperatingSystem::Linux;
+pub(super) const LINUX: OperatingSystem = OperatingSystem::Linux;
 const PROFILES: [&str; 2] = ["company-production-administrator", "work"];
 /// The second of [`LOG`], and the text of its row.
 const GOES: &str = "noaa-goes16/ABI-L1b-RadC/2026/001/*/OR_ABI-L1b-RadC-M6C01_G16*.nc";
@@ -35,17 +37,30 @@ impl Clock for Then {
 }
 
 /// A window on the start screen, whose attempts to connect end as the test says.
-struct Choosing {
-    cx: VisualTestContext,
-    shell: Entity<Shell>,
-    exits: Exits,
-    probe: StartProbe,
+pub(super) struct Choosing {
+    pub(super) cx: VisualTestContext,
+    pub(super) shell: Entity<Shell>,
+    pub(super) exits: Exits,
+    pub(super) probe: StartProbe,
+    /// Of the start screens that came after a bucket, the last one first.
+    pub(super) probes: Rc<RefCell<Vec<StartProbe>>>,
     os: OperatingSystem,
 }
 
 /// One that has read [`LOG`] and [`PROFILES`].
 async fn choosing() -> Choosing {
     with(LINUX, Some(LOG), false, pending()).await
+}
+
+/// One that was given the bucket `bkt`, and is opening it.
+pub(super) fn given(os: OperatingSystem) -> Choosing {
+    given_the(os, "bkt")
+}
+
+/// As [`given`], with this argument.
+pub(super) fn given_the(os: OperatingSystem, argument: &str) -> Choosing {
+    let (start, probe) = start_given(argument, keymap(os), StartViewport::default());
+    window_on(start, probe, os, pending())
 }
 
 /// One that has read this log, or keeps no history.
@@ -64,14 +79,33 @@ async fn with(
     probe
         .read(&mut start, log.unwrap_or_default(), &PROFILES)
         .await;
+    window_on(start, probe, os, stopped)
+}
+
+/// One on this start screen, `probe` being its own. One after a bucket has its
+/// own too, and keeps a history that it hasn't read.
+fn window_on(
+    start: Start,
+    probe: StartProbe,
+    os: OperatingSystem,
+    stopped: impl Future<Output = StopSignal> + 'static,
+) -> Choosing {
     let (host, exits) = host(Handle::current());
     let mut cx = TestAppContext::single();
     cx.executor().allow_parking();
     on(&mut cx, os);
     cx.update(gpui_component::init);
+    let probes = Rc::new(RefCell::new(Vec::new()));
+    let made = Rc::clone(&probes);
+    let again = move |kept, text| {
+        let (start, probe) = start_again(kept, text, true, StartViewport::default());
+        made.borrow_mut().insert(0, probe);
+        start
+    };
     let mut opened = None;
     let window = cx.add_window(|window, cx| {
-        let shell = cx.new(|cx| Shell::choosing(start, Arc::new(Then), stopped, host, window, cx));
+        let (again, clock) = (Box::new(again), Arc::new(Then));
+        let shell = cx.new(|cx| Shell::choosing(start, again, clock, stopped, host, window, cx));
         opened = Some(shell.clone());
         Root::new(shell, window, cx)
     });
@@ -85,12 +119,13 @@ async fn with(
         shell: opened.unwrap(),
         exits,
         probe,
+        probes,
         os,
     }
 }
 
 impl Choosing {
-    fn screen(&mut self) -> Entity<StartScreen> {
+    pub(super) fn screen(&mut self) -> Entity<StartScreen> {
         let screen = self
             .shell
             .read_with(&self.cx, |shell, _| shell.start_screen());
@@ -102,7 +137,7 @@ impl Choosing {
         screen.read_with(&self.cx, |screen, _| read(screen.start()))
     }
 
-    fn text(&mut self) -> String {
+    pub(super) fn text(&mut self) -> String {
         self.state(|start| start.text().value().to_owned())
     }
 
@@ -125,22 +160,22 @@ impl Choosing {
     }
 
     /// The lines of the foot, the hints last.
-    fn foot(&mut self) -> Vec<String> {
+    pub(super) fn foot(&mut self) -> Vec<String> {
         Seen::of(&mut self.cx).lines_in("status")
     }
 
-    fn strike(&mut self, strokes: &str) {
+    pub(super) fn strike(&mut self, strokes: &str) {
         let window = self.cx.window_handle();
         for stroke in strokes.split(' ') {
             self.cx.dispatch_keystroke(window, struck(stroke));
         }
     }
 
-    fn hold(&mut self, stroke: &str) -> bool {
+    pub(super) fn hold(&mut self, stroke: &str) -> bool {
         takes_held(&mut self.cx, self.os, struck(stroke), true)
     }
 
-    fn place(&mut self, selector: &'static str) -> Point<Pixels> {
+    pub(super) fn place(&mut self, selector: &'static str) -> Point<Pixels> {
         let bounds = self.cx.debug_bounds(selector);
         bounds.unwrap_or_else(|| panic!("no {selector}")).center()
     }
@@ -167,7 +202,7 @@ impl Choosing {
         self.cx.run_until_parked();
     }
 
-    fn click_nth(&mut self, at: Point<Pixels>, count: usize) {
+    pub(super) fn click_nth(&mut self, at: Point<Pixels>, count: usize) {
         self.down_nth(at, count);
         self.up(at, MouseButton::Left);
     }
@@ -194,12 +229,12 @@ impl Choosing {
     }
 
     /// The attempt that has begun, if one has.
-    fn attempted(&mut self) -> Option<Attempted> {
+    pub(super) fn attempted(&mut self) -> Option<Attempted> {
         self.cx.run_until_parked();
         self.probe.attempted()
     }
 
-    fn begun(&mut self) -> Attempted {
+    pub(super) fn begun(&mut self) -> Attempted {
         self.attempted().expect("a bucket is being opened")
     }
 
@@ -572,7 +607,8 @@ async fn a_double_click_stays_with_the_page_it_began_on() {
     assert!(!window.state(Start::is_connecting));
 }
 
-/// A click that comes as the bucket opens is not on Download.
+/// A click that comes as the bucket opens is not on Download or Back, and one that
+/// comes as it closes opens nothing.
 #[tokio::test(start_paused = true)]
 async fn nothing_that_starts_lies_under_the_button() {
     let mut window = choosing().await;
@@ -591,6 +627,11 @@ async fn nothing_that_starts_lies_under_the_button() {
                 !button.intersects(&download),
                 "{width}: {button:?} {download:?}"
             );
+            let back = limited.at("back");
+            for starts in ["open", "searches"] {
+                let starts = window.cx.debug_bounds(starts).unwrap();
+                assert!(!back.intersects(&starts), "{width}: {back:?} {starts:?}");
+            }
         }
     }
 }

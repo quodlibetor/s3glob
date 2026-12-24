@@ -11,8 +11,9 @@ use s3glob::app::driver::Held;
 use s3glob::app::key::Key;
 use s3glob::app::line_edit::LineBox;
 use s3glob::app::scroll::Scroll;
-use s3glob::app::start::{Field, Flow, Input, Start, StartBox, StartFocus, StartViewport, Target};
-use s3glob::connect::Connected;
+use s3glob::app::start::{
+    Field, Flow, Input, Opened, Start, StartBox, StartFocus, StartViewport, Target,
+};
 use s3glob::session::Clock;
 
 use crate::choices::ChoiceList;
@@ -24,7 +25,7 @@ use crate::shell::{Exit, Host};
 use crate::text_box::{Content, TextBox};
 
 /// Told the bucket that opened, once the screen is done.
-pub type Open = Box<dyn Fn(Connected, &mut Window, &mut gpui::App)>;
+pub type Open = Box<dyn Fn(Opened, &mut Window, &mut gpui::App)>;
 
 /// The core's list, in this room.
 struct Searches<'a> {
@@ -73,6 +74,7 @@ impl StartScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        window.set_window_title("s3glob");
         let mut choices = ChoiceList::all(window, cx);
         for list in &mut choices {
             list.follow(&start, window, cx);
@@ -123,7 +125,7 @@ impl StartScreen {
         match flow {
             Flow::Continue => {}
             Flow::Copy(text) => clipboard::write(text, cx),
-            Flow::Open(opened) => (self.open)(opened.connected, window, cx),
+            Flow::Open(opened) => (self.open)(*opened, window, cx),
             // At once: there is nothing to wait for.
             Flow::Quit => self.host.exit(Exit::Quit, cx),
             Flow::LendTerminal | Flow::Fail(_) => {

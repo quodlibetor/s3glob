@@ -2,8 +2,8 @@
 //! and `sheet`.
 //!
 //! ```text
-//! Pattern                                    Raise 100 to   100+ found
-//! [ s3://bucket/glob                       ] [ 1000          ] [ Download ]
+//!            Pattern                         Raise 100 to   100+ found
+//! [ ‹ Back ] [ s3://bucket/glob            ] [ 1000          ] [ Download ]
 //! +- Results: a/* · 3 · complete --- 1 marked -+ +- History ---------------+
 //! |  2024-01-02T03:04:05Z   1.2kB  a/b         | | a/*                     |
 //! |                                            | | 3 matches · ...         |
@@ -30,6 +30,7 @@ use gpui::{
     Toggled, UniformListScrollHandle, Window, WindowTextSystem, canvas, div, font, px,
     uniform_list,
 };
+use gpui_component::button::Button;
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::{ActiveTheme as _, Theme};
 use s3glob::app::downloads;
@@ -45,6 +46,7 @@ use s3glob::session::ListedAt;
 pub mod start;
 
 use crate::fit::{Measure, drawn};
+use crate::keys;
 use crate::screen::{Part, Room, TextBoxes};
 use crate::text_box::{Style, TextBox};
 
@@ -78,6 +80,8 @@ const BOX_HEIGHT: Pixels = px(32.);
 /// Fits its word in bold too, so that focus moves nothing.
 const DOWNLOAD_WIDTH: Pixels = px(104.);
 const LIMIT_WIDTH: Pixels = px(230.);
+/// Of the pattern box: the limit's gives way before it does.
+const LEAST_PATTERN_WIDTH: Pixels = px(120.);
 const RESULT_HEIGHT: Pixels = px(22.);
 const ENTRY_HEIGHT: Pixels = px(42.);
 const PREVIEW_HEIGHT: Pixels = px(20.);
@@ -223,6 +227,8 @@ pub struct Look {
     paint: Paint,
     room: Room,
     hooks: Hooks,
+    /// The key that goes back.
+    back_chord: &'static str,
 }
 
 impl Paint {
@@ -325,6 +331,7 @@ impl Look {
             paint: Paint::new(window, cx),
             room,
             hooks,
+            back_chord: keys::back_chord(cx.platform_info().os),
         }
     }
 
@@ -433,6 +440,7 @@ pub fn screen(app: &App, now: ListedAt, look: &Rc<Look>) -> Div {
                 .flex_none()
                 .items_end()
                 .gap(px(10.))
+                .child(back(look))
                 .child(pattern(app, look))
                 .children(limit(app, look))
                 .child(download(app, look)),
@@ -458,6 +466,28 @@ pub fn cover() -> Div {
     div().absolute().inset_0().occlude()
 }
 
+/// The button that goes back to the start screen. No key of its own needs it, so
+/// it is no stop for Tab, and a click leaves the keys where they are.
+fn back(look: &Look) -> impl gpui::IntoElement {
+    let clicked = Rc::clone(&look.hooks.clicked);
+    let chord = look.back_chord;
+    Button::new("back")
+        .debug_selector(|| "back".to_owned())
+        .label("‹ Back")
+        .accessibility_label("Back")
+        .tooltip(format!(
+            "Open another bucket, or change the options ({chord})"
+        ))
+        .tab_stop(false)
+        .h(BOX_HEIGHT)
+        .border_color(look.paint.colors.edge)
+        .text_size(WORDS_SIZE)
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            clicked(Target::Back, window, cx);
+        })
+}
+
 fn pattern(app: &App, look: &Look) -> impl gpui::IntoElement {
     let focused = app.has_keys(Focus::Pattern);
     // A long name gives way to the glob, but for the `/` that tells the two
@@ -476,7 +506,7 @@ fn pattern(app: &App, look: &Look) -> impl gpui::IntoElement {
         .flex()
         .flex_col()
         .flex_1()
-        .min_w_0()
+        .min_w(LEAST_PATTERN_WIDTH)
         .gap(px(4.))
         .child(look.paint.aside("pattern-label", "Pattern"))
         .child(text_box(
@@ -499,7 +529,9 @@ fn limit(app: &App, look: &Look) -> Option<impl gpui::IntoElement> {
         div()
             .flex()
             .flex_col()
-            .flex_none()
+            // In a window that is too narrow for all of the row it gives way.
+            .flex_shrink(1.)
+            .min_w_0()
             .w(LIMIT_WIDTH)
             .gap(px(4.))
             .child(

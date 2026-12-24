@@ -130,6 +130,25 @@ impl TextBoxes {
     }
 }
 
+/// Told the text for the start screen's box, once the bucket is closed.
+pub type Back = Box<dyn FnOnce(String, &mut Window, &mut gpui::App)>;
+
+/// What follows once the bucket is closed.
+#[derive(Debug, Clone)]
+enum Then {
+    /// The app ends.
+    Exit(Exit),
+    /// The start screen, with this text in its box.
+    Back(String),
+}
+
+/// A bucket that is being closed.
+struct Ending {
+    then: Then,
+    /// Waits until it is.
+    _closing: Task<()>,
+}
+
 pub struct Screen<S: PageSource> {
     driver: Driver<S>,
     /// What listings' ages are counted to.
@@ -140,10 +159,14 @@ pub struct Screen<S: PageSource> {
     /// The room of the last frame, and where the lists are in it.
     panes: Panes,
     text_boxes: TextBoxes,
-    /// Set once the app is to end: it waits for the downloads to stop.
-    ending: Option<Task<()>>,
+    /// Set once the bucket is left, by either way. From then on nothing that a
+    /// person does is applied, and the driver isn't polled. Only a new size still
+    /// is, which starts nothing.
+    ending: Option<Ending>,
+    /// Taken when it is called.
+    back: Option<Back>,
     wires: Wires,
-    /// Stops the downloads when the platform ends the app.
+    /// Closes the bucket when the platform ends the app.
     _at_quit: Subscription,
 }
 
@@ -152,6 +175,7 @@ impl<S: PageSource + 'static> Screen<S> {
         config: Config<S>,
         clock: Arc<dyn Clock>,
         host: Host,
+        back: Back,
         feed: Feed,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -181,6 +205,7 @@ impl<S: PageSource + 'static> Screen<S> {
                 to: page::text_box(BoxId::To, cx),
             },
             ending: None,
+            back: Some(back),
             wires: Wires::new(feed, window, cx),
             _at_quit: at_quit,
         }
@@ -202,15 +227,13 @@ impl<S: PageSource + 'static> Screen<S> {
             Flow::Continue => {}
             Flow::Copy(text) => clipboard::write(text, cx),
             Flow::Quit => self.end(Exit::Quit, window, cx),
-            Flow::Back(_) => {
-                debug_assert!(false, "no control goes back, and `page` keeps the key");
-            }
+            Flow::Back(text) => self.close(Then::Back(text), window, cx),
         }
     }
 
     /// Send what a person does with the mouse or the keyboard.
     fn send_by_hand(&mut self, input: Input, window: &mut Window, cx: &mut Context<Self>) {
-        // Nothing may start a download while they are being stopped.
+        // Nothing may start a download while the bucket is being closed.
         if self.ending.is_none() {
             self.send(input, window, cx);
         }
@@ -230,24 +253,67 @@ impl<S: PageSource + 'static> Screen<S> {
         cx.notify();
     }
 
-    /// End the app: stop the downloads, wait until they have removed their
-    /// unfinished files, then close the window and exit. Nothing, if it is
-    /// ending already.
+    /// End the app: close the bucket, then the window, and exit. While the bucket
+    /// is being closed to go back, the app ends instead. Nothing, if it is ending
+    /// already.
     pub fn end(&mut self, exit: Exit, window: &Window, cx: &mut Context<Self>) {
-        if self.ending.is_some() {
+        self.close(Then::Exit(exit), window, cx);
+    }
+
+    /// Close the bucket, and do `then` once it is closed.
+    fn close(&mut self, then: Then, window: &Window, cx: &mut Context<Self>) {
+        if let Some(ending) = &mut self.ending {
+            match (&ending.then, &then) {
+                (Then::Back(_), Then::Exit(_)) => ending.then = then,
+                (Then::Exit(_), _) | (Then::Back(_), Then::Back(_)) => {}
+            }
             return;
         }
-        let stopped = Entered::new(self.host.runtime.clone(), self.driver.close());
-        let host = self.host.clone();
-        self.ending = Some(cx.spawn_in(window, async move |_, cx| {
-            stopped.await;
+        let closed = Entered::new(self.host.runtime.clone(), self.driver.close());
+        let closing = cx.spawn_in(window, async move |this, cx| {
+            closed.await;
             // An error is that the window is gone already.
             let _ = cx.update(|window, cx| {
-                window.remove_window();
-                host.exit(exit, cx);
+                // All in this one update, or an exit that comes between would be
+                // lost with the page.
+                let Ok(Some((then, host, back))) = this.update(cx, |this, _| {
+                    let then = this.ending.as_ref()?.then.clone();
+                    Some((then, this.host.clone(), this.back.take()))
+                }) else {
+                    return;
+                };
+                match then {
+                    Then::Exit(exit) => {
+                        window.remove_window();
+                        host.exit(exit, cx);
+                    }
+                    Then::Back(text) => {
+                        if let Some(back) = back {
+                            back(text, window, cx);
+                        }
+                    }
+                }
             });
-        }));
+        });
+        self.ending = Some(Ending {
+            then,
+            _closing: closing,
+        });
+        // For the cover, which takes what the mouse does.
+        cx.notify();
     }
+
+    /// The person goes back by a menu of the app's, whose window may be minimised.
+    pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_by_hand(Input::Click(Target::Back), window, cx);
+        come_forward(window, cx);
+    }
+}
+
+/// Show the window, though it is minimised or behind another.
+fn come_forward(window: &Window, cx: &mut gpui::App) {
+    cx.activate(true);
+    window.activate_window();
 }
 
 impl<S: PageSource + 'static> Page for Screen<S> {
@@ -307,6 +373,10 @@ impl<S: PageSource + 'static> Page for Screen<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Poll<()> {
+        // Nothing has to wake it again: the page goes once the bucket is closed.
+        if self.ending.is_some() {
+            return Poll::Pending;
+        }
         let next = self.driver.poll_input(task);
         next.map(|input| self.send(input, window, cx))
     }
@@ -337,13 +407,16 @@ impl<S: PageSource + 'static> Page for Screen<S> {
         self.send_by_hand(input, window, cx);
     }
 
-    /// The core ends the app, or asks first, which a minimised window or one
-    /// behind another has to come forward for.
+    /// The core ends the app, or asks first, which has to be seen. A bucket that is
+    /// being closed has nothing more to lose.
     fn on_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ending.is_some() {
+            self.end(Exit::Quit, window, cx);
+            return;
+        }
         self.send_by_hand(Input::Close, window, cx);
         if self.driver.app().view().asked().is_some() {
-            cx.activate(true);
-            window.activate_window();
+            come_forward(window, cx);
         }
     }
 }
@@ -384,7 +457,7 @@ impl<S: PageSource + 'static> Render for Screen<S> {
         let app = self.driver.app();
         page::root(self, cx)
             .child(draw::screen(app, self.clock.now(), &look))
-            .children((!app.takes_mouse()).then(draw::cover))
+            .children((!app.takes_mouse() || self.ending.is_some()).then(draw::cover))
     }
 }
 

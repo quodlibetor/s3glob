@@ -64,7 +64,7 @@ s3glob asks before it sends anything to an endpoint that you haven't chosen your
 In an open bucket, Ctrl-O or a click on "Back" at the bottom right returns to that screen,
 filled in with what was open, so that you can change an option or open another bucket. It asks
 first if that would stop a download or clear marked files. Opening the bucket again lists it
-afresh. In the desktop app you start the app again for this.
+afresh. In the desktop app "Back" is beside the pattern box, and on a Mac the key is Cmd-O.
 
 ![s3glob tui in action](./static/s3glob-tui.gif)
 

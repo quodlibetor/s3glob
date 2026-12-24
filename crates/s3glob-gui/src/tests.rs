@@ -46,9 +46,10 @@ use crate::keys::keymap;
 use crate::keys::tests::stroke_of;
 use crate::launch::{self, Launch};
 use crate::page::Feed;
-use crate::screen::Screen;
-use crate::shell::{Asked, Close, Exit, Hide, Host, Minimize, Quit, Shell};
+use crate::screen::{Back, Screen};
+use crate::shell::{Again, Asked, Close, Exit, Hide, Host, Minimize, OpenAnother, Quit, Shell};
 
+mod back;
 mod menu;
 mod model;
 mod mouse;
@@ -172,11 +173,28 @@ thread_local! {
     static SYSTEM: Cell<OperatingSystem> = const { Cell::new(OperatingSystem::Linux) };
 }
 
+/// The texts that a screen has gone back with, to a start screen that is not
+/// there.
+#[derive(Clone, Default)]
+struct WentBack(Rc<RefCell<Vec<String>>>);
+
+impl WentBack {
+    fn all(&self) -> Vec<String> {
+        self.0.borrow().clone()
+    }
+
+    fn hears(&self) -> Back {
+        let seen = self.clone();
+        Box::new(move |text, _, _| seen.0.borrow_mut().push(text))
+    }
+}
+
 /// A window with a screen in it, whose tasks have not run yet.
 fn open<S: PageSource + 'static>(
     config: Config<S>,
     clock: Arc<dyn Clock>,
     host: Host,
+    back: Back,
     feed: Feed,
 ) -> (VisualTestContext, Entity<Screen<S>>) {
     let mut cx = TestAppContext::single();
@@ -188,7 +206,7 @@ fn open<S: PageSource + 'static>(
     cx.update(gpui_component::init);
     let mut opened = None;
     let window = cx.add_window(|window, cx| {
-        let screen = cx.new(|cx| Screen::new(config, clock, host, feed, window, cx));
+        let screen = cx.new(|cx| Screen::new(config, clock, host, back, feed, window, cx));
         opened = Some(screen.clone());
         Root::new(screen, window, cx)
     });
@@ -283,7 +301,13 @@ impl<S: PageSource + 'static> Drive for Harness<S> {
         let idle = testing::config(cache, s3, "", "", glob_options(1), policy, None);
         let clock = Arc::clone(clock) as Arc<dyn Clock>;
         let (host, _exits) = host(Handle::current());
-        let (mut cx, screen) = open(config, clock, host, Feed::ByHand);
+        let (mut cx, screen) = open(
+            config,
+            clock,
+            host,
+            WentBack::default().hears(),
+            Feed::ByHand,
+        );
         read_aloud(&mut cx);
         cx.run_until_parked();
         let viewport = screen.update(&mut cx, |screen, _| screen.viewport());
@@ -406,6 +430,7 @@ async fn the_empty_start_shows_every_control() {
     assert_eq!(
         h.lines(),
         [
+            "(Back)",
             "Pattern",
             "[s3://bkt/]",
             "(Download)",
@@ -428,10 +453,10 @@ async fn a_search_shows_its_matches_as_they_arrive_and_that_it_ended() {
     let (mut h, release) = Harness::five_of_ten("x", dir.path(), ErrorPolicy::KeepGoing).await;
     let row = |i: usize| format!("1970-01-01T00:00:00Z  0B  p/x-{i}");
     let running = h.lines();
-    assert_eq!(running[1], "[s3://bkt/p/**]");
-    assert_eq!(running[4..9], [0, 1, 2, 3, 4].map(row));
+    assert_eq!(running[2], "[s3://bkt/p/**]");
+    assert_eq!(running[5..10], [0, 1, 2, 3, 4].map(row));
     assert_eq!(
-        running[9..13],
+        running[10..14],
         [
             "History",
             "p/**  5 matches · listing",
@@ -443,10 +468,10 @@ async fn a_search_shows_its_matches_as_they_arrive_and_that_it_ended() {
     release.cancel();
     h.run_to_end().await;
     let ended = h.lines();
-    assert_eq!(ended[3], "Results: p/** · 10");
-    assert_eq!(ended[4..14], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(row));
+    assert_eq!(ended[4], "Results: p/** · 10");
+    assert_eq!(ended[5..15], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(row));
     assert_eq!(
-        ended[14..18],
+        ended[15..19],
         [
             "History",
             "p/**  10 matches · just now",
@@ -586,7 +611,7 @@ async fn the_sheet_shows_its_fields_and_what_a_start_would_do() {
     };
     let mut h = Harness::sheet_on(&["d/a/1", "d/b/2"], "d/*/*", dir.path()).await;
     assert_eq!(
-        h.lines()[3..14],
+        h.lines()[4..15],
         [
             "Download".to_owned(),
             "> What  ‹  all matches  ›".to_owned(),
@@ -607,7 +632,7 @@ async fn the_sheet_shows_its_fields_and_what_a_start_would_do() {
     h.choose(Field::Paths, 1).await;
     h.choose(Field::Flatten, 1).await;
     assert_eq!(
-        h.lines()[4..12],
+        h.lines()[5..13],
         [
             "What  all matches".to_owned(),
             format!("To  [{to}]"),
@@ -628,18 +653,18 @@ async fn the_sheet_says_why_it_cannot_start() {
     let dir = TempDir::new().unwrap();
     let mut h = Harness::sheet_on(&["d/a"], "z/*", dir.path()).await;
     let refused = h.lines();
-    assert_eq!(refused[8], "no matches: Esc, then try another glob");
-    assert_eq!(refused[9], "History");
+    assert_eq!(refused[9], "no matches: Esc, then try another glob");
+    assert_eq!(refused[10], "History");
 
     let mut h = Harness::sheet_on(&["d/../a"], "d/**", dir.path()).await;
-    let path = h.lines()[10].clone();
+    let path = h.lines()[11].clone();
     assert!(path.starts_with("→ ") && path.contains(".."), "{path}");
     assert!(!path.contains(dir.path().to_str().unwrap()), "{path}");
 
     // The first key typed in To replaces what it named.
     h.choose(Field::To, 0).await;
     h.type_text(" ").await;
-    assert_eq!(h.lines()[8], "no directory: type one in To");
+    assert_eq!(h.lines()[9], "no directory: type one in To");
 }
 
 #[tokio::test(start_paused = true)]
@@ -662,7 +687,7 @@ async fn marks_show_on_their_rows_in_the_titles_and_in_the_history() {
     let mut h = Harness::listing(&["a/b", "a/c", "a/d/e"], "a/*").await;
     h.mark("a/c").await;
     assert_eq!(
-        h.lines()[3..11],
+        h.lines()[4..12],
         [
             "Results: a/* · 3",
             "1 marked · 0 B",
@@ -677,13 +702,13 @@ async fn marks_show_on_their_rows_in_the_titles_and_in_the_history() {
     // A prefix can't be marked, and the hints' line says so.
     h.press(KeyCode::Char(' ')).await;
     assert_eq!(
-        h.lines()[14],
+        h.lines()[15],
         "only files can be marked · Tab: list what is under this prefix"
     );
 
     h.show_marked().await;
     assert_eq!(
-        h.lines()[3..7],
+        h.lines()[4..8],
         [
             "Marked files",
             "1 marked · 0 B",
@@ -701,7 +726,7 @@ async fn whatever_has_a_line_break_is_one_line() {
     let to = dir.path().join("x\ny");
     let mut h = Harness::listing(&["a/b\nc"], "a/*").await;
     let mut seen = h.lines();
-    assert_eq!(seen[4], "1970-01-01T00:00:00Z  0B  a/b\u{FFFD}c");
+    assert_eq!(seen[5], "1970-01-01T00:00:00Z  0B  a/b\u{FFFD}c");
     // Tab on it makes it the glob.
     h.focus_on(Focus::Results).await;
     h.press(KeyCode::Tab).await;
@@ -744,15 +769,15 @@ async fn the_bucket_is_named_whole() {
 async fn the_limit_is_raised_from_its_box() {
     let (mut h, _fake) = Harness::limited();
     h.search("*/x").await;
-    assert_eq!(h.lines()[2..5], ["Raise 2 to", "5+ found", "[20]"]);
+    assert_eq!(h.lines()[3..6], ["Raise 2 to", "5+ found", "[20]"]);
     h.focus_on(Focus::Limit).await;
     h.press(KeyCode::Backspace).await;
-    assert_eq!(h.lines()[2..5], ["Raise 2 to", "not over 2", "[2]"]);
+    assert_eq!(h.lines()[3..6], ["Raise 2 to", "not over 2", "[2]"]);
     h.type_text("0").await;
     h.press(KeyCode::Enter).await;
     h.run_to_end().await;
     assert_eq!(h.said(), "5 matches · 0 B");
-    assert_eq!(h.lines()[2], "(Download)", "the control is gone");
+    assert_eq!(h.lines()[3], "(Download)", "the control is gone");
 }
 
 /// Keystrokes that no table row is for, from each system's keyboard.
@@ -786,6 +811,7 @@ async fn the_systems_chords_go_through_and_no_other_key_does() {
         (Windows, chord(gpui::Modifiers::none(), "f10")),
         (Mac, chord(cmd, "h")),
         (Mac, chord(cmd, "k")),
+        (Mac, chord(cmd, "o")),
     ] {
         let name = format!("{} on {os:?}", stroke.unparse(os));
         assert!(!h.act(|cx, _| takes(cx, os, stroke)), "{name}");
@@ -885,9 +911,9 @@ async fn a_small_window_keeps_what_matters_most() {
         assert!(end < px(height - 80.), "{end:?} is over the status area");
     }
     h.press(KeyCode::Esc).await;
-    assert_eq!(h.lines()[4..6], ["0B  d/a", "0B  d/b"]);
+    assert_eq!(h.lines()[5..7], ["0B  d/a", "0B  d/b"]);
     h.act(|cx, _| cx.simulate_resize(size(px(800.), px(500.))));
-    assert_eq!(h.lines()[4], "1970-01-01T00:00:00Z  0B  d/a");
+    assert_eq!(h.lines()[5], "1970-01-01T00:00:00Z  0B  d/a");
 }
 
 // ---------------------------------------------------------------------
@@ -900,6 +926,7 @@ struct Looped<S: PageSource + 'static = FakeKeyspace> {
     screen: Entity<Screen<S>>,
     s3: FakeS3,
     exits: Exits,
+    went_back: WentBack,
 }
 
 /// One on `keys`, `glob` being what it starts from.
@@ -915,12 +942,14 @@ fn looped<S: PageSource + 'static>(
     let policy = ErrorPolicy::KeepGoing;
     let config = testing::config(&cache, &s3, "bkt", glob, glob_options(100), policy, log);
     let (host, exits) = host(runtime);
-    let (cx, screen) = open(config, clock, host, Feed::Loop);
+    let went_back = WentBack::default();
+    let (cx, screen) = open(config, clock, host, went_back.hears(), Feed::Loop);
     Looped {
         cx,
         screen,
         s3,
         exits,
+        went_back,
     }
 }
 
@@ -1022,7 +1051,8 @@ async fn a_clicked_apps_sheet_saves_to_downloads_by_its_whole_path() {
     let policy = ErrorPolicy::KeepGoing;
     let config = testing::config(&cache, &s3, "bkt", "d/*", glob_options(100), policy, None);
     let host = Host::new(Handle::current(), to, |_, _| {});
-    let (mut cx, _screen) = open(config, clock, host, Feed::Loop);
+    let back = WentBack::default().hears();
+    let (mut cx, _screen) = open(config, clock, host, back, Feed::Loop);
     let cx = &mut cx;
     read_aloud(cx);
     wait_for(cx, "Results: d/* · 1").await;
@@ -1270,6 +1300,11 @@ fn connecting(os: OperatingSystem) -> Shelled {
     connecting_until(os, pending())
 }
 
+/// For a test in which nobody goes back.
+fn no_way_back() -> Again {
+    Box::new(|_, _| panic!("nobody goes back"))
+}
+
 /// One that a signal stops, once `stopped` is ready.
 fn connecting_until(
     os: OperatingSystem,
@@ -1283,7 +1318,8 @@ fn connecting_until(
     cx.update(gpui_component::init);
     let window = cx.add_window(|window, cx| {
         let clock = Arc::new(WallClock);
-        let shell = cx.new(|cx| Shell::choosing(start, clock, stopped, host, window, cx));
+        let shell =
+            cx.new(|cx| Shell::choosing(start, no_way_back(), clock, stopped, host, window, cx));
         Root::new(shell, window, cx)
     });
     let mut cx = VisualTestContext::from_window(window.into(), &cx);
@@ -1402,11 +1438,17 @@ async fn a_macs_menu_has_what_its_apps_have() {
         menus(&mut window.cx),
         [
             ("s3glob".to_owned(), items(&["Hide s3glob", "Quit s3glob"])),
+            ("File".to_owned(), items(&["Open Another Bucket…"])),
             ("Window".to_owned(), items(&["Minimize", "Close"])),
         ]
     );
-    let keys: [(&dyn Action, &str); 4] =
-        [(&Hide, "h"), (&Quit, "q"), (&Minimize, "m"), (&Close, "w")];
+    let keys: [(&dyn Action, &str); 5] = [
+        (&Hide, "h"),
+        (&Quit, "q"),
+        (&OpenAnother, "o"),
+        (&Minimize, "m"),
+        (&Close, "w"),
+    ];
     for (action, key) in keys {
         let bound = window
             .cx

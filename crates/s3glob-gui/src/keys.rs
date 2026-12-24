@@ -17,8 +17,8 @@ pub fn keymap(os: OperatingSystem) -> Keymap {
 }
 
 /// Whether `stroke` belongs to `os`: the app neither acts on it nor stops it,
-/// so that the platform can. On a Mac what Cmd-H, Cmd-M, Cmd-Q and Cmd-W do
-/// comes from the menus' items (`Shell`).
+/// so that the platform can. On a Mac what Cmd-H, Cmd-M, Cmd-O, Cmd-Q and
+/// Cmd-W do comes from the menus' items (`Shell`).
 ///
 /// - Alt-F4 closes the window, and on Windows Alt-Space opens its menu and F10
 ///   the app's.
@@ -73,6 +73,16 @@ pub fn closes(stroke: &Keystroke, os: OperatingSystem) -> Option<Closer> {
             Some(Closer::System)
         }
         _ => None,
+    }
+}
+
+/// The chord that goes back from an open bucket, as a person reads it: on a Mac a
+/// menu item's, and elsewhere the core's own.
+pub fn back_chord(os: OperatingSystem) -> &'static str {
+    if os == OperatingSystem::Mac {
+        "Cmd-O"
+    } else {
+        "Ctrl-O"
     }
 }
 

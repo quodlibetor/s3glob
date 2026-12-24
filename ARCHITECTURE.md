@@ -4081,7 +4081,7 @@ are the TUI's.
 
 What `s3glob tui`, `s3glob gui` and a double-clicked app show when they are given no
 bucket, and when a person goes back from one: a box to type one in, a button that opens it, and
-the searches of earlier runs. *Its changes*, at the end, is what is left.
+the searches of earlier runs.
 
 **With an argument the TUI is as before**: it connects on the normal screen and prints why it
 can't. **The GUI opens its argument on this screen**, as if it had been typed and Enter pressed
@@ -4131,8 +4131,8 @@ after a failure as well.
   makes another (*Back from an open bucket*). A row of the start screen is a
   `SavedRef`, another type, so neither screen takes the other's.
 - An app holds one or the other: the GUI by its `shell::State`, and the TUI
-  runs a loop over `Start` and then the `Driver`'s, inside one `TerminalGuard`, with one
-  `Stops`. The terminal is entered once, but for a helper program that it is lent to.
+  runs a loop over `Start` and then the `Driver`'s, round and round, inside one `TerminalGuard`,
+  with one `Stops`. The terminal is entered once, but for a helper program that it is lent to.
 
 #### States
 
@@ -5351,8 +5351,10 @@ there is one bucket at a time, and no state in which two are half open.
 - **Esc doesn't go back.** It takes away one thing at a time and asks before it clears marks. With
   one more step at its end, one Esc too many would close the bucket.
 - The button is no stop for Tab, as no key needs it. A click on it gives it no keys.
-- The Mac's menu item first ends what is being composed, as Close does (`page::settle`), so that
-  the box gets its text.
+- The Mac's menu item first ends what is being composed, as Close does (`page::from_outside`), so
+  that the box gets its text. From an open bucket it brings a minimised window forward, for the
+  question or the start screen. A held Cmd-O does no more than one press: a question isn't answered by it, and the start
+  screen has no use for it.
 - In the TUI it takes no row, and no width from the pattern box. In the border the name comes
   first, then Back, and the settings' words take what is left, cut as on the start screen. A name
   too long for the room beside Back is cut in its middle. On a terminal of fewer than 32 columns
@@ -5517,15 +5519,19 @@ same `STOP_WAIT` and `LOG_WAIT`. A second call cancels nothing more, and waits f
   look like the person's own, so that a row could use it with any sign-in, unasked.
 - `Start::again` is `Start::new` and then `Kept`'s parts. So there is no attempt, refusal or
   reading of an earlier screen to clear, and the readings begin after the log is closed.
-- **The app holds one `Start` or one `Driver`, and beside a `Driver` its `Kept`**: the window in
-  `shell::State::Open`, the TUI in its loop. The window drops the `StartScreen` page when a bucket
-  opens, and the `Screen` page when it is left: each has the window's keys while it lives.
+- **The app holds one `Start` or one `Driver`, and beside a `Driver` its `Kept`**: the TUI in
+  its loop, and the window in what the open bucket's `Screen` calls once it is closed
+  (`screen::Back`), which can be called only once. The window drops the `StartScreen` page
+  when a bucket opens, and the `Screen` page when it is left: each has the window's keys while it
+  lives.
 - **`RowRef` needs no driver's id.** A click goes to the page that drew it, by a weak handle, which
   is dead once the page is dropped; the TUI makes its refs from the present `Screen`. A start
   screen lies between any two drivers.
 - **In the window**, `Screen::ending` holds what the wait is for, `Then::Exit(Exit)` or
   `Then::Back(text)`. In B9 `Screen::end` puts an exit in the place of a `Back`, and nothing
-  replaces an exit. `StartScreen::new` sets the window's title back to "s3glob".
+  replaces an exit. What it was is read, and the start screen made, in one update of the window, so
+  no exit can come between and be lost with the page. From the start of the wait a cover takes
+  what the mouse does. `StartScreen::new` sets the window's title back to "s3glob".
 - **In the TUI**, `go_round` goes round: `choose`, `open`, and `leave` within it, inside one
   `TerminalGuard`, with one `Stops` and one `Reader`. Each ends early only with an `Ending`, which
   holds a bucket that is still closing: `run` restores the terminal and then waits for that.
@@ -5550,7 +5556,7 @@ same `STOP_WAIT` and `LOG_WAIT`. A second call cancels nothing more, and waits f
 | What closing a bucket stops, and what is waited for | `Driver::close` |
 | The text for the box | `options::pattern_text`, the inverse of `split_pattern`; `query_log`'s rows use it too |
 | What the screen is filled in with | `Start::again` |
-| What a second end does to the first | `Screen::end` in the window, `leave` in the TUI, by `end_of` |
+| What a second end does to the first | `Screen::close`, by `Then`, in the window, `leave` in the TUI, by `end_of` |
 
 | Invariant | Test | The fault it catches |
 | --- | --- | --- |
@@ -5563,15 +5569,11 @@ same `STOP_WAIT` and `LOG_WAIT`. A second call cancels nothing more, and waits f
 | An end during Leaving ends the app, once | `an_end_while_leaving_ends_the_app`, in each app: every way out of B9, over a download that is held; on a real terminal `each_key_goes_to_the_screen_it_was_typed_on`: Ctrl-C a moment after Ctrl-O | a signal that is lost, and a start screen after it |
 | What has come by the time the bucket has closed is not for the start screen, and what comes later is | `what_is_typed_for_a_bucket_is_not_for_the_start_screen`, with a thousand keys read before the bucket has closed; `each_key_goes_to_the_screen_it_was_typed_on`: text sent with Ctrl-O, and once the start screen is there; `a_long_paste_behind_ctrl_o_opens_nothing`: four kilobytes of lines, then a key | keys for the closed bucket in the start screen's box, or a bucket that they open; one lost there |
 | At most one thing reads the terminal | *What holds it*, and `a_program_that_asks_has_the_terminal`, run after a way back too | a second reader for the bucket or the screen after it, which takes the helper's keys |
-| Back is where it is drawn, and lies over nothing that starts | `back_is_always_shown`; `a_click_on_back_goes_back`; `nothing_that_starts_lies_under_the_button`, for Back under Open; `nothing_that_starts_lies_under_back`, for what the start screen has there | a double click on Open that goes back |
+| Back is where it is drawn, and lies over nothing that starts | `back_is_always_shown`; `a_click_on_back_goes_back`; `nothing_that_starts_lies_under_the_button`, for Back under Open; `nothing_that_starts_lies_under_back`, for what the start screen has there; the window's first has both | a double click on Open that goes back |
 | It is on the screen in every state but under the sheet, at every width that has the bucket's name | `back_is_always_shown`, in each app | settings' words that push it out |
-
-#### Its changes
-
-**To come: *Back from an open bucket* in the window**: the button, the Mac's menu, `Then`, no
-polling while it ends, and `State::Open` with its `Kept`. Until then `page::route` has Ctrl-O do
-nothing there. It lands with its own tests, adds a column to *In the GUI § Ending*, and rewrites what
-the rest of this document says of the window.
+| In a window every way back gives the start screen, filled in, with the keys, its title and the window's place; and what was held or half clicked for the bucket does nothing there | `going_back_shows_the_start_screen_filled_in`: by the button, the key and the Mac's menu, on each system, over a composition | a menu item that leaves out what is composed; the bucket's name in the title |
+| A bucket that was left keeps nothing in the window | `rounds_leave_nothing_behind`: ten rounds, the pages, boxes and start screens by weak handles, the tasks by the runtime's count | a page that a callback holds, and with it its subscriptions |
+| The tooltip names the key that the system has, and goes with the page | `the_tooltip_names_the_key_and_goes_with_the_bucket` | a Mac's window that names Ctrl-O |
 
 #### What is left out
 
@@ -5676,8 +5678,9 @@ feature adds crates.
 ### In the GUI
 
 The window starts on a `StartScreen`: the core's `Start`, its list and its box (*The start
-screen*). Given a bucket, it opens that at once. Once a bucket is open the same window holds a `Screen`: the `Driver`,
-the two lists, and the room each pane had in the last frame.
+screen*). Given a bucket, it opens that at once. While a bucket is open the same window
+holds a `Screen`: the `Driver`, the two lists, and the room each pane had in the last frame. Once the person goes back it holds a
+new `StartScreen` (*Back from an open bucket*).
 
 **What both do alike is `page`'s**: the loop, where a keystroke goes, what a press ends, the
 clipboard's commands and closing. A `Page` says what its part of the core answers.
@@ -5725,7 +5728,8 @@ handler, on the same thread, between two polls.
 
 **Sizes.** The window asks to be no smaller than 800 by 500. A tiling system can
 make it smaller still: a result then drops its date and its size before its key
-has less than 160 pixels, and the sheet gives up its paths, then the height of its
+has less than 160 pixels, the limit's box gives up width to Back and Download, and
+the sheet gives up its paths, then the height of its
 fields and the directory under To, before its words. A pane tells how big it was drawn, and `draw::items_in`
 is the one decider for how many items that holds. When that number changes the core
 gets a `Viewport`, after the frame.
@@ -5777,23 +5781,23 @@ and `drew` after it.
   22.4, and the pane would hold fewer rows than the core was told.
 
 **Ending.** To end is `Screen::end`: the bucket is closed, keys and clicks are
-ignored, the window stays, and once `Driver::close`'s future is ready the app
-quits. That is within `STOP_WAIT`, with the unfinished files removed and the query
+ignored, the driver isn't polled, the window stays, and once `Driver::close`'s future is ready the
+app quits. That is within `STOP_WAIT`, with the unfinished files removed and the query
 log's last line written. Before there is a `Screen` there is nothing to stop, and the app quits
 at once, a `credential_process` that runs or not.
 
-| Way out | The start screen | No download runs | One runs, and neither has asked | One runs, and `q` or closing has asked | Already ending |
-| --- | --- | --- | --- | --- | --- |
-| Closing: the window's button, Alt-F4, a Mac's Cmd-W and Cmd-Q | quits, 0 | ends, 0 | asks | ends, 0 | nothing more |
-| `q`, where it is a command | quits, 0 | ends, 0 | asks | ends, 0 | nothing more |
-| `y` | — | as ever | as ever | if closing asked: ends, 0. If `q` did: as ever | nothing more |
-| `n`, Esc | — | as ever | as ever | withdraws the question, and does nothing else | nothing more |
-| The first SIGINT, SIGTERM or SIGHUP | exits 1 | ends, 1 | ends, 1 | ends, 1 | nothing more; the status is that of what ended it |
-| A SIGINT or SIGTERM after it | the signal's default: ends now | the same | the same | the same | the same |
-| A SIGHUP after it | nothing more | the same | the same | the same | the same |
-| `END_WITHIN` after the first signal | SIGALRM's default: ends now | the same | the same | the same | the same |
-| gpui's quit hook: Quit in a Mac's Dock, logging out of a Mac or Windows | 0 | stops within the hook, 0 | the same | the same | waits within the hook for the rest, 0 |
-| The hook on Linux, where the compositor has gone | 1 | stops within the hook, 1 | the same | the same | waits within the hook for the rest; 1 |
+| Way out | The start screen | No download runs | One runs, and neither has asked | One runs, and `q` or closing has asked | Closing the bucket to go back | Already ending |
+| --- | --- | --- | --- | --- | --- | --- |
+| Closing: the window's button, Alt-F4, a Mac's Cmd-W and Cmd-Q | quits, 0 | ends, 0 | asks | ends, 0 | ends, 0 once it is closed | nothing more |
+| `q`, where it is a command | quits, 0 | ends, 0 | asks | ends, 0 | nothing | nothing more |
+| `y` | — | as ever | as ever | if closing asked: ends, 0. If `q` did: as ever | nothing | nothing more |
+| `n`, Esc | — | as ever | as ever | withdraws the question, and does nothing else | nothing | nothing more |
+| The first SIGINT, SIGTERM or SIGHUP | exits 1 | ends, 1 | ends, 1 | ends, 1 | ends, 1 once it is closed | nothing more; the status is that of what ended it |
+| A SIGINT or SIGTERM after it | the signal's default: ends now | the same | the same | the same | — | the same |
+| A SIGHUP after it | nothing more | the same | the same | the same | — | the same |
+| `END_WITHIN` after the first signal | SIGALRM's default: ends now | the same | the same | the same | — | the same |
+| gpui's quit hook: Quit in a Mac's Dock, logging out of a Mac or Windows | 0 | stops within the hook, 0 | the same | the same | waits within the hook for the rest, 0 | waits within the hook for the rest, 0 |
+| The hook on Linux, where the compositor has gone | 1 | stops within the hook, 1 | the same | the same | waits within the hook for the rest; 1 | waits within the hook for the rest; 1 |
 
 - **Closing asks what `q` asks**, by the same decider (*Focus, `d`, `x` and `q`*),
   whatever has the keys and with the sheet open too. The close itself is always
@@ -5822,8 +5826,8 @@ at once, a `credential_process` that runs or not.
   returns at once.
 - `main` never drops the runtime. gpui's threads outlive its loop, and one that
   still polls the connection would panic on a runtime that is shut down.
-- **A Mac's menu** has Hide (Cmd-H) under the app's name, with Quit, and Minimize
-  (Cmd-M) and Close (Cmd-W) under Window.
+- **A Mac's menu** has Hide (Cmd-H) under the app's name, with Quit, "Open Another Bucket…"
+  (Cmd-O) under File, and Minimize (Cmd-M) and Close (Cmd-W) under Window.
 
 **The text boxes** are `text_box`'s, over the core's `LineBox`es: *The text box* and
 what follows it.
@@ -6440,6 +6444,7 @@ needs no row and no reason. The wheel is no difference: in both it leaves the se
 | A copied key with a character that isn't drawn | has `�` for it, as on the screen | has the character |
 | A dead key, on Windows | the terminal composes it | composes in a text box. From the results `^` then `e` starts a glob with `^e` |
 | `C-k` in a text box | fills the kill buffer | also copies what it took |
+| Going back to the start screen | Ctrl-O, or a click on the status frame's border | a button beside the pattern box; its key is Ctrl-O, and on macOS Cmd-O, by a menu |
 | Closing the window | no such thing; the terminal's end stops downloads | asks while a download runs, as `q` does |
 | A held key while a question is up | answers it: most terminals send a repeat as a press, and one that tells them apart has its repeats dropped | does nothing. gpui can't tell a repeat under X11, so there it answers too |
 | A key held as the start screen becomes another | acts there, since a repeat is a press | does nothing until a key is pressed, but under X11 it acts, for the same reason |
@@ -10617,9 +10622,10 @@ screen to screen:
 In `s3glob-gui`, whose `main` starts the runtime and gpui:
 
 - `shell`: `Shell`, the window, which holds a `StartScreen` and then a
-  `Screen`, takes the stop signal, and a Mac's menus; `Host`, the runtime and how the process ends, for an `Exit`; and `Entered`, a future polled with tokio's runtime entered.
+  `Screen`, in turn, takes the stop signal, and a Mac's menus; `Host`, the runtime and how the process ends, for an `Exit`; and `Entered`, a future polled with tokio's runtime entered.
 - `page`: what every screen of the window does alike: `Page`, the trait that one implements,
-  its loop, the keys and `route`, `settle`, the clipboard's commands and `close`.
+  its loop, the keys and `route`, `settle`, the clipboard's commands, and `from_outside`, by
+  which `close` and the Mac's menu reach it.
 - `screen`: `Screen`, the page of an open bucket: the `Driver`, the clicks, the ending
   and the `Room` of each `Part` as last drawn.
 - `start`: `StartScreen`, the page over `Start`, and handing over the bucket that opened.
@@ -10633,7 +10639,8 @@ In `s3glob-gui`, whose `main` starts the runtime and gpui:
   interface in *The text box*. All of gpui's text input is in it.
 - `clipboard`: `write` and `read`, the one way to the clipboard.
 - `keys`: `keymap`, `is_systems`, and `key`, gpui's keystrokes to `Key`s; and the
-  chords that are no `Key`: `clipboard`, `opens_menu` and `opens_palette`.
+  chords that are no `Key`: `clipboard`, `opens_menu` and `opens_palette`; `back_chord` names
+  the key that goes back.
 - `fit`: `drawn`, how any text is drawn; `cursor_byte` and `boundaries`; and `Measure`, the GUI's
   `Fit`.
 

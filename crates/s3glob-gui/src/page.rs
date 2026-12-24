@@ -476,10 +476,6 @@ fn route_of_press<P: Page>(page: &P, stroke: &Keystroke, os: OperatingSystem, cx
     if key.is_ctrl_c() {
         return Route::Nothing;
     }
-    // It goes back to the start screen, which a window doesn't do.
-    if key.is_ctrl_o() {
-        return Route::Nothing;
-    }
     match wants {
         Some(Wants::Composing) if key.code == KeyCode::Other => Route::Composing,
         Some(Wants::Composing | Wants::Typing) if page.types_in_box(&key) => Route::Typing,
@@ -553,12 +549,24 @@ fn on_key_down<P: Page>(
 /// The person closes the window. Not in an update of the page or of a box, as
 /// for [`settle`].
 pub fn close<P: Page>(this: &WeakEntity<P>, window: &mut Window, cx: &mut Gpui) {
+    from_outside(this, window, cx, P::on_close);
+}
+
+/// Do `act`, which the person asked for by something that is not in the page, as
+/// a menu of the app's or the window's button, and which may ask a question. Not in
+/// an update of the page or of a box, as for [`settle`].
+pub fn from_outside<P: Page>(
+    this: &WeakEntity<P>,
+    window: &mut Window,
+    cx: &mut Gpui,
+    act: impl FnOnce(&mut P, &mut Window, &mut Context<P>),
+) {
     // Or an input method would get the answer to what is asked.
     settle(this, window, cx);
     // An error is that the page is gone.
     let _ = this.update(cx, |this, cx| {
         // Closes an open menu, which would get the answer.
         window.focus(&this.wires().focus, cx);
-        this.on_close(window, cx);
+        act(this, window, cx);
     });
 }

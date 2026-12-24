@@ -438,7 +438,7 @@ async fn the_mouse_does_nothing_under_an_open_sheet() {
     let bar = point(h.at("history-list").right() - px(7.), entries.y);
     h.click_at(bar);
     h.click_at(entries);
-    for on in ["pattern", "download", "plan"] {
+    for on in ["pattern", "download", "plan", "back"] {
         h.click(on);
     }
     assert_eq!(h.lines(), drawn);
