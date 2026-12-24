@@ -6,10 +6,11 @@
 use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, point};
 use image::ImageEncoder as _;
 use s3glob::app::driver::Question;
-use s3glob::app::look::fake::{Reply, Then, cut_tar};
+use s3glob::app::look::fake::{Reply, Then, cut_tar, tar_header, tar_of};
 use s3glob::app::look::offers;
 use s3glob::app::scroll::Move;
 
+use super::picture::{just_over, png_header};
 use super::*;
 
 const LEFT: MouseButton = MouseButton::Left;
@@ -83,7 +84,8 @@ async fn a_preview_takes_the_place_of_the_lists() {
         let shown = h.lines();
         let mut want = vec!["(Back)", "Pattern", "[s3://bkt/d/*]", "(Download)", "d/a"];
         let heading = format!("8 B · {SAID}");
-        want.extend(["1 marked · 0 B", "(Close)", &heading, "one", "two"]);
+        want.extend(["1 marked · 0 B", "(Close)", &heading]);
+        want.extend(["(Download)", "one", "two"]);
         assert_eq!(shown[..want.len()], want);
         assert!(shown.last().unwrap().ends_with("Esc: back"), "{shown:?}");
         assert_eq!(h.see().focused(), "preview-pane");
@@ -122,10 +124,9 @@ async fn a_preview_takes_the_place_of_the_lists() {
     }
 }
 
-/// An archive shows no less than its heading, and the hints name each key while it does
-/// something. ARCHITECTURE.md: V21, V22 and V25.
+/// By its buttons and in the hints, while it does something. ARCHITECTURE.md: V21, V22 and V25.
 #[tokio::test(start_paused = true)]
-async fn the_hints_name_what_a_preview_offers() {
+async fn a_preview_says_what_it_offers() {
     let mut h = listed().await;
     let hints = |h: &mut Harness<_>| h.lines().pop().unwrap();
     h.fixture
@@ -139,20 +140,246 @@ async fn the_hints_name_what_a_preview_offers() {
     assert!(shown[2].contains("tar · the first 65 files"), "{shown:?}");
     let offered = "Ctrl-R: list all (308.22 kB) · d: download · Esc: back";
     assert!(hints(&mut h).ends_with(offered), "{}", hints(&mut h));
+    let buttons = ["(List all (308.22 kB))", "(Download)"];
+    assert_eq!(shown[3..5], buttons);
 
     h.fixture
         .s3
         .objects
         .put("d/a", cut_tar(100_000, Then::Waits));
-    h.strike("ctrl-r");
-    assert_eq!(h.preview()[1], "(Stop)");
-    assert!(hints(&mut h).ends_with("scroll · Esc: stop"));
-    h.click("close-look");
+    let place = h.at("close-look");
+    // Just after it came, a click may be the rest of another.
+    h.click("read-on");
     assert_eq!(h.preview()[1], "(Close)");
-    assert!(hints(&mut h).ends_with(offered));
+    for by_mouse in [false, true] {
+        tokio::time::advance(DOUBLE_CLICK).await;
+        if by_mouse {
+            h.click("read-on");
+        } else {
+            h.strike("ctrl-r");
+        }
+        let shown = h.preview();
+        assert_eq!(shown[1], "(Stop)", "by mouse: {by_mouse}");
+        assert!(!shown.contains(&buttons[1].to_owned()), "{shown:?}");
+        assert!(hints(&mut h).ends_with("scroll · Esc: stop"));
+        assert_eq!(h.at("close-look").top_right(), place.top_right());
+        h.click("close-look");
+        assert_eq!(h.preview()[1], "(Close)");
+        assert_eq!(h.preview()[3..5], buttons);
+        assert!(hints(&mut h).ends_with(offered));
+    }
+    // One that was meant to stop it.
+    h.click("close-look");
+    assert!(h.app().look().is_some());
 
-    h.strike("d");
-    assert!(h.app().look().is_none() && h.app().sheet().is_some());
+    let breaks = cut_tar(100_000, Then::Breaks);
+    h.fixture.s3.objects.put("d/a", breaks);
+    for by_mouse in [false, true] {
+        if by_mouse {
+            h.click("download-looked");
+        } else {
+            h.strike("d");
+        }
+        assert!(h.app().look().is_none() && h.app().sheet().is_some());
+        h.strike("escape");
+        h.look_at("d/a").await;
+        h.step_until(|h| offers(h.app().look().unwrap()).download)
+            .await;
+    }
+}
+
+/// A tar of a file for each of `names`, of 0 bytes.
+fn tar_with(names: &[&str]) -> Vec<u8> {
+    let headers = names
+        .iter()
+        .map(|name| tar_header(name.as_bytes(), 0, b'0'));
+    let mut tar = headers.collect::<Vec<_>>().concat();
+    tar.resize(tar.len() + 1024, 0);
+    tar
+}
+
+/// Only to be read: by the keys and the wheel, and nothing that the mouse does in it
+/// changes what is drawn.
+#[tokio::test(start_paused = true)]
+async fn an_archive_shows_a_list_that_only_scrolls() {
+    let mut h = listed().await;
+    let long = format!("{}/the-end", "long".repeat(20));
+    h.answers("d/a", tar_with(&["../up", "a\u{1b}[31m\nb\u{202e}", &long]));
+    h.look_at("d/a").await;
+    let shown = h.preview();
+    let date = "2021-05-07T22:56:00Z";
+    let want = [
+        [date, "0 B", "../up"],
+        [date, "0 B", "a\u{FFFD}[31m\u{FFFD}b\u{FFFD}"],
+        [date, "0 B", &long],
+    ];
+    assert_eq!(shown[4..], want.concat(), "{shown:?}");
+    let tree = h.see().0.to_string();
+    for head in ["Date", "Size", "Name"] {
+        assert!(tree.contains(&format!("\"label\":\"{head}\"")), "{head}");
+    }
+    h.strike("escape");
+
+    h.answers("d/b", tar_of(3000));
+    h.look_at("d/b").await;
+    h.step_until(|h| offers(h.app().look().unwrap()).download)
+        .await;
+    let names = |h: &mut Harness<_>| -> Vec<String> {
+        let shown = h.preview().into_iter();
+        shown.filter(|line| line.starts_with("f/")).collect()
+    };
+    let height = h.at("entry-row-1").top() - h.at("entry-row-0").top();
+    let page = ((h.at("entries").size.height - height) / height).floor() as usize;
+    let first = |h: &mut Harness<_>, first: usize| {
+        let names = names(h);
+        assert_eq!(names[0], format!("f/{first}"));
+        // Those in view, and one that is cut at each end.
+        assert!(names.len() <= page + 2, "{} of {page}", names.len());
+    };
+    first(&mut h, 0);
+    h.strike("down down j up");
+    first(&mut h, 2);
+    h.strike("space");
+    first(&mut h, 2 + page);
+    h.strike("pageup up home up");
+    first(&mut h, 0);
+    let at = h.at("entries").center();
+    h.wheel(at, 45.);
+    first(&mut h, 1);
+    for keys in ["end", "down pagedown"] {
+        h.strike(keys);
+        assert_eq!(names(&mut h).last().unwrap(), "f/2999");
+        let (last, list) = (h.at("entry-row-2999"), h.at("entries"));
+        assert!((last.bottom() - list.bottom()).abs() < px(1.), "{last:?}");
+    }
+
+    let before = h.lines();
+    h.act(|cx, screen| {
+        for button in [LEFT, MouseButton::Middle, MouseButton::Right] {
+            for click_count in [1, 2] {
+                cx.simulate_event(MouseDownEvent {
+                    position: at,
+                    modifiers: Modifiers::none(),
+                    button,
+                    click_count,
+                    first_mouse: false,
+                });
+                cx.simulate_mouse_up(at, button, Modifiers::none());
+            }
+        }
+        screen.read_with(cx, |screen, cx| match screen.preview() {
+            Preview::List(table) => assert_eq!(table.pointed_at(cx), None),
+            Preview::Text(_) | Preview::Image(_) => panic!("no list"),
+        });
+    });
+    // A click on the heads gives the table the platform's focus. The keys do the same.
+    let list = h.at("entries");
+    let focus = |h: &mut Harness<_>| h.see().0["gpui_focus"].to_string();
+    let screen = focus(&mut h);
+    h.click_at(point(list.center().x, list.top() + height / 2.));
+    assert_ne!(focus(&mut h), screen);
+    h.strike("enter ctrl-a ctrl-c left right shift-f10");
+    assert_eq!(h.lines(), before);
+    assert_eq!(h.clipboard(), None);
+    let tree = h.see().0.to_string();
+    assert!(!tree.contains("\"selected\":true") && !tree.contains("Menu"));
+    // Esc closes at once, with the focus in the table.
+    h.strike("escape");
+    assert!(h.app().look().is_none());
+    h.look_at("d/b").await;
+    first(&mut h, 0);
+}
+
+/// While what was asked for is read, and once that breaks off.
+#[tokio::test(start_paused = true)]
+async fn a_list_that_grows_stays_where_it_is_scrolled_to() {
+    let mut h = listed().await;
+    let cut = |at, then| cut_tar(at, then);
+    h.fixture.s3.objects.put("d/a", cut(100_000, Then::Breaks));
+    h.look_at("d/a").await;
+    h.step_until(|h| offers(h.app().look().unwrap()).read_on.is_some())
+        .await;
+    let entries = |h: &Harness<_>| h.app().look().unwrap().entries().unwrap().len();
+    assert_eq!(entries(&h), 65);
+    // The server's words are there beside the list.
+    let said = h.at("trouble");
+    assert!(said.bottom() <= h.at("entries").top(), "{said:?}");
+
+    h.fixture.s3.objects.put("d/a", cut(250_000, Then::Waits));
+    let at = h.at("entries").center();
+    h.wheel(at, 100.);
+    h.strike("ctrl-r");
+    let top = |h: &mut Harness<_>| {
+        h.act(|cx, screen| {
+            screen.read_with(cx, |screen, cx| match screen.preview() {
+                Preview::List(list) => list.top(cx),
+                Preview::Text(_) | Preview::Image(_) => panic!("no list"),
+            })
+        })
+    };
+    assert_eq!(top(&mut h), px(100.));
+    let (row, list) = (h.at("entry-row-10"), h.at("entries"));
+    h.step_until(|h| entries(h) > 65).await;
+    assert_eq!((top(&mut h), h.at("entry-row-10")), (px(100.), row));
+    // From its end, too, which is no longer one.
+    h.strike("end");
+    let (end, before) = (top(&mut h), entries(&h));
+    h.fixture.s3.objects.release.notify_one();
+    h.step_until(|h| !h.app().look().unwrap().is_asked()).await;
+    assert!(entries(&h) > before);
+    // The buttons that are back have moved nothing.
+    assert_eq!((top(&mut h), h.at("entries")), (end, list));
+    h.strike("end");
+    assert!(top(&mut h) > end);
+}
+
+/// Whatever the window's size, each is whole, in the pane, and over no other.
+#[tokio::test(start_paused = true)]
+async fn the_buttons_of_a_preview_lie_on_nothing() {
+    let mut h = listed().await;
+    h.fixture
+        .s3
+        .objects
+        .put("d/a", cut_tar(100_000, Then::Breaks));
+    h.look_at("d/a").await;
+    h.step_until(|h| offers(h.app().look().unwrap()).read_on.is_some())
+        .await;
+    for (width, height) in [(1100., 700.), (800., 500.), (560., 500.), (380., 500.)] {
+        h.act(|cx, _| cx.simulate_resize(size(px(width), px(height))));
+        let pane = h.at("preview-pane");
+        let parts = [
+            "close-look",
+            "heading",
+            "read-on",
+            "download-looked",
+            "trouble",
+            "entries",
+        ];
+        let places = parts.map(|part| (part, h.at(part)));
+        for (i, (part, place)) in places.iter().enumerate() {
+            let is_in = pane.contains(&place.origin) && place.right() <= pane.right();
+            assert!(
+                is_in && place.bottom() <= pane.bottom(),
+                "{part} at {width}"
+            );
+            assert!(place.size.width > px(40.), "{part} at {width}");
+            for (other, on) in &places[i + 1..] {
+                assert!(!place.intersects(on), "{part} on {other} at {width}");
+            }
+        }
+        // Wherever they are, "Download" is at the right, and "List all" isn't.
+        let (read_on, download) = (h.at("read-on"), h.at("download-looked"));
+        assert!(pane.right() - download.right() < px(20.), "at {width}");
+        assert!(read_on.right() < download.left(), "at {width}");
+        // The names have the rest of the width, but for the scrollbar's.
+        if width >= 560. {
+            let (name, list) = (h.at("entry-Name"), h.at("entries"));
+            let rest = list.right() - name.right();
+            assert!(rest > px(16.) && rest < px(40.), "{rest:?} at {width}");
+        }
+        // Three rows, below the heads.
+        assert!(h.at("entries").size.height > px(120.), "at {width}");
+    }
 }
 
 /// The rest of a double click on Close is not for what was under it.
@@ -362,7 +589,7 @@ async fn whatever_a_file_or_a_server_says_is_safe_to_draw() {
     let hostile = "a\u{1b}[31mb\u{202e}c\rd\u{e0041}\n\te\u{200b}\u{2028}";
     h.answers("d/a", hostile);
     h.look_at("d/a").await;
-    let shown = h.preview()[3..].to_vec();
+    let shown = h.preview()[4..].to_vec();
     assert_eq!(shown[0], "a\u{FFFD}[31mb\u{FFFD}c\u{FFFD}d\u{FFFD}");
     assert!(shown[1].starts_with("\te\u{FFFD}"), "{shown:?}");
     h.strike("escape");
@@ -398,7 +625,7 @@ async fn an_image_shows_or_the_reason_why_not() {
     h.look_at("d/a").await;
     let len = png(40, 20).len();
     let heading = format!("{len} B · {SAID} · a PNG image");
-    assert_eq!(h.preview(), ["d/a", "(Close)", &heading]);
+    assert_eq!(h.preview(), ["d/a", "(Close)", &heading, "(Download)"]);
     assert!(h.see().0.to_string().contains("The image"));
     // No key moves it, and there is nothing to copy.
     let before = h.lines();
@@ -420,6 +647,37 @@ async fn an_image_shows_or_the_reason_why_not() {
     h.answers("d/b", b"\x89PNG\r\n\x1a\nno more".to_vec());
     h.look_at("d/b").await;
     assert!(h.preview()[2].ends_with("a PNG image: it can't be decoded"));
+}
+
+/// ARCHITECTURE.md: V22 and V19 of an image.
+#[tokio::test(start_paused = true)]
+async fn an_image_past_the_limits_shows_when_asked_for() {
+    let mut h = listed().await;
+    h.answers("d/a", just_over());
+    h.look_at("d/a").await;
+    let shown = h.preview();
+    let words = "a PNG image: too large to decode: 50000008 × 1 pixels";
+    assert!(shown[2].ends_with(words), "{shown:?}");
+    assert!(shown[3].starts_with("(View anyway ("), "{shown:?}");
+    tokio::time::advance(DOUBLE_CLICK).await;
+    h.click("read-on");
+    assert_eq!(h.preview()[1], "(Stop)");
+    h.step_until(|h| !h.app().look().unwrap().is_asked()).await;
+    let shown = h.preview();
+    assert!(shown[2].ends_with(" · a PNG image"), "{shown:?}");
+    assert_eq!(shown[3..], ["(Download)"]);
+    assert!(h.at("image").size.width > px(100.));
+    // Just after it was read, Esc may be meant to stop that.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    h.strike("escape");
+
+    let color = image::ExtendedColorType::L8;
+    h.answers("d/b", png_header(200_000_001, 1, color));
+    h.look_at("d/b").await;
+    let shown = h.preview();
+    let words = "too large to decode: 200000001 × 1 pixels";
+    assert!(shown[2].ends_with(words), "{shown:?}");
+    assert_eq!(shown[3..], ["(Download)"]);
 }
 
 /// Looked at again and again, whichever way it is closed.

@@ -82,10 +82,11 @@ nothing of the file is kept. The arrows, Page Up, Page Down, Home, End and the
 wheel scroll, and Esc or a click on "Close" goes back. In the desktop app you can select the
 text with the mouse and copy it.
 
-In the terminal a zip, a tar and a tar.gz list the files in them, with each one's size and date. A
-look reads at most 16 MB for that. When that isn't all of it, the preview says so and offers to
-read on: Ctrl-R, or a click on "List all", which says how much it would read. The desktop app's
-Ctrl-R shows an image past its limit the same way. Esc stops the reading and keeps what is there.
+A zip, a tar and a tar.gz list the files in them, with each one's size and date. A look reads at
+most 16 MB for that. When that isn't all of it, the preview says so and offers to read on:
+Ctrl-R, or a click on "List all", which says how much it would read. In the desktop app
+Ctrl-R, or a click on "View anyway", shows an image past its limit the same way. Esc, or a click
+on "Stop", stops the reading and keeps what is there.
 
 `d`, or a click on "Download", opens the download sheet for the file in the preview. Enter there
 downloads it.

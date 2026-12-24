@@ -82,8 +82,16 @@ fn png(width: u32, height: u32, color: ExtendedColorType) -> Vec<u8> {
 }
 
 /// A PNG that says it has these sides, and has one pixel.
-fn png_header(width: u32, height: u32, color: ExtendedColorType) -> Vec<u8> {
+pub(super) fn png_header(width: u32, height: u32, color: ExtendedColorType) -> Vec<u8> {
     with_sides(png(1, 1, color), width, height)
+}
+
+/// A PNG of some more pixels than are decoded unasked.
+pub(super) fn just_over() -> Vec<u8> {
+    // 8 pixels in a byte, by its depth.
+    let mut png = png(6_250_001, 1, ExtendedColorType::L8);
+    png[24] = 1;
+    with_sides(png, 50_000_008, 1)
 }
 
 fn with_sides(mut png: Vec<u8>, width: u32, height: u32) -> Vec<u8> {
@@ -265,10 +273,7 @@ fn a_hostile_image_is_refused_or_small() {
 fn an_image_that_was_asked_for_may_be_larger() {
     use ExtendedColorType::{L8, Rgba16};
     let asked = |bytes: &[u8]| picture::decode(Format::Png, bytes, &Limits::asked());
-    // 8 pixels in a byte, by its depth.
-    let mut just_over = png(6_250_001, 1, L8);
-    just_over[24] = 1;
-    let just_over = with_sides(just_over, 50_000_008, 1);
+    let just_over = just_over();
     let refused = decode(Format::Png, &just_over).unwrap_err();
     assert!(matches!(refused, NotShown::TooManyPixels { .. }));
     let made = asked(&just_over).unwrap();

@@ -19,6 +19,7 @@ use s3glob::app::state::BoxId;
 use s3glob::listing::PageSource;
 use s3glob::session::Clock;
 
+use crate::draw::entries::EntriesTable;
 use crate::fit::drawn;
 use crate::keys::keymap;
 use crate::list::{Panes, Shape};
@@ -161,9 +162,12 @@ pub struct Screen<S: PageSource> {
     /// The room of the last frame, and where the lists are in it.
     panes: Panes,
     text_boxes: TextBoxes,
-    answers: draw::AnswersAt,
-    /// An open preview's text or image, once there is one.
+    answers: draw::Place,
+    read_on: draw::Place,
+    /// An open preview's text, image or list, once there is one.
     preview: Option<Preview>,
+    /// That of whichever preview shows an archive.
+    entries: EntriesTable,
     /// Set once the bucket is left, by either way. From then on nothing that a
     /// person does is applied, and the driver isn't polled. Only a new size still
     /// is, which starts nothing.
@@ -194,6 +198,11 @@ impl<S: PageSource + 'static> Screen<S> {
                 .showing_images(Arc::new(picture::decode));
             Driver::new(config, room.viewport())
         };
+        // Weak, since the screen holds what holds this.
+        let this = cx.weak_entity();
+        let entries: draw::entries::ReadEntries =
+            Rc::new(move |cx| this.upgrade()?.read(cx).driver.app().look()?.entries());
+        let entries = EntriesTable::new(entries, window, cx);
         let at_quit = cx.on_app_quit(|this, _| {
             // Here and not in the future, which gpui drops after 200 ms. No
             // platform bounds the hook itself in less than `STOP_WAIT`.
@@ -211,8 +220,10 @@ impl<S: PageSource + 'static> Screen<S> {
                 limit: page::text_box(BoxId::Limit, cx),
                 to: page::text_box(BoxId::To, cx),
             },
-            answers: draw::AnswersAt::default(),
+            answers: draw::Place::default(),
+            read_on: draw::Place::default(),
             preview: None,
+            entries,
             ending: None,
             back: Some(back),
             wires: Wires::new(feed, window, cx),
@@ -237,8 +248,8 @@ impl<S: PageSource + 'static> Screen<S> {
         match flow {
             Flow::Continue => {}
             Flow::Scroll(step) => {
-                if let Some(text) = self.preview.as_ref().and_then(Preview::text) {
-                    text.scroll(step, cx);
+                if let Some(preview) = &self.preview {
+                    preview.scroll(step, cx);
                 }
             }
             Flow::Copy(text) => clipboard::write(text, cx),
@@ -247,7 +258,7 @@ impl<S: PageSource + 'static> Screen<S> {
         }
     }
 
-    /// Make the text or the image of a preview that has got one, and free that of a
+    /// Make the text, the image or the list of a preview that has got one, and free that of a
     /// closed one. A preview has none when it opens, so it is never another file's.
     fn follow_look(&mut self, was_open: bool, window: &mut Window, cx: &mut Context<Self>) {
         let look = self.driver.app().look();
@@ -262,7 +273,7 @@ impl<S: PageSource + 'static> Screen<S> {
         };
         if self.preview.is_none() {
             let fit = draw::Paint::new(window, cx).small();
-            self.preview = Preview::of(look, &fit, window, cx);
+            self.preview = Preview::of(look, &self.entries, &fit, window, cx);
         }
     }
 
@@ -420,13 +431,14 @@ impl<S: PageSource + 'static> Page for Screen<S> {
     }
 
     fn on_press(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let answers = self.answers.borrow();
-        let on_answers = answers
-            .as_ref()
-            .is_some_and(|place| place.is_hovered(window));
-        drop(answers);
-        let on = if on_answers {
+        let is_on = |place: &draw::Place| {
+            let place = place.borrow();
+            place.as_ref().is_some_and(|it| it.is_hovered(window))
+        };
+        let on = if is_on(&self.answers) {
             PressOn::Answer
+        } else if is_on(&self.read_on) {
+            PressOn::ReadOn
         } else {
             PressOn::Elsewhere
         };
@@ -505,11 +517,13 @@ impl<S: PageSource + 'static> Render for Screen<S> {
         });
         // The frame that is made now says anew where they are.
         *self.answers.borrow_mut() = None;
+        *self.read_on.borrow_mut() = None;
         let hooks = draw::Hooks {
             app,
             drew,
             clicked,
             answers: Rc::clone(&self.answers),
+            read_on: Rc::clone(&self.read_on),
             text_boxes: self.text_boxes.clone(),
             focus: self.wires.focus.clone(),
             preview: self.preview.clone(),
@@ -519,7 +533,7 @@ impl<S: PageSource + 'static> Render for Screen<S> {
         let look = Rc::new(draw::Look::new(self.panes.room(), hooks, window, cx));
         let app = self.driver.app();
         page::root(self, cx)
-            .child(draw::screen(app, self.clock.now(), &look))
+            .child(draw::screen(app, self.clock.now(), &look, window, cx))
             .children(self.ending.is_some().then(draw::cover))
     }
 }

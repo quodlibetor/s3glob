@@ -1,5 +1,5 @@
 //! What an open preview shows (ARCHITECTURE.md § TUI § Previewing a file): the
-//! text of a file, or an image.
+//! text of a file, an image, or the list of what is in an archive.
 //!
 //! The text is gpui-component's text area, read-only, over what the core's `Passage`
 //! gives. It wraps, scrolls, and selects with the mouse. The keys never reach it: the
@@ -18,17 +18,31 @@ use s3glob::app::look::{Look, Passage, Picture, TAB};
 use s3glob::app::scroll::Move;
 use s3glob::app::status::Fit;
 
+use crate::draw::entries::EntriesTable;
+
 /// What is made of a preview's answer. Its clones are the same one. When the last
-/// is dropped, gpui frees an image's place in the graphics memory with it.
+/// is dropped, gpui frees an image's place in the graphics memory with it. A list has
+/// none of the entries, which are the core's.
 #[derive(Clone)]
 pub enum Preview {
     Text(Text),
     Image(Arc<RenderImage>),
+    List(EntriesTable),
 }
 
 impl Preview {
-    /// Of what `look` has found, if that is more than words.
-    pub fn of(look: &Look, fit: &impl Fit, window: &mut Window, cx: &mut Gpui) -> Option<Self> {
+    /// Of what `look` has found, if that is more than words. `table` is the screen's.
+    pub fn of(
+        look: &Look,
+        table: &EntriesTable,
+        fit: &impl Fit,
+        window: &mut Window,
+        cx: &mut Gpui,
+    ) -> Option<Self> {
+        if look.entries().is_some() {
+            table.to_start(cx);
+            return Some(Preview::List(table.clone()));
+        }
         if let Some(passage) = look.passage() {
             return Some(Preview::Text(Text::new(passage, fit, window, cx)));
         }
@@ -38,7 +52,16 @@ impl Preview {
     pub fn text(&self) -> Option<&Text> {
         match self {
             Preview::Text(text) => Some(text),
-            Preview::Image(_) => None,
+            Preview::Image(_) | Preview::List(_) => None,
+        }
+    }
+
+    /// Scroll by a key. An image is all in view.
+    pub fn scroll(&self, step: Move, cx: &mut Gpui) {
+        match self {
+            Preview::Text(text) => text.scroll(step, cx),
+            Preview::List(list) => list.scroll(step, cx),
+            Preview::Image(_) => {}
         }
     }
 }
@@ -150,6 +173,7 @@ impl Preview {
                 let image = Arc::downgrade(image);
                 Box::new(move || image.upgrade().is_none())
             }
+            Preview::List(_) => panic!("the screen keeps its table"),
         }
     }
 }

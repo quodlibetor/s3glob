@@ -45,7 +45,7 @@ impl<S: PageSource + 'static> Harness<S> {
     }
 
     /// In one go, since a button is drawn only while the driver is in the window.
-    fn click_at(&mut self, at: Point<Pixels>) {
+    pub(super) fn click_at(&mut self, at: Point<Pixels>) {
         self.act(|cx, _| cx.simulate_click(at, Modifiers::none()));
     }
 

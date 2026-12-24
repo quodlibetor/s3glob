@@ -10889,8 +10889,16 @@ room (`ObjectFit::ScaleDown`); while it fetches there is a gpui-component `Spinn
 keeps for itself whether it is open and takes Esc first. **A list is gpui-component's `DataTable`**, with the columns Date, Size and Name, which draws only the rows on screen. At 1,000,000 rows of 30 pixels it
 shows the right rows up to the last, in under 1 ms a frame. Its place is an `f32`, whose steps are 2 pixels from the 560,000th row on, so
 there a touchpad moved very slowly, by a pixel an event or less, moves nothing; the wheel, the scrollbar and the keys do. It has no
-selection, sorting or menu, and `Preview::scroll` moves it, as the text. What is offered are two `Button`s in the heading's
-row, away from Close and from where Preview was; Close reads "Stop" while what was asked for is read, in the same place. In the TUI a list's row is one line, whose name loses its start, marked `…`,
+selection, sorting or menu, a row does nothing under the mouse, and `Preview::scroll` moves it, as the text. A name too long
+for its column loses its start, and is whole in a tooltip. The table holds none of the entries: it reads each row out of the
+`App` as it draws it. So the screen has one table for all its previews, which is as well, since gpui-component never frees a
+table that was drawn: its menu's trigger holds it. Why a list isn't longer is on lines between the heading and it.
+
+What is offered are two `Button`s in the heading's
+row, away from Close and from where Preview was, and below the heading's words where they have no room beside them. Beside the
+words the row is as high without them, so that the list stays where it is. In a window narrower than its least width, which some window
+managers make, the list moves up by a line when they go. "Download" is at the right in both places, so it never comes under a pointer
+that was on "List all". Close reads "Stop" while what was asked for is read, in the same place. In the TUI a list's row is one line, whose name loses its start, marked `…`,
 when it is too long. A name has at least 20 columns while something else can give way: first the time of day (below 60 columns of terminal), then the date
 (below 50), then the space before the size (below 40). The width alone decides (`tui::look::columns_in`), so the rows are aligned and stay so. The offers are words in the bottom border; where one has no room there it is in the key hints.
 
@@ -10963,7 +10971,7 @@ be read, and S3 knows.
 | An image's sides, pixels and lengths of chunks are checked before room is made by them, and what is kept is at most 2,048 pixels a side. A decode's peak is only as small as *Hostile content* says | `a_hostile_image_is_refused_or_small`, by refusal or by the peak of what is allocated: a PNG of 7,000 × 7,000 with 16 bits a channel, one of 50,000,000 × 1, for each format a header of 60,000 × 60,000, a GIF of thousands of frames, a GIF and a WebP whose frame is larger than they say, a WebP whose chunk says it is longer than the file, and a cut file. `an_image_that_was_asked_for_may_be_larger` decodes a PNG of just over 50 megapixels with the asked limits, and has headers of just over 200 megapixels and 1 GB refused. `a_preview_whose_task_panics_says_so` has a decoder that panics |
 | Only `picture::decode` decodes, and gpui's image element is given only its pixels | clippy `disallowed-methods` and `disallowed-types`, for the ways that *Hostile content* names. A codec's own decoder and a widget that takes an image's source are left to the review |
 | Each answer of S3's has its words | `every_look_refusal_has_words`, through `FakeS3`, at 80 columns |
-| Every state decides every event | `look_table_is_exhaustive`: `LookState` with each `Got` × `KeyClass` × the click targets × a question up or not, through exhaustive `match`es; and each hint names a key that does something. `the_hints_name_what_a_preview_offers` is the window's: its hints name Ctrl-R and `d` exactly while they do something. In a narrow terminal `the_borders_words_never_overlap` has each offer in the border or in the hints at every width that has room, and `what_a_narrow_border_leaves_out_is_in_the_hints` the words |
+| Every state decides every event | `look_table_is_exhaustive`: `LookState` with each `Got` × `KeyClass` × the click targets × a question up or not, through exhaustive `match`es; and each hint names a key that does something. `a_preview_says_what_it_offers` is the window's: its buttons are there, and its hints name Ctrl-R and `d`, exactly while they do something. In a narrow terminal `the_borders_words_never_overlap` has each offer in the border or in the hints at every width that has room, and `what_a_narrow_border_leaves_out_is_in_the_hints` the words |
 | A preview is of the file it was opened on, whatever the rows do | `new_rows_leave_the_preview_alone`: another query's rows, an emptied list and a tick while it is open |
 | A list that isn't whole says so | `every_cut_list_says_so`: each `Ended`, by an archive that ends so, and `Stopped` by `esc_stops_then_closes`. `the_list_is_what_tar_and_zip_say`: against the fixed archives that `look/archives/make.py` makes, by GNU tar in each of its formats and by Info-ZIP, with their own listings beside them; the pax sparse files that `tar-core` misreads among them, `hand-sparse-size.tar` and `gnutar-pax-9GiB-sparse.tar`, which say `CantFollow`; and by libarchive, busybox, Python, Go and `git archive`, with dates before 1970 and the header of a file of more than 8 GB |
 | A small archive can't take much memory, or go on without end | `a_hostile_archive_costs_little`, by the peak of what is allocated, as for images: a zip whose index lies of its place, size and count, with and without zip64; a comment of false ends; a tar with a pax header, a long name and a global header of 8 GB, with `x` and `g` headers without end, with a sparse map without a line end, one with a long line (`hand-sparse-long-line.tar`) and empty sparse blocks without end, and with a pax `size` that is no number; a gzip bomb; a million entries, and more |
@@ -10975,7 +10983,9 @@ be read, and S3 knows.
 | A click or a held key never reads on by accident | `only_ctrl_r_and_a_late_click_read_on`: Ctrl-L held over the preview's opening, a double click where the offer appears, typed text and a paste, against an S3 that counts bytes |
 | Esc stops a read that was asked for, and the list outlives it | `esc_stops_then_closes`: a tar and an image, with the body held; Esc held, as `Held::Yes` and as `Unknown`, with a first repeat after 200 and after 700 ms; and a read that ends just before Esc or a click on Close, for each `Held`. `a_read_that_breaks_off_keeps_the_list`: a body that breaks off, and a 403 for the second request, of a tar and of an image. A silent server breaks the body off (`a_server_that_falls_silent_is_given_up_on`) |
 | Download gets the file that was looked at | `the_sheet_is_of_the_file_looked_at`: with other rows since, from a search and from the marked list, in each path mode |
-| A closed preview leaves nothing in the window | `a_closed_preview_leaves_nothing_in_the_window`: a text and an image in turn, closed by the key and the button, by weak handles |
+| A closed preview leaves nothing in the window | `a_closed_preview_leaves_nothing_in_the_window`: a text and an image in turn, closed by the key and the button, by weak handles. Of a list the window has no entry |
+| In the window a list is only read, and stays where it is scrolled to | `an_archive_shows_a_list_that_only_scrolls`: each key that scrolls, the wheel, and every button of the mouse on a row; it draws no more rows than there is room for. `a_list_that_grows_stays_where_it_is_scrolled_to` |
+| In the window no button lies on anything | `the_buttons_of_a_preview_lie_on_nothing`, from 1,100 pixels wide to 380 |
 
 **What it adds.** The core gets [`flate2`](https://crates.io/crates/flate2) with its Rust backend,
 and with it `miniz_oxide`, `crc32fast` and `adler2`: MIT, Apache-2.0, Zlib and 0BSD, all approved. `rawzip` and `tar-core` bring
@@ -12356,8 +12366,9 @@ In `s3glob-gui`, whose `main` starts the runtime and gpui:
 - `draw`: draws an `App`, and tells the room and what a click is on; `items_in`,
   `item_height`, `Columns` and `Colors`.
   It reads state only. `draw::start` does the same for a `Start`, with its own `Room`.
-- `preview`: `Preview`, the text or the image of an open preview: its text area, with its scrolling
-  and its selection, or its pixels.
+  `draw::entries` is the table of an archive's entries, which reads them as it draws.
+- `preview`: `Preview`, the text, the image or the list of an open preview: its text area, with its scrolling
+  and its selection, or its pixels, or the screen's table.
 - `picture`: `decode`, an image's bytes to the pixels that gpui draws, within limits.
 - `text_box`: `TextBox`, where a person types, points and composes, behind the
   interface in *The text box*. All of gpui's text input is in it.

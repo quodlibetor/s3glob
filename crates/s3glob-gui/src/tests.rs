@@ -46,6 +46,7 @@ use crate::keys::keymap;
 use crate::keys::tests::stroke_of;
 use crate::launch::{self, Launch};
 use crate::page::Feed;
+use crate::preview::Preview;
 use crate::screen::{Back, Screen};
 use crate::shell::{Again, Asked, Close, Exit, Hide, Host, Minimize, OpenAnother, Quit, Shell};
 

@@ -48,6 +48,7 @@ use s3glob::app::status::{self, LimitWords, QuestionWords, Said, StatusWords, To
 use s3glob::columns::{decimal_format, match_columns, object_columns};
 use s3glob::session::ListedAt;
 
+pub mod entries;
 mod preview;
 pub mod start;
 
@@ -63,8 +64,9 @@ pub type Drew = Rc<dyn Fn(Part, Size<Pixels>, &mut Window, &mut Gpui)>;
 /// Told what a click is on.
 pub type Clicked = Rc<dyn Fn(Target, &mut Window, &mut Gpui)>;
 
-/// The place of a question's answers in the last frame, `None` without a question.
-pub type AnswersAt = Rc<RefCell<Option<Hitbox>>>;
+/// Where something was in the last frame, for the press that is on it. `None` if it
+/// wasn't drawn.
+pub type Place = Rc<RefCell<Option<Hitbox>>>;
 
 /// The state again, for the items that a list makes once it knows its size.
 pub type ReadApp = Rc<dyn for<'a> Fn(&'a Gpui) -> &'a App>;
@@ -74,12 +76,14 @@ pub struct Hooks {
     pub app: ReadApp,
     pub drew: Drew,
     pub clicked: Clicked,
-    /// Where the answers are, for the press that is on them.
-    pub answers: AnswersAt,
+    /// Where a question's answers are.
+    pub answers: Place,
+    /// Where the button is that reads on in a preview.
+    pub read_on: Place,
     pub text_boxes: TextBoxes,
     /// What has the window's keys.
     pub focus: FocusHandle,
-    /// An open preview's text or image, once there is one.
+    /// An open preview's text, image or list, once there is one.
     pub preview: Option<Preview>,
     /// Where each pane's list is scrolled to.
     pub results: UniformListScrollHandle,
@@ -406,6 +410,20 @@ fn measured(
     .inset_0()
 }
 
+/// Fills its parent, and notes in `place` where that is.
+fn noted(place: &Place) -> impl gpui::IntoElement {
+    let place = Rc::clone(place);
+    canvas(
+        move |bounds, window, _| {
+            let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+            *place.borrow_mut() = Some(hitbox);
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
 /// Do this on a click on `element`, and on nothing that it lies on.
 fn on_click(
     element: Stateful<Div>,
@@ -451,7 +469,7 @@ fn whole_window(paint: &Paint) -> Div {
 }
 
 /// The whole window, `now` being what listings' ages are counted to.
-pub fn screen(app: &App, now: ListedAt, look: &Rc<Look>) -> Div {
+pub fn screen(app: &App, now: ListedAt, look: &Rc<Look>, window: &Window, cx: &Gpui) -> Div {
     let covered = !app.takes_mouse();
     // The mouse reaches what is in a preview, which is one of the panes.
     let (under, over) = match app.look() {
@@ -473,7 +491,7 @@ pub fn screen(app: &App, now: ListedAt, look: &Rc<Look>) -> Div {
         .children(under.then(cover))
         .child(div().flex().flex_1().min_h_0().gap(px(10.)).map(|panes| {
             match (app.look(), app.sheet()) {
-                (Some(open), _) => panes.child(preview::pane(app, open, look)),
+                (Some(open), _) => panes.child(preview::pane(app, open, look, window, cx)),
                 (None, Some(sheet)) => panes
                     .child(sheet_pane(app, sheet, look))
                     .child(history(app, now, look)),
@@ -693,15 +711,16 @@ fn pane_with(
 /// for Tab, and a click leaves the keys to the core.
 fn title_button(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     tooltip: &'static str,
     paint: &Paint,
     clicked: impl Fn(&mut Window, &mut Gpui) + 'static,
 ) -> Button {
+    let label = label.into();
     Button::new(id)
         .debug_selector(|| id.to_owned())
         .xsmall()
-        .label(label)
+        .label(label.clone())
         .accessibility_label(label)
         .tooltip(tooltip)
         .tab_stop(false)
@@ -1183,20 +1202,12 @@ fn answers(app: &App, words: &QuestionWords, look: &Look) -> Div {
             Says::No => button,
         })
     };
-    let place = Rc::clone(&look.hooks.answers);
-    let place = canvas(
-        move |bounds, window, _| {
-            let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-            *place.borrow_mut() = Some(hitbox);
-        },
-        |_, (), _, _| {},
-    );
     div()
         .relative()
         .flex()
         .flex_none()
         .gap(px(8.))
-        .child(place.absolute().inset_0())
+        .child(noted(&look.hooks.answers))
         .children(button(Says::No, "answer-no", no.button))
         .children(button(Says::Yes, "answer-yes", yes.button))
 }
