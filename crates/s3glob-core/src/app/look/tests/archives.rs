@@ -284,6 +284,10 @@ async fn every_cut_list_says_so() {
     let packed = gzip(&noise(60_000));
     let packed_tar = gzip(&of(&[one(), member("b", b'0', &packed), end()]));
     let half = |bytes: &[u8]| bytes[..bytes.len() / 2].to_vec();
+    // A hard link with the contents of its file there, and then a file.
+    let link = |contents: &[u8]| of(&[one(), member("b", b'1', contents), one(), end()]);
+    let zeros = |len| vec![0; len];
+    let in_link = of(&[one(), end(), zeros(1_500_000)]);
     let broken = |mut bytes: Vec<u8>| {
         let middle = bytes.len() / 2;
         bytes[middle..middle + 100].fill(0xff);
@@ -356,6 +360,38 @@ async fn every_cut_list_says_so() {
                 .to_vec(),
             all,
             "tar.gz · the first file · damaged after it",
+        ),
+        // An end mark in such contents is none.
+        (
+            link(&zeros(2000)),
+            all,
+            "tar · the first 2 files · damaged after them",
+        ),
+        (
+            link(&zeros(1_500_000)),
+            all,
+            "tar · the first 2 files · damaged after them",
+        ),
+        (
+            gzip(&link(&zeros(1_500_000))),
+            all,
+            "tar.gz · the first 2 files · damaged after them",
+        ),
+        (
+            link(&in_link),
+            all,
+            "tar · the first 3 files · damaged after them",
+        ),
+        (
+            link(&zeros(1_500_000)),
+            little,
+            "tar · the first 2 files, from the first 100 kB",
+        ),
+        // The size alone, as most tars have it, before the tar's own.
+        (
+            of(&[one(), tar_header(b"b", 1_500_000, b'1').to_vec(), end()]),
+            all,
+            "tar · 2 files",
         ),
         (
             of(&[one(), vec![b'x'; 512]]),
@@ -883,7 +919,7 @@ fn a_hostile_archive_costs_little() {
             let name = format!("some/folder/of/files/file-{i:09}");
             lister.push(&tar_header(name.as_bytes(), 0, b'0'));
         }
-        let mut lister = Unpacking::Tar(lister);
+        let mut lister = Unpacking::Tar(Box::new(lister));
         (lister.end(Ended::CutShort), lister.take().len())
     });
     check!(made == (Ended::AtEntries, limits.entries));

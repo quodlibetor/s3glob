@@ -24,9 +24,16 @@ const DOWNLOAD: &str = " Download: d ";
 /// How much of the border stays at the right of what is offered.
 const BESIDE_OFFERS: u16 = 2;
 
-/// The columns of an entry's date, and of its size.
-const DATE: usize = 20;
+/// The columns of an entry's date and time, of its date alone, and of its size with much
+/// space before it and with little.
+const DATE_AND_TIME: usize = 20;
+const DATE: usize = 10;
 const SIZE: usize = 16;
+const TIGHT_SIZE: usize = 10;
+/// The columns between a size and a name.
+const GAP: usize = 2;
+/// How many columns a name has at the least while something else can give way.
+const LEAST_NAME: usize = 20;
 
 /// The rows of a preview's text or list, and which are shown.
 pub(crate) struct Scrolled {
@@ -154,10 +161,27 @@ impl Scrolled {
     }
 }
 
+/// How many columns an entry's date and its size have in rows of `width`. The name matters
+/// the most: for it the time gives way first, then the date, then the space before the
+/// size. The width alone decides, so all rows are aligned and stay so while the list
+/// grows or is scrolled.
+fn columns_in(width: usize) -> (usize, usize) {
+    [(DATE_AND_TIME, SIZE), (DATE, SIZE), (0, SIZE)]
+        .into_iter()
+        .find(|(date, size)| date + size + GAP + LEAST_NAME <= width)
+        .unwrap_or((0, TIGHT_SIZE))
+}
+
 /// An entry of a list, on one line: the end of a name says the most.
 fn entry(row: &Row, width: usize) -> String {
     let Row { date, size, name } = row;
-    let before = format!("{date:DATE$}{size:>SIZE$}  ");
+    let (for_date, for_size) = columns_in(width);
+    let date = match for_date {
+        0 => "",
+        DATE => date.split_once('T').map_or("", |(date, _)| date),
+        _ => date,
+    };
+    let before = format!("{date:for_date$}{size:>for_size$}{:GAP$}", "");
     let room = width.saturating_sub(columns(&before));
     before + &status::last_lines(name, &Columns, room, 1).concat()
 }

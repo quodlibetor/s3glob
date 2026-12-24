@@ -17,7 +17,7 @@ use super::{ArchiveKind, Ended};
 const HEAD_BYTES: usize = 2_000_000;
 
 /// How many bytes after the end mark are looked at.
-const AFTER_END: usize = 1_000_000;
+const AFTER_END: u64 = 1_000_000;
 
 /// Whether a file that starts with `bytes` is a tar.
 pub(super) fn begins(bytes: &[u8]) -> bool {
@@ -36,14 +36,23 @@ pub(super) struct Lister {
     wants: usize,
     /// How many bytes come before the next header: what is in a file.
     skip: u64,
+    /// How far into the tar the next header is, and the contents that [`contents`] takes
+    /// to be missing would go. Both stop at the largest number.
+    next: u64,
+    missing_to: u64,
     found: Collector,
     phase: Phase,
 }
 
 enum Phase {
     Headers,
-    /// The end mark has come. As many bytes more are looked at.
-    AfterEnd(usize),
+    /// The end mark has come.
+    AfterEnd {
+        /// How many bytes more are looked at.
+        left: u64,
+        /// It is where an entry said that it has contents, and may be zeros of those.
+        is_doubted: bool,
+    },
     Ended(Ended),
 }
 
@@ -60,6 +69,8 @@ impl Lister {
             at: 0,
             wants: HEADER_SIZE,
             skip: 0,
+            next: 0,
+            missing_to: 0,
             found: Collector::new(limits, shown),
             phase: Phase::Headers,
         }
@@ -70,7 +81,7 @@ impl Lister {
         loop {
             match self.phase {
                 Phase::Ended(_) => return,
-                Phase::AfterEnd(_) => {
+                Phase::AfterEnd { .. } => {
                     let held = self.held.split_off(self.at);
                     self.held.clear();
                     self.at = 0;
@@ -110,6 +121,8 @@ impl Lister {
     /// Read what is held up to the next entry's contents.
     fn read_headers(&mut self) {
         let held = &self.held[self.at..];
+        // The contents that the next entry says it has, and that aren't there.
+        let mut missing = 0;
         let read = match self.parser.parse(held) {
             Ok(ParseEvent::NeedData { min_bytes }) => {
                 if held.len() >= HEAD_BYTES {
@@ -121,7 +134,9 @@ impl Lister {
                 return;
             }
             Ok(ParseEvent::Entry { consumed, entry }) => {
-                add(&mut self.found, &entry, None).map(|()| (consumed, contents(&entry)))
+                let contents = contents(&entry);
+                missing = entry.size - contents;
+                add(&mut self.found, &entry, None).map(|()| (consumed, contents))
             }
             Ok(ParseEvent::SparseEntry {
                 consumed,
@@ -148,7 +163,10 @@ impl Lister {
             }
             Ok(ParseEvent::End { consumed }) => {
                 self.at += consumed;
-                self.phase = Phase::AfterEnd(AFTER_END);
+                let is_doubted = self.next < self.missing_to;
+                let after = self.next.saturating_add(consumed as u64);
+                let left = AFTER_END.saturating_add(self.missing_to.saturating_sub(after));
+                self.phase = Phase::AfterEnd { left, is_doubted };
                 return;
             }
             Err(ParseError::InvalidPaxSparseMap(_) | ParseError::TooManySparseEntries { .. }) => {
@@ -160,22 +178,32 @@ impl Lister {
             Ok((consumed, size)) => {
                 self.at += consumed;
                 self.wants = HEADER_SIZE;
-                self.skip = size
-                    .checked_next_multiple_of(HEADER_SIZE as u64)
-                    .unwrap_or(u64::MAX);
+                let blocks = |size: u64| {
+                    let whole = size.checked_next_multiple_of(HEADER_SIZE as u64);
+                    whole.unwrap_or(u64::MAX)
+                };
+                self.skip = blocks(size);
+                let next = self.next.saturating_add(consumed as u64);
+                self.next = next.saturating_add(self.skip);
+                let missing_to = self.next.saturating_add(blocks(missing));
+                self.missing_to = self.missing_to.max(missing_to);
             }
             Err(ended) => self.phase = Phase::Ended(ended),
         }
     }
 
     fn after_end(&mut self, bytes: &[u8]) {
-        let Phase::AfterEnd(left) = &mut self.phase else {
+        let Phase::AfterEnd { left, is_doubted } = &mut self.phase else {
             return;
         };
-        let looked_at = &bytes[..bytes.len().min(*left)];
-        *left -= looked_at.len();
-        if looked_at.iter().any(|&byte| byte != 0) {
-            self.phase = Phase::Ended(Ended::MoreAfterEnd);
+        let few = usize::try_from(*left).map_or(bytes.len(), |left| left.min(bytes.len()));
+        *left -= few as u64;
+        if bytes[..few].iter().any(|&byte| byte != 0) {
+            self.phase = Phase::Ended(if *is_doubted {
+                Ended::Damaged
+            } else {
+                Ended::MoreAfterEnd
+            });
         } else if *left == 0 {
             self.phase = Phase::Ended(Ended::All);
         }
@@ -190,7 +218,9 @@ impl Lister {
     fn ended(&self, cut: Ended) -> Ended {
         match self.phase {
             Phase::Headers => cut,
-            Phase::AfterEnd(_) => Ended::All,
+            // The file has no more: nothing but zeros came, so nothing is missing.
+            Phase::AfterEnd { is_doubted, .. } if is_doubted && cut != Ended::CutShort => cut,
+            Phase::AfterEnd { .. } => Ended::All,
             Phase::Ended(ended) => ended,
         }
     }
@@ -198,7 +228,8 @@ impl Lister {
 
 /// How many bytes `entry` has in the tar after its header. What holds nothing can give a
 /// size all the same, as a hard link's is its file's. Archives of old `pax` and `cpio` that
-/// do have a link's contents there are damaged after it, as Python's `tarfile` has it.
+/// do have a link's contents there are damaged after it, as Python's `tarfile` has it. If
+/// those begin with zeros, they look like the end mark: `Phase::AfterEnd` tells the two apart.
 fn contents(entry: &ParsedEntry<'_>) -> u64 {
     match entry.entry_type {
         EntryType::Directory
@@ -276,14 +307,14 @@ fn seconds(time: &str) -> Option<i64> {
 
 /// A [`Lister`] of a tar, or of one in a gzip.
 pub(super) enum Unpacking {
-    Tar(Lister),
+    Tar(Box<Lister>),
     Gzip(Box<Gunzip>),
 }
 
 impl Unpacking {
     pub(super) fn new(kind: TarKind, lister: Lister) -> Self {
         match kind {
-            TarKind::Tar => Unpacking::Tar(lister),
+            TarKind::Tar => Unpacking::Tar(Box::new(lister)),
             TarKind::TarGz => Unpacking::Gzip(Box::new(Gunzip {
                 lister,
                 member: GzDecoder::new(Vec::new()),
@@ -407,12 +438,12 @@ impl Gunzip {
         }
         match self.lister.phase {
             Phase::Ended(ended) => ended,
-            Phase::Headers | Phase::AfterEnd(_) if was_damaged => Ended::Damaged,
+            Phase::Headers | Phase::AfterEnd { .. } if was_damaged => Ended::Damaged,
             // The end mark is there, and not the member's own.
-            Phase::AfterEnd(_) if cut == Ended::CutShort && self.at == At::Damaged => {
+            Phase::AfterEnd { .. } if cut == Ended::CutShort && self.at == At::Damaged => {
                 Ended::Damaged
             }
-            Phase::Headers | Phase::AfterEnd(_) => self.lister.ended(cut),
+            Phase::Headers | Phase::AfterEnd { .. } => self.lister.ended(cut),
         }
     }
 }

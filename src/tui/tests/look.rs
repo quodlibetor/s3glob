@@ -359,3 +359,26 @@ async fn what_a_narrow_border_leaves_out_is_in_the_hints() {
     let hints = row(&h.drawn(), 24 - 2);
     assert_eq!(hints, "│d: download · ↑↓ PgUp PgDn: │");
 }
+
+/// The names keep their room, and all begin in one column.
+#[tokio::test(start_paused = true)]
+async fn a_narrow_list_keeps_its_names() {
+    let mut h = opened(cut_tar(100_000, Then::Breaks), 80, 24).await;
+    h.step_until(|h| h.app().look().unwrap().entries().is_some())
+        .await;
+    for (width, want) in [
+        (80, "2021-05-07T22:56:00Z            1 kB  f/0"),
+        (60, "2021-05-07T22:56:00Z            1 kB  f/0"),
+        (59, "2021-05-07            1 kB  f/0"),
+        (50, "2021-05-07            1 kB  f/0"),
+        (49, "            1 kB  f/0"),
+        (44, "            1 kB  f/0"),
+        (40, "            1 kB  f/0"),
+        (39, "      1 kB  f/0"),
+        (30, "      1 kB  f/0"),
+    ] {
+        h.resize(width, 24).await;
+        let lines = inside(&h);
+        assert!(lines.iter().any(|line| line == want), "{width}: {lines:?}");
+    }
+}

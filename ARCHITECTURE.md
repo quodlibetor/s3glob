@@ -10433,7 +10433,10 @@ up to 1 MB of that. The worst that was tried, full of sparse maps, took 54 ms fo
   pax `size` GNU tar goes on all the same, and the others don't, nor does the lister: where
   there are no contents, files would be missing unsaid. POSIX lets a hard link have its file's
   contents. After such a one GNU tar looks for the next header and says so, and
-  Python stops; the list ends there, `Damaged`. GNU's `D`, a folder of a backup, does have contents.
+  Python stops; the list ends there, `Damaged`. If such contents begin with zeros, these look like the
+  end mark. So where an end mark comes before the place that an entry's unread size reaches to, `AFTER_END` counts from that
+  place: anything but zeros is `Damaged`, not `MoreAfterEnd`, a limit is said as for any
+  tar, and only zeros to the file's end, or as far as is looked, make it `All`. GNU's `D`, a folder of a backup, does have contents.
 - Joined gzips are one tar. Zeros after the last are padding. After zeros `gzip` ignores anything else, another
   gzip too, and says "trailing garbage ignored"; the list then has what came before, and is `Damaged`, as after any other bytes there.
 - **An `x` header, or a long name, before a `g` header is lost in `tar-core`**, though it is the next
@@ -10698,7 +10701,8 @@ shows the right rows up to the last, in under 1 ms a frame. Its place is an `f32
 there a touchpad moved very slowly, by a pixel an event or less, moves nothing; the wheel, the scrollbar and the keys do. It has no
 selection, sorting or menu, and `Preview::scroll` moves it, as the text. What is offered are two `Button`s in the heading's
 row, away from Close and from where Preview was; Close reads "Stop" while what was asked for is read, in the same place. In the TUI a list's row is one line, whose name loses its start, marked `…`,
-when it is too long, and the offers are words in the bottom border; where one has no room there it is in the key hints.
+when it is too long. A name has at least 20 columns while something else can give way: first the time of day (below 60 columns of terminal), then the date
+(below 50), then the space before the size (below 40). The width alone decides (`tui::look::columns_in`), so the rows are aligned and stay so. The offers are words in the bottom border; where one has no room there it is in the key hints.
 
 When it closes, nothing holds the
 image any more, and gpui takes one that nothing holds out of the graphics memory. `Wires::uncovered`
