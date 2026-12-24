@@ -124,52 +124,75 @@ To use the AWS SDK's built-in verifier instead, set `S3GLOB_PLATFORM_TLS=false`.
 
 ### Installation
 
-#### Install prebuilt binaries via shell script
+s3glob is two programs, and you can install either or both. The command line, `s3glob`, has `ls`,
+`dl` and the terminal app, `s3glob tui`. The desktop app, `s3glob-gui`, does what `s3glob tui`
+does, in a window.
+
+| You have | Command line | Desktop app |
+| --- | --- | --- |
+| a Mac with Homebrew | `brew install quodlibetor/tap/s3glob` | `brew install --cask quodlibetor/tap/s3glob-gui` |
+| a Mac without it | [the shell script](#the-command-line) | [`s3glob-gui-macos.dmg`](https://github.com/quodlibetor/s3glob/releases/latest/download/s3glob-gui-macos.dmg) |
+| Windows, x64 | [the PowerShell script](#the-command-line), or [the `.msi`](https://github.com/quodlibetor/s3glob/releases/latest/download/s3glob-x86_64-pc-windows-msvc.msi) | [its own `.msi`](https://github.com/quodlibetor/s3glob/releases/latest/download/s3glob-gui-x86_64-pc-windows-msvc.msi) |
+| Linux, x86_64 | [the shell script](#the-command-line), or Homebrew as on a Mac | [the AppImage](https://github.com/quodlibetor/s3glob/releases/latest/download/s3glob-gui-linux-x86_64.AppImage) |
+| Linux, arm64 | [the shell script](#the-command-line), or Homebrew as on a Mac | [build it](#the-desktop-app) |
+
+If you don't know which: on a server, or over SSH, you want the command line.
+
+#### Updating
+
+| You installed it with | Update it with |
+| --- | --- |
+| the shell or PowerShell script | `s3glob self-update` |
+| Homebrew | `brew upgrade quodlibetor/tap/s3glob`, and `brew upgrade --cask quodlibetor/tap/s3glob-gui` for the desktop app |
+| an `.msi`, the `.dmg` or the AppImage | the same file from the [newest release](https://github.com/quodlibetor/s3glob/releases/latest) |
+| cargo | the same `cargo install` command again |
+
+`s3glob self-update` replaces the command line with the newest release, and never installs a prerelease. If one of
+the scripts didn't install the copy you run, it changes nothing and says how to update it. It
+doesn't update the desktop app. No other command looks for a new version. If your s3glob has no
+`self-update` yet, run the script again.
+
+On Windows, an update that is interrupted can leave you without `s3glob.exe`. Run the
+[PowerShell script](#the-command-line) again to put it back.
+
+#### The command line
+
+On macOS and Linux:
 
 ```bash
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/quodlibetor/s3glob/releases/latest/download/s3glob-installer.sh | sh
 ```
 
-#### Install prebuilt binaries via powershell script
+On Windows:
 
 ```powershell
 powershell -ExecutionPolicy ByPass -c "irm https://github.com/quodlibetor/s3glob/releases/latest/download/s3glob-installer.ps1 | iex"
 ```
 
-#### Install prebuilt binaries via Homebrew
+Both put `s3glob` in `~/.cargo/bin`, or in `$CARGO_HOME/bin` if you have set that, and put the
+directory on your PATH. You don't need Rust.
 
-```bash
-brew install quodlibetor/tap/s3glob
+To build it yourself:
+
+```console
+cargo install --git https://github.com/quodlibetor/s3glob s3glob --locked
 ```
 
 #### The desktop app
 
-`s3glob gui my-bucket` shows what `s3glob tui` shows, in a window, and takes
+`s3glob-gui my-bucket`, or `s3glob gui my-bucket` if you have the command line too, shows what
+`s3glob tui` shows, in a window, and takes
 the same keys, clicks and wheel. Without a bucket, as when you open the app by a
 click, it lets you type one, choose the credentials to use, and open a recent search
 with one click.
 
-It is a download of its own, `s3glob-gui`, on the
-[releases page](https://github.com/quodlibetor/s3glob/releases/latest):
-
-- **macOS 12 and newer:** `s3glob-gui-macos.dmg`. Drag the app to Applications.
-- **Windows, x64:** `s3glob-gui-x86_64-pc-windows-msvc.msi`. It adds s3glob to the
-  Start menu and `s3glob-gui` to your PATH.
-- **Linux, x86_64:** `s3glob-gui-linux-x86_64.AppImage`. Make it executable
+- **macOS 12 and newer:** Homebrew's cask also puts `s3glob-gui` on your PATH. From the `.dmg`,
+  drag the app to Applications.
+- **Windows, x64:** the `.msi` adds s3glob to the Start menu and `s3glob-gui` to your PATH.
+- **Linux, x86_64:** make the AppImage executable
   (`chmod +x`) and run it. It needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12,
   Fedora 36), a graphics driver with Vulkan or OpenGL ES, and FUSE's `fusermount3` or
   `fusermount`; without FUSE, start it with `--appimage-extract-and-run`.
-
-From the first signed release on, Homebrew installs the Mac app too, and puts `s3glob-gui`
-on your PATH:
-
-```bash
-brew install --cask quodlibetor/tap/s3glob-gui
-```
-
-The releases aren't signed yet, so macOS and Windows warn the first time. On a Mac,
-try to open the app, then choose *Open Anyway* under System Settings → Privacy &
-Security. On Windows choose *More info*, then *Run anyway*.
 
 `s3glob gui` starts the program `s3glob-gui`, which has to be beside `s3glob` or on
 your PATH. Windows' installer and Homebrew's cask see to that. On Linux give the AppImage that

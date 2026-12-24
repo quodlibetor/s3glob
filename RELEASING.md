@@ -59,9 +59,6 @@ gh variable set SIGN_RELEASES --body all
 gh variable set SIGN_RELEASES --body off
 ```
 
-The README says that the releases aren't signed, what to click because of that, and that the
-Homebrew cask comes with the first signed release. Change it with that release.
-
 While it is on, a file that can't be signed, or has no valid signature, stops the release
 before it publishes.
 **To get out of that,** turn the variable off and choose "Re-run all jobs" on the release's
