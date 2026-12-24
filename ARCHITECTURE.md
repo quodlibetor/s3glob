@@ -407,6 +407,14 @@ chain of every connection:
 The identity cache asks when it has no credentials, when they are about to expire, and,
 if they have no expiry, after 15 minutes.
 
+**Credentials that can't be renewed fail the request that asked for them**, in the words of
+what issues them, and the next request asks again: so a run goes on as soon as the issuer is back,
+and a person who has to sign in is told so. The SDK's newer defaults would use a role's, an SSO
+login's, a container's or a machine's credentials past their end, and for up to 90 s after S3
+has refused them, in which a download loses all that it asks for. `connect::load::behaviour`
+therefore names the defaults before those. By them a machine's credentials alone are used past
+their end, if the machine can't give new ones.
+
 **The helper has s3glob's stdin**, as the SDK starts it. Before the TUI opens that lets it
 ask in the terminal, and the start screen gives the terminal back while one runs (*The
 start screen § Connecting, and why it fails*). The GUI's stdin is empty, and it has no terminal
@@ -6083,9 +6091,8 @@ refused before anything is sent is `checked`'s. `status` has the words.
   a `debug!` line, so `s3glob -v tui` prints it when it ends, and `s3glob gui -v` on
   stderr.
 - The credentials' errors are inside a `DispatchFailure` of kind `Other`, and are found
-  by downcasting along `source()`. The SDK's SSO errors are private types, so an SSO login
-  that has ended can't be told from one never made. Nor do the SDK's words name
-  `aws sso login`.
+  by downcasting along `source()`. An SSO login that has ended and one never made are one
+  reason, since the same login cures both. The SDK's words don't name `aws sso login`.
 - **Whether a login is what helps, `SsoLogin::of` decides** (`connect/sso.rs`): of the profile
   in use and those that it takes its credentials from by `source_profile`, the first with an
   `sso_session` or an `sso_start_url`. `CredentialsFailed` has it, for the second line:

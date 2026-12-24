@@ -14,7 +14,7 @@ repository = "https://github.com/quodlibetor/s3glob"
 # What more than one package uses; the rest is in each package.
 [workspace.dependencies]
 anyhow = "1.0"
-aws-sdk-s3 = { version = "1.165", default-features = false, features = [
+aws-sdk-s3 = { version = "1.167", default-features = false, features = [
   "default-https-client",
   "rt-tokio",
 ] }

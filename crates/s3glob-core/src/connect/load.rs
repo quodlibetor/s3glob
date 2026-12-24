@@ -35,6 +35,19 @@ use crate::settings::{Endpoint, RegionSaid};
 /// supported way to say otherwise, and so would count the wait for a stream.
 pub(super) const ANSWER_LIMIT: Duration = Duration::from_secs(60);
 
+/// The SDK's defaults before those with which a credential that S3 has refused
+/// may be used for minutes more while it can't be renewed. A request that is
+/// refused so is lost, and with it whatever is asked for until then. The cache
+/// alone can't be put back instead: a machine's credentials would lose what the
+/// SDK does for them when they can't be renewed.
+#[expect(
+    deprecated,
+    reason = "the newer defaults differ only in what they do with credentials"
+)]
+pub(super) fn behaviour() -> BehaviorVersion {
+    BehaviorVersion::v2026_11_17()
+}
+
 /// What the SDK needs for every client of a run.
 pub(super) struct Loaded {
     config: SdkConfig,
@@ -91,7 +104,7 @@ pub(super) async fn load(
         let why = BadRegion::NotOne;
         return Err(NotLoaded::BadRegion { asked, why });
     };
-    let mut loader = aws_config::defaults(BehaviorVersion::latest()).region(region.into_region());
+    let mut loader = aws_config::defaults(behaviour()).region(region.into_region());
     if platform_tls_enabled() {
         loader = loader.http_client(platform_tls::build());
     }
@@ -178,6 +191,7 @@ async fn give(access: &Access, loader: ConfigLoader) -> SdkConfig {
     let config = loader.profile_name(name).load().await;
     // What an SSO profile or a role sends its own requests with.
     let mut settings = ProviderConfig::without_region()
+        .with_behavior_version(Some(behaviour()))
         .with_region(config.region().cloned())
         .with_use_fips(config.use_fips())
         .with_use_dual_stack(config.use_dual_stack());

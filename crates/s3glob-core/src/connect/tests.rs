@@ -27,6 +27,7 @@ use crate::settings::{RegionSaid, TypedUrl, named};
 use crate::waits::Waits;
 
 mod buckets;
+mod credentials;
 mod options;
 mod region;
 mod silence;
