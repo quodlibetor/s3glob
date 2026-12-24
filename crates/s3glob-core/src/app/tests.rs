@@ -16,6 +16,7 @@ mod marks;
 mod past;
 mod start;
 mod texts;
+mod waits;
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;

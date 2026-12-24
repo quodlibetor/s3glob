@@ -29,6 +29,7 @@ use crate::retry::NO_ANSWER;
 use crate::run_control::Unfinished;
 use crate::session::history::RanAt;
 use crate::session::{Ended, HistoryEntry, ListedAt, Partial, RunState};
+use crate::waits::Reason;
 
 mod start;
 
@@ -120,6 +121,8 @@ pub(crate) enum QueryState {
         matched: Matched,
         failures: usize,
         limit: bool,
+        /// Why it gets nowhere.
+        waits_for: Option<Reason>,
     },
     Complete {
         matched: Matched,
@@ -260,6 +263,7 @@ fn query_state(app: &App) -> QueryState {
             matched: progress.matched,
             failures: progress.failures.len(),
             limit: view.limit_hit(),
+            waits_for: view.phase().waits_for().cloned(),
         },
         PhaseView::Ended { matched, outcome } => match outcome {
             Outcome::Complete => QueryState::Complete { matched },
@@ -332,6 +336,8 @@ pub fn history_state(
             total,
             growing,
             to: _,
+            // It has no room.
+            waits_for: _,
         }) => return live_words(*files, *received, *total, *growing, fit, width),
         Some(EntryDownload::Ended { end, .. }) => end_mark(end),
     };
@@ -374,6 +380,8 @@ pub fn marked_state(download: Option<&EntryDownload>, fit: &dyn Fit, width: usiz
             total,
             growing,
             to: _,
+            // It has no room.
+            waits_for: _,
         }) => live_words(*files, *received, *total, *growing, fit, width),
         Some(EntryDownload::Ended {
             files, total, end, ..
@@ -505,6 +513,10 @@ fn in_unit_of(bytes: u64, of: u64) -> (String, String) {
 enum Piece {
     /// Never cut.
     Fixed(String),
+    /// That more can join, beside a reason to wait.
+    Growing(String),
+    /// What is waited for, which is never cut, and what comes next.
+    Waits(String, Option<String>),
     Prefixes(String),
     Sizes(String),
     /// A heading that is never cut, and text whose end is.
@@ -567,13 +579,22 @@ fn download_words(download: &EntryDownload, fit: &dyn Fit, width: usize) -> Stri
             total,
             growing,
             to,
+            waits_for,
         } => {
             let files = files_of(*files, *total, *growing, "");
             parts.push(Piece::Fixed(format!("downloading {files}")));
             if *growing {
-                parts.push(Piece::Fixed("still listing".to_owned()));
+                let words = "still listing".to_owned();
+                parts.push(match waits_for {
+                    Some(_) => Piece::Growing(words),
+                    None => Piece::Fixed(words),
+                });
             }
             parts.extend(prefixes_left_out(*total).map(Piece::Prefixes));
+            if let Some(reason) = waits_for {
+                let (head, tail) = reason.words();
+                parts.push(Piece::Waits(head, tail));
+            }
             parts.push(Piece::Sizes(bytes_of(*received, *total, *growing)));
             parts.extend(to.as_deref().map(|to| to_part(to, fit)));
         }
@@ -643,8 +664,8 @@ fn download_words(download: &EntryDownload, fit: &dyn Fit, width: usize) -> Stri
 }
 
 /// The parts joined, at most `width` wide if they can be. The
-/// destination goes first, then the sizes, then the ends of the messages,
-/// then the prefixes left out.
+/// destination goes first, then the sizes, what comes after a wait, that more can
+/// join, then the ends of the messages, then the prefixes left out.
 fn fitted(mut parts: Vec<Piece>, fit: &dyn Fit, width: usize) -> String {
     let too_wide = |parts: &[Piece]| fit.width(&joined(parts, None)) > width;
     if too_wide(&parts) {
@@ -652,6 +673,16 @@ fn fitted(mut parts: Vec<Piece>, fit: &dyn Fit, width: usize) -> String {
     }
     if too_wide(&parts) {
         parts.retain(|part| !matches!(part, Piece::Sizes(_)));
+    }
+    if too_wide(&parts) {
+        for part in &mut parts {
+            if let Piece::Waits(_, next) = part {
+                *next = None;
+            }
+        }
+    }
+    if too_wide(&parts) {
+        parts.retain(|part| !matches!(part, Piece::Growing(_)));
     }
     if !too_wide(&parts) {
         return joined(&parts, None);
@@ -674,9 +705,11 @@ fn joined(parts: &[Piece], kept: Option<usize>) -> String {
         .iter()
         .map(|part| match part {
             Piece::Fixed(words)
+            | Piece::Growing(words)
             | Piece::Prefixes(words)
             | Piece::Sizes(words)
             | Piece::To(words) => words.clone(),
+            Piece::Waits(head, next) => in_whole(head, next.as_deref()),
             Piece::Message(heading, _) if kept == Some(0) => heading.clone(),
             Piece::Message(heading, text) => match kept {
                 Some(kept) if kept < text.len() => {
@@ -814,15 +847,31 @@ pub fn words(line: &StatusLine, fit: &dyn Fit, width: usize) -> StatusWords {
             matched,
             failures,
             limit,
+            waits_for,
         } => {
-            let mut s = format!("listing · {}", count_and_size(*matched));
+            let mut s = String::new();
             if *failures > 0 {
                 s.push_str(&format!(" · {}", errors(*failures)));
             }
             if *limit {
                 s.push_str(" · prefix limit");
             }
-            Left::Cut(s)
+            let sized = count_and_size(*matched);
+            match waits_for {
+                None => Left::Cut(format!("listing · {sized}{s}")),
+                Some(reason) => {
+                    let (head, tail) = reason.words();
+                    let whole = in_whole(&head, tail.as_deref());
+                    let count = count(matched.total());
+                    Left::Ways(vec![
+                        format!("listing · {whole} · {sized}{s}"),
+                        format!("listing · {whole} · {count}{s}"),
+                        format!("listing · {head} · {count}{s}"),
+                        format!("listing · {head} · {count}"),
+                        format!("listing · {head}"),
+                    ])
+                }
+            }
         }
         QueryState::Complete { matched } => Left::Cut(count_and_size(*matched)),
         QueryState::Incomplete { matched, why } => {
@@ -895,10 +944,20 @@ pub fn words(line: &StatusLine, fit: &dyn Fit, width: usize) -> StatusWords {
     }
 }
 
+/// A reason to wait, and what comes after it.
+fn in_whole(head: &str, tail: Option<&str>) -> String {
+    match tail {
+        Some(tail) => format!("{head}, {tail}"),
+        None => head.to_owned(),
+    }
+}
+
 /// The left side, and what gives way when it doesn't fit.
 enum Left<'a> {
     /// Its end.
     Cut(String),
+    /// The first of these that fits.
+    Ways(Vec<String>),
     Missing(Missing<'a>),
 }
 
@@ -907,6 +966,9 @@ impl Left<'_> {
     fn within(&self, fit: &dyn Fit, room: usize) -> Option<String> {
         match self {
             Left::Cut(words) => Some(words.clone()),
+            Left::Ways(ways) => (ways.iter())
+                .find(|words| fit.width(words) <= room)
+                .cloned(),
             Left::Missing(missing) => missing.within(fit, room),
         }
     }
@@ -915,6 +977,7 @@ impl Left<'_> {
     fn at_most(&self, fit: &dyn Fit, width: usize) -> String {
         self.within(fit, width).unwrap_or_else(|| match self {
             Left::Cut(words) => words.clone(),
+            Left::Ways(ways) => ways.last().cloned().unwrap_or_default(),
             Left::Missing(missing) => missing.least(fit, width),
         })
     }
@@ -1336,6 +1399,7 @@ mod tests {
     use super::super::testing::Chars;
     use super::*;
     use crate::session::history::RanAt;
+    use crate::waits::{Trying, Why as Told};
 
     /// Every width a line is held to is in the app's measure, which needn't
     /// be a character's.
@@ -1347,6 +1411,10 @@ mod tests {
             total: matched(3, 2),
             growing: true,
             to: Some("a/directory".into()),
+            waits_for: Some(Reason::NoAnswer {
+                lasted: Duration::from_secs(75),
+                trying: Some(Trying { count: None }),
+            }),
         };
         let ended = EntryDownload::Ended {
             files: 1,
@@ -1582,6 +1650,146 @@ mod tests {
         assert_eq!(left, format!("{start} · {NO_ANSWER}"));
     }
 
+    fn told(why: Told, secs: u64) -> Reason {
+        Reason::Told {
+            why,
+            again_in: Some(Duration::from_secs(secs)),
+        }
+    }
+
+    fn silent(lasted: u64) -> Reason {
+        Reason::NoAnswer {
+            lasted: Duration::from_secs(lasted),
+            trying: Some(Trying {
+                count: Some((3, 3)),
+            }),
+        }
+    }
+
+    /// The longest news there is.
+    const LIVE: News = News::Live {
+        files: 12345,
+        total: Matched {
+            objects: 123_456,
+            prefixes: 0,
+            bytes: 0,
+        },
+        growing: false,
+    };
+
+    #[test]
+    fn a_reason_fits_beside_the_news() {
+        let line = |reason: &Reason, news, failures, limit| {
+            let line = StatusLine {
+                state: QueryState::Listing {
+                    matched: Matched {
+                        objects: 1204,
+                        prefixes: 0,
+                        bytes: 142_800_000,
+                    },
+                    failures,
+                    limit,
+                    waits_for: Some(reason.clone()),
+                },
+                news,
+                cache_bytes: 1_200_000,
+                age: Age::Listing,
+            };
+            let (left, right) = ends(words(&line, &Chars(1), 78));
+            assert!(Chars(1).width(&left) + Chars(1).width(&right) < 78 || right.is_empty());
+            assert!(Chars(1).width(&left) <= 78, "{left}");
+            assert!(!left.contains(HIDDEN), "{left}");
+            (left, right)
+        };
+        let slow = told(Told::SlowDown, 12);
+        let said = "listing · S3 asks to slow down, trying again in 12s";
+        let (left, right) = line(&slow, None, 0, false);
+        assert_eq!(left, format!("{said} · 1204 matches · 142.80 MB"));
+        assert_eq!(right, "");
+        // The size goes first.
+        let (left, _) = line(&told(Told::SlowDown, 300), None, 0, false);
+        let said = "listing · S3 asks to slow down, trying again in 300s";
+        assert_eq!(left, format!("{said} · 1204 matches"));
+        // Then what comes next.
+        let news = Some(News::Live {
+            files: 12,
+            total: matched(42, 0),
+            growing: false,
+        });
+        let (left, right) = line(&slow, news, 0, false);
+        assert_eq!(left, "listing · S3 asks to slow down · 1204 matches");
+        assert_eq!(right, "downloading 12 of 42 files");
+        // Then the counts, and never what is waited for.
+        let (left, right) = line(&Reason::InLine, Some(LIVE), 2, true);
+        assert_eq!(left, "listing · waiting for a free request slot");
+        assert_eq!(right, "downloading 12345 of 123456 files");
+        for reason in [
+            Reason::SignIn,
+            Reason::InLine,
+            slow,
+            told(Told::Error, 300),
+            silent(210),
+        ] {
+            let (head, _) = reason.words();
+            for news in [None, news, Some(LIVE)] {
+                for (failures, limit) in [(0, false), (99, true)] {
+                    let (left, right) = line(&reason, news, failures, limit);
+                    assert!(left.starts_with(&format!("listing · {head}")), "{left}");
+                    let has_news = right.starts_with("downloading");
+                    assert_eq!(has_news, news.is_some(), "{left}{right}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_reason_fits_a_downloads_line() {
+        let line = |reason: &Reason, growing, total| {
+            let download = EntryDownload::Live {
+                files: 12345,
+                received: 1,
+                total,
+                growing,
+                to: Some("out".into()),
+                waits_for: Some(reason.clone()),
+            };
+            let said = download_words(&download, &Chars(1), 78);
+            assert!(Chars(1).width(&said) <= 78, "{said}");
+            said
+        };
+        let few = matched(3, 0);
+        let slow = told(Told::SlowDown, 12);
+        let said = line(&slow, false, few);
+        assert_eq!(
+            said,
+            "downloading 12345 of 3 files · S3 asks to slow down, trying again in 12s"
+        );
+        let said = line(&Reason::InLine, false, few);
+        let (count, slot) = (
+            "downloading 12345 of 3 files",
+            "waiting for a free request slot",
+        );
+        assert_eq!(said, format!("{count} · {slot}"));
+        let many = Matched {
+            objects: 123_456,
+            ..few
+        };
+        let said = line(&slow, true, many);
+        let count = "downloading 12345 of 123456+ files";
+        assert_eq!(
+            said,
+            format!("{count} · still listing · S3 asks to slow down")
+        );
+        let said = line(&Reason::InLine, true, many);
+        assert_eq!(said, format!("{count} · {slot}"));
+        for reason in [Reason::SignIn, told(Told::Error, 300), silent(210)] {
+            let (head, _) = reason.words();
+            for growing in [true, false] {
+                assert!(line(&reason, growing, many).contains(&head));
+            }
+        }
+    }
+
     #[test]
     fn the_size_says_which_matches_it_covers() {
         let cases = [
@@ -1615,6 +1823,7 @@ mod tests {
                     matched: matched(3, 0),
                     failures: 1,
                     limit: true,
+                    waits_for: None,
                 },
                 "listing · 3 matches · 1.50 MB · 1 listing error · prefix limit",
             ),

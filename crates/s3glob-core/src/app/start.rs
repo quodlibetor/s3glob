@@ -32,6 +32,7 @@ use crate::query_log::{self, Saved};
 use crate::retry::Retrier;
 use crate::run_control::{ErrorPolicy, Lost, RunControl};
 use crate::spawn::spawn_until_cancelled;
+use crate::waits::Reason;
 
 mod fields;
 mod flow;
@@ -595,10 +596,14 @@ struct Connecting {
     tried: Tried,
     since: Instant,
     /// Dropped with this, so that no late answer has a place to go.
-    _tasks: Tasks,
+    tasks: Tasks,
     /// `None` once it has been taken.
     answer: Option<oneshot::Receiver<Result<Came, Refused>>>,
     helper: HelperStage,
+    /// Whether the `credential_process` is over, as of the last input.
+    helper_ended: bool,
+    /// Why it gets nowhere, as of the last input.
+    waits_for: Option<Reason>,
 }
 
 /// How far the attempt is with a `credential_process`.
@@ -609,9 +614,9 @@ enum HelperStage {
         open: oneshot::Sender<()>,
     },
     /// The app is asked for the terminal.
-    Asked {
-        open: oneshot::Sender<()>,
-    },
+    Asked { open: oneshot::Sender<()> },
+    /// It may run. A terminal that was lent for it stays lent until the attempt is
+    /// over.
     Runs,
 }
 
@@ -640,6 +645,7 @@ pub(crate) enum Message<'a> {
         elapsed: Duration,
         /// Whether a `credential_process` may be waiting for the person.
         helper: bool,
+        waits_for: Option<&'a Reason>,
     },
 }
 
@@ -953,7 +959,9 @@ impl Start {
             State::Connecting(connecting) => Message::Connecting {
                 tried: &connecting.tried,
                 elapsed: connecting.since.elapsed(),
-                helper: !matches!(connecting.helper, HelperStage::None { .. }),
+                helper: !matches!(connecting.helper, HelperStage::None { .. })
+                    && !connecting.helper_ended,
+                waits_for: connecting.waits_for.as_ref(),
             },
         }
     }
@@ -1101,6 +1109,11 @@ impl Start {
             self.acts_since = Some(Instant::now());
         }
         self.drop_if_not_of_what_is_set();
+        if let State::Connecting(connecting) = &mut self.state {
+            let waits = connecting.tasks.0.root_token().waits();
+            connecting.helper_ended = waits.helper_has_ended();
+            connecting.waits_for = waits.reason();
+        }
         // There may be an attempt to wait for that the pending poll knew
         // nothing of.
         if let Some(waker) = self.waker.take() {
@@ -1561,12 +1574,14 @@ impl Start {
         self.state = State::Connecting(Connecting {
             tried,
             since: Instant::now(),
-            _tasks: tasks,
+            tasks,
             answer: Some(answer),
             helper: HelperStage::None {
                 reached: Some(at_helper),
                 open,
             },
+            helper_ended: false,
+            waits_for: None,
         });
     }
 

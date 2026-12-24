@@ -32,6 +32,7 @@ use crate::download::fake::{FakeS3, names, object};
 use crate::glob_matcher::{GlobOptions, PrefixResult};
 use crate::listing::fake::FakeKeyspace;
 use crate::listing::parked::Parked;
+use crate::listing::silent::{Fails, SilentAbout};
 use crate::listing::{PageRequest, PageSource};
 use crate::object::S3Object;
 use crate::run_control::ErrorPolicy;
@@ -528,6 +529,19 @@ pub trait Drive: Sized {
         (h, release)
     }
 
+    /// `a/k`, whose first two attempts get no answer, and `b/k`, whose first one S3
+    /// asks to come back after 12 s.
+    async fn slow_at_first() -> Self
+    where
+        Self: Drive<Source = SilentAbout>,
+    {
+        let source = SilentAbout::with_keys(&["a/k", "b/k"], &[]).await;
+        let source = source
+            .fails_first("a/", &[Fails::Silent, Fails::Silent])
+            .fails_first("b/", &[Fails::SlowDown(Duration::from_secs(12))]);
+        Self::over(source, glob_options(10_000), ErrorPolicy::KeepGoing)
+    }
+
     /// One over [`five_dirs`] whose queries stop at 2 prefixes.
     fn limited() -> (Self, FakeKeyspace)
     where
@@ -686,6 +700,13 @@ pub trait Drive: Sized {
             }
         }
         panic!("not done after 500 steps: {seen:?}");
+    }
+
+    /// Apply what comes in the next `secs`, and a tick at their end.
+    async fn for_secs(&mut self, secs: u64) {
+        let until = tokio::time::Instant::now() + Duration::from_secs(secs);
+        while tokio::time::timeout_at(until, self.step()).await.is_ok() {}
+        self.feed(Input::Tick);
     }
 
     async fn run_to_end(&mut self) {

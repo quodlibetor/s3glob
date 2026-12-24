@@ -50,6 +50,7 @@ use crate::session::{
     Supersession, TerminalStatus,
 };
 use crate::settings::Settings;
+use crate::waits::Reason;
 
 /// How long typing must pause before the pattern is issued. About the pause
 /// between words for a quick typist; the choice would be the same at 150 or
@@ -142,6 +143,8 @@ pub struct Running {
     /// The only handle whose events the loop reads.
     handle: QueryHandle,
     progress: Progress,
+    /// Why it gets nowhere, as of the last input.
+    waits_for: Option<Reason>,
 }
 
 /// The current query once its stream has ended, until its finish resolves.
@@ -188,6 +191,14 @@ impl Phase {
             Phase::Running(r) => Some(&r.pattern),
             Phase::Ending(e) => Some(&e.pattern),
             Phase::Ended(e) => Some(&e.pattern),
+        }
+    }
+
+    /// Why the current query gets nowhere, if it doesn't.
+    pub(crate) fn waits_for(&self) -> Option<&Reason> {
+        match self {
+            Phase::Running(r) => r.waits_for.as_ref(),
+            Phase::Idle | Phase::Ending(_) | Phase::Ended(_) => None,
         }
     }
 
@@ -1520,11 +1531,17 @@ impl<S: PageSource> Driver<S> {
 
     /// Apply `input`: the one decider for the query state machine. After
     /// every input, whatever it was, the history snapshot is refreshed
-    /// from the session. Must be called inside a tokio runtime.
+    /// from the session, and what the runs wait for from their records. Must be called inside a tokio runtime.
     pub fn apply(&mut self, input: Input) -> Flow {
         let flow = self.apply_input(input);
         let history = self.session.history();
         self.app.view.refresh_history(history);
+        if let Phase::Running(running) = &mut self.app.view.phase {
+            running.waits_for = running.handle.waits_for();
+        }
+        for download in &mut self.app.view.downloads {
+            download.ask_waits();
+        }
         let (at, followed) = (self.app.at_entry(), self.app.followed());
         downloads::hear(&mut self.app.view.downloads, at.as_ref(), followed.as_ref());
         // There may be a deadline, a query or a download to wait for that the
@@ -2217,6 +2234,7 @@ impl<S: PageSource> Driver<S> {
             pattern,
             handle,
             progress: Progress::default(),
+            waits_for: None,
         }));
     }
 
@@ -2321,6 +2339,7 @@ impl<S: PageSource> Driver<S> {
                     pattern,
                     handle,
                     progress,
+                    waits_for: _,
                 } = running;
                 let lead = handle.literal_lead().cloned();
                 self.finish(id, pattern.clone(), progress.matched, handle);

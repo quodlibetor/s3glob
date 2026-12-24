@@ -30,6 +30,7 @@ use crate::listing::{
 use crate::object::S3Object;
 use crate::run_control::{ErrorPolicy, Lost, RunControl, RunEnd, StopCause, Unfinished};
 use crate::spawn::spawn_until_cancelled;
+use crate::waits::Reason;
 pub use history::{Ended, HistoryEntry, Partial, RunState};
 use history::{History, Log, Past, Recorder};
 
@@ -745,6 +746,14 @@ impl QueryHandle {
     pub fn literal_lead(&self) -> Option<&LiteralLead> {
         match &self.0 {
             Handle::Ran(query) => Some(&query.lead),
+            Handle::RejectedAtStart { .. } => None,
+        }
+    }
+
+    /// Why the query gets nowhere, if it doesn't.
+    pub(crate) fn waits_for(&self) -> Option<Reason> {
+        match &self.0 {
+            Handle::Ran(query) => query.control.waits_for(),
             Handle::RejectedAtStart { .. } => None,
         }
     }

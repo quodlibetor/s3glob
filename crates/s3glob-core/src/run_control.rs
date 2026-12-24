@@ -663,7 +663,6 @@ impl RunControl {
     }
 
     /// Why the run gets nowhere, if it doesn't.
-    #[expect(dead_code, reason = "no app reads it before the next change")]
     pub(crate) fn waits_for(&self) -> Option<Reason> {
         self.shared.root.waits.reason()
     }

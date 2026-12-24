@@ -887,30 +887,38 @@ impl Retrier {
 }
 
 /// S3's answer with this status, its code and the wait it asks for, in ms.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn service_error_of<E>(
+    generic: fn(aws_sdk_s3::error::ErrorMetadata) -> E,
+    status: u16,
+    code: Option<&str>,
+    retry_after: Option<&str>,
+) -> SdkError<E, HttpResponse> {
+    let mut meta = aws_sdk_s3::error::ErrorMetadata::builder();
+    if let Some(code) = code {
+        meta = meta.code(code);
+    }
+    let status = status.try_into().expect("a test's status is one");
+    let mut raw = HttpResponse::new(status, aws_smithy_types::body::SdkBody::empty());
+    if let Some(ms) = retry_after {
+        raw.headers_mut().insert("x-amz-retry-after", ms.to_owned());
+    }
+    SdkError::service_error(generic(meta.build()), raw)
+}
+
+/// [`service_error_of`] a listing.
 #[cfg(test)]
 pub(crate) fn service_error(
     status: u16,
     code: Option<&str>,
     retry_after: Option<&str>,
 ) -> SdkError<aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error, HttpResponse> {
-    use aws_sdk_s3::error::ErrorMetadata;
-    use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error;
-    use aws_smithy_runtime_api::http::StatusCode;
-    use aws_smithy_types::body::SdkBody;
-
-    let mut meta = ErrorMetadata::builder();
-    if let Some(code) = code {
-        meta = meta.code(code);
-    }
-    let mut raw = HttpResponse::new(StatusCode::try_from(status).unwrap(), SdkBody::empty());
-    if let Some(ms) = retry_after {
-        raw.headers_mut().insert("x-amz-retry-after", ms.to_owned());
-    }
-    SdkError::service_error(ListObjectsV2Error::generic(meta.build()), raw)
+    let generic = aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error::generic;
+    service_error_of(generic, status, code, retry_after)
 }
 
 /// An attempt that a server takes and never answers.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[expect(
     clippy::result_large_err,
     reason = "the SDK's own error, as `send` takes it"
@@ -921,7 +929,7 @@ pub(crate) async fn silent_attempt<T, E>() -> Result<T, SdkError<E, HttpResponse
 }
 
 /// An attempt whose connection is lost at once.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[expect(
     clippy::result_large_err,
     reason = "the SDK's own error, as `send` takes it"

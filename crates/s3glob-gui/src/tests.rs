@@ -531,6 +531,25 @@ async fn the_status_line_says_every_state() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_status_line_says_why_a_search_waits() {
+    let mut h = Harness::slow_at_first().await;
+    h.issue("a/*").await;
+    h.for_secs(7).await;
+    assert_eq!(h.said(), "listing · no answer for 7s · 0 matches");
+    h.for_secs(63).await;
+    let again = "listing · no answer for 70s, trying again · 0 matches";
+    assert_eq!(h.said(), again);
+    h.run_to_end().await;
+    assert_eq!(h.said(), "1 match · 0 B");
+    h.issue("b/*").await;
+    h.for_secs(7).await;
+    let slow = "listing · S3 asks to slow down, trying again in 5s · 0 matches";
+    assert_eq!(h.said(), slow);
+    h.run_to_end().await;
+    assert_eq!(h.said(), "1 match · 0 B");
+}
+
 /// gpui says of each key press whether the key is held, and the core hears it.
 /// Cmd-Q and Cmd-W ask as the close button does, and their repeats do nothing.
 #[tokio::test(start_paused = true)]

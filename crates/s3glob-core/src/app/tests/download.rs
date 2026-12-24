@@ -1316,6 +1316,7 @@ fn every_download_has_words() {
         },
         growing,
         to: Some("out".into()),
+        waits_for: None,
     };
     let whole = "downloading 12 of 42 files · 44.10 of 142.80 MB · to out";
     assert_eq!(said(&live(false, 142_800_000), 78), whole);

@@ -79,7 +79,7 @@ impl Group {
 
 /// What S3 said to a request that is sent again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Why {
+pub enum Why {
     SlowDown,
     /// An error of its own, or an answer that broke off.
     Error,
@@ -94,7 +94,7 @@ struct Told {
 
 /// That a request is sent again which got no answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Trying {
+pub struct Trying {
     /// Which retry it is, and of how many; `None` of a free one.
     pub(crate) count: Option<(u32, u32)>,
 }
@@ -110,7 +110,7 @@ impl fmt::Display for Trying {
 
 /// Why a run gets nowhere.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Reason {
+pub enum Reason {
     /// The profile's `credential_process` runs, and S3 isn't asked before it ends.
     SignIn,
     Told {
@@ -192,6 +192,11 @@ impl Waits {
                 .filter(|(at, _)| *at > quiet)
                 .map(|(_, trying)| trying),
         })
+    }
+
+    /// Whether the connection's helper ran, and does no more.
+    pub(crate) fn helper_has_ended(&self) -> bool {
+        matches!(self.0.lock().helper.last(), LastRun::Ended(_))
     }
 
     /// A piece of a body came.

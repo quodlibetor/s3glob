@@ -25,6 +25,8 @@ use crate::run_control::{Lost, Stage};
 pub mod fake;
 #[cfg(any(test, feature = "test-support"))]
 pub mod parked;
+#[cfg(any(test, feature = "test-support"))]
+pub mod silent;
 #[cfg(test)]
 mod tests;
 

@@ -85,8 +85,8 @@ once, and those that are then answered raise it again.
 and "with at most 250 requests at once" when it fell. A retry that uses up none (below) has
 no count. It is a line on stderr, as throttling's notices are, by the same
 `progress::get().error`. `-q` leaves it, and `-qq` doesn't. The TUI holds it until it ends
-(*The TUI*), and neither app has it on its screen. The error that comes in the end says how
-many retries there were.
+(*The TUI*), and what either app has on its screen is in *What a run waits for*. The error that
+comes in the end says how many retries there were.
 
 **A silence that lasts is given up for all that wait in it.** A server can die in the middle of a
 download of a million files. If each request had only its own retries, each would find that
@@ -133,7 +133,7 @@ answers for `c/`: once the other checks are answered nothing gives a sign.
 - Discovery's checks that weren't begun are named as missing, like those that got no answer.
   The final listing's prefixes that weren't begun are found already, so they are still listed.
 - **The next stage's requests take over the time since which there was no sign**
-  (`retry::waiting_since`, a task-local that the spawn helper sets from the stage's token). The
+  (`retry::in_run`, a task-local that the spawn helper sets from the stage's token). The
   first of them that gets no answer too has nothing left to wait for, and ends the run. Without
   that a dead server is waited for 210 s in each part of a deep pattern.
 - **Such a request must have waited for 55 s itself** (`OWN_WAIT`), just under one silent
@@ -152,7 +152,7 @@ many more. A task that got no answer names its object or prefix, the spawn helpe
 of each task that the stop cut off, and a download pool those that it had not begun. `dl`
 then says "no answer for 3.5 min, and 2500 of the 5000 files found are missing: download is
 incomplete", and `ls` "no answer for 3.5 min: listing is incomplete". Both exit with 1. The
-apps say the same words with one of the names.
+apps say "no answer for logs/api/ and 3 more" (*What is missing in the end*).
 
 **The credentials are loaded within an attempt.** Their servers' silence isn't S3's: it
 fails the request at once, in the SDK's words. So does a silent answer to `CreateSession`,
@@ -168,18 +168,15 @@ quote anything.
 
 ### What a run waits for
 
-**This is a design, and isn't built.** With the code these change to agree with it: the last
-sentences on notices in *How long a request may take*, and in *TUI* the tables of *The status
-line* and *Progress*, with *The start screen* and *Previewing a file*.
-
-While a search, a download, a preview or an attempt to connect gets nowhere, its line in an app
-says why. `ls` and `dl` write to stderr what they write without this.
+While a search, a download or an attempt to connect gets nowhere, its line in an app says why. A
+preview doesn't. `ls` and `dl` write to stderr what they write without this.
 
 | What a run can wait for | Said | In these words |
 | --- | --- | --- |
-| S3 asked to slow down | yes | "S3 asks to slow down, trying again in 12s"; once that time is over, "S3 asks to slow down, trying again" |
+| S3 asked to slow down | yes | "S3 asks to slow down, trying again in 12s"; once that time is over, "S3 asks to slow down, trying again", and 5 s later it is "no answer for 5s" |
 | S3 answered with an error of its own, a 500 or an answer that broke off, and is asked again | yes: "no answer" would be false | "S3 had an error, trying again in 12s", and as above |
 | an answer | yes | "no answer for 14s"; once an attempt got none, "no answer for 75s, trying again", or "trying again (1 of 3)" if that retry counts |
+| the rest of a body that stalls | no | It is over in 5 s, when a reason would begin, by the SDK's error for a stalled stream (*How long a request may take*). A request that is sent again for it is said as above |
 | a slot, while other requests have them all | yes | "waiting for a free request slot" |
 | room for an open file | no | It is over within 30 s (`WAIT_FOR_ROOM`), by going on or by an error that names it |
 | a `credential_process` that runs again, as the credentials end | yes | "waiting for the sign-in program" |
@@ -226,7 +223,7 @@ A request is in one place, held by a guard (`waits::Request`) that takes it out 
 | W1 | none | the first poll of `acquire` finds no slot | in line | |
 | W2 | none, in line | its first attempt is sent | asked | |
 | W3 | asked, told | an answer that isn't retried: a success, a refusal, or the last that `--max-retries` or the start screen's patience allows | gone | the run moves |
-| W4 | asked, told | S3 says to slow down, or answers with an error, and it is sent again | told, `until` the end of the delay | `said` is now |
+| W4 | asked, told | S3 says to slow down, or answers with an error, and it is sent again | told, `until` the end of the delay | when it is told no more, `said` is that end, or the present if that comes first |
 | W5 | asked, told | no answer, and it is sent again | asked | `trying` is now, with the count that the retrier charged |
 | W6 | any | it gets no answer and is given up, or it is dropped, as its stage or its run is cancelled | gone | |
 | W7a | asked, told | it is to be sent again, and the first poll of `acquire` finds no slot | in line | |
@@ -242,22 +239,24 @@ Source: [`docs/diagrams/waits.d2`](docs/diagrams/waits.d2).
 
 #### Which is said
 
-**`Waits::reason(now) -> Option<Reason>` is the one decider.** The first of these that holds:
+**`Waits::reason() -> Option<Reason>` is the one decider.** The first of these that holds:
 
 1. The credentials' helper runs, some request is asked, and the run hasn't moved for 5 s: `SignIn`.
    S3 wasn't asked then, and a person may have to do something.
 2. Some request is told, and the run hasn't moved for 5 s: `Told`, of the request that is sent
    again soonest; of one whose time is over only if there is no other. It comes before a silence,
-   since S3 has said it, and a person can't see a throttled S3 any other way.
-3. Some request is asked, and for 5 s there was no move, no `said` and no helper: `NoAnswer`, for that
-   long. `trying` counts only if it is newer than all of them.
+   since S3 has said it, and a person can't see a throttled S3 any other way. One whose time has
+   been over for 5 s is a silence like any other: it was sent again, and has no answer.
+3. Some request is asked, and for 5 s there was no move, no delay that S3 asked for and no helper:
+   `NoAnswer`, for that long. `trying` counts only if it is newer than all of them.
 4. None is asked, and some are in line for 5 s: `InLine`.
 
-**Whether the helper runs is one fact for the process** (`credential_process::helper`), with the time
-at which the last run ended. `OneRun`'s task tells it. A run can't know it from its own requests: the
-SDK's identity cache lets one request ask for the credentials, and all others wait for that one,
-whatever run they are of. A helper of a bucket that was left runs on for up to a minute, and in that
-time a bucket opened after it can name it for a silence.
+**Whether the helper runs is one fact for a connection** (`credential_process::HelperRuns`), with the
+time at which the last run ended. `OneRun`'s task tells it, and the connection's `Retrier` has it
+(`Loaded::retrier`) and gives it to the record with each request. A run can't know it from its own
+requests: the SDK's identity cache lets one request ask for the credentials, and all others wait for
+that one, whatever run of the connection they are of. A helper of a bucket that was left runs on, and
+is never named in the next one.
 
 Of the downloads of one entry, which the line sums, `downloads::of_entry` gives a reason only if
 each live one has one, and then the oldest download's: if one moves, the sum does.
@@ -272,7 +271,6 @@ second late.
 | the current search | `Running`. `Ending` and `Ended` have no place for one, and the next search is another `Running`, so no search shows another's |
 | a download | its `State::Live` |
 | an attempt to connect, or to list buckets | `Connecting` |
-| a preview | `LookState`'s variants that wait |
 
 #### Where it stands
 
@@ -282,10 +280,10 @@ what comes next. Where a line has no room for both, the second goes whole. The t
 
 | Place | The line |
 | --- | --- |
-| the search | after "listing", before the counts. What gives way, in this order: the cache and the age, the size, its second part, the counts, the news. Its first part is never cut |
+| the search | after "listing", before the counts. What gives way, in this order: the cache and the age, the size, its second part, the listing errors and "prefix limit", the counts, the news. Its first part is never cut |
 | a download's details | after the counts and "still listing". What gives way, in this order: the destination, the sizes, its second part, "still listing". Its first part is never cut |
-| the start screen | the second message line, which is empty while it connects. A helper's words have it first. `NoAnswer` is said there only once an attempt has failed, since the first line counts the seconds already |
-| a preview | at the end of its heading, after "reading" |
+| the start screen | the second message line, which is empty while it connects. While the helper runs, or is about to, that line is about it, in the start screen's own words. `NoAnswer` is said there only once an attempt has failed, since the first line counts the seconds already |
+| a preview | not: its heading says "reading" |
 | the history's entries, the news at the right end, the results' title | not: they have no room |
 
 While a question is up, while the person types, and in the history on an entry with a download, the
@@ -334,14 +332,16 @@ line needn't begin with "1 listing error: ", after which 80 columns have no room
 
 #### What holds it
 
-Each test runs on a paused clock. `SilentAbout`, the listing over a real `Retrier` that some
-prefixes get no answer from, moves to the test support, and learns to slow down.
+Each test runs on a paused clock. `listing::silent::SilentAbout` is a listing over a real `Retrier`,
+to some of whose requests S3 gives no answer, or says to slow down.
 
 | Invariant | Held by |
 | --- | --- |
-| Nothing is said before 5 s, and a move takes the words away | `a_reason_comes_after_five_seconds_and_goes_with_an_answer` |
+| Nothing is said before 5 s, and a move takes the words away | `a_reason_comes_after_five_seconds_and_goes_with_an_answer`; for a piece of a body, `a_body_that_comes_leaves_nothing_to_say` |
+| An error that isn't sent again moves the run | `an_error_that_is_not_sent_again_moves_the_run` |
+| A download that isn't stuck takes the words from its entry | `an_entrys_downloads_wait_only_if_each_does` |
 | The seconds count up through the retries, and only the retries that were charged have a number | `the_words_count_up_through_a_silence` |
-| "No answer" is never said for longer than the run has asked in vain: not for its time in line, the first or a later one, or idle, nor for the time before S3 last said something or the helper ended | `no_answer_counts_from_what_was_asked` |
+| "No answer" is never said for longer than the run has asked in vain: not for its time in line, the first or a later one, or idle, nor for the time before S3 last said something, that in which it said to wait, or that before the helper ended | `no_answer_counts_from_what_was_asked`; for a request that is dropped while it is to wait, `a_dropped_request_hides_no_silence` |
 | Each pair of reasons is decided | `which_reason_is_said`, a table over the helper, told, asked and in line |
 | A request is counted in one place, and in none once it is gone | the guard; `a_dropped_request_leaves_nothing`, which drops one in each place |
 | One run's wait is never another's | `a_search_shows_no_other_searchs_wait`: a silent search is replaced by one that is answered, and by one that is silent, whose seconds begin anew. By type: only `Running` has a place |
@@ -349,7 +349,8 @@ prefixes get no answer from, moves to the test support, and learns to slow down.
 | The words come, count and go in each app at 80 columns, for a silent server and one that slows down | `the_status_line_says_why_a_search_waits` in the TUI's tests, and one of the same name in the window's |
 | What is waited for is never cut at 80 columns, beside news and with the longest words; what gives way is the order above | `a_reason_fits_beside_the_news`, `a_reason_fits_a_downloads_line` |
 | A helper that runs is said before all else, and its time is no silence of S3's | `a_running_helper_is_what_is_waited_for` |
-| On the start screen a helper's words come first, and a refusal ends them | `the_start_screen_says_that_s3_slows_down` |
+| A helper is named only for its own connection, and moves no other's seconds | `a_helper_is_named_only_for_its_own_connection`; that an attempt's requests know their helper, `attempt_of_a_child`, which each test of an attempt runs |
+| On the start screen a helper's words come first while it runs, and the attempt's end takes them away | `the_start_screen_says_that_s3_slows_down` |
 | An incomplete search names a part and the number of the rest, beside news too, and has words for the bucket and for no name | `an_unanswered_part_is_named_at_eighty_columns` |
 | stderr is as it is | `connect/tests/silence.rs` and `retry`'s tests of its lines, unchanged |
 
@@ -6127,10 +6128,10 @@ the person's shell does, and can hang. An SSO profile needs no program.
 dialog, and has a minute. So the attempt stops before the first request that could run it
 (S19), and only when the credentials come from a profile that has one:
 
-- **In a window** it goes on at once. From the third second the second line says "Waiting
-  for the profile's credential_process, which may open a window or a browser page". The window stays as
-  usable as while anything connects: Esc stops the attempt, and closing ends the app at once,
-  with the helper left to end by itself.
+- **In a window** it goes on at once. From the third second, and until the helper ends, the second
+  line says "Waiting for the profile's credential_process, which may open a window or a browser
+  page". The window stays as usable as while anything connects: Esc stops the attempt, and closing
+  ends the app at once, with the helper left to end by itself.
 - **A helper of a window finds no terminal**, since there is none that could be lent: the shell
   that started the window reads it again, or waits for the window. So before anything else
   `s3glob-gui` leaves it (`terminal::leave`, by way of `launch::ask_then_leave`, which first asks
@@ -6161,9 +6162,8 @@ dialog, and has a minute. So the attempt stops before the first request that cou
   and to stop reading it, and `Input::TerminalLent` lets the helper run. The normal screen
   says "Connecting to s3://b: running the profile's credential_process, which may ask you
   for something. Ctrl-C quits." Esc is the helper's meanwhile. The terminal stays lent until the attempt
-  is over: the SDK runs the helper within the first request, and doesn't say when it has
-  ended. Then the screen, or the bucket's own, takes the terminal again, and drops what
-  was typed and not read.
+  is over: a later request of it may run the helper again. Then the screen, or the bucket's own,
+  takes the terminal again, and drops what was typed and not read.
 - **The one reader of the terminal (`tui::reader`, *TUI § The event loop*) has ended before the
   terminal is lent.** `stop_reading` stops it and waits, puts the terminal back, and then drops
   what lay unread there. What it had read by then is dropped too, as keys are while it connects.
@@ -8424,7 +8424,8 @@ QueryState = Asked(Asks)                              a question is up
            | Download(EntryDownload)                  history focused, on an entry with one
            | Prompt                                   empty pattern
            | Typing                                   the deadline is set
-           | Listing    { matched, failures, limit }  Running or Ending
+           | Listing    { matched, failures, limit,   Running or Ending; what it waits for is
+                          waits_for }                 *What a run waits for*'s
            | Complete   { matched }
            | Incomplete { matched, why }
            | Cancelled  { matched }
@@ -8452,7 +8453,8 @@ The left side, decided in this order:
 4. Otherwise the phase: `Idle` gives `Prompt`, `Running` and `Ending`
    give `Listing`, `Ended` gives its outcome's state.
 
-`Incomplete`'s `why` is worded from the query: a limit
+`Incomplete`'s `why` is worded from the query: an answer that never came is first, and names what
+is missing (*What a run waits for § What is missing in the end*); a limit
 (`QueryView::limit_hit`) reads "incomplete · prefix limit", and
 `Listing`'s adds "prefix limit" the same way. The status line names no
 flag: the control beside the pattern box says what the limit is and
@@ -8473,8 +8475,8 @@ the status line because the Download button is only as wide as its label.
 
 The right side is the news of the downloads, if there is any, then the cache's
 size, then the age. **What the left side says comes first**: when the two don't
-fit, the cache's size goes, and then the age. The news is never left out: the
-left side loses its end to it, marked `…`.
+fit, the cache's size goes, and then the age. The left side loses its end to the news, marked `…`,
+and the news is left out only for what a search waits for, or for what it lacks in the end.
 
 The age describes **the search's rows**, so it always belongs to
 the search on screen, or behind the marked list. `cache_bytes` is
@@ -10178,6 +10180,7 @@ the count, then the set, then the rest:
 | --- | --- |
 | live | "downloading 12 of 42 files · 44.10 of 142.80 MB · to out" |
 | live and growing | "downloading 12 of 42+ files · still listing · 44.10 of 142.80+ MB · to out" |
+| live, and none of them gets on | "downloading 0 of 42 files · no answer for 75s, trying again · to out": the reason before the sizes (*What a run waits for*) |
 | `Saved`, `Whole` | "saved all 42 files · 142.80 MB · to out"; "saved 1 file" for one |
 | `Saved`, `Marked` | "saved 3 marked files · 12.40 MB · to out"; in the three states below too, "marked" goes before "files" |
 | `Saved`, any other set | "saved 42 files", the set's words, then as above |
@@ -12290,7 +12293,7 @@ core*), here `app::…`, and its `stop`, the stop signals; what needs the termin
   `Kept`, what the next one is made of.
 - `app::status`: the deciders and wording of the status line, the
   results title and the history's entries, `status::age`, `current_hints`, and
-  `Fit`, the app's measure of a line.
+  `Fit`, the app's measure of a line. The words for a wait are `waits::Reason`'s.
 - `app::input`: `StoredFocus`; `handle_key`, which maps a key onto `App`'s
   focus and pattern and returns a `KeyOutcome`, `Move`, `Pane` and `Then`
   included; `handle_sheet_key`, the same while the sheet is open; and

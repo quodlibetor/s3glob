@@ -14,6 +14,7 @@ use crate::bucket::Bucket;
 use crate::download::{self, DownloadQueue, Downloads, Tally};
 use crate::glob_matcher::PrefixResult;
 use crate::run_control::{ErrorPolicy, Lost, RunControl, RunEnd, StopCause};
+use crate::waits::Reason;
 
 /// What a download covers: which part of its query's matches, or the
 /// marked files.
@@ -171,6 +172,8 @@ enum State {
         run: RunControl,
         downloads: Downloads,
         feed: Feed,
+        /// Why it gets nowhere, as of the last input.
+        waits_for: Option<Reason>,
     },
     Ended(DownloadEnd),
 }
@@ -233,6 +236,7 @@ impl Download {
                 run,
                 downloads,
                 feed,
+                waits_for: None,
             },
             heard: Heard::Untold,
         }
@@ -255,6 +259,7 @@ impl Download {
             run: _,
             downloads: _,
             feed: Feed::Growing(queue),
+            waits_for: _,
         } = &self.state
         else {
             return;
@@ -280,11 +285,13 @@ impl Download {
                 run: _,
                 downloads: _,
                 feed: feed @ Feed::Growing(_),
+                waits_for: _,
             } => *feed = Feed::Fixed(set),
             State::Live {
                 run: _,
                 downloads: _,
                 feed: Feed::Fixed(_),
+                waits_for: _,
             }
             | State::Ended(_) => {}
         }
@@ -304,6 +311,7 @@ impl Download {
             run,
             downloads,
             feed,
+            waits_for: _,
         } = &mut self.state
         else {
             return;
@@ -321,12 +329,26 @@ impl Download {
         self.state = State::Ended(DownloadEnd { outcome, set, lost });
     }
 
+    /// Take from the run's record what it waits for.
+    pub(super) fn ask_waits(&mut self) {
+        match &mut self.state {
+            State::Live {
+                run,
+                downloads: _,
+                feed: _,
+                waits_for,
+            } => *waits_for = run.waits_for(),
+            State::Ended(_) => {}
+        }
+    }
+
     pub(super) fn live_run(&self) -> Option<&RunControl> {
         match &self.state {
             State::Live {
                 run,
                 downloads: _,
                 feed: _,
+                waits_for: _,
             } => Some(run),
             State::Ended(_) => None,
         }
@@ -366,6 +388,8 @@ pub enum EntryDownload {
         growing: bool,
         /// Where they go, if they all go to one directory.
         to: Option<PathBuf>,
+        /// Why the oldest gets nowhere, if none of them does.
+        waits_for: Option<Reason>,
     },
     /// Those that ended and are not told, summed, or the newest.
     Ended {
@@ -396,12 +420,14 @@ impl EntryDownload {
                 run: _,
                 downloads: _,
                 feed,
+                waits_for,
             } => EntryDownload::Live {
                 files: tally.files,
                 received: u64::try_from(tally.received).unwrap_or(u64::MAX),
                 total: *total,
                 growing: matches!(feed, Feed::Growing(_)),
                 to: Some(to.clone()),
+                waits_for: waits_for.clone(),
             },
             State::Ended(end) => EntryDownload::Ended {
                 files: tally.files,
@@ -426,6 +452,7 @@ impl EntryDownload {
                     total,
                     growing,
                     to,
+                    waits_for,
                 },
                 EntryDownload::Live {
                     files: more_files,
@@ -433,6 +460,7 @@ impl EntryDownload {
                     total: more_total,
                     growing: other_grows,
                     to: other_to,
+                    waits_for: other_waits,
                 },
             ) => EntryDownload::Live {
                 files: files + more_files,
@@ -440,6 +468,7 @@ impl EntryDownload {
                 total: total.plus(more_total),
                 growing: growing || other_grows,
                 to: same(to, other_to),
+                waits_for: other_waits.and(waits_for),
             },
             (
                 EntryDownload::Ended {
@@ -549,6 +578,7 @@ pub(crate) fn news(downloads: &[Download]) -> Option<News> {
                 run: _,
                 downloads: _,
                 feed,
+                waits_for: _,
             } => {
                 let (files, all, growing) = live.unwrap_or_default();
                 let one_grows = matches!(feed, Feed::Growing(_));

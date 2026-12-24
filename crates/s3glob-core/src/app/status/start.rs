@@ -2,7 +2,7 @@
 //! [`refusal_words`] has those for each reason that a bucket didn't open, or that
 //! the account's buckets weren't listed.
 
-use super::{Fit, HIDDEN, Said, TOO_LONG, count, first_line, middle_cut, past_words};
+use super::{Fit, HIDDEN, Said, TOO_LONG, count, first_line, in_whole, middle_cut, past_words};
 use crate::app::input::{Hint, KeyClass as K};
 use crate::app::start::{
     Action, Addressing, Choice, Chosen, Field, ListAt, Message, Pane, PaneAct, Start, StartFocus,
@@ -15,6 +15,7 @@ use crate::connect::{
 use crate::query_log::Saved;
 use crate::session::ListedAt;
 use crate::settings::{Endpoint, PLAIN_DELIMITER, PLAIN_DELIMITER_TEXT, Settings};
+use crate::waits::Reason;
 
 /// What the box is for: its title, or its words while it is empty.
 pub const START_BOX: &str = "Bucket, or bucket/glob";
@@ -416,6 +417,7 @@ pub fn start_message(start: &Start, fit: &dyn Fit, width: usize) -> Vec<Said> {
             tried,
             elapsed,
             helper,
+            waits_for,
         } => {
             let waits = elapsed.as_secs() >= SECONDS_FROM;
             // The seconds are never what is cut.
@@ -434,6 +436,15 @@ pub fn start_message(start: &Start, fit: &dyn Fit, width: usize) -> Vec<Said> {
                     "Waiting for the profile's credential_process, which may open a window or a browser page"
                 };
                 said.push(Said::plain(cut(words)));
+            } else if waits && let Some(reason) = waits_for.filter(|it| is_news(it)) {
+                let (head, tail) = reason.words();
+                let whole = in_whole(&head, tail.as_deref());
+                let words = if fit.width(&whole) <= width {
+                    whole
+                } else {
+                    head
+                };
+                said.push(Said::plain(cut(&words)));
             }
             said
         }
@@ -460,6 +471,14 @@ fn tries(tried: &Tried) -> String {
     match tried {
         Tried::Bucket(bucket) => format!("Connecting to s3://{bucket}"),
         Tried::Buckets => "Listing the buckets".to_owned(),
+    }
+}
+
+/// Whether `reason` says more than the seconds that are counted already.
+fn is_news(reason: &Reason) -> bool {
+    match reason {
+        Reason::SignIn | Reason::Told { .. } | Reason::InLine => true,
+        Reason::NoAnswer { lasted: _, trying } => trying.is_some(),
     }
 }
 

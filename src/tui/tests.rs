@@ -308,6 +308,33 @@ impl<S: PageSource> Harness<S> {
     }
 }
 
+/// At 80 columns, until S3 answers.
+#[tokio::test(start_paused = true)]
+async fn the_status_line_says_why_a_search_waits() {
+    let mut h = Harness::slow_at_first().await;
+    let says = |h: &Harness<_>, want: &str| {
+        let mut terminal = Terminal::new(TestBackend::new(80, HEIGHT)).unwrap();
+        terminal.draw(|frame| h.screen.draw(frame, at(0))).unwrap();
+        let line = row(terminal.backend().buffer(), HEIGHT - 3);
+        assert!(line.starts_with(&format!("│{want} ")), "{want}: {line}");
+    };
+    h.issue("a/*").await;
+    says(&h, "listing · 0 matches");
+    h.for_secs(7).await;
+    says(&h, "listing · no answer for 7s · 0 matches");
+    h.for_secs(63).await;
+    let again = "listing · no answer for 70s, trying again · 0 matches";
+    says(&h, again);
+    h.run_to_end().await;
+    says(&h, "1 match · 0 B");
+    h.issue("b/*").await;
+    h.for_secs(7).await;
+    let slow = "listing · S3 asks to slow down, trying again in 5s · 0 matches";
+    says(&h, slow);
+    h.run_to_end().await;
+    says(&h, "1 match · 0 B");
+}
+
 // ---------------------------------------------------------------------
 // The acceptance criterion
 // ---------------------------------------------------------------------

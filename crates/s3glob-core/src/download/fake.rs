@@ -40,6 +40,8 @@ pub struct FakeS3 {
     pub max_retries: u32,
     pub release: Arc<tokio::sync::Notify>,
     pub objects: Objects,
+    /// What its requests go through, if they share it with others.
+    pub retrier: Option<crate::retry::Retrier>,
 }
 
 impl HttpConnector for FakeS3 {
@@ -108,7 +110,9 @@ impl FakeS3 {
                 .build();
         Bucket::new(
             aws_sdk_s3::Client::from_conf(config),
-            crate::retry::Retrier::new(8, self.max_retries, std::time::Duration::from_millis(1)),
+            self.retrier.clone().unwrap_or_else(|| {
+                crate::retry::Retrier::new(8, self.max_retries, Duration::from_millis(1))
+            }),
             "bucket".to_owned(),
             None,
         )

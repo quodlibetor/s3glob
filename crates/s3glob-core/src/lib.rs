@@ -36,10 +36,6 @@ mod settings;
 pub mod spawn;
 pub mod stderr_capture;
 pub mod stop;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no app reads it before the next change")
-)]
 mod waits;
 
 #[cfg(test)]

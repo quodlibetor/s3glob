@@ -19,7 +19,9 @@ use super::super::start::{
 use super::super::status::{self, Fit as _, Tone};
 use super::super::testing::*;
 use crate::connect::{Access, Refusal, Wanted};
+use crate::credential_process::HelperRuns;
 use crate::options::{GuiOpts, split_pattern};
+use crate::retry::{Retrier, service_error};
 use crate::session::ListedAt;
 use crate::settings::{Endpoint, RegionSaid, Settings};
 
@@ -967,6 +969,78 @@ async fn a_helper_waits_for_the_terminal() {
             check!(words == "Could not sign in: it gave no credentials");
         }
     }
+}
+
+/// The second line says why an attempt waits, if that is more than the seconds that
+/// the first counts. The helper's words come before it, while that runs.
+#[tokio::test(start_paused = true)]
+async fn the_start_screen_says_that_s3_slows_down() {
+    use crate::listing::silent::{Fails, SilentAbout};
+    crate::stderr_capture::sink_to_buffer();
+    async fn ticks(start: &mut Start, secs: u64) {
+        let until = tokio::time::Instant::now() + Duration::from_secs(secs);
+        while let Ok(input) = tokio::time::timeout_at(until, start.next_input()).await {
+            start.apply(input);
+        }
+        start.apply(Input::Tick);
+    }
+    let asks = |fails: Vec<Fails>| async move {
+        let source = SilentAbout::new(&["a/"]).await;
+        let source = source.fails_first("a/", &fails);
+        let _ = source.ask("a/").await;
+    };
+    let slow = Fails::SlowDown(Duration::from_secs(12));
+    let (mut start, mut probe) = screen(Keymap::Mac).await;
+    enter("b", &mut start);
+    let mut attempt = probe.attempted().unwrap();
+    attempt.asks(asks(vec![slow]));
+    ticks(&mut start, 4).await;
+    check!(says(&start) == ["Connecting to s3://b… 4s"]);
+    ticks(&mut start, 3).await;
+    let again = "S3 asks to slow down, trying again in 5s";
+    check!(says(&start) == ["Connecting to s3://b… 7s", again]);
+    press(&mut start, KeyClass::Esc);
+    check!(says(&start).is_empty());
+
+    // The first line has the seconds of a silence until an attempt has failed.
+    enter("", &mut start);
+    let mut attempt = probe.attempted().unwrap();
+    attempt.asks(asks(Vec::new()));
+    ticks(&mut start, 20).await;
+    check!(says(&start) == ["Connecting to s3://b… 20s"]);
+    ticks(&mut start, 60).await;
+    let words = says(&start);
+    check!(
+        words[1].starts_with("no answer for 80s, trying again"),
+        "{words:?}"
+    );
+    press(&mut start, KeyClass::Esc);
+    check!(says(&start).is_empty());
+
+    // The helper ends after 8 s, and the request that it ran for is slowed down.
+    enter("", &mut start);
+    let mut attempt = probe.attempted().unwrap();
+    let runs = HelperRuns::default();
+    attempt.asks(async move {
+        let retrier = Retrier::new(1, 10, Duration::from_secs(20)).of_connection(runs.clone());
+        let attempt = || async {
+            let helper = runs.begin();
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            drop(helper);
+            Err::<(), _>(service_error(503, Some("SlowDown"), Some("12000")))
+        };
+        let _ = retrier.send(attempt).await;
+    });
+    let _helper = attempt.at_helper();
+    ticks(&mut start, 7).await;
+    let words = says(&start);
+    check!(
+        words.len() == 2 && words[1].starts_with("Waiting for the profile's"),
+        "{words:?}"
+    );
+    ticks(&mut start, 3).await;
+    let again = "S3 asks to slow down, trying again in 10s";
+    check!(says(&start) == ["Connecting to s3://b… 10s", again]);
 }
 
 /// The next input but a tick.

@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use clap::Parser as _;
+use futures_util::future::BoxFuture;
 use tokio::sync::{mpsc, oneshot};
 
 use super::super::line_edit::Keymap;
@@ -52,6 +53,8 @@ pub struct AskedForBuckets {
 /// An attempt to open a bucket that the screen has begun.
 pub struct Attempted {
     pub(crate) wanted: Wanted,
+    /// What it does until it is answered.
+    asks: Option<oneshot::Sender<BoxFuture<'static, ()>>>,
     gate: HelperGate,
     answer: oneshot::Sender<Result<Connected, Refused>>,
 }
@@ -133,13 +136,26 @@ fn over_these(
         usual_profile: None,
         connect: Box::new(move |wanted, gate| {
             let (answer, answered) = oneshot::channel();
+            let (asks, asked) = oneshot::channel::<BoxFuture<'static, ()>>();
             let _ = begun.send(Attempted {
                 wanted,
+                asks: Some(asks),
                 gate,
                 answer,
             });
+            let asks = async {
+                if let Ok(asks) = asked.await {
+                    asks.await;
+                }
+                std::future::pending::<()>().await
+            };
             // A test that drops the answer has the attempt panic.
-            Box::pin(async move { answered.await.unwrap() })
+            Box::pin(async move {
+                tokio::select! {
+                    answered = answered => answered.unwrap(),
+                    () = asks => unreachable!(),
+                }
+            })
         }),
         buckets: Box::new(move |wanted, gate| {
             let (answer, answered) = oneshot::channel();
@@ -276,6 +292,11 @@ impl Attempted {
         format!("{access:?} {settings:?} {was_at:?} {ran_in:?}")
     }
 
+    /// Have it do this.
+    pub fn asks(&mut self, work: impl Future<Output = ()> + Send + 'static) {
+        let _ = self.asks.take().unwrap().send(Box::pin(work));
+    }
+
     /// The bucket answers.
     pub fn answer(self, opts: GlobalOpts) {
         self.answer_with_log(opts, None);
@@ -285,6 +306,7 @@ impl Attempted {
     pub fn answer_with_log(self, opts: GlobalOpts, log: Option<PathBuf>) {
         let Attempted {
             wanted,
+            asks: _,
             gate: _,
             answer,
         } = self;

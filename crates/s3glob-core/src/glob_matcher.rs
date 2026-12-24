@@ -1943,6 +1943,7 @@ mod tests {
     use crate::glob_matcher::engine::MockS3Engine;
     use crate::listing::Direct;
     use crate::listing::fake::{FakeKeyspace, FakeRequest};
+    use crate::listing::silent::{Fails, SilentAbout};
     use crate::logging::setup_logging;
     use tracing::info;
 
@@ -3429,86 +3430,6 @@ mod tests {
         check!(!control.root_token().is_cancelled());
     }
 
-    /// An S3 that is silent about some prefixes and keys and answers the rest.
-    struct SilentAbout {
-        fake: FakeKeyspace,
-        about: Vec<String>,
-        /// Those whose first connection is lost.
-        resets: parking_lot::Mutex<BTreeSet<String>>,
-        retrier: crate::retry::Retrier,
-    }
-
-    impl SilentAbout {
-        /// It has answered something.
-        async fn new(about: &[&str]) -> Result<Self> {
-            Self::with_keys(&["a/d/k", "b/d/k", "c/d/k"], about).await
-        }
-
-        async fn with_keys(keys: &[&str], about: &[&str]) -> Result<Self> {
-            let keys: Vec<String> = keys.iter().map(|it| (*it).to_owned()).collect();
-            let source = SilentAbout {
-                fake: FakeKeyspace::new(keys, 1),
-                about: about.iter().map(|it| (*it).to_owned()).collect(),
-                resets: parking_lot::Mutex::default(),
-                retrier: crate::retry::Retrier::new(100, 10, std::time::Duration::from_secs(20)),
-            };
-            source
-                .answer::<_, aws_sdk_s3::operation::head_object::HeadObjectError>(
-                    "a first request",
-                    (),
-                )
-                .await?;
-            Ok(source)
-        }
-
-        async fn answer<T, E>(&self, what: &str, value: T) -> Result<T, crate::retry::RetryError<E>>
-        where
-            E: aws_sdk_s3::error::ProvideErrorMetadata + std::error::Error + 'static,
-            T: Clone,
-        {
-            let is_silent = self.about.iter().any(|it| it == what);
-            let attempt = || async {
-                let is_reset = self.resets.lock().remove(what);
-                if is_reset {
-                    return crate::retry::reset_attempt().await;
-                }
-                if is_silent {
-                    return crate::retry::silent_attempt().await;
-                }
-                Ok(value.clone())
-            };
-            self.retrier.send(attempt).await
-        }
-    }
-
-    impl crate::listing::PageSource for SilentAbout {
-        async fn list_page(
-            &self,
-            request: &crate::listing::PageRequest,
-        ) -> Result<crate::listing::RawPage, crate::listing::PageError> {
-            let answer = self.answer(&request.prefix, ()).await;
-            answer.map_err(crate::listing::PageError::List)?;
-            self.fake.list_page(request).await
-        }
-
-        async fn head_object(
-            &self,
-            key: &str,
-        ) -> Result<Option<S3Object>, crate::listing::PageError> {
-            let answer = self.answer(&format!("HEAD {key}"), ()).await;
-            answer.map_err(crate::listing::PageError::Head)?;
-            self.fake.head_object(key).await
-        }
-
-        fn page_size(&self) -> usize {
-            self.fake.page_size()
-        }
-
-        fn identity(&self) -> &crate::listing::BucketIdentity {
-            self.fake.identity()
-        }
-    }
-
     /// What came of a search beside a silence.
     struct Beside {
         keys: Vec<String>,
@@ -3586,7 +3507,7 @@ mod tests {
         #[case] pattern: &str,
         #[case] silent: &[&str],
     ) -> Result<()> {
-        let source = SilentAbout::new(silent).await?;
+        let source = SilentAbout::new(silent).await;
         let beside = search_beside(source, pattern, 0, 1).await?;
         check!(beside.took < SOON);
         check!(beside.named.len() == 3);
@@ -3616,7 +3537,7 @@ mod tests {
         #[case] silent: &[&str],
         #[case] found: &[&str],
     ) -> Result<()> {
-        let source = SilentAbout::new(silent).await?;
+        let source = SilentAbout::new(silent).await;
         let beside = search_beside(source, pattern, min_prefixes, max_parallelism).await?;
         check!(beside.took < SOON);
         check!(beside.keys == found);
@@ -3641,7 +3562,7 @@ mod tests {
         #[case] named: &[&str],
     ) -> Result<()> {
         let keys = ["a/d/f/k", "b/d/f/k", "b/e/f/k"];
-        let source = SilentAbout::with_keys(&keys, silent).await?;
+        let source = SilentAbout::with_keys(&keys, silent).await;
         let beside = search_beside(source, "*/*/*/k", 0, 100).await?;
         check!(is_stopped == (beside.took < SOON));
         check!(beside.is_stopped == is_stopped);
@@ -3664,7 +3585,7 @@ mod tests {
         #[case] named: &[&str],
     ) -> Result<()> {
         let keys = ["a/x/1", "a/x/2", "b/p/1", "b/q/1"];
-        let source = SilentAbout::with_keys(&keys, silent).await?;
+        let source = SilentAbout::with_keys(&keys, silent).await;
         let mut scanner = S3GlobMatcher::parse(pattern.to_owned(), "/", false)?;
         scanner.max_parallelism = 2;
         // `b/` is then too wide to expand, and `a/` isn't.
@@ -3682,8 +3603,10 @@ mod tests {
     /// gave something up, loses nothing.
     #[tokio::test(start_paused = true)]
     async fn a_reset_after_a_silence_is_only_tried_again() -> Result<()> {
-        let source = SilentAbout::new(&["c/"]).await?;
-        (source.resets.lock()).extend(["a/d/k", "b/d/k"].map(str::to_owned));
+        let source = SilentAbout::new(&["c/"]).await;
+        let source = ["a/d/k", "b/d/k"].into_iter().fold(source, |source, key| {
+            source.fails_first(key, &[Fails::Reset])
+        });
         let beside = search_beside(source, "*/*/k", 0, 100).await?;
         check!(beside.keys == ["a/d/k", "b/d/k"]);
         check!(beside.named == ["c/"]);
@@ -3715,13 +3638,13 @@ mod tests {
             "a/k",
         ];
         for pattern in patterns {
-            let all = SilentAbout::with_keys(&keys, &[]).await?;
+            let all = SilentAbout::with_keys(&keys, &[]).await;
             let all = search_beside(all, pattern, 0, 100).await?;
             check!(!all.keys.is_empty() && all.named.is_empty(), "{pattern}");
             for (at, one) in quiet.iter().enumerate() {
                 for other in &quiet[at..] {
                     for (min_prefixes, max_parallelism) in [(0, 1), (100, 100)] {
-                        let source = SilentAbout::with_keys(&keys, &[one, other]).await?;
+                        let source = SilentAbout::with_keys(&keys, &[one, other]).await;
                         let beside =
                             search_beside(source, pattern, min_prefixes, max_parallelism).await?;
                         let case =

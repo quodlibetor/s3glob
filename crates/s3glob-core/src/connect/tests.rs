@@ -20,9 +20,11 @@ use crate::app::status::refusal_line;
 use crate::download::fake::FakeS3;
 use crate::listing::BucketIdentity;
 use crate::options::{GuiOpts, split_pattern};
+use crate::retry::in_run;
 use crate::run_control::ErrorPolicy;
 use crate::session::WallClock;
 use crate::settings::{RegionSaid, TypedUrl, named};
+use crate::waits::Waits;
 
 mod buckets;
 mod options;
@@ -207,34 +209,40 @@ async fn attempt_of_a_child() {
     let retrier = new_retrier(&opts).unwrap();
     let mut helper = "";
     let before_helper = async { helper = "helper, " };
-    let came = if arg == THE_BUCKETS {
-        let wanted = WantedBuckets {
-            access,
-            settings,
-            ran_in,
-        };
-        let came = buckets(wanted, retrier, before_helper).await;
-        came.map(|buckets| self::buckets::words(&buckets))
-    } else {
-        let wanted = Wanted {
-            arg: split_pattern(&arg).unwrap(),
-            access,
-            settings,
-            was_at: match was_at.split_once(' ') {
-                None => None,
-                Some((of, endpoint)) => {
-                    let at = place(Some(endpoint).filter(|it| *it != "aws")).unwrap();
-                    Some(match of {
-                        "listed" => WasAt::Buckets(at.endpoint().map(str::to_owned)),
-                        _ => WasAt::Search(at),
-                    })
-                }
-            },
-            ran_in,
-        };
-        let came = checked(opts, wanted, None, retrier, before_helper).await;
-        came.map(|_| "opened".to_owned())
+    let waits = Waits::default();
+    let attempt = async {
+        if arg == THE_BUCKETS {
+            let wanted = WantedBuckets {
+                access,
+                settings,
+                ran_in,
+            };
+            let came = buckets(wanted, retrier, before_helper).await;
+            came.map(|buckets| self::buckets::words(&buckets))
+        } else {
+            let wanted = Wanted {
+                arg: split_pattern(&arg).unwrap(),
+                access,
+                settings,
+                was_at: match was_at.split_once(' ') {
+                    None => None,
+                    Some((of, endpoint)) => {
+                        let at = place(Some(endpoint).filter(|it| *it != "aws")).unwrap();
+                        Some(match of {
+                            "listed" => WasAt::Buckets(at.endpoint().map(str::to_owned)),
+                            _ => WasAt::Search(at),
+                        })
+                    }
+                },
+                ran_in,
+            };
+            let came = checked(opts, wanted, None, retrier, before_helper).await;
+            came.map(|_| "opened".to_owned())
+        }
     };
+    let came = in_run(None, waits.clone(), attempt).await;
+    // The requests tell what the helper does.
+    assert_eq!(waits.helper_has_ended(), !helper.is_empty());
     let said = came
         .unwrap_or_else(|refused| format!("{:?}\n{}", refused.why, refusal_line(&refused, true)));
     std::fs::write(
