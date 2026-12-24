@@ -221,6 +221,88 @@ brew audit --cask --online quodlibetor/tap/s3glob-gui
 
 `brew uninstall --zap` also removes the search history, which the command line shares.
 
+## winget
+
+winget gets two packages, each from the release's `.msi`: `quodlibetor.s3glob`, the command line, and
+`quodlibetor.s3glob-gui`, the desktop app. Neither installs the other. A version is a pull request to
+[microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs), which Microsoft's checks and a moderator accept.
+
+You submit the first version of each. After that `.github/workflows/winget.yml` submits every full release, after
+everything else is published, while `SIGN_RELEASES` is `windows` or `all` and `WINGET_RELEASES` is `on`. Any other value of
+`WINGET_RELEASES`, or none, turns it off.
+
+### The token
+
+[komac](https://github.com/russellbanks/Komac) makes the pull requests. It needs a *classic* token with the
+scope `public_repo`: GitHub lets no fine-grained token, and no app of ours, open a pull request in a
+repository of somebody else. Such a token can write to **every** public repository its account can write to.
+
+So make it in an account of its own, which owns a fork of winget-pkgs and can write to nothing else. GitHub allows
+one such machine account beside your own. With a token of your own account, whoever gets it can change
+this repository and the Homebrew tap.
+
+### Once, after the first signed release
+
+1. In the account that will submit, fork `microsoft/winget-pkgs`, keeping its name, and make the token
+   under Settings → Developer settings → Personal access tokens → Tokens (classic).
+2. Make the manifests, on Linux on x86_64. The script downloads the release's installers and takes the names,
+   codes and checksums from them:
+
+   ```sh
+   .github/scripts/winget-manifests.sh X.Y.Z winget-manifests
+   ```
+
+3. Read them, then copy the directory to a Windows machine and check each package there. The first command
+   needs an administrator's terminal:
+
+   ```powershell
+   winget settings --enable LocalManifestFiles
+   winget validate --manifest winget-manifests\quodlibetor.s3glob
+   winget install --manifest winget-manifests\quodlibetor.s3glob
+   winget validate --manifest winget-manifests\quodlibetor.s3glob-gui
+   winget install --manifest winget-manifests\quodlibetor.s3glob-gui
+   ```
+
+   In a new terminal `s3glob --version` and `s3glob-gui` should work, and `winget list s3glob` should show both.
+4. Submit them, one pull request for each. komac shows the manifests, not the account, and asks before it
+   submits. If `GITHUB_TOKEN` is set it takes that, whoever's it is, so give it the right one:
+
+   ```sh
+   komac=$(.github/scripts/fetch-komac.sh "$(mktemp -d)")
+   read -rs GITHUB_TOKEN && export GITHUB_TOKEN   # paste the token of step 1, then Enter
+   "$komac" submit winget-manifests/quodlibetor.s3glob
+   "$komac" submit winget-manifests/quodlibetor.s3glob-gui
+   unset GITHUB_TOKEN
+   ```
+
+   Answer what the bots and the moderators ask on the pull requests. Microsoft's contributor agreement has to be
+   accepted once, by the account that submits.
+5. In this repository make the environment `winget`. Limit it to tags with the pattern `v*`, as in step 3 of
+   [Setting up macOS](#setting-up-macos), and then give it the token:
+
+   ```sh
+   gh secret set WINGET_TOKEN --env winget
+   ```
+
+6. When **both** packages are in winget, turn the job on, and name winget in the README:
+
+   ```sh
+   gh variable set WINGET_RELEASES --body on
+   ```
+
+### Every release
+
+Look at the two pull requests, which nobody else follows. If the job fails, the release is out all the same:
+re-run that job alone. It submits nothing if a pull request for that version exists, open or closed.
+
+- *failed to create branch* means that the fork is too far behind. Press *Sync fork* on its page.
+- An invalid token has usually expired. Make a new one, and set `WINGET_TOKEN` again.
+
+The job starts from what winget has for the last version. So change a description or a tag in a pull request to
+winget-pkgs: the texts in `winget-manifests.sh` are for the first version only.
+
+To take a newer komac, change the version and the checksum in `.github/scripts/fetch-komac.sh`.
+
 ## The icon
 
 `crates/s3glob-gui/icon/s3glob.svg` is the drawing. After a change to it run `mise run icon`, which

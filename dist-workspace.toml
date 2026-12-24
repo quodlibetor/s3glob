@@ -36,8 +36,9 @@ local-artifacts-jobs = ["./package-macos", "./package-linux"]
 # Checks the signatures, if there should be any, before anything is published
 global-artifacts-jobs = ["./release-signatures"]
 # Publishes the Mac app to the tap, which dist can't: it has no casks. Not one of
-# `publish-jobs`, which would push to the tap at the same time as dist does
-post-announce-jobs = ["./homebrew-cask"]
+# `publish-jobs`, which would push to the tap at the same time as dist does.
+# The other submits the installers for Windows to winget, which downloads them
+post-announce-jobs = ["./homebrew-cask", "./winget"]
 
 [dist.github-custom-runners]
 global = "ubuntu-22.04"

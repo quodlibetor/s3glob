@@ -3744,6 +3744,9 @@ the packages it is given, so every coverage command names both.
 - `homebrew-cask.yml` publishes the signed Mac app as the cask `s3glob-gui`, beside dist's
   formula `s3glob` in the same tap. It is one of `post-announce-jobs`, so that it never pushes to the tap
   while this release's formula is.
+- `winget.yml`, the other one, submits the two MSIs to winget while they are signed and the variable
+  `WINGET_RELEASES` is `on`. Its token can write to every public repository of an account, so only the step that
+  opens the pull request has it, and only komac, whose checksum is pinned, gets it.
 - `packages.yml` makes the desktop packages without a release, for a pull request with the
   label `build-packages` or by hand. It calls those two and runs `dist build` for Windows, so
   what is tried is made as a release makes it, but never signed for a pull request.
