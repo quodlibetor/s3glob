@@ -11,15 +11,22 @@ use crate::bucket;
 use crate::glob_matcher::GlobOptions;
 use crate::messaging::MessageLevel;
 use crate::run_control::ErrorPolicy;
-use crate::settings::{Endpoint, PLAIN_DELIMITER, PLAIN_REGION, Settings};
+use crate::settings::{Endpoint, PLAIN_DELIMITER, RegionSaid, Settings};
 
 #[derive(Debug, Clone, Args)]
 pub struct GlobalOpts {
-    /// A region to begin bucket region auto-discovery in
+    /// The region to ask S3 in first
     ///
-    /// You should be able to ignore this option if you are using AWS S3.
-    #[clap(short, long, default_value = PLAIN_REGION, global = true)]
-    pub(crate) region: String,
+    /// Without it, the first of these that has one: AWS_REGION,
+    /// AWS_DEFAULT_REGION, the region of the profile in use (or of its
+    /// source_profile), us-east-1.
+    ///
+    /// On AWS a bucket in another region is then found by itself, but only from
+    /// a region of the same partition: China's buckets need one of China's, and
+    /// GovCloud's one of GovCloud's. An S3-compatible store may insist on a name
+    /// of its own.
+    #[clap(short, long, global = true)]
+    pub(crate) region: Option<String>,
 
     /// S3 delimiter to use when listing objects
     ///
@@ -316,7 +323,7 @@ impl GlobalOpts {
         } = settings;
         GlobalOpts {
             force_path_style: *path_style,
-            region: region.clone(),
+            region: region.said().map(str::to_owned),
             delimiter: *delimiter,
             cross_delim: Some(*cross_delim),
             // It would win over the other.
@@ -331,7 +338,7 @@ impl GlobalOpts {
         Settings {
             endpoint,
             path_style: self.force_path_style,
-            region: self.region.clone(),
+            region: RegionSaid::of(self.region.as_deref().unwrap_or_default()),
             delimiter: self.delimiter,
             cross_delim: self.cross_delim(),
         }
@@ -612,10 +619,15 @@ mod tests {
                 for (path_style, cross_delim) in
                     [(true, true), (true, false), (false, true), (false, false)]
                 {
+                    let region = match cross_delim {
+                        true => RegionSaid::Said("typed".to_owned()),
+                        // The field was emptied.
+                        false => RegionSaid::AsFound,
+                    };
                     let settings = Settings {
                         endpoint: Endpoint::Aws,
                         path_style,
-                        region: "typed".to_owned(),
+                        region,
                         delimiter: '|',
                         cross_delim,
                     };
@@ -625,7 +637,7 @@ mod tests {
                     assert_eq!(lists.delimiter, '|', "{args:?}");
                     assert_eq!(lists.cross_delim, cross_delim, "{args:?}");
                     assert_eq!(with.force_path_style, path_style, "{args:?}");
-                    assert_eq!(with.region, "typed", "{args:?}");
+                    assert_eq!(with.region.is_some(), cross_delim, "{args:?}");
                 }
             }
         }

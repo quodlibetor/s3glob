@@ -417,7 +417,7 @@ fn a_tui_that_cannot_connect_says_why() {
     assert_eq!(status.code(), Some(1), "{:?}", tui.output);
     for says in [
         "S3 throttled 1 request ",
-        "Error: failed to extract bucket region",
+        "Error: failed to find the bucket's region, asked in us-east-1, from AWS_REGION",
     ] {
         assert!(tui.output.contains(says), "{says:?}: {:?}", tui.output);
     }
@@ -741,7 +741,7 @@ fn a_run_under_aws_profile_names_it() {
     with_bucket(|endpoint| {
         let mut terminal = Pty::open();
         let stdin = terminal.stdio();
-        let env = [("AWS_PROFILE", "work")];
+        let env = [("AWS_PROFILE", "work"), ("AWS_REGION", "eu-west-1")];
         let args = ["bucket/a*"];
         let mut tui = Tui::spawn_with(&terminal, stdin, home.path(), endpoint, &args, &env);
         tui.read_until(&mut terminal, KEYBOARD_QUERY);
@@ -756,6 +756,8 @@ fn a_run_under_aws_profile_names_it() {
             logged.contains(r#""sign_in":{"profile":"work"}"#),
             "{logged:?}"
         );
+        // Asked first, though nothing said it but the environment.
+        assert!(logged.contains(r#""region":"eu-west-1""#), "{logged:?}");
 
         let mut terminal = Pty::open();
         let mut tui = Tui::at_home(&mut terminal, home.path(), endpoint, &[]);

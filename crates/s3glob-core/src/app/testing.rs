@@ -27,7 +27,7 @@ use super::sheet::{self, Field, SheetSettings, StartRefusal};
 use super::state::{App, Focus, LimitShown};
 use super::status::Fit;
 use crate::cache::Cache;
-use crate::connect::Access;
+use crate::connect::{Access, Asked, Variables, found_region};
 use crate::download::fake::{FakeS3, names, object};
 use crate::glob_matcher::{GlobOptions, PrefixResult};
 use crate::listing::fake::FakeKeyspace;
@@ -65,10 +65,16 @@ pub fn config<S>(
         access: Access::Unsigned,
         // Nothing for the words, whatever `glob_options` has.
         settings: Settings::plain(),
+        asked: plain_region(),
         log,
         keymap: Keymap::Terminal,
         sheet_settings: SheetSettings::default(),
     }
+}
+
+/// The region that is asked where nothing says one.
+pub(crate) fn plain_region() -> Asked {
+    found_region(&Access::Usual, &Variables::default(), None)
 }
 
 /// `config` with the keys of an app in a window; [`config`] gives a terminal's.

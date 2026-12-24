@@ -29,6 +29,8 @@ use crate::session::{Ended, HistoryEntry, ListedAt, Partial, RunState};
 mod start;
 
 pub(crate) use start::refusal_line;
+#[cfg(test)]
+pub(crate) use start::words_of;
 pub use start::{
     OPTIONS, SIGN_IN, START_BOX, action_words, bucket_words, choice_words, field_choices,
     field_empty, field_label, field_name, field_words, lent_words, no_searches, options_words,

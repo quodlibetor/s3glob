@@ -17,6 +17,7 @@ use crate::app::start::{
 };
 use crate::app::status;
 use crate::app::testing::Chars;
+use crate::settings::PLAIN_REGION;
 
 /// The endpoints of [`uris_of_a_child`], one a line.
 const ENDPOINTS: &str = "TEST_ENDPOINTS";
@@ -28,7 +29,9 @@ async fn uris_of_a_child() {
     let Ok(endpoints) = std::env::var(ENDPOINTS) else {
         return;
     };
-    let loaded = load(PLAIN_REGION, &Access::Usual).await.unwrap();
+    let loaded = load(&RegionSaid::AsFound, None, &Access::Usual)
+        .await
+        .unwrap();
     let soon = PresigningConfig::expires_in(Duration::from_secs(60)).unwrap();
     let mut said = Vec::new();
     for word in endpoints.lines() {
@@ -188,7 +191,8 @@ const STEPS: &str = "TEST_STEPS";
 const FLAGS: &str = "TEST_FLAGS";
 
 /// A whole start screen, over the log and the `~/.aws` of its home, that does
-/// each step and waits for what it began. It says the last message, or that a
+/// each step and waits for what it began. `profiles` puts the file `then` in place
+/// of `~/.aws`'s. It says the last message, or that a
 /// bucket opened and what the glob matched there.
 #[tokio::test]
 async fn screen_of_a_child() {
@@ -239,6 +243,11 @@ async fn screen_of_a_child() {
                 };
                 start.apply(Input::Text(at, act));
             }
+            "region" => drop(start.apply(Input::Click(Target::Field(Field::Region)))),
+            "profiles" => {
+                let config = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+                std::fs::copy(config.join("then"), config.join(".aws/config")).unwrap();
+            }
             "endpoint" => drop(start.apply(Input::Click(Target::Field(Field::Endpoint)))),
             "clear" => {
                 let act = TextAct::Replace {
@@ -280,6 +289,9 @@ async fn screen_of_a_child() {
             }
         }
     }
+    // What the region's field says that an empty one means.
+    let shown = PathBuf::from(&said).with_file_name("shown");
+    std::fs::write(shown, status::field_empty(&start, Field::Region)).unwrap();
     let lines = status::start_message(&start, &Chars(1), 200);
     let lines: Vec<String> = lines.into_iter().map(|said| said.words).collect();
     let text = match opened {
@@ -327,7 +339,7 @@ async fn in_bucket(connected: Connected) -> (String, String) {
 }
 
 impl Home {
-    async fn screen(&self, flags: &str, steps: &str) -> String {
+    pub(super) async fn screen(&self, flags: &str, steps: &str) -> String {
         let asks = [steps, flags];
         self.child("options::screen_of_a_child", &[STEPS, FLAGS], &asks)
             .await
@@ -335,7 +347,7 @@ impl Home {
 }
 
 /// A line of the log for a search of `glob` in a bucket that may not be listed.
-fn line_at(endpoint: &str, glob: &str, sign_in: &str) -> String {
+pub(super) fn line_at(endpoint: &str, glob: &str, sign_in: &str) -> String {
     format!(
         r#"{{"at":"2026-12-24T16:02:12Z","bucket":"AccessDenied","endpoint":"{endpoint}","glob":"{glob}","matches":1,"end":"complete","sign_in":{sign_in},"region":"garage","path_style":true,"delimiter":"|","cross_delim":false}}"#
     )
@@ -702,7 +714,7 @@ async fn nothing_on_the_screen_signs() {
 }
 
 /// A listing of the keys `a/x` and `a|x`, by the delimiter that it asks for.
-fn lists_two(request: &str) -> (u16, &'static str, String) {
+pub(super) fn lists_two(request: &str) -> (u16, &'static str, String) {
     let file = |key: &str| {
         let time = "2026-01-01T00:00:00Z";
         format!(

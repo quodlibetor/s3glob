@@ -22,10 +22,12 @@ use crate::listing::BucketIdentity;
 use crate::options::{GuiOpts, split_pattern};
 use crate::run_control::ErrorPolicy;
 use crate::session::WallClock;
-use crate::settings::{PLAIN_REGION, TypedUrl};
+use crate::settings::{RegionSaid, TypedUrl, named};
 
 mod options;
+mod region;
 mod silence;
+mod sso;
 
 fn options(more: &[&str]) -> GlobalOpts {
     let args = ["s3glob-gui"].iter().chain(more);
@@ -39,7 +41,11 @@ fn an_app_starts_with_what_was_asked_for() {
         let arg = split_pattern("s3://bkt/a/*").unwrap();
         let log = Some(PathBuf::from("a-log"));
         let bucket = FakeS3::default().bucket();
-        Connected::new(bucket, arg, access, Endpoint::Aws, opts, log)
+        let asked = Asked {
+            name: "eu-west-1".to_owned(),
+            from: RegionFrom::AwsRegion,
+        };
+        Connected::new(bucket, arg, access, Endpoint::Aws, asked, opts, log)
             .into_config(Arc::new(WallClock), Keymap::Mac)
     };
     let Config {
@@ -52,6 +58,7 @@ fn an_app_starts_with_what_was_asked_for() {
         error_policy,
         access,
         settings,
+        asked,
         log,
         keymap,
         sheet_settings,
@@ -61,12 +68,13 @@ fn an_app_starts_with_what_was_asked_for() {
     assert_eq!((max_parallelism, glob_options.delimiter), (7, ':'));
     assert_eq!(error_policy, ErrorPolicy::FailFast);
     assert_eq!(access, Access::Profile("work".to_owned()));
-    let asked = Settings {
+    assert_eq!(asked.name, "eu-west-1");
+    let said = Settings {
         endpoint: Endpoint::Aws,
         delimiter: ':',
         ..Settings::plain()
     };
-    assert_eq!(settings, asked);
+    assert_eq!(settings, said);
     assert_eq!(log, Some(PathBuf::from("a-log")));
     assert_eq!(keymap, Keymap::Mac);
     assert_eq!(sheet_settings, SheetSettings::default());
@@ -80,7 +88,8 @@ fn an_app_starts_with_what_was_asked_for() {
 /// What a case asks of the child, as one word each: the argument, the access
 /// (`usual`, `none` or `=` and a profile), where a picked row was (`-` for a
 /// typed text, `aws`, or its endpoint), the retries, and what the fields say:
-/// the endpoint (`-` for none), the region, and `path` or `host`.
+/// the endpoint (`-` for none), the region, which may be empty, `path` or
+/// `host`, and the region of a picked search, which may be empty.
 const ASKS: [&str; 5] = [
     "TEST_ARG",
     "TEST_ACCESS",
@@ -181,7 +190,7 @@ async fn attempt_of_a_child() {
         access,
         settings: Settings {
             endpoint: endpoint(setting()),
-            region: setting().to_owned(),
+            region: RegionSaid::of(setting()),
             path_style: setting() == "path",
             delimiter: '/',
             cross_delim: true,
@@ -191,6 +200,7 @@ async fn attempt_of_a_child() {
             "aws" => place(None),
             endpoint => Some(place(Some(endpoint)).unwrap()),
         },
+        ran_in: named(setting()).map(str::to_owned),
     };
     let opts = options(&["--max-retries", &retries, "--max-backoff=0.01"]);
     let retrier = new_retrier(&opts).unwrap();
@@ -198,7 +208,7 @@ async fn attempt_of_a_child() {
     let before_helper = async { helper = "helper, " };
     let said = match checked(opts, wanted, None, retrier, before_helper).await {
         Ok(_) => "opened".to_owned(),
-        Err(refusal) => format!("{refusal:?}\n{}", refusal_line(&refusal, true)),
+        Err(refused) => format!("{:?}\n{}", refused.why, refusal_line(&refused, true)),
     };
     std::fs::write(
         std::env::var_os("TEST_SAID").unwrap(),
@@ -221,6 +231,8 @@ struct Case<'a> {
     region: &'a str,
     /// `path` or `host`.
     bucket_in: &'a str,
+    /// Where the picked search ran, if anywhere.
+    ran_in: &'a str,
 }
 
 impl<'a> Case<'a> {
@@ -230,8 +242,9 @@ impl<'a> Case<'a> {
             access: "usual",
             was_at: "-",
             endpoint: "-",
-            region: PLAIN_REGION,
+            region: "",
             bucket_in: "host",
+            ran_in: "",
         }
     }
 }
@@ -271,8 +284,9 @@ impl Home {
             endpoint,
             region,
             bucket_in,
+            ran_in,
         } = case;
-        let settings = [*endpoint, region, bucket_in].join("\n");
+        let settings = [*endpoint, region, bucket_in, ran_in].join("\n");
         let asks = [arg, access, was_at, retries, &settings];
         self.child("attempt_of_a_child", &ASKS, &asks).await
     }
@@ -471,6 +485,7 @@ async fn each_failure_to_ask_has_its_reason() {
         [profile gone]\ncredential_process = no-such-helper-here\n\
         [profile sso]\nsso_start_url = https://sso.invalid\nsso_region = us-east-1\n\
         sso_account_id = 1\nsso_role_name = r\n\
+        [profile role]\nrole_arn = arn:aws:iam::1:role/r\nsource_profile = sso\n\
         [profile bare]\nregion = us-east-1\n";
     let dead = "http://user:hunter2@127.0.0.1:1";
     let fips = [
@@ -506,7 +521,27 @@ async fn each_failure_to_ask_has_its_reason() {
             "NoCredentials { profile: Some(\"bare\")",
             "“bare”",
         ),
-        (&[], "b", "=sso", "CredentialsFailed", "aws sso login"),
+        (
+            &[],
+            "b",
+            "=sso",
+            "CredentialsFailed",
+            "Run `aws sso login --profile sso` first",
+        ),
+        (
+            &[],
+            "b",
+            "=role",
+            "CredentialsFailed",
+            "Run `aws sso login --profile sso` first",
+        ),
+        (
+            &[("AWS_PROFILE", "sso")],
+            "b",
+            "usual",
+            "CredentialsFailed",
+            "Run `aws sso login` first",
+        ),
         (&[], "b", "=fails", "helper, HelperFailed", "exit status: 3"),
         (
             &[],

@@ -135,6 +135,13 @@ never shows what it prints. It can ask you for something in the terminal, for wh
 terminal to give: there it can ask by a dialog or in a browser. `--no-sign-request`
 uses no credentials.
 
+The region that S3 is asked in first is the first of these that is set: `--region`, or
+the Region field of an app's options; `AWS_REGION`; `AWS_DEFAULT_REGION`; the `region` of your
+profile, or of its `source_profile`; and else `us-east-1`. S3 then says where the bucket is,
+but only within a partition, so a bucket in China or GovCloud needs a region of theirs here. A
+store that isn't AWS's may take only its own name for a region: if you have `AWS_REGION`
+set for AWS, give such a store its own with `--region`.
+
 TLS certificates are verified using your OS's trust settings (via `rustls-platform-verifier`).
 To use the AWS SDK's built-in verifier instead, set `S3GLOB_PLATFORM_TLS=false`. s3glob
 then waits without limit for a server that takes a request and never answers it.

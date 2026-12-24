@@ -158,11 +158,11 @@ impl Options {
             let edges = match field.text_box() {
                 Some(text_box) => {
                     let has_keys = start.has_keys(StartFocus::Field(*field));
-                    let empty = status::field_empty(*field);
+                    let empty = status::field_empty(start, *field);
                     draw_text(
                         frame,
                         start.text_of(text_box),
-                        empty,
+                        &empty,
                         has_keys,
                         value,
                         style,
@@ -197,8 +197,8 @@ fn parts(field: Field, area: Rect) -> [Rect; 4] {
     .areas(area)
 }
 
-/// The text of a field, or `empty` while it has none, and the cursor while it
-/// has the keys. No key of a terminal selects a part of one.
+/// The text of a field, or the start of `empty` while it has none, and the
+/// cursor while it has the keys. No key of a terminal selects a part of one.
 fn draw_text(
     frame: &mut Frame,
     text: &LineBox,
@@ -208,7 +208,8 @@ fn draw_text(
     style: Style,
 ) {
     if text.value().is_empty() {
-        frame.render_widget(Paragraph::new(empty.dark_gray()), area);
+        let view = LineView::new(None, empty, 0, area.width.into());
+        frame.render_widget(Paragraph::new(view.line()).dark_gray(), area);
     } else {
         let view = LineView::new(None, text.value(), text.cursor(), area.width.into());
         let line = match text.selected_text() {

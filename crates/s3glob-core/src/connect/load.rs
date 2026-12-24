@@ -1,4 +1,5 @@
-//! The one place that loads the SDK's settings, and the one way to a client.
+//! The one place that loads the SDK's settings, and the one way to a client: so
+//! no request, S3's or STS's, is made for a region that wasn't judged.
 //! [`Loaded`] keeps the settings to itself: a client that s3glob builds has the
 //! `credential_process` guard, no retries of the SDK's, and an endpoint whose
 //! label is what is used.
@@ -6,22 +7,26 @@
 use std::fmt;
 use std::time::Duration;
 
-use aws_config::meta::region::RegionProviderChain;
 use aws_config::profile::{ProfileFileCredentialsProvider, ProfileSet};
 use aws_config::provider_config::ProviderConfig;
 use aws_config::{ConfigLoader, SdkConfig};
 use aws_credential_types::provider::SharedCredentialsProvider;
 use aws_runtime::env_config::file::EnvConfigFiles;
 use aws_sdk_s3::Client;
+use aws_sdk_s3::config::BehaviorVersion;
 use aws_sdk_s3::config::timeout::TimeoutConfig;
-use aws_sdk_s3::config::{BehaviorVersion, Region};
 use aws_types::os_shim_internal::{Env, Fs};
+use tracing::debug;
 
 use super::Access;
+use super::region::{
+    Asked, BadRegion, Profiles, UsableRegion, Variables, bad_region_words, found_region,
+};
 use super::resolve::Flags;
+use super::sso::SsoLogin;
 use crate::credential_process::{self, Helper};
 use crate::platform_tls;
-use crate::settings::Endpoint;
+use crate::settings::{Endpoint, RegionSaid};
 
 /// How long a request to S3 may take up to the head of its answer: what the AWS
 /// CLI allows. S3 can be slow to begin on a prefix with many deleted versions.
@@ -33,6 +38,8 @@ pub(super) const ANSWER_LIMIT: Duration = Duration::from_secs(60);
 pub(super) struct Loaded {
     config: SdkConfig,
     helper: Helper,
+    sso: SsoLogin,
+    asked: Asked,
 }
 
 /// Why the settings can't be used. Nothing was sent.
@@ -40,12 +47,17 @@ pub(super) struct Loaded {
 pub(super) enum NotLoaded {
     /// `~/.aws` has no profile of this name, which was chosen.
     NoProfile(String),
+    BadRegion {
+        asked: Asked,
+        why: BadRegion,
+    },
 }
 
 impl fmt::Display for NotLoaded {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             NotLoaded::NoProfile(name) => write!(f, "~/.aws has no profile “{name}”"),
+            NotLoaded::BadRegion { asked, why } => bad_region_words(asked, *why, f),
         }
     }
 }
@@ -53,27 +65,62 @@ impl fmt::Display for NotLoaded {
 impl std::error::Error for NotLoaded {}
 
 /// The SDK's settings, from the environment and `~/.aws`, with the credentials
-/// that `access` chooses, to ask in `region`. It sends nothing.
-pub(super) async fn load(region: &str, access: &Access) -> Result<Loaded, NotLoaded> {
-    let region = RegionProviderChain::first_try(Region::new(region.to_owned()));
-    let mut loader = aws_config::defaults(BehaviorVersion::latest()).region(region);
+/// that `access` chooses, and the region that [`Asked::of`] says. It sends
+/// nothing. `ran_in` is where a picked search ran.
+pub(super) async fn load(
+    said: &RegionSaid,
+    ran_in: Option<&str>,
+    access: &Access,
+) -> Result<Loaded, NotLoaded> {
+    // `None` when the files of `~/.aws` can't be read, which is the SDK's to
+    // report.
+    let set = load_profiles(access.profile()).await;
+    if let (Some(name), Some(set)) = (access.profile(), &set)
+        && set.get_profile(name).is_none()
+    {
+        return Err(NotLoaded::NoProfile(name.to_owned()));
+    }
+    let variables = Variables::of(&Env::real());
+    let profiles = set.as_ref().map(Profiles::of);
+    let found = found_region(access, &variables, profiles.as_ref());
+    let asked = Asked::of(said, ran_in, found);
+    debug!(region = asked.name, from = ?asked.from, "the region that is asked first");
+    // The loader makes STS's address of it.
+    let Some(region) = UsableRegion::of(&asked.name, false) else {
+        let why = BadRegion::NotOne;
+        return Err(NotLoaded::BadRegion { asked, why });
+    };
+    let mut loader = aws_config::defaults(BehaviorVersion::latest()).region(region.into_region());
     if platform_tls_enabled() {
         loader = loader.http_client(platform_tls::build());
     }
     let config = give(access, loader).await;
-    // `None` when the files of `~/.aws` can't be read, which is the SDK's to
-    // report.
-    let profiles = load_profiles(access.profile()).await;
-    if let (Some(name), Some(profiles)) = (access.profile(), &profiles)
-        && profiles.get_profile(name).is_none()
-    {
-        return Err(NotLoaded::NoProfile(name.to_owned()));
+    let (config, helper) = credential_process::guard(config, access, set.as_ref());
+    let loaded = Loaded {
+        config,
+        helper,
+        sso: SsoLogin::of(access, set.as_ref()),
+        asked,
+    };
+    // Only the settings say whether a picked profile asks for FIPS endpoints.
+    if UsableRegion::of(&loaded.asked.name, loaded.flags().fips).is_none() {
+        let (asked, why) = (loaded.asked, BadRegion::NoFips);
+        return Err(NotLoaded::BadRegion { asked, why });
     }
-    let (config, helper) = credential_process::guard(config, access, profiles.as_ref());
-    Ok(Loaded { config, helper })
+    Ok(loaded)
 }
 
 impl Loaded {
+    /// The region that a [`Self::client`] asks in.
+    pub(super) fn asked(&self) -> &Asked {
+        &self.asked
+    }
+
+    /// Whether the credentials come of an SSO login.
+    pub(super) fn sso(&self) -> &SsoLogin {
+        &self.sso
+    }
+
     /// Whether a request may run a `credential_process`.
     pub(super) fn helper(&self) -> Helper {
         self.helper
@@ -93,17 +140,19 @@ impl Loaded {
         build_s3_client(&self.config, endpoint, path_style)
     }
 
-    /// The same in the region that an answer named, with the same credentials,
-    /// so that a `credential_process`, which may ask the person for something,
-    /// runs once.
+    /// The same in the region that an answer named, if it can be one. The
+    /// credentials are the same, so that a `credential_process`, which may ask
+    /// the person for something, runs once.
     pub(super) fn client_in(
         &self,
-        region: Region,
+        region: &str,
         endpoint: &Endpoint,
         path_style: bool,
-    ) -> (Client, Option<String>) {
-        let config = self.config.clone().into_builder().region(region).build();
-        build_s3_client(&config, endpoint, path_style)
+    ) -> Option<(Client, Option<String>)> {
+        let region = UsableRegion::of(region, self.flags().fips)?;
+        let config = self.config.clone().into_builder();
+        let config = config.region(region.into_region()).build();
+        Some(build_s3_client(&config, endpoint, path_style))
     }
 }
 
@@ -114,9 +163,9 @@ async fn give(access: &Access, loader: ConfigLoader) -> SdkConfig {
         Access::Unsigned => return loader.no_credentials().load().await,
         Access::Profile(name) => name,
     };
-    // It gives the profile's endpoint, and not its region, which the loader
-    // has from the options; but the credentials of the environment, if it
-    // has any, before the profile's.
+    // It gives the profile's endpoint, and not its region: the loader was given
+    // the one that was judged. But the credentials of the environment, if it has
+    // any, come before the profile's.
     let config = loader.profile_name(name).load().await;
     // What an SSO profile or a role sends its own requests with.
     let mut settings = ProviderConfig::without_region()

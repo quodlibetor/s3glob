@@ -5,10 +5,10 @@
 
 use super::super::key::Key;
 use super::super::line_edit::{Applied, Keymap, LineBox, TextAct};
-use crate::connect::{Access, BadEndpoint, Refusal};
+use crate::connect::{Access, Asked, BadEndpoint, Refusal};
 use crate::options::GlobalOpts;
 use crate::query_log::{Place, SavedSettings};
-use crate::settings::{Endpoint, PLAIN_DELIMITER, PLAIN_REGION, Settings, TypedUrl};
+use crate::settings::{Endpoint, PLAIN_DELIMITER, RegionSaid, Settings, TypedUrl};
 
 /// What stands for AWS itself in the endpoint's field, in either case.
 const AWS: &str = "AWS";
@@ -86,6 +86,14 @@ struct Expected {
     path_style: Option<bool>,
 }
 
+/// The region that the row which was picked last ran in, while the field says
+/// none.
+struct RanIn {
+    /// The row's.
+    bucket: String,
+    region: String,
+}
+
 /// Which store the text in the endpoint's field names, to tell whether another
 /// one is meant.
 #[derive(PartialEq)]
@@ -114,6 +122,8 @@ pub(crate) struct Fields {
     /// What the last pick left in its field, or what that started with. A text
     /// that differs is the person's own, so a slip that was corrected isn't.
     picked_region: String,
+    /// Until the sign-in or the field is changed, or another row is picked.
+    ran_in: Option<RanIn>,
     /// As `own_region`.
     own_addressing: Addressing,
     /// What these started with. A row that doesn't say gets this, and not what
@@ -140,15 +150,18 @@ impl Fields {
         } else {
             Addressing::Auto
         };
+        // Only what was said fills it: what is found stays the environment's.
+        let region = opts.region.clone().unwrap_or_default();
         Fields {
             endpoint: LineBox::default(),
             offers: Vec::new(),
-            region: LineBox::new(opts.region.clone()),
+            region: LineBox::new(region.clone()),
             addressing,
             delimiter: LineBox::new(opts.delimiter.to_string()),
             cross_delim: opts.cross_delim(),
-            own_region: opts.region.clone(),
-            picked_region: opts.region.clone(),
+            own_region: region.clone(),
+            picked_region: region,
+            ran_in: None,
             own_addressing: addressing,
             first_delimiter: opts.delimiter,
             first_cross_delim: opts.cross_delim(),
@@ -234,10 +247,6 @@ impl Fields {
     /// words, which show no more of an endpoint than its place. Beside it, what
     /// is typed for a delimiter and is none.
     pub(crate) fn said(&self) -> (Settings, Option<&str>) {
-        let region = match self.region.value().trim() {
-            "" => PLAIN_REGION,
-            region => region,
-        };
         // Its spaces count: one can be the delimiter.
         let text = self.delimiter.value();
         let mut chars = text.chars();
@@ -249,7 +258,7 @@ impl Fields {
         let settings = Settings {
             path_style: self.path_style(),
             endpoint: self.said_endpoint(),
-            region: region.to_owned(),
+            region: RegionSaid::of(self.region.value()),
             delimiter,
             cross_delim: self.cross_delim,
         };
@@ -280,11 +289,30 @@ impl Fields {
         (place.bucket() == bucket).then_some(place)
     }
 
+    /// The region that the picked row ran in, if it counts for `bucket`: it is
+    /// asked, and not what is found by then.
+    pub(crate) fn ran_in(&self, bucket: &str) -> Option<&str> {
+        let ran_in = self.ran_in.as_ref()?;
+        (ran_in.bucket == bucket).then_some(&*ran_in.region)
+    }
+
+    /// The person signs in otherwise, and so finds another region.
+    pub(crate) fn sign_in_changed(&mut self) {
+        self.ran_in = None;
+    }
+
     /// A picked row was at `place` and ran with `settings`, and the control has
-    /// `access` now. An endpoint stays only if it names that store and is the
+    /// `access` now, with which the region `found` would be asked, if that is
+    /// known. An endpoint stays only if it names that store and is the
     /// person's own, or was agreed to for that sign-in. Else it goes, with what
     /// an undo could bring back.
-    pub(crate) fn take_row(&mut self, place: Place, settings: SavedSettings, access: &Access) {
+    pub(crate) fn take_row(
+        &mut self,
+        place: Place,
+        settings: SavedSettings,
+        access: &Access,
+        found: Option<&Asked>,
+    ) {
         let mut offers = self.offers.iter();
         let offer = offers.find(|offer| self.names_store(offer.endpoint.as_deref()));
         let may_stay = offer.is_none_or(|offer| offer.agreed.as_ref() == Some(access));
@@ -300,7 +328,17 @@ impl Fields {
         if self.region.value() != self.picked_region {
             self.own_region = self.region.value().to_owned();
         }
-        self.picked_region = region.unwrap_or_else(|| self.own_region.clone());
+        self.ran_in = None;
+        self.picked_region = match region {
+            // Nothing is pinned for another sign-in.
+            Some(region) if found.is_some_and(|found| found.name == region) => {
+                let bucket = place.bucket().to_owned();
+                self.ran_in = Some(RanIn { bucket, region });
+                String::new()
+            }
+            Some(region) => region,
+            None => self.own_region.clone(),
+        };
         put(&mut self.region, &self.picked_region);
         let delimiter = delimiter.unwrap_or(self.first_delimiter);
         put(&mut self.delimiter, &delimiter.to_string());
@@ -360,7 +398,14 @@ impl Fields {
                 }
                 applied
             }
-            Field::Region => edit(&mut self.region),
+            Field::Region => {
+                let applied = edit(&mut self.region);
+                match applied {
+                    Applied::Changed | Applied::Killed(_) => self.ran_in = None,
+                    Applied::Unchanged | Applied::Unbound | Applied::TooLong => {}
+                }
+                applied
+            }
             Field::Delimiter => edit(&mut self.delimiter),
             Field::BucketIn | Field::CrossDelim => Applied::Unbound,
         }
@@ -448,7 +493,7 @@ mod tests {
                 path_style: Some(path_style),
                 ..SavedSettings::default()
             };
-            fields.take_row(place(at), settings, &Access::Usual);
+            fields.take_row(place(at), settings, &Access::Usual, None);
         }
         let mut in_the_host = 0;
         for own in Addressing::ALL {
@@ -508,7 +553,7 @@ mod tests {
                     match step.split_once(' ') {
                         Some(("offer", other)) => fields.offer(&place(other)),
                         Some(("row", other)) => {
-                            fields.take_row(place(other), SavedSettings::default(), &work);
+                            fields.take_row(place(other), SavedSettings::default(), &work, None);
                         }
                         _ => write(&mut fields, step),
                     }
@@ -517,7 +562,7 @@ mod tests {
                 check!(fields.names_store(place(at).endpoint()), "{steps:?}");
                 for (access, stays) in [(Access::Unsigned, agreed), (work.clone(), false)] {
                     write(&mut fields, &text);
-                    fields.take_row(place(at), SavedSettings::default(), &access);
+                    fields.take_row(place(at), SavedSettings::default(), &access, None);
                     let left = fields.endpoint().value();
                     check!(
                         left == if stays { &text } else { "" },
@@ -531,7 +576,12 @@ mod tests {
         let mut fields = Fields::of(&opts);
         fields.offer(&place("http://minio"));
         write(&mut fields, "http://minio1");
-        fields.take_row(place("http://minio1"), SavedSettings::default(), &work);
+        fields.take_row(
+            place("http://minio1"),
+            SavedSettings::default(),
+            &work,
+            None,
+        );
         check!(fields.endpoint().value() == "http://minio1");
     }
 }

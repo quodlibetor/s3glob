@@ -34,7 +34,7 @@ use super::sheet::{self, About, BoxHolds, Opener, Sheet, SheetSettings, StartReq
 use super::state::{App, BoxId};
 use crate::bucket::Bucket;
 use crate::cache::Cache;
-use crate::connect::Access;
+use crate::connect::{self, Access};
 use crate::download::CommonDir;
 use crate::glob_matcher::{GlobOptions, LiteralLead, PrefixResult, pattern_for_match};
 use crate::listing::PageSource;
@@ -1097,6 +1097,8 @@ pub struct Config<S> {
     /// What the bucket was opened with, for the words and the query log:
     /// `objects` and `glob_options` are made of it.
     pub(crate) settings: Settings,
+    /// The region that was asked first, for both.
+    pub(crate) asked: connect::Asked,
     /// The query log, `query_log::path`; `None` keeps no history across runs.
     pub(crate) log: Option<PathBuf>,
     /// Whose keys edit the texts.
@@ -1293,6 +1295,7 @@ impl<S: PageSource> Driver<S> {
             error_policy,
             access,
             settings,
+            asked,
             log,
             keymap,
             sheet_settings,
@@ -1310,14 +1313,15 @@ impl<S: PageSource> Driver<S> {
         let endpoint = place.as_ref().and_then(Place::endpoint).map(str::to_owned);
         let (past, log) = match log.zip(place) {
             Some((path, place)) => {
-                let (log, task) = query_log::start(path, place, access, &settings, cache.clock());
+                let clock = cache.clock();
+                let (log, task) = query_log::start(path, place, access, &settings, &asked, clock);
                 session.log_to(log);
                 let QueryLog { past, run } = task;
                 (Some(past), Some(run))
             }
             None => (None, None),
         };
-        let mut app = App::new(bucket, endpoint, settings, keymap);
+        let mut app = App::new(bucket, endpoint, settings, asked, keymap);
         app.cache_bytes = cache.stats().stored_bytes;
         app.view.set_viewport(viewport);
         let every = |period| {
@@ -1547,6 +1551,7 @@ impl<S: PageSource> Driver<S> {
                     bucket: _,
                     endpoint: _,
                     settings: _,
+                    asked: _,
                     focus,
                     pattern,
                     cache_bytes: _,
@@ -1848,6 +1853,7 @@ impl<S: PageSource> Driver<S> {
             bucket: _,
             endpoint: _,
             settings: _,
+            asked: _,
             focus: _,
             pattern,
             cache_bytes: _,
@@ -1986,6 +1992,7 @@ impl<S: PageSource> Driver<S> {
             bucket: _,
             endpoint: _,
             settings: _,
+            asked: _,
             focus,
             pattern,
             cache_bytes: _,

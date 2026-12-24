@@ -46,7 +46,7 @@ async fn the_options_are_drawn() {
             "Endpoint",
             "[]",
             "Region",
-            "[us-east-1]",
+            "[]",
             "Bucket in",
             "auto (host name)",
             "Delimiter",
@@ -219,6 +219,6 @@ async fn each_text_is_composed_in_by_itself() {
     });
     window.cx.run_until_parked();
     window.click("region");
-    assert_eq!(window.settings()[..2], ["名", "us-east-1"]);
+    assert_eq!(window.settings()[..2], ["名", ""]);
     assert_eq!(window.text(), "");
 }

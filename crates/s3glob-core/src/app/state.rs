@@ -8,6 +8,7 @@ use super::key::Key;
 use super::limit::LimitBox;
 use super::line_edit::{Edit, Keymap, LineBox, request};
 use super::sheet::{Field, Sheet};
+use crate::connect::Asked;
 use crate::settings::Settings;
 
 /// The control that keys go to. Keys and clicks move it (`app::input`, its
@@ -106,6 +107,8 @@ pub struct App {
     pub(super) endpoint: Option<String>,
     /// What it was opened with.
     pub(super) settings: Settings,
+    /// The region that was asked first.
+    pub(super) asked: Asked,
     /// Read it through [`App::focus`].
     pub(super) focus: StoredFocus,
     /// The glob, relative to the bucket.
@@ -125,6 +128,7 @@ impl App {
         bucket: String,
         endpoint: Option<String>,
         settings: Settings,
+        asked: Asked,
         keymap: Keymap,
     ) -> Self {
         App {
@@ -132,6 +136,7 @@ impl App {
             bucket,
             endpoint,
             settings,
+            asked,
             focus: StoredFocus::new(Focus::Pattern),
             pattern: LineBox::default(),
             cache_bytes: 0,

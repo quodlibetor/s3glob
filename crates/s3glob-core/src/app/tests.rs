@@ -173,7 +173,13 @@ fn press_event(app: &mut App, key: Key) -> KeyOutcome {
 
 #[test]
 fn q_is_text_in_the_pattern_and_quits_elsewhere_and_ctrl_c_always_quits() {
-    let mut app = App::new("bkt".to_owned(), None, Settings::plain(), Keymap::Terminal);
+    let mut app = App::new(
+        "bkt".to_owned(),
+        None,
+        Settings::plain(),
+        plain_region(),
+        Keymap::Terminal,
+    );
     assert_eq!(press(&mut app, KeyCode::Char('q')), KeyOutcome::Edited);
     assert_eq!(app.pattern().value(), "q");
     let ctrl_c = KeyClass::CtrlC.example();

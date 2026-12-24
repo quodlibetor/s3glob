@@ -4726,14 +4726,16 @@ The log's `sign_in` (*History across runs*), which every app writes, for an argu
 options*). The client's endpoint comes from its field, the environment and `~/.aws`. Before
 anything is sent, `connect::checked` settles these, in this order:
 
-1. An endpoint is set that the SDK can't use: `BadEndpoint`. The SDK's own resolver
-   (`config::endpoint::DefaultResolver`) is asked for it with a plain bucket's name, a
-   plain region, and the FIPS and dual-stack flags that are in force, so only the endpoint
+1. The region is one that the SDK can't use: `BadRegion`. The SDK's own resolver
+   (`config::endpoint::DefaultResolver`) is asked for it with a plain bucket's name, **no
+   endpoint and the bucket in the host name**, whatever is set: only so does it refuse a
+   region with a dot in it. This is settled before the SDK's settings are loaded, whose
+   providers ask STS in that region, and again with the FIPS flag that is then in force
+   (*The region*).
+2. An endpoint is set that the SDK can't use: `BadEndpoint`. The same resolver is asked, with
+   the plain name, a plain region, and the FIPS and dual-stack flags, so only the endpoint
    can be at fault. It takes only an `http` or `https` address, so each that passes has a
    `Place`, and "no place" is never compared as if it were AWS.
-2. The region is one that the SDK can't use: `BadRegion`. The same resolver is asked, with that
-   region, the plain name, **no endpoint and the bucket in the host name**, whatever is set:
-   only so does it refuse a region with a dot in it.
 3. The bucket's name is one that the SDK can't use: `BadName`. It is asked with both.
 4. The row's endpoint isn't the client's, both as `Place` has them: `OtherEndpoint`.
    Neither credentials nor a request go to a host that was read from a file, and the search
@@ -4760,13 +4762,13 @@ that nobody who opened the app by a click would look for is left out.
 | `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3`, a profile's `endpoint_url` | Endpoint | there is no S3-compatible store without it. There is no flag |
 | `--force-path-style` | Bucket in | such a store at a host name mostly needs it |
 | `--region` | Region | such a store may insist on its own name for it (`garage`). On AWS a bucket's region is found, but only from a region of the same partition: China's need `cn-north-1`, GovCloud's `us-gov-west-1` |
+| `AWS_REGION`, `AWS_DEFAULT_REGION`, a profile's `region` | Region | they are what the empty field means (*The region*) |
 | `--delimiter` | Delimiter | changes what matches |
 | `--cross-delim`, `S3GLOB_CROSS_DELIM` | ? and [!a] | changes what matches |
 | `--no-sign-request`, `AWS_PROFILE` | Sign in with | *Signing in* |
 | `--max-prefixes` | *The limit control* | there when it is hit |
 | `AWS_ACCESS_KEY_ID` and the rest of a key | none | s3glob asks for no key and stores none. A profile has it |
 | `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_USE_FIPS_ENDPOINT`, `AWS_USE_DUALSTACK_ENDPOINT` | none | somebody who has moved the files sets it for every program; the last two are a profile's settings too |
-| `AWS_REGION`, a profile's `region` | none | s3glob reads neither, in any command: the region is `--region` or `us-east-1`. *The region* is the design to read them |
 | `--max-parallelism`, `--max-retries`, `--max-backoff` | none | s3glob lowers its parallelism by itself when it is throttled, and Esc stops what takes too long |
 | `--no-recursive-auto-parallel` | none | the same matches, by other requests |
 | `--fail-fast` | none | an app shows an error as it comes, and Esc stops the rest |
@@ -4973,17 +4975,18 @@ list, as the sign-in control is:
 **The fields.**
 
 ```text
-Settings { endpoint: Endpoint, path_style: bool, region: String, delimiter: char, cross_delim: bool }
+Settings { endpoint: Endpoint, path_style: bool, region: RegionSaid, delimiter: char, cross_delim: bool }
 Endpoint   = AsSet            what the profile or the environment says, or else AWS
            | Aws              AWS itself, whatever they say
            | Typed(TypedUrl)
+RegionSaid = AsFound | Said(String)   what is found, or what the flag or the field says
 Addressing = Auto | Path | Host        the field's; Fields::read makes a path_style of it
 ```
 
 | Field | Takes | Empty, or untouched |
 | --- | --- | --- |
 | Endpoint | an `http` or `https` address, a path allowed; or `AWS`, in either case | `AsSet` |
-| Region | a region's name | `us-east-1` |
+| Region | a region's name | `AsFound`: what the environment or the profile says, or else `us-east-1`, which the empty field shows (*The region*) |
 | Bucket in | "auto", "path", "host name" | auto, or the path with `--force-path-style`. Auto is the path at a typed endpoint, and else the SDK's way, the host name. The field says which: "auto (path)" |
 | Delimiter | one character | `/` |
 | ? and [!a] | "match it", "don't match it": the delimiter, which stands before it | the first |
@@ -4993,7 +4996,7 @@ Addressing = Auto | Path | Host        the field's; Fields::read makes a path_st
   empty Endpoint's "elsewhere" is the profile or `AWS_ENDPOINT_URL`.
 - **`Fields::read` is the one decider for what the fields say.** It gives a `Settings` or why
   not, and is asked when a bucket is opened. What it needs the SDK for (whether a region can be
-  one) `connect::checked` decides before anything is sent. Spaces around an endpoint or a
+  one) `connect::prepared` decides before anything is sent. Spaces around an endpoint or a
   region don't count; one in Delimiter is the delimiter.
 - **Auto is the path at a typed endpoint** because nearly every such store takes that,
   and few have a DNS name for each bucket. An endpoint that the environment or the profile says
@@ -5013,8 +5016,8 @@ Addressing = Auto | Path | Host        the field's; Fields::read makes a path_st
 
 **Flags and variables are where the fields start.** `--region`, `--force-path-style`,
 `--delimiter`, `--cross-delim` and its variable fill them, and from then on the field counts,
-so a person or a row can change it. A variable that names an endpoint, and a profile's, fill
-nothing: they are what an empty field means. **`--no-sign-request` is no start but a promise**:
+so a person or a row can change it. A variable that names an endpoint or a region, and a
+profile's, fill nothing: they are what an empty field means. **`--no-sign-request` is no start but a promise**:
 `Unsigned` is the only choice, for every row and every endpoint, and no field can lead to a
 signed request.
 
@@ -5111,7 +5114,8 @@ the next start has the flags' values or the plain ones.
   default changes. The region is the one that was asked first, and not where S3 said that the
   bucket is.
 - **A line that doesn't say** `region` or `path_style` gets what the person last set in that
-  field, or where it started, as with `sign_in`: they are about reaching a store. A region is
+  field, or where it started, as with `sign_in`: they are about reaching a store. One that says
+  the region that is found now leaves the field empty (*The region*). A region is
   the person's if it differs from what the last pick left there, so a slip that is corrected
   isn't. One that doesn't say `delimiter` or `cross_delim` puts those two back to **where the
   field started**: a `|` that was set for another bucket would change what an old search
@@ -5262,25 +5266,22 @@ bucket*).
 
 #### The region
 
-**This is a design, and no code has it yet.** Until it does, the region is `--region` or
-`us-east-1` in every command, as the rest of this chapter says.
-
 S3 is asked in one region first. If the bucket is in another one of the same partition, the
 answer says which (`x-amz-bucket-region`), and everything after goes there. So the first
 region matters only in some cases:
 
-| Case | With `us-east-1` asked first | What a person sees |
+| Case | If `us-east-1` is asked first | What a person sees |
 | --- | --- | --- |
 | AWS, a bucket elsewhere in the partition | works, for one request more | nothing |
 | AWS, a directory bucket (`…--x-s3`) in another region than the one asked | its host is made of its zone and that region (`….s3express-use1-az4.eu-west-1.amazonaws.com`), and there is none of that name | "Could not reach S3" |
-| China or GovCloud, a key of the profile's own | AWS's own partition doesn't know the key, and names no region | `ls`: "failed to extract bucket region", then the SDK's debug text. An app: "S3 did not accept your credentials", which isn't so |
+| China or GovCloud, a key of the profile's own | AWS's own partition doesn't know the key, and names no region | `ls`: "failed to find the bucket's region", then the SDK's debug text. An app: "S3 did not accept your credentials", which isn't so |
 | the same, a role or a web identity | STS is asked in that region too, and refuses first | `ls`: the same words, then STS's code. An app: "Your AWS credentials could not be loaded" |
 | the same, with no credentials | the bucket isn't in that partition | "There is no bucket named …" |
-| a store that checks the region (`garage`) | `AuthorizationHeaderMalformed`; to a `HEAD`, no code | `ls`: "failed to extract bucket region". An app: "The bucket is in another region", which leads to the field |
+| a store that checks the region (`garage`) | `AuthorizationHeaderMalformed`; to a `HEAD`, no code | `ls`: "failed to find the bucket's region". An app: "The bucket is in another region", which leads to the field |
 | a network with a way to one region only, as a VPC endpoint gives | nothing answers | "Could not reach S3" |
 
-In each, `--region` or the field is the way out, though `AWS_REGION` or `~/.aws` says the region
-already and every other tool reads it. The store that checks the region and the role were
+So what `AWS_REGION` or `~/.aws` says is asked first, as every other tool does, and in each
+`--region` or the field is the way out. The store that checks the region and the role were
 tried, against a server that prints what it was signed for. The other rows follow from the
 code and from how AWS's partitions work, and weren't tried.
 
@@ -5310,13 +5311,16 @@ UsableRegion                                               a name that the SDK's
 NotLoaded  = NoProfile(name) | BadRegion { asked: Asked, why: NotOne | NoFips }
 ```
 
-- **An empty value counts as none**, of a variable, a flag, a profile or the field, spaces
-  aside. The SDK takes an empty `AWS_REGION` for a region, and can then ask nothing.
+- **An empty value counts as none**, of a variable, a flag, a profile, the field or a line of the
+  log, and spaces around one don't count (`settings::named`). The SDK takes an empty `AWS_REGION`
+  for a region, and can then ask nothing.
 - **A value that can't be a region is refused, and not passed over** for the next: to ask
   somewhere else than a person configured would hide their mistake.
 - **The profile in use** is the one whose `endpoint_url` counts: the one picked in "Sign in with",
   and else `AWS_PROFILE`'s or `default`, for no credentials too, and where keys in the environment
-  come before the profile's. So in the apps the region found changes with the control.
+  come before the profile's. So in the apps the region found changes with the control. Where a
+  region is said to come from a profile, that is the one whose section has the line: for a role
+  without a region, its source.
 - **A variable comes before a picked profile's region**, though that profile's key comes before
   the environment's. It is the order for the endpoint too, and that of the AWS CLI's `--profile`.
 - **The machine's own region (EC2) isn't asked for.** Off EC2 the question goes to an address where
@@ -5333,26 +5337,27 @@ region that the loader of the settings is given, so the region is judged before 
 `connect/load.rs`, a module of its own whose types have private fields.
 
 ```text
-load(opts, said: &RegionSaid, ran_in: Option<&str>, access) -> Result<Loaded, NotLoaded>
+load(said: &RegionSaid, ran_in: Option<&str>, access) -> Result<Loaded, NotLoaded>
   1. load_profiles; a picked profile that isn't there is NoProfile
-  2. what was said, or ran_in, or what is found: an Asked
+  2. Asked::of: what was said, or ran_in, or what is found
   3. UsableRegion::of(name), or BadRegion NotOne
   4. the SDK's loader, given the UsableRegion; it sends nothing
   5. the flags that are in force are the loaded settings': BadRegion NoFips
-Loaded { config, helper, profiles, asked }
+Loaded { config, helper, sso, asked }
   Loaded::client(endpoint, path_style)                    the client, and the endpoint's label
-  Loaded::client_in(UsableRegion, endpoint, path_style)   for a region that an answer named
+  Loaded::client_in(name, endpoint, path_style)           for a region that an answer named,
+                                                          or None if it can't be one
 ```
 
 Of the settings `Loaded` tells only what others judge by: the FIPS and dual-stack flags, whether a
-helper may run, the profiles, and what was asked.
+helper may run, whether the credentials come of an SSO login, and what was asked.
 
-- **`create_s3_client` and `checked` both call it**, so it holds for `ls`, `dl` and `daemon`, which
-  call nothing else of the start screen's and take `a.b` with `--force-path-style` today. There is
+- **The command line's `connect::open` and the start screen's `connect::prepared` both call it**, so
+  it holds for `ls`, `dl` and `daemon` too, which call nothing else of the start screen's. There is
   no other way to a client, and no `SdkConfig` leaves the module, so a provider of credentials
   can't be polled for a region that `load` refused.
-- `UsableRegion::of` asks the SDK's resolver what `connect::prepared` asks it now: that region, a plain
-  name, no endpoint, and the bucket in the host name, so that only one DNS label passes. A region
+- `UsableRegion::of` asks the SDK's resolver for that region with a plain name, no endpoint, and the
+  bucket in the host name, so that only one DNS label passes. A region
   that an answer names goes through it too, and counts as none named if it doesn't pass.
 - **With FIPS endpoints on it is asked again, with that flag.** AWS's Chinese partition has none, which
   would come out as a fault of the bucket's name. The flag is a variable's or the profile's, and for a
@@ -5362,6 +5367,16 @@ helper may run, the profiles, and what was asked.
   order changes no reason, only which of two comes first.
 - `sso_region`, which an SSO profile's own requests go to, isn't judged here. It is the SDK's to
   read and to use.
+
+**What needs a bucket's name comes after** (`connect/prepared.rs`), and the types give the order:
+
+```text
+prepared(settings, ran_in, access) -> Prepared        load, and the endpoint judged
+Prepared::may_open(self, bucket, was_at) -> MayOpen   BadName, NotInPath, OtherEndpoint
+MayOpen::pass(self, before_helper) -> Passed          the only way to a client for a bucket
+```
+
+`may_open` takes the `Prepared`, so that no client for a bucket is had without it.
 
 **What was asked goes with the bucket**: `Loaded::asked` → `Connected::asked` → `Config` →
 `SavedSettings::of(&Settings, &Asked)`, for a bucket of the start screen and for one of an argument
@@ -5424,16 +5439,19 @@ form doesn't change, and an older s3glob reads it. Where the name came from isn'
 
 | `Refusal` | Typed, or `us-east-1` by itself | Else |
 | --- | --- | --- |
-| `BadRegion`, `NotOne` | "“us east” is not a region", "Correct it in Options (Tab): us-east-1, eu-west-2" | the same, then "AWS_REGION says it: correct that, or type one in Options (Tab)"; of a profile, "~/.aws says it for “work”: …" |
-| `BadRegion`, `NoFips` | "FIPS endpoints are on, and cn-north-1 has none", "Choose a profile without it, or type another region in Options (Tab)" | the same: the first line names it |
-| `WrongRegion` | as it is | "s3glob asked in eu-west-1, from AWS_REGION. Type the bucket's in Options (Tab)" |
+| `BadRegion`, `NotOne` | "“us east” is not a region", "Correct it in Options (Tab): us-east-1, eu-west-2" | the same, then "AWS_REGION says it: correct that, or type one in Options (Tab)"; of a profile, "~/.aws says it for “work”: …"; of a picked row, "The search that was picked says it: type one in Options (Tab)" |
+| `BadRegion`, `NoFips` | "FIPS endpoints are on, and cn-north-1 has none", "Choose a profile without it, or type another region in Options (Tab)"; under `--no-sign-request` "Type another region in Options (Tab)" | the same: the first line names it |
+| `WrongRegion` | as it is | "s3glob asked in eu-west-1, from AWS_REGION. Type the bucket's in Options (Tab)", or where that has no room "Asked in eu-west-1, where this search ran · type the bucket's (Tab)" |
 | `NoSuchBucket` | as it is | "Correct the name · asked in cn-north-1, from AWS_REGION" |
-| `CredentialsFailed`: STS that is asked in the wrong partition is among them | as it is | "With SSO, run `aws sso login` first · asked in …", then the detail |
+| `CredentialsFailed`: STS that is asked in the wrong partition is among them | as it is | "Asked in …", then the detail, STS's own words. With an SSO login, "Run `aws sso login` first" comes before both (*Connecting, and why it fails*) |
 | `Rejected`; `Other`, which has a store's own code for a region that it doesn't take; `Unreachable` with no endpoint | as they are | the detail, then "· asked in …" |
 | `NothingNamed`, `NotAllowed`, `NoCredentials`, `HelperFailed`, `Expired`, `BadEndpoint`, `BadDelimiter`, `BadName`, `NotInPath`, `OtherEndpoint`; `Unreachable` with an endpoint | as they are | the same: another region wouldn't help |
 
-Where there is no room the detail is cut, and then a profile's name in its middle, but never
-"asked in" and the region.
+**What is cut where there is no room**, in this order: the detail, down to 20 characters where it
+stands before the region; a profile's name, in its middle, down to 9; then what said the region
+goes; the region's own name last. **Before "Run `aws sso login` first"**, which is never cut for them,
+all of these give way: the rest of the detail goes after what said the region, and the region after
+that, if they have no room beside it.
 
 The remedies stay; both of `BadRegion` lead to Region. `ls`, `dl` and `daemon` say the same:
 "AWS_REGION says “us east”, which is not a region", and "failed to find the bucket's region, asked in
@@ -5442,53 +5460,42 @@ eu-west-1, from AWS_REGION". A `debug!` line has the name and its source in ever
 | Rule | Decider |
 | --- | --- |
 | Which region is found, and by what | `connect::found_region`, a pure function of the sign-in, the two variables and the profiles. The field's dim words, a pick and `load` ask it |
-| Which region is asked: said, the row's, or found | `connect::load::load` |
+| Which region is asked: said, the row's, or found | `Asked::of`, which `load` calls with what it read |
 | Whether a name can be a region, and with FIPS | `UsableRegion::of`, asked by `load`, and of a region that an answer names |
 | Whether a row's region still counts | `Fields::ran_in`, given the bucket named at Open |
 | Which region a line saves | `SavedSettings::of`, from the `Asked` that `Loaded` has |
-| Whether the field says a region | `Fields::said` |
+| Whether the field or the flag says a region | `RegionSaid::of` |
 | What a pick does to the field | `Fields::take_row`, given what is found |
 | What a refusal says of it | `status::asked_in`, exhaustive over `Refusal` |
+| Whether credentials come of an SSO login, and of which profile | `SsoLogin::of`, asked by `load` |
 
 | Invariant | Test |
 | --- | --- |
-| The order | A table over every combination of the sources, set, empty and missing, for each `Access`, on `found_region`; and `s3glob ls`, as a program, against a server that says which region it was signed for |
-| A profile's region is what the SDK finds | the same profiles, with chains, loops and a missing `source_profile`, given to the SDK's `ProfileFileRegionProvider`. Empty and blank values are left out, since the SDK takes them for regions, and have rows of their own |
-| No request, of S3's or STS's, for a region that wasn't judged | type: the loader's region and both ways to a client take a `UsableRegion`, and `load.rs` lets no `SdkConfig` out. `a_region_is_one_label` gets a row for each source, in `ls` too, with the path style, and with a role to assume: a server that is S3 and STS hears nothing |
-| China with FIPS is the region's fault, not the name's | `cn-north-1` with the flag of the environment, of `AWS_PROFILE`'s profile and of a picked one, in `ls` and on the start screen |
-| A row runs where it ran | a row picked while its region is the one found, then `~/.aws` rewritten, then Enter: the server hears the row's region. The same after a refusal, and after the bucket's name was changed and put back. With the sign-in changed, the field edited, or another bucket named, it hears the one found |
-| What is shown is what is asked | the dim words before Open, and the region that the server hears, for each source and each sign-in, with a file that doesn't change |
-| A line says the region that was asked | the line that a found region writes, from the start screen and from an argument: its name, and not an empty one |
-| A row pins no default | `an_ordinary_row_leaves_the_bucket_automatic`, with the region: a row, then another sign-in |
-| A row brings its region back | `a_row_brings_back_its_settings`: lines with the region found now, with another, with the older `us-east-1`, and with none |
-| A found region is in no line of what was changed, and a said one always is | `a_changed_setting_shows`, with `us-east-1` said |
-| Each refusal that another region could cure names the source | the words of every `Refusal`, for each `RegionFrom`, `us-east-1` from a variable among them, in 80 columns with a long detail |
-| The help says the order | `--help`'s text of `--region` names each source in turn |
+| The order | `the_first_that_says_a_region_is_found`: every combination of the sources, set, empty and missing, for each `Access`, on `found_region`. `s3_and_sts_are_asked_in_the_first_region_that_is_said`: `s3glob ls`, as a program, against a server that says which region it was signed for |
+| A profile's region is what the SDK finds | `a_profiles_region_is_what_the_sdk_finds`: the same profiles, with chains, loops and a missing `source_profile`, given to the SDK's `ProfileFileRegionProvider`. Empty and blank values are left out, since the SDK takes them for regions, and have rows of their own |
+| No request, of S3's or STS's, for a region that wasn't judged | type: the loader's region and both ways to a client take a `UsableRegion`, and `load.rs` lets no `SdkConfig` out. `no_source_of_a_bad_region_gets_a_request` and, in `ls`, `ls_asks_nothing_for_what_is_no_region`: each source, with the path style and a role to assume: a server that is S3 and STS hears nothing. `a_region_that_an_answer_names_is_judged` |
+| China with FIPS is the region's fault, not the name's | `a_region_with_no_fips_endpoint_is_named`, and the `ls` test above: `cn-north-1` with the flag of the environment, of `AWS_PROFILE`'s profile and of a picked one, on the start screen, and of the first two in `ls` |
+| A row runs where it ran | `a_row_runs_where_it_ran`: a row picked while its region is the one found, then `~/.aws` rewritten, then Enter: the server hears the row's region. The same after a refusal, and after the bucket's name was changed and put back. With the sign-in changed, the field edited, or another bucket named, it hears the one found |
+| What is shown is what is asked | `the_region_that_is_shown_is_asked`: the dim words before Open, and the region that the server hears, for each source and each sign-in, with a file that doesn't change |
+| A line says the region that was asked | `a_line_has_the_region_that_was_found`, from the start screen; `a_run_under_aws_profile_names_it`, from an argument |
+| A row pins no default | `a_row_brings_its_region_back`: a row, then another sign-in |
+| A row brings its region back | `a_row_brings_its_region_back`: lines with the region found now, with the older `us-east-1`, and with none; `a_row_brings_back_its_settings`: with others |
+| A found region is in no line of what was changed, and a said one always is | `a_changed_setting_shows`, with `us-east-1` said, and an open bucket whose region was found, or a row's |
+| Each refusal that another region could cure names the source | `a_refusal_says_where_its_region_came_from`: the words of every `Refusal`, for each `RegionFrom`, in 80 columns with a long detail; `a_bad_region_says_who_says_it` |
+| An SSO login is named, whole, exactly where it helps | `the_profile_that_signs_in_by_sso_is_found`; in 80 columns, with a long detail and a long profile's name, `an_sso_login_is_named_first`, `no_other_login_is_named_sso` and `an_unknown_login_may_be_sso` |
+| The help says the order | `the_help_says_the_order`: `--help`'s text of `--region` names each source in turn |
 
-**What it costs.** Some things that work now won't:
+**What it costs.**
 
-- **A variable or a profile that names a region without the store in it.** A store that takes only its
+- **A variable or a profile can name a region without the store in it.** A store that takes only its
   own name for a region, asked with the `AWS_REGION` that is meant for AWS; a public bucket of AWS's
   under a profile of GovCloud; a directory bucket in `us-east-1` under any other region; a misspelled
   region, which makes a host that isn't there. `--region`, or the field, puts it right, and the
   refusal says where the region came from.
-- **A region with a dot in it, at an endpoint that isn't AWS's.** `ls --region a.b --force-path-style`
-  signs for `a.b` there today, and is refused as the start screen refuses it. The same name without an
-  endpoint would choose the host.
-
-**Its commits.** Each leaves every command and both apps whole.
-
-1. No change in what anything does: `load` and `Loaded` in `connect/load.rs`, with the region that the
-   options say, judged where it is judged now. Over it `connect::prepared` and `Prepared` in a module of
-   their own, `connect/prepared.rs`: `prepared(opts, settings, access)` loads, and judges the endpoint and
-   the region, `Prepared::may_open(bucket, was_at)` settles what needs a name (`BadName`, `NotInPath`,
-   `OtherEndpoint`), and `Prepared::pass(before_helper)` alone gives the client. `checked` calls the
-   three; `ls`, `dl` and `daemon` call `load` alone.
-2. The region: `found_region`, `UsableRegion`, `ran_in`, `Asked` on its way to the log, the field, the
-   words, the README and `--help`. `prepared` is given `ran_in` too.
-
-The list of the account's buckets comes after, over `prepared`. It gives it the `ran_in` that counts for
-the box's text, so that it asks in the region that the field shows.
+- **A region with a dot in it is refused at every endpoint**, at one that isn't AWS's too. The same
+  name without an endpoint would choose the host.
+- **FIPS on, with an `AWS_REGION` that has no FIPS host of S3's** (`eu-west-1`), probably ends as
+  "Could not reach S3", where `us-east-1` has one. It wasn't tried on AWS.
 
 #### Connecting, and why it fails
 
@@ -5533,7 +5540,7 @@ refused before anything is sent is `checked`'s. `status` has the words.
 | `NoSuchBucket` | `NoSuchBucket`, `InvalidBucketName` | "There is no bucket named “logz”" | "Correct the name, then press Enter" | none |
 | `NotAllowed` | `AccessDenied`, `AllAccessDisabled`, for a lead that the engine asks for | "You may not list s3://team"; unsigned, "s3://team is not public" | "Add the part you may list (team/dir/), or pick “no credentials” (Tab, then ←→)", or under `--no-sign-request` "If you may list part of it, type that part too: team/dir/". Unsigned: "Choose the credentials to use (Tab, then ←→)", or under `--no-sign-request` that s3glob was started with it | `SignIn`; under `--no-sign-request` none |
 | `NoCredentials` | the chain or the profile has none (`CredentialsNotLoaded`) | "No AWS credentials were found"; of a profile, "~/.aws has no profile “work”, or no credentials in it" | "Choose a profile, or “no credentials” for a public bucket (Tab, then ←→)" | `SignIn` |
-| `CredentialsFailed` | there are some and they can't be loaded (any other `CredentialsError`), an SSO login that has ended among them | "Your AWS credentials could not be loaded · try “no credentials” (Tab, then ←→)" | "With SSO, run `aws sso login` first.", then the detail | `SignIn`; under `--no-sign-request` none |
+| `CredentialsFailed` | there are some and they can't be loaded (any other `CredentialsError`), an SSO login that has ended among them | "Your AWS credentials could not be loaded · try “no credentials” (Tab, then ←→)" | by `SsoLogin` (below) | `SignIn`; under `--no-sign-request` none |
 | `HelperFailed` | the profile's `credential_process` gave none | "Could not sign in: " and the guard's own words (*Credentials*), over both lines | | none |
 | `Expired` | `ExpiredToken`, `TokenRefreshRequired` | "Your AWS credentials have expired" | "Renew them, then press Enter, or choose “no credentials” (Tab, then ←→)" | `SignIn`; under `--no-sign-request` none |
 | `Rejected` | `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `InvalidToken` | "S3 did not accept your credentials · try “no credentials” (Tab, then ←→)" | the detail | `SignIn`; under `--no-sign-request` none |
@@ -5542,7 +5549,7 @@ refused before anything is sent is `checked`'s. `status` has the words.
 | `BadEndpoint`, typed | `Fields::read` refuses it, or the SDK's resolver | "The endpoint can't be used" | "Type one like http://minio:9000, with no user name, password or query (Tab)" | Endpoint |
 | `BadEndpoint`, set | the resolver refuses what the environment or the profile says: no address, one with a query | "The endpoint that is set can't be used" | "Type another in Options (Tab), or correct AWS_ENDPOINT_URL or ~/.aws/config" | Endpoint |
 | `BadEndpoint`, with FIPS | there is an endpoint, and FIPS endpoints are asked for | "FIPS endpoints are on, and so no other endpoint can be used" | "Choose a profile without it, or type AWS in Options (Tab) to use AWS itself". Under `--no-sign-request`: "Type AWS in Options (Tab) to use AWS itself" | Endpoint |
-| `BadRegion` | the resolver refuses the region | "“us east” is not a region" | "Correct it in Options (Tab): us-east-1, eu-west-2" | Region |
+| `BadRegion` | the resolver refuses the region, or has no FIPS endpoint in it | "“us east” is not a region" | "Correct it in Options (Tab): us-east-1, eu-west-2". What says it, and the words with FIPS: *The region* | Region |
 | `BadDelimiter` | the field has more than one character | "The delimiter is one character" | "Correct it in Options (Tab). Most buckets use /" | Delimiter |
 | `BadName` | the resolver takes the endpoint and refuses the name: the SDK reads it as an ARN | "“arn:aws:s3:::my-bucket” is not a bucket s3glob can open" | the detail | none |
 | `NotInPath` | there is an endpoint and the bucket is to go in the path, but the resolver gives another host for this name, as for a directory bucket | "“data--use1-az4--x-s3” can't go in the path at this endpoint", the name cut in its middle | "If the server wants it in its host name, set Bucket in to host name (Tab)" | Bucket in |
@@ -5561,8 +5568,21 @@ refused before anything is sent is `checked`'s. `status` has the words.
   stderr.
 - The credentials' errors are inside a `DispatchFailure` of kind `Other`, and are found
   by downcasting along `source()`. The SDK's SSO errors are private types, so an SSO login
-  that has ended can't be told from one never made: hence the words of
-  `CredentialsFailed`.
+  that has ended can't be told from one never made. Nor do the SDK's words name
+  `aws sso login`.
+- **Whether a login is what helps, `SsoLogin::of` decides** (`connect/sso.rs`): of the profile
+  in use and those that it takes its credentials from by `source_profile`, the first with an
+  `sso_session` or an `sso_start_url`. `CredentialsFailed` has it, for the second line:
+
+  | `SsoLogin` | The second line |
+  | --- | --- |
+  | `Yes` | "Run `aws sso login --profile work` first", then the detail, and the region if one was found |
+  | `No` | the detail, and the region if one was found; nothing of SSO |
+  | `Unknown`: `~/.aws` can't be read | "With SSO, run `aws sso login` first.", then the detail. With a region that was found, that and the detail come first, and the hint after them only if it has room |
+
+  The profile is named if one was picked, or if a role's `source_profile` is what signs in, since
+  the CLI's login takes only a profile that has the SSO settings itself. It is quoted for a shell if
+  it needs that, and left out if the line has no room for it.
 - An endpoint can hold a password. The words show it as `Place` does: scheme, host and
   port. `BadEndpoint` has no detail, since the SDK's quotes the endpoint whole.
 - **None asks for a restart.** The one that names a flag, "s3glob was started with
@@ -5659,7 +5679,7 @@ dialog, and has a minute. So the attempt stops before the first request that cou
 | What a text names | `options::split_pattern` |
 | Which rows there are, and their order | `query_log::saved`, over the function `newest` is over |
 | Which credentials are used | `connect::Access`, and `--no-sign-request` over it |
-| Whether a bucket opens, and why not | `connect::checked`, `Refusal::of`, `Matcher::asks_for_lead` |
+| Whether a bucket opens, and why not | `connect::checked`, over `prepared` and `may_open`, `Refusal::of`, `Matcher::asks_for_lead` |
 | What each refusal says | `status::refusal_words`, an exhaustive `match` |
 
 | Invariant | Test | The fault it catches |
@@ -8358,7 +8378,8 @@ exactly the fields above, built field by field. The core gains `serde_json` and
   shown all the same** if it is good JSON, as every line has to be: `None`, which isn't `"usual"`. It is no part of the `Place`, so
   an app shows its bucket's lines however they were signed in to.
 - `region`, `path_style`, `delimiter` and `cross_delim` are the settings that the bucket was
-  opened with (*The options*). Each is read as `sign_in` is, by itself: one that is missing or
+  opened with (*The options*); the region is the name that was asked first, whatever said it.
+  Each is read as `sign_in` is, by itself: one that is missing or
   isn't known doesn't say, and the line and the others stand. Nor does a region of more than
   63 bytes, the most that a label of a host's name has: each frame measures what it cuts.
 - `at` is when the run ended or was replaced, by the session's clock, in whole
@@ -11158,7 +11179,9 @@ Elsewhere in the core:
   the task that reads the log and writes to it.
 - `options`: `split_pattern`, and `pattern_text`, its inverse.
 - `connect`: `connect` and `checked`, which make a `Connected`; `Access`; and `Refusal`,
-  why a bucket didn't open.
+  why a bucket didn't open. Its `region` has which region is found and asked (*The region*),
+  `load` the SDK's settings and the only way to a client, `prepared` what is judged before
+  anything is sent, and `resolve` the SDK's own resolver.
 - `stderr_capture` (crate level, since `main`'s hook, `setup_logging` and
   `progress` use it): the held-output buffer.
 

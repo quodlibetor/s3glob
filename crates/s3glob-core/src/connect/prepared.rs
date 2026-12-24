@@ -3,11 +3,12 @@
 //! (ARCHITECTURE.md § What a picked row connects with).
 
 use aws_sdk_s3::Client;
-use aws_sdk_s3::config::Region;
 use url::Url;
 
 use super::load::{Loaded, NotLoaded, load};
+use super::region::Asked;
 use super::resolve::{self, Flags, PLAIN_BUCKET};
+use super::sso::SsoLogin;
 use super::{Access, BadEndpoint, Refusal};
 use crate::credential_process::Helper;
 use crate::query_log::Place;
@@ -24,11 +25,15 @@ pub(super) struct Prepared {
     origin: Option<String>,
     said: Endpoint,
     path_style: bool,
-    region: String,
 }
 
-/// Load the settings, and judge the endpoint and the region.
-pub(super) async fn prepared(settings: &Settings, access: &Access) -> Result<Prepared, Refusal> {
+/// Load the settings, and judge the region and the endpoint. `ran_in` is where a
+/// picked search ran, while that counts.
+pub(super) async fn prepared(
+    settings: &Settings,
+    ran_in: Option<&str>,
+    access: &Access,
+) -> Result<Prepared, Refusal> {
     let Settings {
         endpoint: said,
         path_style,
@@ -36,19 +41,15 @@ pub(super) async fn prepared(settings: &Settings, access: &Access) -> Result<Pre
         delimiter: _,
         cross_delim: _,
     } = settings;
-    let loaded = load(region, access).await.map_err(|why| match why {
+    let loaded = load(region, ran_in, access).await;
+    let loaded = loaded.map_err(|why| match why {
         NotLoaded::NoProfile(name) => Refusal::NoCredentials {
             profile: Some(name),
         },
+        NotLoaded::BadRegion { asked, why } => Refusal::BadRegion { asked, why },
     })?;
     let (client, endpoint) = loaded.client(said, *path_style);
     let origin = usable_origin(said, endpoint.as_deref(), *path_style, loaded.flags())?;
-    // With the bucket in the path the SDK takes a region with a dot in it, and
-    // so another host.
-    let of_region = aws_sdk_s3::config::endpoint::Params::builder().bucket(PLAIN_BUCKET);
-    resolve::url(of_region.region(region)).map_err(|_detail| Refusal::BadRegion {
-        region: region.clone(),
-    })?;
     Ok(Prepared {
         loaded,
         client,
@@ -56,7 +57,6 @@ pub(super) async fn prepared(settings: &Settings, access: &Access) -> Result<Pre
         origin,
         said: said.clone(),
         path_style: *path_style,
-        region: region.clone(),
     })
 }
 
@@ -67,7 +67,7 @@ impl Prepared {
         let at = At {
             endpoint: self.endpoint.as_deref(),
             path_style: self.path_style,
-            region: &self.region,
+            region: &self.loaded.asked().name,
             flags: self.loaded.flags(),
         };
         let bucket_in_host = at.takes(bucket)?;
@@ -115,8 +115,8 @@ impl Passed {
         (client.clone(), endpoint.clone())
     }
 
-    /// The same for the region that an answer named.
-    pub(super) fn client_in(&self, region: Region) -> (Client, Option<String>) {
+    /// The same for the region that an answer named, if it can be one.
+    pub(super) fn client_in(&self, region: &str) -> Option<(Client, Option<String>)> {
         let Prepared {
             loaded,
             said,
@@ -124,6 +124,16 @@ impl Passed {
             ..
         } = &self.0.prepared;
         loaded.client_in(region, said, *path_style)
+    }
+
+    /// The region that [`Self::client`] asks in.
+    pub(super) fn asked(&self) -> &Asked {
+        self.0.prepared.loaded.asked()
+    }
+
+    /// Whether the credentials come of an SSO login.
+    pub(super) fn sso(&self) -> &SsoLogin {
+        self.0.prepared.loaded.sso()
     }
 
     /// The endpoint, as a [`Place`] has it; `None` is AWS.

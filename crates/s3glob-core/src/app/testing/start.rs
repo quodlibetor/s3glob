@@ -10,7 +10,10 @@ use super::super::line_edit::Keymap;
 use super::super::start::{HelperGate, Input, Kept, Sources, Start, StartConfig, StartViewport};
 #[cfg(test)]
 use crate::connect::Access;
-use crate::connect::{BadEndpoint, Connected, Refusal, Wanted, new_retrier};
+use crate::connect::{
+    Asked, BadEndpoint, BadRegion, Connected, Profiles, Refusal, Refused, RegionFrom, SsoLogin,
+    Variables, Wanted, new_retrier,
+};
 use crate::credential_process::HelperFailed;
 use crate::download::fake::FakeS3;
 use crate::listing::BucketIdentity;
@@ -33,14 +36,14 @@ pub const LOG: &str = r#"
 pub struct StartProbe {
     attempts: mpsc::UnboundedReceiver<Attempted>,
     saved: Option<oneshot::Sender<Vec<query_log::Saved>>>,
-    profiles: Option<oneshot::Sender<Vec<String>>>,
+    profiles: Option<oneshot::Sender<Profiles>>,
 }
 
 /// An attempt that the screen has begun.
 pub struct Attempted {
     pub(crate) wanted: Wanted,
     gate: HelperGate,
-    answer: oneshot::Sender<Result<Connected, Refusal>>,
+    answer: oneshot::Sender<Result<Connected, Refused>>,
 }
 
 /// A screen of an app that has these keys, which keeps a history or doesn't.
@@ -63,15 +66,28 @@ pub fn start_with_flags(
     keymap: Keymap,
     viewport: StartViewport,
 ) -> (Start, StartProbe) {
+    over(kept_of(flags, keymap), history, viewport)
+}
+
+/// As [`start`], of an app whose environment says these regions.
+#[cfg(test)]
+pub(crate) fn start_under(
+    variables: Variables,
+    keymap: Keymap,
+    viewport: StartViewport,
+) -> (Start, StartProbe) {
+    over_these(variables, kept_of(&[], keymap), true, viewport)
+}
+
+fn kept_of(flags: &[&str], keymap: Keymap) -> Kept {
     let opts = GuiOpts::parse_from(["s3glob-gui"].iter().chain(flags)).global;
-    let kept = Kept::of(StartConfig {
+    Kept::of(StartConfig {
         retrier: new_retrier(&opts).unwrap(),
         opts,
         log: None,
         keymap,
         first: None,
-    });
-    over(kept, history, viewport)
+    })
 }
 
 /// The screen after an open bucket, `Start::again`, whose readings the test
@@ -87,12 +103,22 @@ pub fn start_again(
 }
 
 fn over(kept: Kept, history: bool, viewport: StartViewport) -> (Start, StartProbe) {
+    over_these(Variables::default(), kept, history, viewport)
+}
+
+fn over_these(
+    variables: Variables,
+    kept: Kept,
+    history: bool,
+    viewport: StartViewport,
+) -> (Start, StartProbe) {
     let (log, saved) = oneshot::channel();
     let (names, profiles) = oneshot::channel();
     let (begun, attempts) = mpsc::unbounded_channel();
     let sources = Sources {
         saved: history.then_some(saved),
         profiles,
+        variables,
         usual_profile: None,
         connect: Box::new(move |wanted, gate| {
             let (answer, answered) = oneshot::channel();
@@ -124,14 +150,30 @@ impl StartProbe {
     /// The log and `~/.aws` are read: the screen has this log's searches, and
     /// these profiles.
     pub async fn read(&mut self, start: &mut Start, log: &str, profiles: &[&str]) {
+        let profiles: Vec<_> = profiles.iter().map(|name| (*name, None)).collect();
+        self.read_all(start, log, Profiles::for_test("default", &profiles))
+            .await;
+    }
+
+    /// As [`Self::read`], with profiles that say more.
+    pub async fn read_all(&mut self, start: &mut Start, log: &str, profiles: Profiles) {
+        self.read_log(start, log).await;
+        self.read_profiles(start, profiles).await;
+    }
+
+    /// The first half of [`Self::read_all`].
+    pub(crate) async fn read_log(&mut self, start: &mut Start, log: &str) {
         if let Some(saved) = self.saved.take() {
             let _ = saved.send(query_log::saved_in(log));
             let read = start.next_input().await;
             assert!(matches!(read, Input::Saved(_)));
             start.apply(read);
         }
-        let names = profiles.iter().map(|name| (*name).to_owned()).collect();
-        let _ = self.profiles.take().unwrap().send(names);
+    }
+
+    /// The other.
+    pub(crate) async fn read_profiles(&mut self, start: &mut Start, profiles: Profiles) {
+        let _ = self.profiles.take().unwrap().send(profiles);
         let read = start.next_input().await;
         assert!(matches!(read, Input::Profiles(_)));
         start.apply(read);
@@ -151,8 +193,9 @@ impl Attempted {
             access,
             settings,
             was_at,
+            ran_in,
         } = &self.wanted;
-        format!("{access:?} {settings:?} {was_at:?}")
+        format!("{access:?} {settings:?} {was_at:?} {ran_in:?}")
     }
 
     /// The bucket answers.
@@ -172,18 +215,21 @@ impl Attempted {
             access,
             settings,
             was_at: _,
+            ran_in,
         } = wanted;
         let opts = opts.with(&settings);
         let bucket = FakeS3::default().bucket();
+        let found = super::plain_region();
+        let asked = Asked::of(&settings.region, ran_in.as_deref(), found);
         let endpoint = settings.endpoint;
-        let connected = Connected::new(bucket, arg, access, endpoint, opts, log);
+        let connected = Connected::new(bucket, arg, access, endpoint, asked, opts, log);
         let _ = answer.send(Ok(connected));
     }
 
     /// It ends with the refusal at `index` of [`refusals_to_open`].
     pub fn refuse(self, index: usize) {
         let refusal = refusals_to_open().into_iter().nth(index).unwrap();
-        let _ = self.answer.send(Err(refusal));
+        let _ = self.answer.send(Err(refusal.into()));
     }
 
     /// It panics.
@@ -213,7 +259,7 @@ impl Attempted {
 /// An attempt that has a `credential_process` to run.
 pub struct WithHelper {
     open: oneshot::Receiver<()>,
-    answer: oneshot::Sender<Result<Connected, Refusal>>,
+    answer: oneshot::Sender<Result<Connected, Refused>>,
 }
 
 impl WithHelper {
@@ -225,13 +271,13 @@ impl WithHelper {
     /// As [`Attempted::refuse`].
     pub fn refuse(self, index: usize) {
         let refusal = refusals_to_open().into_iter().nth(index).unwrap();
-        let _ = self.answer.send(Err(refusal));
+        let _ = self.answer.send(Err(refusal.into()));
     }
 
     /// The program is given up, and goes on.
     pub fn give_up(self) {
         let refusal = Refusal::HelperFailed(HelperFailed::sample("it gave no credentials", true));
-        let _ = self.answer.send(Err(refusal));
+        let _ = self.answer.send(Err(refusal.into()));
     }
 }
 
@@ -268,6 +314,14 @@ pub(crate) fn refusals_to_open() -> Vec<Refusal> {
         "InvalidAccessKeyId: The AWS Access Key Id you provided does not exist in our records."
             .to_owned()
     };
+    let failed = |sso| Refusal::CredentialsFailed {
+        detail: detail(),
+        sso,
+    };
+    let asked = |name: &str| Asked {
+        name: name.to_owned(),
+        from: RegionFrom::Said,
+    };
     let not_allowed = |signed| Refusal::NotAllowed {
         uri: "s3://noaa-goes16/ABI-L1b-RadC/2026/001/".to_owned(),
         signed,
@@ -290,7 +344,11 @@ pub(crate) fn refusals_to_open() -> Vec<Refusal> {
         Refusal::NoCredentials {
             profile: Some("work".to_owned()),
         },
-        Refusal::CredentialsFailed { detail: detail() },
+        failed(SsoLogin::Unknown),
+        failed(SsoLogin::No),
+        failed(SsoLogin::Yes {
+            profile: Some("work".to_owned()),
+        }),
         Refusal::HelperFailed(HelperFailed::sample(
             "credential_process failed with exit status: 127: its program was not found; \
              give the full path in your AWS config",
@@ -313,7 +371,12 @@ pub(crate) fn refusals_to_open() -> Vec<Refusal> {
         Refusal::BadEndpoint(BadEndpoint::Set),
         Refusal::BadEndpoint(BadEndpoint::Fips),
         Refusal::BadRegion {
-            region: "us east".to_owned(),
+            asked: asked("us east"),
+            why: BadRegion::NotOne,
+        },
+        Refusal::BadRegion {
+            asked: asked("cn-north-1"),
+            why: BadRegion::NoFips,
         },
         Refusal::BadDelimiter,
         Refusal::BadName {
@@ -358,7 +421,7 @@ fn index_of(refusal: &Refusal) -> usize {
         Refusal::NoSuchBucket { bucket: _ } => 1,
         Refusal::NotAllowed { uri: _, signed: _ } => 2,
         Refusal::NoCredentials { profile: _ } => 3,
-        Refusal::CredentialsFailed { detail: _ } => 4,
+        Refusal::CredentialsFailed { detail: _, sso: _ } => 4,
         Refusal::HelperFailed(_) => 5,
         Refusal::Expired => 6,
         Refusal::Rejected { detail: _ } => 7,
@@ -369,7 +432,10 @@ fn index_of(refusal: &Refusal) -> usize {
         } => 8,
         Refusal::WrongRegion => 9,
         Refusal::BadEndpoint(BadEndpoint::Typed | BadEndpoint::Set | BadEndpoint::Fips) => 10,
-        Refusal::BadRegion { region: _ } => 14,
+        Refusal::BadRegion {
+            asked: _,
+            why: BadRegion::NotOne | BadRegion::NoFips,
+        } => 14,
         Refusal::BadDelimiter => 15,
         Refusal::NotInPath { bucket: _ } => 16,
         Refusal::BadName {

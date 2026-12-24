@@ -9,6 +9,7 @@ use crate::app::driver::{Driver, Viewport};
 use crate::app::start::Remedy;
 use crate::app::state::App;
 use crate::bucket::Bucket;
+use crate::connect::{Asked, BadRegion, Profiles, Refused, RegionFrom, SsoLogin, Variables};
 
 const ENDPOINT: StartFocus = StartFocus::Field(Field::Endpoint);
 const REGION: StartFocus = StartFocus::Field(Field::Region);
@@ -219,7 +220,7 @@ async fn the_fields_say_what_is_opened_with() {
     let flags = Settings {
         endpoint: Endpoint::AsSet,
         path_style: true,
-        region: "eu-west-2".to_owned(),
+        region: RegionSaid::Said("eu-west-2".to_owned()),
         delimiter: '|',
         cross_delim: false,
     };
@@ -243,7 +244,7 @@ async fn the_fields_say_what_is_opened_with() {
         settings
     };
     let typed = opened(&mut start, &mut probe);
-    check!(typed.path_style && typed.region == "garage");
+    check!(typed.path_style && typed.region.said() == Some("garage"));
     let Endpoint::Typed(url) = &typed.endpoint else {
         panic!("{typed:?}");
     };
@@ -251,7 +252,7 @@ async fn the_fields_say_what_is_opened_with() {
     fill(&mut start, StartBox::Region, " ");
     fill(&mut start, StartBox::Endpoint, "aws");
     let aws = opened(&mut start, &mut probe);
-    check!(aws.endpoint == Endpoint::Aws && !aws.path_style && aws.region == "us-east-1");
+    check!(aws.endpoint == Endpoint::Aws && !aws.path_style && aws.region == RegionSaid::AsFound);
     for (turn, said, path_style) in [
         (Turn::Next, "path", true),
         (Turn::Next, "host name", false),
@@ -426,6 +427,7 @@ async fn a_changed_setting_shows() {
     check!(line(&start, 78) == (String::new(), false));
     for (flags, endpoint, region, says) in [
         (&["--region=garage"][..], "", "garage", "region garage"),
+        (&["--region=us-east-1"], "", "us-east-1", "region us-east-1"),
         (&["--force-path-style"], "", "", "bucket in the path"),
         (&["--delimiter=|"], "", "", "delimiter “|”"),
         (
@@ -471,6 +473,25 @@ async fn a_changed_setting_shows() {
     let (mut start, mut probe) = screen(Keymap::Linux).await;
     let driver = opened(&mut start, &mut probe).await;
     check!(status::bucket_words(driver.app(), &Chars(1), 78) == "s3://bkt");
+    // One that was found isn't, but a picked search's is.
+    for (from, words) in [
+        (RegionFrom::Row, "s3://bkt · region eu-west-1"),
+        (RegionFrom::AwsRegion, "s3://bkt"),
+        (RegionFrom::Profile("work".to_owned()), "s3://bkt"),
+    ] {
+        let asked = Asked {
+            name: "eu-west-1".to_owned(),
+            from,
+        };
+        let app = App::new(
+            "bkt".to_owned(),
+            None,
+            Settings::plain(),
+            asked,
+            Keymap::Linux,
+        );
+        check!(status::bucket_words(&app, &Chars(1), 78) == words);
+    }
     // The bucket in the host name is what isn't plain at a typed endpoint.
     let (mut start, _probe) = screen(Keymap::Linux).await;
     let long = "https://s3.us-east-1.amazonaws.com.a-long-name-in-between.evil.example";
@@ -488,7 +509,7 @@ async fn a_changed_setting_shows() {
     // Neither a long name nor a long endpoint hides the other in an open bucket.
     let settings = start.fields().read().unwrap();
     let name = format!("company{}logs", "-".repeat(52));
-    let app = App::new(name, None, settings, Keymap::Linux);
+    let app = App::new(name, None, settings, plain_region(), Keymap::Linux);
     let words = status::bucket_words(&app, &Chars(1), 76);
     check!(words == "s3://company-----…-------------logs · at https://s3…vil.example · and 1 more");
     for width in 10..160 {
@@ -540,14 +561,14 @@ async fn a_row_brings_back_its_settings() {
     let settings = |region: &str, path_style, delimiter, cross_delim| Settings {
         endpoint: Endpoint::AsSet,
         path_style,
-        region: region.to_owned(),
+        region: RegionSaid::of(region),
         delimiter,
         cross_delim,
     };
     let says_all = settings("garage", true, ';', false);
     let flags = ["--region=flag", "--force-path-style", "--delimiter=:"];
     for (flags, begins) in [
-        (&[][..], settings("us-east-1", false, '/', true)),
+        (&[][..], settings("", false, '/', true)),
         (&flags, settings("flag", true, ':', true)),
     ] {
         let (mut start, mut probe) =
@@ -571,14 +592,14 @@ async fn a_row_brings_back_its_settings() {
             start.apply(Input::Click(Target::Turn(Field::BucketIn, Turn::Next)));
         }
         let mine = Settings {
-            region: "mine".to_owned(),
+            region: RegionSaid::of("mine"),
             path_style: false,
             ..begins
         };
         check!(picked(start, probe, none).await == mine, "{flags:?}");
         check!(picked(start, probe, all).await == says_all);
         let of_some = Settings {
-            region: "some".to_owned(),
+            region: RegionSaid::of("some"),
             cross_delim: false,
             ..mine.clone()
         };
@@ -593,6 +614,326 @@ async fn a_row_brings_back_its_settings() {
         check!(picked(start, probe, all).await == says_all);
         start.apply(Input::Text(StartBox::Region, TextAct::Undo));
         check!(start.text_of(StartBox::Region).value() == "mine");
+    }
+}
+
+/// What the region's field has once the row at `index` was picked, and the
+/// region of the row that the attempt carries. The attempt is stopped.
+async fn region_of_pick(
+    start: &mut Start,
+    probe: &mut StartProbe,
+    index: usize,
+) -> (String, Option<String>) {
+    let row = start.row_ref(index).unwrap();
+    start.apply(Input::Click(Target::Row(row)));
+    let ran_in = probe.attempted().unwrap().wanted.ran_in;
+    press(start, KeyClass::Esc);
+    (text_in(start, StartBox::Region), ran_in)
+}
+
+fn text_in(start: &Start, text_box: StartBox) -> String {
+    start.text_of(text_box).value().to_owned()
+}
+
+/// A row that ran in the region that is found now leaves the field empty, so
+/// that it pins nothing for another sign-in, and the attempt says where it ran.
+/// Another's is in the field.
+#[tokio::test(start_paused = true)]
+async fn a_row_brings_its_region_back() {
+    let of = |glob: &str, region: &str| {
+        line_of(None, &format!(r#","sign_in":"usual"{region}"#)).replace("a/*", glob)
+    };
+    let log = [
+        of("none", ""),
+        of("older", r#","region":"us-east-1""#),
+        of("found", r#","region":"found""#),
+    ];
+    let (found, older, none) = (0, 1, 2);
+    let profiles = || Profiles::for_test("default", &[("default", Some("found"))]);
+    let unread = || crate::app::testing::start(true, false, Keymap::Linux, VIEWPORT);
+    let (mut start, mut probe) = unread();
+    probe
+        .read_all(&mut start, &log.join("\n"), profiles())
+        .await;
+    let (start, probe) = (&mut start, &mut probe);
+    let shown = |start: &Start| status::field_empty(start, Field::Region);
+    check!(shown(start) == "found");
+
+    let as_found = (String::new(), Some("found".to_owned()));
+    check!(region_of_pick(start, probe, found).await == as_found);
+    check!(region_of_pick(start, probe, older).await == ("us-east-1".to_owned(), None));
+    check!(region_of_pick(start, probe, none).await == (String::new(), None));
+    // The person's own stays theirs beside a row's that is only carried.
+    fill(start, StartBox::Region, "mine");
+    check!(region_of_pick(start, probe, found).await == as_found);
+    check!(region_of_pick(start, probe, none).await == ("mine".to_owned(), None));
+
+    // With another sign-in another is found, and nothing is left of the row's.
+    check!(region_of_pick(start, probe, found).await == as_found);
+    start.apply(Input::Click(Target::Change(Turn::Next)));
+    check!(text_in(start, StartBox::Region).is_empty());
+    enter("bkt", start);
+    check!(probe.attempted().unwrap().wanted.ran_in == None);
+}
+
+/// Of a region that is shown nothing is taken back: until `~/.aws` has been read
+/// it is known only if a variable has it, and a row's is in the field.
+#[tokio::test(start_paused = true)]
+async fn no_region_is_shown_that_is_then_another() {
+    let shown = |start: &Start| status::field_empty(start, Field::Region);
+    let log = line_of(None, r#","sign_in":"usual","region":"found""#);
+    let profiles = Profiles::for_test("default", &[("default", Some("found")), ("work", None)]);
+
+    let (mut start, mut probe) = crate::app::testing::start(true, false, Keymap::Linux, VIEWPORT);
+    check!(shown(&start) == "");
+    probe.read_log(&mut start, &log).await;
+    let (region, ran_in) = region_of_pick(&mut start, &mut probe, 0).await;
+    check!((region.as_str(), ran_in) == ("found", None));
+    fill(&mut start, StartBox::Region, "");
+    check!(shown(&start) == "");
+    probe.read_profiles(&mut start, profiles).await;
+    check!(shown(&start) == "found");
+    let work = Access::Profile("work".to_owned());
+    while *start.access() != work {
+        start.apply(Input::Click(Target::Change(Turn::Next)));
+    }
+    check!(shown(&start) == "us-east-1", "work has none");
+
+    let variables = Variables {
+        region: None,
+        default_region: Some("of-it".to_owned()),
+    };
+    let (start, _probe) = crate::app::testing::start_under(variables, Keymap::Linux, VIEWPORT);
+    check!(shown(&start) == "of-it");
+}
+
+const FROM: [RegionFrom; 6] = [
+    RegionFrom::Said,
+    RegionFrom::Plain,
+    RegionFrom::Row,
+    RegionFrom::AwsRegion,
+    RegionFrom::AwsDefaultRegion,
+    RegionFrom::Profile(String::new()),
+];
+
+/// Each refusal that another region could cure says which was asked and what
+/// said it, if nobody typed it, in 80 columns and beside a long detail or a long
+/// profile's name. No other says it.
+#[test]
+fn a_refusal_says_where_its_region_came_from() {
+    let long = "a detail that goes on ".repeat(9);
+    let mut said = 0;
+    for index in 0..count_of_refusals() {
+        let of = |from: &RegionFrom| {
+            let from = match from {
+                RegionFrom::Profile(_) => RegionFrom::Profile("company-production-".repeat(3)),
+                other => other.clone(),
+            };
+            let asked = Asked {
+                name: "us-gov-west-1".to_owned(),
+                from,
+            };
+            let mut why = refusals_to_open().swap_remove(index);
+            match &mut why {
+                Refusal::CredentialsFailed { detail, .. }
+                | Refusal::Rejected { detail }
+                | Refusal::Other { detail, .. }
+                | Refusal::Unreachable { detail, .. } => detail.clone_from(&long),
+                Refusal::BadRegion { asked: its, .. } => *its = asked.clone(),
+                _ => {}
+            }
+            let refused = Refused {
+                why,
+                asked: Some(asked),
+            };
+            (status::words_of(&refused, 78), refused.why)
+        };
+        let (typed, why) = of(&RegionFrom::Said);
+        if let Refusal::CredentialsFailed {
+            sso: SsoLogin::Yes { .. },
+            ..
+        } = why
+        {
+            // `an_sso_login_is_named_first` has these.
+            continue;
+        }
+        let could_help = matches!(
+            why,
+            Refusal::WrongRegion
+                | Refusal::NoSuchBucket { .. }
+                | Refusal::CredentialsFailed { .. }
+                | Refusal::Rejected { .. }
+                | Refusal::Other { .. }
+                | Refusal::Unreachable { endpoint: None, .. }
+        );
+        for from in &FROM {
+            let (words, _) = of(from);
+            let case = format!("{why:?} {from:?}: {words:?}");
+            check!(
+                words.iter().all(|line| line.chars().count() <= 78),
+                "{case}"
+            );
+            let source = match from {
+                RegionFrom::Said | RegionFrom::Plain => None,
+                RegionFrom::Row => Some("where this search ran"),
+                RegionFrom::AwsRegion => Some("from AWS_REGION"),
+                RegionFrom::AwsDefaultRegion => Some("from AWS_DEFAULT_REGION"),
+                RegionFrom::Profile(_) => Some("from the profile “comp"),
+            };
+            let Some(source) = source.filter(|_| could_help) else {
+                let has_its_own = matches!(
+                    why,
+                    Refusal::BadRegion {
+                        why: BadRegion::NotOne,
+                        ..
+                    }
+                );
+                check!(has_its_own || words == typed, "{case}");
+                continue;
+            };
+            let second = words[1].to_lowercase();
+            check!(second.contains("asked in us-gov-west-1, "), "{case}");
+            check!(second.contains(&source.to_lowercase()), "{case}");
+            // S3's words end the line of the credentials alone.
+            let ends_cut = matches!(why, Refusal::CredentialsFailed { .. });
+            check!(second.ends_with('…') == ends_cut, "{case}");
+            if second.contains("a detail") {
+                // Not all of it went.
+                check!(second.contains("a detail th"), "{case}");
+            }
+            said += 1;
+        }
+    }
+    check!(said > 0);
+}
+
+/// The second line in 80 columns of credentials that can't be loaded, beside a
+/// long detail and a region that a profile of a long name says, if one was found.
+fn credentials_line(sso: SsoLogin, region_found: bool) -> String {
+    let from = match region_found {
+        true => RegionFrom::Profile("company-production-".repeat(3)),
+        false => RegionFrom::Plain,
+    };
+    credentials_words(
+        sso,
+        "us-gov-west-1",
+        from,
+        &"a detail that goes on ".repeat(9),
+    )
+}
+
+fn credentials_words(sso: SsoLogin, region: &str, from: RegionFrom, detail: &str) -> String {
+    let detail = detail.to_owned();
+    let refused = Refused {
+        why: Refusal::CredentialsFailed { detail, sso },
+        asked: Some(Asked {
+            name: region.to_owned(),
+            from,
+        }),
+    };
+    status::words_of(&refused, 78).swap_remove(1)
+}
+
+/// Whole, whatever else there is to say, with the profile to log in with where
+/// `aws sso login` alone would take another.
+#[test]
+fn an_sso_login_is_named_first() {
+    let login = |profile: Option<&str>, region_found| {
+        let profile = profile.map(str::to_owned);
+        credentials_line(SsoLogin::Yes { profile }, region_found)
+    };
+    let detail = "a detail that goes on a detail th";
+    check!(
+        login(None, true)
+            == "Run `aws sso login` first · a detail that goes on a … · asked in us-gov-west-1"
+    );
+    check!(login(None, false).starts_with(&format!("Run `aws sso login` first · {detail}")));
+    // The detail goes for it, and then the region.
+    check!(
+        login(Some("company-staging"), true)
+            == "Run `aws sso login --profile company-staging` first · asked in us-gov-west-1"
+    );
+    let long = "company-production-administrator";
+    let named = format!("Run `aws sso login --profile {long}` first");
+    check!(login(Some(long), true) == named);
+    check!(login(Some(long), false) == named);
+    check!(login(Some(&long.repeat(2)), true).starts_with("Run `aws sso login` first · a detail"));
+    check!(
+        login(Some("my work's"), true).starts_with(r"Run `aws sso login --profile 'my work'\''s'`")
+    );
+}
+
+/// Credentials that come of no SSO login have no use for one, and the region and
+/// the detail have its room.
+#[test]
+fn no_other_login_is_named_sso() {
+    let line = credentials_line(SsoLogin::No, true);
+    check!(!line.contains("sso"), "{line}");
+    check!(
+        line.starts_with("Asked in us-gov-west-1, from the profile “comp"),
+        "{line}"
+    );
+    let line = credentials_line(SsoLogin::No, false);
+    check!(line.starts_with("a detail that"), "{line}");
+}
+
+/// Where it can't be known, the hint is there if nothing is cut for it.
+#[test]
+fn an_unknown_login_may_be_sso() {
+    let line = credentials_line(SsoLogin::Unknown, true);
+    check!(!line.contains("sso"), "{line}");
+    check!(
+        line.starts_with("Asked in us-gov-west-1, from the profile “comp"),
+        "{line}"
+    );
+    let line = credentials_line(SsoLogin::Unknown, false);
+    check!(
+        line.starts_with("With SSO, run `aws sso login` first. a detail"),
+        "{line}"
+    );
+    // Whole or not at all.
+    let of = |region, detail| {
+        credentials_words(SsoLogin::Unknown, region, RegionFrom::AwsRegion, detail)
+    };
+    check!(of("us-gov-west-1", "no") == "Asked in us-gov-west-1, from AWS_REGION · no");
+    check!(
+        of("eu-west-1", "no")
+            == "Asked in eu-west-1, from AWS_REGION · no · With SSO, run `aws sso login` first"
+    );
+}
+
+/// What says a region that can't be one is what the words lead to.
+#[test]
+fn a_bad_region_says_who_says_it() {
+    for (from, says) in [
+        (
+            RegionFrom::Said,
+            "Correct it in Options (Tab): us-east-1, eu-west-2",
+        ),
+        (
+            RegionFrom::Row,
+            "The search that was picked says it: type one in Options (Tab)",
+        ),
+        (
+            RegionFrom::AwsRegion,
+            "AWS_REGION says it: correct that, or type one in Options (Tab)",
+        ),
+        (
+            RegionFrom::AwsDefaultRegion,
+            "AWS_DEFAULT_REGION says it: correct that, or type one in Options (Tab)",
+        ),
+        (
+            RegionFrom::Profile("work".to_owned()),
+            "~/.aws says it for “work”: correct that, or type one in Options (Tab)",
+        ),
+    ] {
+        let asked = Asked {
+            name: "us east".to_owned(),
+            from,
+        };
+        let why = BadRegion::NotOne;
+        let refused = Refused::from(Refusal::BadRegion { asked, why });
+        check!(status::words_of(&refused, 78) == ["“us east” is not a region", says]);
     }
 }
 

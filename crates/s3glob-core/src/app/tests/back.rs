@@ -329,7 +329,7 @@ async fn going_back_fills_the_screen_in() {
     start.apply(text(StartBox::Bucket, "bkt/a*"));
     start.apply(enter());
     let typed = start.fields().read().unwrap();
-    assert_eq!((typed.delimiter, &*typed.region), ('|', "flag"));
+    assert_eq!((typed.delimiter, typed.region.said()), ('|', Some("flag")));
 
     // Twice, since the screen that is made again is left as the first was.
     let mut pattern = "a*".to_owned();

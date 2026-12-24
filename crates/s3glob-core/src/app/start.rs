@@ -22,7 +22,9 @@ use super::input::{at_end, at_start, leaves_box, selection_move};
 use super::key::{Key, KeyCode, Modifiers};
 use super::line_edit::{Applied, Edit, Keymap, LineBox, TextAct, request};
 use super::scroll::{Height, Move, Scroll, Wheel};
-use crate::connect::{self, Access, Connected, Refusal, Wanted};
+use crate::connect::{
+    self, Access, Asked, Connected, Profiles, Refusal, Refused, RegionFrom, Wanted,
+};
 use crate::options::{GlobalOpts, split_pattern};
 use crate::query_log::{self, Saved};
 use crate::retry::Retrier;
@@ -238,13 +240,13 @@ pub enum Input {
     HelperNext,
     Answered(Box<Answer>),
     Saved(SavedRows),
-    /// The names of the profiles of `~/.aws`.
-    Profiles(Vec<String>),
+    /// The profiles of `~/.aws`.
+    Profiles(Profiles),
     Tick,
 }
 
 /// How an attempt to connect ended.
-pub struct Answer(Result<Connected, Refusal>);
+pub struct Answer(Result<Connected, Refused>);
 
 /// The searches of earlier runs, as they were read.
 pub struct SavedRows(Vec<Saved>);
@@ -533,14 +535,16 @@ impl HelperGate {
     }
 }
 
-type Attempt = BoxFuture<'static, Result<Connected, Refusal>>;
+type Attempt = BoxFuture<'static, Result<Connected, Refused>>;
 
 /// What the screen waits for. A program's are real ones, and a test's say what
 /// the test does.
 pub(crate) struct Sources {
     /// `None` with no log.
     pub(crate) saved: Option<oneshot::Receiver<Vec<Saved>>>,
-    pub(crate) profiles: oneshot::Receiver<Vec<String>>,
+    pub(crate) profiles: oneshot::Receiver<Profiles>,
+    /// The regions that the environment says.
+    pub(crate) variables: connect::Variables,
     /// The profile that the usual credentials are, `AWS_PROFILE`'s.
     pub(crate) usual_profile: Option<String>,
     pub(crate) connect: Box<dyn Fn(Wanted, HelperGate) -> Attempt + Send>,
@@ -553,7 +557,7 @@ struct Connecting {
     /// Dropped with this, so that no late answer has a place to go.
     _tasks: Tasks,
     /// `None` once it has been taken.
-    answer: Option<oneshot::Receiver<Result<Connected, Refusal>>>,
+    answer: Option<oneshot::Receiver<Result<Connected, Refused>>>,
     helper: HelperStage,
 }
 
@@ -581,7 +585,7 @@ enum Line {
     Nothing,
     /// Why the last attempt was refused, until the text, the sign-in or a field
     /// changes.
-    Refused(Refusal),
+    Refused(Refused),
     /// That an edit was refused, until the next key, click or change.
     TooLong,
 }
@@ -589,7 +593,7 @@ enum Line {
 /// What the message lines say.
 pub(crate) enum Message<'a> {
     Nothing,
-    Refused(&'a Refusal),
+    Refused(&'a Refused),
     TooLong,
     Connecting {
         bucket: &'a str,
@@ -615,7 +619,8 @@ pub struct Start {
     access: Access,
     /// What the person last chose on it: what a row that doesn't say gets.
     chosen: Access,
-    profiles: Vec<String>,
+    /// `None` until they are read.
+    profiles: Option<Profiles>,
     fields: Fields,
     /// Whether the fields are shown.
     shown: bool,
@@ -673,11 +678,11 @@ impl Start {
         let tasks = Tasks::new();
         let saved = log.clone().map(|log| query_log::read_saved(log, &tasks.0));
         let (read, profiles) = oneshot::channel();
-        let names = async move {
+        let reads = async move {
             // An error is that the screen is gone.
-            let _ = read.send(connect::profile_names().await);
+            let _ = read.send(connect::profiles().await);
         };
-        let _task = spawn_until_cancelled(tasks.0.root_token(), Lost::Query, names);
+        let _task = spawn_until_cancelled(tasks.0.root_token(), Lost::Query, reads);
         let connect = move |wanted, gate: HelperGate| -> Attempt {
             let (opts, log, retrier) = (opts.clone(), log.clone(), retrier.clone());
             Box::pin(connect::checked(opts, wanted, log, retrier, gate.pass()))
@@ -685,6 +690,7 @@ impl Start {
         let sources = Sources {
             saved,
             profiles,
+            variables: connect::variables(),
             usual_profile: connect::usual_profile(),
             connect: Box::new(connect),
         };
@@ -715,7 +721,7 @@ impl Start {
             text: LineBox::default(),
             chosen,
             access,
-            profiles: Vec::new(),
+            profiles: None,
             fields,
             shown: false,
             focus: StartFocus::Box,
@@ -869,7 +875,7 @@ impl Start {
     pub fn remedy(&self) -> Option<Remedy> {
         match &self.state {
             State::Choosing(Line::Refused(refusal)) => {
-                refusal.remedy(self.sign_in_changes()).map(Remedy)
+                refusal.why.remedy(self.sign_in_changes()).map(Remedy)
             }
             State::Choosing(Line::Nothing | Line::TooLong) | State::Connecting(_) => None,
         }
@@ -901,9 +907,10 @@ impl Start {
     pub fn choices_at(&self, at: StartFocus) -> Option<(Vec<Choice>, Choice)> {
         let (all, present) = match at {
             StartFocus::SignIn => {
+                let names = self.profiles.as_ref().map(Profiles::names);
                 let all = connect::access_choices(
                     self.usual_profile(),
-                    &self.profiles,
+                    &names.unwrap_or_default(),
                     &self.access,
                     self.unsigned_only(),
                 );
@@ -971,10 +978,10 @@ impl Start {
             {
                 connecting.answer = None;
                 let answered = answered.unwrap_or_else(|_panicked| {
-                    Err(Refusal::Other {
+                    Err(Refused::from(Refusal::Other {
                         bucket: connecting.bucket.clone(),
                         detail: "s3glob failed while it connected".to_owned(),
-                    })
+                    }))
                 });
                 return Poll::Ready(Input::Answered(Box::new(Answer(answered))));
             }
@@ -1044,7 +1051,7 @@ impl Start {
                 self.saved = Some(saved);
                 self.scroll_list(Scroll::follow);
             }
-            Input::Profiles(names) => self.profiles = names,
+            Input::Profiles(profiles) => self.profiles = Some(profiles),
             Input::Close => return Flow::Quit,
             Input::Other | Input::Tick => {}
         }
@@ -1220,6 +1227,7 @@ impl Start {
             Chosen::SignIn(access) => {
                 self.chosen = access.clone();
                 self.access = access;
+                self.fields.sign_in_changed();
             }
             Chosen::BucketIn(addressing) => self.fields.set_addressing(addressing),
             Chosen::CrossDelim(cross_delim) => self.fields.set_cross_delim(cross_delim),
@@ -1264,9 +1272,35 @@ impl Start {
         } else {
             access
         };
-        self.fields.take_row(place, settings, &self.access);
+        let found = self.region_found();
+        let fields = &mut self.fields;
+        fields.take_row(place, settings, &self.access, found.as_ref());
         self.state = State::Choosing(Line::Nothing);
         true
+    }
+
+    /// The region that a run asks if nobody says one, as far as `~/.aws` has been
+    /// read: `None` while that could still name another.
+    fn region_found(&self) -> Option<Asked> {
+        let profiles = self.profiles.as_ref();
+        let found = connect::found_region(&self.access, &self.sources.variables, profiles);
+        let known = profiles.is_some()
+            || match found.from {
+                RegionFrom::AwsRegion | RegionFrom::AwsDefaultRegion => true,
+                RegionFrom::Said | RegionFrom::Row | RegionFrom::Profile(_) | RegionFrom::Plain => {
+                    false
+                }
+            };
+        known.then_some(found)
+    }
+
+    /// What the region's field means while it is empty: what is asked then, for
+    /// the bucket that the box names. Opening reads `~/.aws` again.
+    pub(crate) fn region_when_empty(&self) -> Option<String> {
+        let ran_in = split_pattern(self.text.value())
+            .ok()
+            .and_then(|arg| Some(self.fields.ran_in(&arg.bucket)?.to_owned()));
+        ran_in.or_else(|| Some(self.region_found()?.name))
     }
 
     /// What the text and the fields ask for, or why they ask for nothing.
@@ -1276,6 +1310,7 @@ impl Start {
             settings: self.fields.read()?,
             access: self.access.clone(),
             was_at: self.fields.expects(&arg.bucket).cloned(),
+            ran_in: self.fields.ran_in(&arg.bucket).map(str::to_owned),
             arg,
         })
     }
@@ -1286,7 +1321,7 @@ impl Start {
             Ok(wanted) => wanted,
             Err(refusal) => {
                 self.focus = StartFocus::Box;
-                self.state = State::Choosing(Line::Refused(refusal));
+                self.state = State::Choosing(Line::Refused(refusal.into()));
                 return;
             }
         };
@@ -1347,7 +1382,7 @@ impl Start {
         }
     }
 
-    fn on_answer(&mut self, answered: Result<Connected, Refusal>) -> Flow {
+    fn on_answer(&mut self, answered: Result<Connected, Refused>) -> Flow {
         if !self.is_connecting() {
             return Flow::Continue;
         }
@@ -1364,7 +1399,7 @@ impl Start {
                 Flow::Open(Box::new(Opened { connected, kept }))
             }
             Err(refusal) => {
-                if self.has_terminal() && refusal.helper_still_runs() {
+                if self.has_terminal() && refusal.why.helper_still_runs() {
                     return Flow::Fail(super::status::refusal_line(
                         &refusal,
                         self.sign_in_changes(),

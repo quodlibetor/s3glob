@@ -7,9 +7,12 @@ use crate::app::start::{
     Action, Addressing, Choice, Chosen, Field, ListAt, Message, Searches, Start, StartFocus,
 };
 use crate::app::state::App;
-use crate::connect::{Access, BadEndpoint, Refusal, Remedy};
+use crate::connect::{
+    AWS_DEFAULT_REGION, AWS_REGION, Access, Asked, BadEndpoint, BadRegion, Refusal, Refused,
+    RegionFrom, Remedy, SsoLogin,
+};
 use crate::session::ListedAt;
-use crate::settings::{Endpoint, PLAIN_DELIMITER, PLAIN_DELIMITER_TEXT, PLAIN_REGION, Settings};
+use crate::settings::{Endpoint, PLAIN_DELIMITER, PLAIN_DELIMITER_TEXT, Settings};
 
 /// What the box is for: its title, or its words while it is empty.
 pub const START_BOX: &str = "Bucket, or bucket/glob";
@@ -38,6 +41,10 @@ const IN_THE_PATH: &str = "Does the bucket go in the path? See Options (Tab)";
 /// The least of an endpoint in the line of the options, before what comes after
 /// it is only counted, in characters.
 const LEAST_FOR_ENDPOINT: usize = 16;
+
+/// The least that a detail has beside the region that was asked, before the name
+/// of a profile is cut, in characters.
+const LEAST_FOR_DETAIL: usize = 20;
 
 const HOW_TO_CHOOSE: &str = "(Tab, then ←→)";
 
@@ -83,7 +90,14 @@ pub fn options_words(start: &Start, fit: &dyn Fit, width: usize) -> (String, boo
     }
     let (said, bad_delimiter) = start.fields().said();
     let endpoint = typed_endpoint(&said).map(|it| ("endpoint", it));
-    match settings_words(endpoint, &said, bad_delimiter, fit, width) {
+    match settings_words(
+        endpoint,
+        said.region.said(),
+        &said,
+        bad_delimiter,
+        fit,
+        width,
+    ) {
         Some(words) => (words, true),
         None => (first_line(OPTIONS_ARE, fit, width), false),
     }
@@ -100,7 +114,15 @@ pub fn bucket_words(app: &App, fit: &dyn Fit, width: usize) -> String {
     let endpoint = typed_endpoint(&app.settings).or_else(|| app.endpoint.clone());
     let endpoint = endpoint.map(|it| ("at", it));
     let left = left.max(width / 2);
-    let Some(words) = settings_words(endpoint, &app.settings, None, fit, left) else {
+    // One that was found changes no match, nor within a partition the store.
+    let region = match app.asked.from {
+        RegionFrom::Said | RegionFrom::Row => Some(&*app.asked.name),
+        RegionFrom::AwsRegion
+        | RegionFrom::AwsDefaultRegion
+        | RegionFrom::Profile(_)
+        | RegionFrom::Plain => None,
+    };
+    let Some(words) = settings_words(endpoint, region, &app.settings, None, fit, left) else {
         return middle_cut(&name, fit, width);
     };
     let after = format!(" · {words}");
@@ -117,12 +139,13 @@ fn typed_endpoint(settings: &Settings) -> Option<String> {
     }
 }
 
-/// The `said_endpoint`, a word and its place, and each other setting that isn't
-/// what it is by itself, in `width`, or `None`. The endpoint is cut first; what
-/// still has no room is counted. A `bad_delimiter` is one that is typed and
-/// can't be used.
+/// The `said_endpoint`, a word and its place, the `region` if one was said, and
+/// each other setting that isn't what it is by itself, in `width`, or `None`.
+/// The endpoint is cut first; what still has no room is counted. A
+/// `bad_delimiter` is one that is typed and can't be used.
 fn settings_words(
     said_endpoint: Option<(&str, String)>,
+    region: Option<&str>,
     settings: &Settings,
     bad_delimiter: Option<&str>,
     fit: &dyn Fit,
@@ -131,7 +154,7 @@ fn settings_words(
     let Settings {
         endpoint,
         path_style,
-        region,
+        region: _,
         delimiter,
         cross_delim,
     } = settings;
@@ -140,7 +163,7 @@ fn settings_words(
         None => (*delimiter != PLAIN_DELIMITER).then(|| delimiter.to_string()),
     };
     let others = [
-        (region != PLAIN_REGION).then(|| format!("region {region}")),
+        region.map(|region| format!("region {region}")),
         (*path_style != endpoint.takes_path()).then(|| {
             let place = if *path_style { "path" } else { "host name" };
             format!("bucket in the {place}")
@@ -152,7 +175,7 @@ fn settings_words(
     if said_endpoint.is_none() && others.is_empty() {
         return None;
     }
-    let least = fit.width(&"0".repeat(LEAST_FOR_ENDPOINT));
+    let least = characters(fit, LEAST_FOR_ENDPOINT);
     let line = |kept: usize| {
         let more = others.len() - kept;
         let after = others[..kept].iter().cloned();
@@ -196,13 +219,14 @@ pub const fn field_name(field: Field) -> &'static str {
     }
 }
 
-/// What a field that takes text means while it is empty.
-pub const fn field_empty(field: Field) -> &'static str {
+/// What a field that takes text means while it is empty; nothing for a region
+/// that isn't known yet.
+pub fn field_empty(start: &Start, field: Field) -> String {
     match field {
-        Field::Endpoint => "AWS, unless set elsewhere",
-        Field::Region => PLAIN_REGION,
-        Field::Delimiter => PLAIN_DELIMITER_TEXT,
-        Field::BucketIn | Field::CrossDelim => "",
+        Field::Endpoint => "AWS, unless set elsewhere".to_owned(),
+        Field::Region => start.region_when_empty().unwrap_or_default(),
+        Field::Delimiter => PLAIN_DELIMITER_TEXT.to_owned(),
+        Field::BucketIn | Field::CrossDelim => String::new(),
     }
 }
 
@@ -297,7 +321,6 @@ pub fn search_words(
         None => String::new(),
     };
     let gap = searches.width("  ");
-    let characters = |fit: &dyn Fit, count: usize| fit.width(&"0".repeat(count));
     let room = width.saturating_sub(characters(searches, LEAST_FOR_SEARCH) + gap);
     let others = fit.width(&before) + fit.width(&after);
     let profile = middle_cut(
@@ -342,8 +365,8 @@ pub fn start_message(start: &Start, fit: &dyn Fit, width: usize) -> Vec<Said> {
             }
             said
         }
-        Message::Refused(refusal) => {
-            let (first, second) = refusal_words(refusal, start.sign_in_changes(), fit, width);
+        Message::Refused(refused) => {
+            let (first, second) = refusal_words(refused, start.sign_in_changes(), fit, width);
             match second {
                 Some(second) => vec![Said::alert(cut(&first)), Said::alert(cut(&second))],
                 None => in_two_lines(&first, fit, width)
@@ -360,8 +383,8 @@ pub fn start_message(start: &Start, fit: &dyn Fit, width: usize) -> Vec<Said> {
 pub fn remedy_line(start: &Start) -> Option<usize> {
     let _leads = start.remedy()?;
     match start.message() {
-        Message::Refused(refusal) => Some(match refusal {
-            Refusal::CredentialsFailed { detail: _ } | Refusal::Rejected { detail: _ } => 0,
+        Message::Refused(refused) => Some(match &refused.why {
+            Refusal::CredentialsFailed { detail: _, sso: _ } | Refusal::Rejected { detail: _ } => 0,
             Refusal::NothingNamed
             | Refusal::NoSuchBucket { bucket: _ }
             | Refusal::NotAllowed { uri: _, signed: _ }
@@ -375,7 +398,7 @@ pub fn remedy_line(start: &Start) -> Option<usize> {
             }
             | Refusal::WrongRegion
             | Refusal::BadEndpoint(_)
-            | Refusal::BadRegion { region: _ }
+            | Refusal::BadRegion { asked: _, why: _ }
             | Refusal::BadDelimiter
             | Refusal::BadName {
                 bucket: _,
@@ -426,7 +449,7 @@ fn in_two_lines(text: &str, fit: &dyn Fit, width: usize) -> Vec<String> {
 }
 
 /// As [`refusal_words`], for an error's one line.
-pub(crate) fn refusal_line(refusal: &Refusal, may_choose: bool) -> String {
+pub(crate) fn refusal_line(refused: &Refused, may_choose: bool) -> String {
     /// No line is cut by it.
     struct Whole;
     impl Fit for Whole {
@@ -437,7 +460,7 @@ pub(crate) fn refusal_line(refusal: &Refusal, may_choose: bool) -> String {
             vec![text.to_owned()]
         }
     }
-    match refusal_words(refusal, may_choose, &Whole, 0) {
+    match refusal_words(refused, may_choose, &Whole, 0) {
         (first, None) => first,
         (first, Some(second)) => format!("{first}. {second}"),
     }
@@ -447,7 +470,7 @@ pub(crate) fn refusal_line(refusal: &Refusal, may_choose: bool) -> String {
 /// the person `may_choose`. A first line without a second may take both. What
 /// must not be cut at a line's end is cut here to `width`.
 fn refusal_words(
-    refusal: &Refusal,
+    refused: &Refused,
     may_choose: bool,
     fit: &dyn Fit,
     width: usize,
@@ -462,14 +485,27 @@ fn refusal_words(
         true => format!("{words} · try “no credentials” {HOW_TO_CHOOSE}"),
         false => words.to_owned(),
     };
-    match refusal {
+    // A region that nobody typed, where another could be what helps.
+    let found = asked_in(refused);
+    let with_region = |detail: &str| match found {
+        Some(asked) => detail_and_region(detail, asked, fit, width),
+        None => detail.to_owned(),
+    };
+    match &refused.why {
         Refusal::NothingNamed => (
             "Type a bucket, or a bucket and a glob: my-bucket/logs/*.gz".to_owned(),
             None,
         ),
         Refusal::NoSuchBucket { bucket } => two(
             format!("There is no bucket named “{bucket}”"),
-            "Correct the name, then press Enter".to_owned(),
+            match found {
+                Some(asked) => {
+                    const DO: &str = "Correct the name · ";
+                    let left = width.saturating_sub(fit.width(DO));
+                    format!("{DO}{}", region_words(asked, fit, left))
+                }
+                None => "Correct the name, then press Enter".to_owned(),
+            },
         ),
         Refusal::NotAllowed { uri, signed: true } => two(
             format!("You may not list {uri}"),
@@ -498,9 +534,9 @@ fn refusal_words(
             },
             format!("Choose a profile, or “no credentials” for a public bucket {HOW_TO_CHOOSE}"),
         ),
-        Refusal::CredentialsFailed { detail } => two(
+        Refusal::CredentialsFailed { detail, sso } => two(
             or_unsigned("Your AWS credentials could not be loaded"),
-            format!("With SSO, run `aws sso login` first. {detail}"),
+            credentials_words(detail, sso, found, fit, width),
         ),
         Refusal::HelperFailed(failed) => (format!("Could not sign in: {failed}"), None),
         Refusal::Expired => two(
@@ -513,7 +549,7 @@ fn refusal_words(
         ),
         Refusal::Rejected { detail } => two(
             or_unsigned("S3 did not accept your credentials"),
-            detail.clone(),
+            with_region(detail),
         ),
         Refusal::Unreachable {
             endpoint,
@@ -526,12 +562,27 @@ fn refusal_words(
                 let left = width.saturating_sub(fit.width(&asks));
                 format!("{}{asks}", first_line(detail, fit, left))
             } else {
-                detail.clone()
+                with_region(detail)
             },
         ),
         Refusal::WrongRegion => two(
             "The bucket is in another region".to_owned(),
-            "Type its region in Options (Tab), then press Enter".to_owned(),
+            match found {
+                Some(asked) => {
+                    let words = asked.asked_in().unwrap_or_default();
+                    let whole = format!("s3glob {words}. Type the bucket's in Options (Tab)");
+                    if fit.width(&whole) <= width {
+                        whole
+                    } else {
+                        // What said it tells more than where the field is, which
+                        // Tab leads to.
+                        const DO: &str = " · type the bucket's (Tab)";
+                        let left = width.saturating_sub(fit.width(DO));
+                        format!("{}{DO}", capital(&region_words(asked, fit, left)))
+                    }
+                }
+                None => "Type its region in Options (Tab), then press Enter".to_owned(),
+            },
         ),
         Refusal::BadEndpoint(BadEndpoint::Typed) => two(
             "The endpoint can't be used".to_owned(),
@@ -552,9 +603,28 @@ fn refusal_words(
             }
             .to_owned(),
         ),
-        Refusal::BadRegion { region } => two(
-            format!("“{region}” is not a region"),
-            "Correct it in Options (Tab): us-east-1, eu-west-2".to_owned(),
+        Refusal::BadRegion {
+            asked: Asked { name, from },
+            why: BadRegion::NotOne,
+        } => two(
+            {
+                let words = |name: &str| format!("“{name}” is not a region");
+                let left = width.saturating_sub(fit.width(&words("")));
+                words(&middle_cut(name, fit, left))
+            },
+            bad_region_remedy(from, fit, width),
+        ),
+        Refusal::BadRegion {
+            asked: Asked { name, from: _ },
+            why: BadRegion::NoFips,
+        } => two(
+            format!("FIPS endpoints are on, and {name} has none"),
+            if may_choose {
+                "Choose a profile without it, or type another region in Options (Tab)"
+            } else {
+                "Type another region in Options (Tab)"
+            }
+            .to_owned(),
         ),
         Refusal::BadDelimiter => two(
             "The delimiter is one character".to_owned(),
@@ -590,7 +660,201 @@ fn refusal_words(
             )
         }
         Refusal::Other { bucket, detail } => {
-            two(format!("Could not open s3://{bucket}"), detail.clone())
+            two(format!("Could not open s3://{bucket}"), with_region(detail))
+        }
+    }
+}
+
+/// Both lines of `refused` in `width` columns, on a screen that may choose.
+#[cfg(test)]
+pub(crate) fn words_of(refused: &Refused, width: usize) -> Vec<String> {
+    let fit = crate::app::testing::Chars(1);
+    let (first, second) = refusal_words(refused, true, &fit, width);
+    let lines = [Some(first), second].into_iter().flatten();
+    lines.map(|line| first_line(&line, &fit, width)).collect()
+}
+
+/// How wide so many characters are.
+fn characters(fit: &dyn Fit, count: usize) -> usize {
+    fit.width(&"0".repeat(count))
+}
+
+/// The region that was asked first, if nobody typed it and another could be what
+/// helps against this refusal: the one decider.
+fn asked_in(refused: &Refused) -> Option<&Asked> {
+    let could_help = match &refused.why {
+        Refusal::WrongRegion
+        | Refusal::NoSuchBucket { bucket: _ }
+        // STS that is asked in the wrong partition is among them.
+        | Refusal::CredentialsFailed { detail: _, sso: _ }
+        | Refusal::Rejected { detail: _ }
+        // A store's own code for a region that it doesn't take.
+        | Refusal::Other {
+            bucket: _,
+            detail: _,
+        }
+        | Refusal::Unreachable {
+            endpoint: None,
+            bucket_in_host: _,
+            detail: _,
+        } => true,
+        // It has its own.
+        Refusal::BadRegion { asked: _, why: _ }
+        | Refusal::NothingNamed
+        | Refusal::NotAllowed { uri: _, signed: _ }
+        | Refusal::NoCredentials { profile: _ }
+        | Refusal::HelperFailed(_)
+        | Refusal::Expired
+        | Refusal::Unreachable {
+            endpoint: Some(_),
+            bucket_in_host: _,
+            detail: _,
+        }
+        | Refusal::BadEndpoint(_)
+        | Refusal::BadDelimiter
+        | Refusal::BadName {
+            bucket: _,
+            detail: _,
+        }
+        | Refusal::NotInPath { bucket: _ }
+        | Refusal::OtherEndpoint { was: _, now: _ } => false,
+    };
+    let asked = refused.asked.as_ref()?;
+    (could_help && asked.asked_in().is_some()).then_some(asked)
+}
+
+/// [`Asked::asked_in`] in `width`: a profile's name is cut first, then what said
+/// the region goes, and the region is cut last.
+fn region_words(asked: &Asked, fit: &dyn Fit, width: usize) -> String {
+    let Asked { name, from } = asked;
+    let with = |from: RegionFrom| {
+        let name = name.clone();
+        Asked { name, from }.asked_in().unwrap_or_default()
+    };
+    let whole = match from {
+        RegionFrom::Profile(profile) => {
+            let around = fit.width(&with(RegionFrom::Profile(String::new())));
+            let least = characters(fit, LEAST_FOR_PROFILE);
+            let left = width.saturating_sub(around).max(least);
+            with(RegionFrom::Profile(middle_cut(profile, fit, left)))
+        }
+        RegionFrom::Said
+        | RegionFrom::Row
+        | RegionFrom::AwsRegion
+        | RegionFrom::AwsDefaultRegion
+        | RegionFrom::Plain => with(from.clone()),
+    };
+    if fit.width(&whole) <= width {
+        return whole;
+    }
+    const ASKED_IN: &str = "asked in ";
+    let left = width.saturating_sub(fit.width(ASKED_IN));
+    format!("{ASKED_IN}{}", middle_cut(name, fit, left))
+}
+
+/// A `detail` and after it the region, which together are at most `width`. The
+/// detail is cut first.
+fn detail_and_region(detail: &str, asked: &Asked, fit: &dyn Fit, width: usize) -> String {
+    const BETWEEN: &str = " · ";
+    let between = fit.width(BETWEEN);
+    let least = fit.width(detail).min(characters(fit, LEAST_FOR_DETAIL));
+    let region = region_words(asked, fit, width.saturating_sub(least + between));
+    let left = width.saturating_sub(fit.width(&region) + between);
+    format!("{}{BETWEEN}{region}", first_line(detail, fit, left))
+}
+
+/// What helps where credentials can't be loaded: the login first and whole if
+/// they come of one. The `detail` is cut for it, and then the region, if that was
+/// `found`.
+fn credentials_words(
+    detail: &str,
+    sso: &SsoLogin,
+    found: Option<&Asked>,
+    fit: &dyn Fit,
+    width: usize,
+) -> String {
+    const LOGIN: &str = "aws sso login";
+    const BETWEEN: &str = " · ";
+    // STS can refuse as the region is another partition's, and its own words
+    // say more after it.
+    let region_first = |asked| {
+        let asked = capital(&region_words(asked, fit, width));
+        format!("{asked}{BETWEEN}{detail}")
+    };
+    let profile = match (sso, found) {
+        (SsoLogin::Yes { profile }, _) => profile,
+        (SsoLogin::No, Some(asked)) => return region_first(asked),
+        (SsoLogin::No, None) => return detail.to_owned(),
+        (SsoLogin::Unknown, Some(asked)) => {
+            let words = region_first(asked);
+            let whole = format!("{words}{BETWEEN}With SSO, run `{LOGIN}` first");
+            return if fit.width(&whole) <= width {
+                whole
+            } else {
+                words
+            };
+        }
+        (SsoLogin::Unknown, None) => return format!("With SSO, run `{LOGIN}` first. {detail}"),
+    };
+    let named = profile.as_deref().map(|profile| {
+        let profile = shell_word(profile);
+        format!("Run `{LOGIN} --profile {profile}` first")
+    });
+    let login = named
+        .filter(|words| fit.width(words) <= width)
+        .unwrap_or_else(|| format!("Run `{LOGIN}` first"));
+    let left = width.saturating_sub(fit.width(&login) + fit.width(BETWEEN));
+    let least = fit.width(detail).min(characters(fit, LEAST_FOR_DETAIL));
+    let after = match found {
+        Some(asked) => {
+            let region = format!("asked in {}", asked.name);
+            if least + fit.width(BETWEEN) + fit.width(&region) <= left {
+                Some(detail_and_region(detail, asked, fit, left))
+            } else {
+                (fit.width(&region) <= left).then(|| region_words(asked, fit, left))
+            }
+        }
+        None => (least <= left).then(|| first_line(detail, fit, left)),
+    };
+    match after {
+        Some(after) => format!("{login}{BETWEEN}{after}"),
+        None => login,
+    }
+}
+
+/// `word` as a shell takes it.
+fn shell_word(word: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "-_.@/+=:,".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+/// With a capital, as the first word of a line.
+fn capital(words: &str) -> String {
+    let mut chars = words.chars();
+    let first = chars.next().map(|first| first.to_ascii_uppercase());
+    first.into_iter().chain(chars).collect()
+}
+
+/// What to do about a region that can't be one, by what says it.
+fn bad_region_remedy(from: &RegionFrom, fit: &dyn Fit, width: usize) -> String {
+    const OR_TYPE: &str = "correct that, or type one in Options (Tab)";
+    match from {
+        RegionFrom::Said | RegionFrom::Plain => {
+            "Correct it in Options (Tab): us-east-1, eu-west-2".to_owned()
+        }
+        RegionFrom::Row => {
+            "The search that was picked says it: type one in Options (Tab)".to_owned()
+        }
+        RegionFrom::AwsRegion => format!("{AWS_REGION} says it: {OR_TYPE}"),
+        RegionFrom::AwsDefaultRegion => format!("{AWS_DEFAULT_REGION} says it: {OR_TYPE}"),
+        RegionFrom::Profile(profile) => {
+            let words = |profile: &str| format!("~/.aws says it for “{profile}”: {OR_TYPE}");
+            let left = width.saturating_sub(fit.width(&words("")));
+            words(&middle_cut(profile, fit, left))
         }
     }
 }
@@ -657,7 +921,7 @@ pub fn start_hints(start: &Start) -> Vec<Hint> {
             return vec![Hint::acts(&[K::Esc], "Esc: stop"), quits];
         }
         Message::Nothing | Message::TooLong => false,
-        Message::Refused(refusal) => again_can_help(refusal),
+        Message::Refused(refused) => again_can_help(&refused.why),
     };
     let recent = (list != ListAt::NoRows).then_some(Hint::acts(&[K::Down], "↓: recent"));
     let hints = match focus {

@@ -8,8 +8,9 @@ use assert2::check;
 use proptest::prelude::*;
 
 use super::*;
+use crate::connect::RegionFrom;
 use crate::session::ListedAt;
-use crate::settings::{Endpoint, TypedUrl};
+use crate::settings::{Endpoint, RegionSaid, TypedUrl};
 
 fn ran_at(secs: u64) -> RanAt {
     RanAt::from_clock(ListedAt::from_clock(
@@ -38,8 +39,15 @@ fn past(glob: &str, matches: usize) -> Past {
     }
 }
 
+fn asked(name: &str) -> Asked {
+    Asked {
+        name: name.to_owned(),
+        from: RegionFrom::Plain,
+    }
+}
+
 fn plain() -> SavedSettings {
-    SavedSettings::of(&Settings::plain())
+    SavedSettings::of(&Settings::plain(), &asked("us-east-1"))
 }
 
 /// Rotated above `limit`.
@@ -74,14 +82,16 @@ fn a_line_holds_only_its_fields() {
         ran_at: ran_at(1_798_128_132),
         ..past("2026-*/*.gz", 42)
     };
-    let asked = SavedSettings::of(&Settings {
+    // The region is the one that was asked, and not that none was said.
+    let settings = Settings {
         endpoint: Endpoint::Typed(TypedUrl::of(secret)),
         path_style: true,
-        region: "garage".to_owned(),
+        region: RegionSaid::AsFound,
         delimiter: '|',
         cross_delim: false,
-    });
-    let line = LogLine::new(&minio, SignIn::Usual, asked, run.clone());
+    };
+    let saved = SavedSettings::of(&settings, &asked("garage"));
+    let line = LogLine::new(&minio, SignIn::Usual, saved, run.clone());
     let text = serde_json::to_string(&line).unwrap();
     check!(
         text == r#"{"at":"2026-12-24T16:02:12Z","bucket":"logs","endpoint":"http://minio:9000","glob":"2026-*/*.gz","matches":42,"end":"complete","sign_in":"usual","region":"garage","path_style":true,"delimiter":"|","cross_delim":false}"#
@@ -184,7 +194,7 @@ fn a_line_of_either_age_reads() {
         (
             "region",
             r#""us-east-1""#,
-            &["7", "null", r#"["a"]"#, &long][..],
+            &["7", "null", r#"["a"]"#, r#"" ""#, &long][..],
             SavedSettings {
                 region: None,
                 ..plain()

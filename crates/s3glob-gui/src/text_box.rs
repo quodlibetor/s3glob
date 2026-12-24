@@ -14,8 +14,8 @@ use gpui::{
     Entity, EntityInputHandler, FocusHandle, Focusable as _, Hitbox, HitboxBehavior, Hsla,
     InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, OperatingSystem, ParentElement as _, Pixels, Point, Render, ShapedLine,
-    Styled as _, Subscription, Task, TextRun, UTF16Selection, UnderlineStyle, Window, anchored,
-    canvas, deferred, div, fill, point, px, size,
+    SharedString, Styled as _, Subscription, Task, TextRun, UTF16Selection, UnderlineStyle, Window,
+    anchored, canvas, deferred, div, fill, point, px, size,
 };
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use s3glob::app::line_edit::word_at;
@@ -89,7 +89,7 @@ pub struct Style {
     pub selected: Hsla,
     pub left_selected: Hsla,
     /// What an empty box says that it is for, and in which colour.
-    pub empty: Option<(&'static str, Hsla)>,
+    pub empty: Option<(SharedString, Hsla)>,
     /// Of the frame, on the left and the right.
     pub padding: Pixels,
     /// The mouse reaches it over what covers the window.
@@ -645,8 +645,8 @@ impl TextBox {
         let room = (bounds.size.width - CARET).max(px(0.));
         let most = (line.width - room).max(px(0.));
         self.scroll = self.scroll.min(caret).max(caret - room).min(most);
-        let words = style.empty.filter(|_| view.text.is_empty());
-        let words = words.map(|(words, color)| measure.shape(drawn(words), color));
+        let words = style.empty.as_ref().filter(|_| view.text.is_empty());
+        let words = words.map(|(words, color)| measure.shape(drawn(words), *color));
         let selected = ordered(view.anchor, view.head);
         let selected = line.x_for_index(byte(selected.start))..line.x_for_index(byte(selected.end));
         self.laid = Some(Laid {

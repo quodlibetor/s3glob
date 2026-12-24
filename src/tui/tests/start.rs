@@ -17,6 +17,7 @@ use s3glob::app::line_edit::Keymap;
 use s3glob::app::start::{self, Action, Field, Flow, StartBox, StartFocus, StartViewport};
 use s3glob::app::testing::{start as begin, start_with_flags, wrong_region};
 use s3glob::bucket::Bucket;
+use s3glob::connect::Profiles;
 use s3glob::options::GuiOpts;
 use s3glob::session::WallClock;
 
@@ -414,6 +415,27 @@ async fn two_rows_at_80_columns() {
     let (x, y) = place(&drawn(&screen, size), "Options");
     mouse(&mut screen, LEFT_DOWN, x, y);
     assert_eq!(rows(&screen), [" >▸ Options  endpoint http://minio:9000"]);
+}
+
+/// The region that an empty field means is another's text: a part of it doesn't
+/// pass for the whole, and nothing in it is left out without a mark.
+#[tokio::test(start_paused = true)]
+async fn an_empty_region_is_cut_and_marked() {
+    let size = Size::new(80, 24);
+    for (region, shown) in [
+        ("us-east-1", "Region [us-east-1      ]"),
+        ("my-company-datacenter-number-1", "Region [my-company-dat…]"),
+        ("a\u{7}b", "Region [a\u{fffd}b            ]"),
+    ] {
+        let (mut start, mut probe) = begin(true, false, Keymap::Terminal, StartViewport::default());
+        let profiles = Profiles::for_test("default", &[("default", Some(region))]);
+        probe.read_all(&mut start, LOG, profiles).await;
+        let mut screen = StartScreen::over(start, size);
+        let (x, y) = place(&drawn(&screen, size), "Options");
+        mouse(&mut screen, LEFT_DOWN, x, y);
+        let text = drawn(&screen, size).join("\n");
+        assert!(text.contains(shown), "{region:?}: {text}");
+    }
 }
 
 /// The bucket's place changes only its own words: nothing else of a frame

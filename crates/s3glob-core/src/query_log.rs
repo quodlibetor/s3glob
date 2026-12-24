@@ -26,14 +26,14 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
 use url::Url;
 
-use crate::connect::Access;
+use crate::connect::{Access, Asked};
 use crate::credential_process;
 use crate::listing::BucketIdentity;
 use crate::options::{GlobalOpts, PatternArg, pattern_text, split_pattern};
 use crate::run_control::{ErrorPolicy, Lost, RunControl};
 use crate::session::Clock;
 use crate::session::history::{Ended, Log, Partial, Past, RanAt};
-use crate::settings::Settings;
+use crate::settings::{Settings, named};
 use crate::spawn::{run_blocking, spawn_until_cancelled};
 
 /// A log larger than this is rotated when an app starts.
@@ -124,7 +124,8 @@ struct LogLine {
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(Debug))]
 pub(crate) struct SavedSettings {
-    /// The one that was asked first, and not where S3 said the bucket is.
+    /// The one that was asked first, whatever it came from, and not where S3
+    /// said the bucket is.
     #[serde(default, deserialize_with = "region_if_known")]
     pub(crate) region: Option<String>,
     #[serde(default, deserialize_with = "if_known")]
@@ -136,17 +137,18 @@ pub(crate) struct SavedSettings {
 }
 
 impl SavedSettings {
-    fn of(settings: &Settings) -> Self {
+    fn of(settings: &Settings, asked: &Asked) -> Self {
         let Settings {
             // It can hold a password.
             endpoint: _,
             path_style,
-            region,
+            // It may be as found, which is no name.
+            region: _,
             delimiter,
             cross_delim,
         } = settings;
         SavedSettings {
-            region: Some(region.clone()),
+            region: Some(asked.name.clone()),
             path_style: Some(*path_style),
             delimiter: Some(*delimiter),
             cross_delim: Some(*cross_delim),
@@ -210,7 +212,7 @@ const REGION_LIMIT: usize = 63;
 
 fn region_if_known<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
     let region: Option<String> = if_known(from)?;
-    Ok(region.filter(|region| region.len() <= REGION_LIMIT))
+    Ok(region.filter(|region| named(region).is_some() && region.len() <= REGION_LIMIT))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -627,13 +629,15 @@ pub(crate) struct QueryLog {
 }
 
 /// Start the task on the log at `path`, for the queries of `place`, whose
-/// requests are signed with `access` and which run with `settings`. Must be
-/// called inside a tokio runtime.
+/// requests are signed with `access` and which run with `settings`, in a bucket
+/// that was `asked` for first in that region. Must be called inside a tokio
+/// runtime.
 pub(crate) fn start(
     path: PathBuf,
     place: Place,
     access: Access,
     settings: &Settings,
+    asked: &Asked,
     clock: Arc<dyn Clock>,
 ) -> (Log, QueryLog) {
     let (queue, queued) = mpsc::unbounded_channel();
@@ -641,7 +645,7 @@ pub(crate) fn start(
     let run = RunControl::new(ErrorPolicy::KeepGoing);
     let line = {
         let sign_in = SignIn::of(access, &Env::real());
-        let (place, asked) = (place.clone(), SavedSettings::of(settings));
+        let (place, asked) = (place.clone(), SavedSettings::of(settings, asked));
         move |past| LogLine::new(&place, sign_in.clone(), asked.clone(), past)
     };
     let work = keep(Files::new(path), place, line, run.clone(), read, queued);

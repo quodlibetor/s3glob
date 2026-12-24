@@ -241,7 +241,7 @@ fn bucket_box(start: &Start, look: &Look) -> Stateful<Div> {
         hooks,
     } = look;
     let style = Style {
-        empty: Some((status::START_BOX, paint.colors.dim)),
+        empty: Some((status::START_BOX.into(), paint.colors.dim)),
         ..paint.box_style()
     };
     let focused = start.has_keys(StartFocus::Box);

@@ -2,6 +2,7 @@
 //! what the core has, and that nothing done in one is done anywhere else.
 
 use s3glob::app::testing::other_endpoint;
+use s3glob::connect::Profiles;
 
 use super::*;
 
@@ -142,8 +143,8 @@ async fn the_lists_follow_the_core() {
     let attempt = window.begun();
     window.refused(attempt, 0).await;
     let foot = window.foot();
-    let names = ["other", "work"].map(str::to_owned).to_vec();
-    window.tell(StartInput::Profiles(names));
+    let profiles = Profiles::for_test("default", &[("other", None), ("work", None)]);
+    window.tell(StartInput::Profiles(profiles));
     assert_eq!((window.foot(), window.text()), (foot, "b".to_owned()));
     assert_eq!(window.state(Start::focus), StartFocus::Box);
     window.strike("tab enter");
@@ -351,8 +352,8 @@ async fn a_held_key_opens_or_picks_once() {
 async fn an_open_list_keeps_its_search_and_its_rows() {
     let mut window = choosing().await;
     window.strike("tab enter w o r");
-    let names = ["other", "work", "world"].map(str::to_owned).to_vec();
-    window.tell(StartInput::Profiles(names));
+    let names = ["other", "work", "world"].map(|name| (name, None));
+    window.tell(StartInput::Profiles(Profiles::for_test("default", &names)));
     assert_eq!(window.list("sign-in").1.unwrap(), ["work"]);
     window.strike("escape enter");
     let all = ["AWS default", "other", "work", "world", "no credentials"];

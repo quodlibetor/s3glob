@@ -20,7 +20,7 @@ use super::super::testing::*;
 use crate::connect::{Access, Refusal, Wanted};
 use crate::options::{GuiOpts, split_pattern};
 use crate::session::ListedAt;
-use crate::settings::{Endpoint, Settings};
+use crate::settings::{Endpoint, RegionSaid, Settings};
 
 mod options;
 
@@ -700,6 +700,7 @@ async fn the_box_takes_what_the_argument_takes() {
             access: Access::Usual,
             settings: start.fields().said().0,
             was_at: None,
+            ran_in: None,
         });
         check!(got == want, "{text:?}");
         if got.is_none() {
@@ -1256,12 +1257,17 @@ async fn the_box_types_and_copies_while_it_has_the_keys() {
     start.apply(Input::Click(Target::Options));
     start.apply(Input::Click(Target::Field(Field::Region)));
     check!(start.types_in_box(&letter) && start.copied() == None);
+    let typed = TextAct::Replace {
+        range: 0..0,
+        text: "garage".to_owned(),
+    };
+    start.apply(Input::Text(StartBox::Region, typed));
     let all = TextAct::Select {
         anchor: 0,
         head: 99,
     };
     start.apply(Input::Text(StartBox::Region, all));
-    check!(start.copied().as_deref() == Some("us-east-1"));
+    check!(start.copied().as_deref() == Some("garage"));
     start.apply(Input::Click(Target::Field(Field::BucketIn)));
     check!(!start.types_in_box(&letter) && start.copied() == None);
 }

@@ -9,6 +9,8 @@ use aws_credential_types::provider::error::CredentialsError;
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 
 use super::Access;
+use super::region::{Asked, BadRegion};
+use super::sso::SsoLogin;
 use crate::credential_process::HelperFailed;
 use crate::query_log::Place;
 use crate::retry::RetryError;
@@ -33,6 +35,7 @@ pub(crate) enum Refusal {
     /// There are some, and they can't be loaded.
     CredentialsFailed {
         detail: String,
+        sso: SsoLogin,
     },
     /// As [`Self::CredentialsFailed`], by the profile's `credential_process`,
     /// whose words these are. One that was given up can still be running.
@@ -52,9 +55,10 @@ pub(crate) enum Refusal {
     /// The bucket is in one that S3 doesn't name.
     WrongRegion,
     BadEndpoint(BadEndpoint),
-    /// No host of AWS's can have it in its name.
+    /// Nothing was sent, S3's or STS's.
     BadRegion {
-        region: String,
+        asked: Asked,
+        why: BadRegion,
     },
     /// It has more than one character.
     BadDelimiter,
@@ -78,6 +82,21 @@ pub(crate) enum Refusal {
         bucket: String,
         detail: String,
     },
+}
+
+/// A [`Refusal`], and the region that was asked first, if a request was made:
+/// another one could be what helps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Refused {
+    pub(crate) why: Refusal,
+    pub(crate) asked: Option<Asked>,
+}
+
+/// Before anything was sent.
+impl From<Refusal> for Refused {
+    fn from(why: Refusal) -> Self {
+        Refused { why, asked: None }
+    }
 }
 
 /// Whose the endpoint is that can't be used.
@@ -104,11 +123,12 @@ pub(crate) enum Remedy {
 }
 
 /// What was asked for, for the words.
-pub(super) struct Asked<'a> {
+pub(super) struct Request<'a> {
     pub(super) bucket: &'a str,
     /// The bucket and what was listed in it.
     pub(super) uri: String,
     pub(super) access: &'a Access,
+    pub(super) sso: &'a SsoLogin,
     /// As a `Place` has it.
     pub(super) endpoint: Option<&'a str>,
     /// As [`Refusal::Unreachable`] has it.
@@ -117,17 +137,18 @@ pub(super) struct Asked<'a> {
 
 impl Refusal {
     /// Why this request failed.
-    pub(super) fn of<E>(err: &RetryError<E>, asked: &Asked) -> Self
+    pub(super) fn of<E>(err: &RetryError<E>, request: &Request) -> Self
     where
         E: ProvideErrorMetadata + Error + 'static,
     {
-        let Asked {
+        let Request {
             bucket,
             uri,
             access,
+            sso,
             endpoint,
             bucket_in_host,
-        } = asked;
+        } = request;
         let bucket = (*bucket).to_owned();
         let detail = err.brief();
         let sdk = err.sdk_error();
@@ -159,7 +180,10 @@ impl Refusal {
                     profile: access.profile().map(str::to_owned),
                 };
             }
-            Some(_) => return Refusal::CredentialsFailed { detail },
+            Some(_) => {
+                let sso = (*sso).clone();
+                return Refusal::CredentialsFailed { detail, sso };
+            }
             None => {}
         }
         let no_answer = match sdk {
@@ -185,7 +209,7 @@ impl Refusal {
         match self {
             Refusal::NotAllowed { uri: _, signed: _ }
             | Refusal::NoCredentials { profile: _ }
-            | Refusal::CredentialsFailed { detail: _ }
+            | Refusal::CredentialsFailed { detail: _, sso: _ }
             | Refusal::Expired
             | Refusal::Rejected { detail: _ } => sign_in,
             Refusal::Unreachable {
@@ -194,7 +218,7 @@ impl Refusal {
                 detail: _,
             } => bucket_in_host.then_some(Remedy::BucketIn),
             Refusal::NotInPath { bucket: _ } => Some(Remedy::BucketIn),
-            Refusal::WrongRegion | Refusal::BadRegion { region: _ } => Some(Remedy::Region),
+            Refusal::WrongRegion | Refusal::BadRegion { asked: _, why: _ } => Some(Remedy::Region),
             Refusal::BadEndpoint(_) => Some(Remedy::Endpoint),
             Refusal::BadDelimiter => Some(Remedy::Delimiter),
             Refusal::OtherEndpoint { was, now: _ } => Some(Remedy::UsePlace(was.clone())),

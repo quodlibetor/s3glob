@@ -7,9 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use aws_config::profile::ProfileSet;
 use aws_sdk_s3::Client;
-use aws_sdk_s3::config::Region;
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use aws_types::os_shim_internal::Env;
 use tracing::debug;
@@ -27,13 +25,20 @@ use crate::settings::{Endpoint, Settings};
 use crate::{bucket, credential_process, open_files, retry};
 use load::{load, platform_tls_enabled};
 use prepared::prepared;
-use refusal::Asked;
-pub(crate) use refusal::{BadEndpoint, Refusal, Remedy};
+use refusal::Request;
+pub(crate) use refusal::{BadEndpoint, Refusal, Refused, Remedy};
+pub use region::Profiles;
+pub(crate) use region::{
+    AWS_DEFAULT_REGION, AWS_REGION, Asked, BadRegion, RegionFrom, Variables, found_region,
+};
+pub(crate) use sso::SsoLogin;
 
 mod load;
 mod prepared;
 mod refusal;
+mod region;
 mod resolve;
+mod sso;
 
 /// What an app starts from: a bucket that answered, or that refused and named
 /// its region, and the glob and options it was asked for with. The one way to a
@@ -45,6 +50,8 @@ pub struct Connected {
     access: Access,
     /// Where it was, as it was said.
     endpoint: Endpoint,
+    /// The region that was asked first.
+    asked: Asked,
     opts: GlobalOpts,
     /// The query log, if the app keeps one.
     log: Option<PathBuf>,
@@ -57,6 +64,7 @@ impl Connected {
         arg: PatternArg,
         access: Access,
         endpoint: Endpoint,
+        asked: Asked,
         opts: GlobalOpts,
         log: Option<PathBuf>,
     ) -> Self {
@@ -65,6 +73,7 @@ impl Connected {
             arg,
             access,
             endpoint,
+            asked,
             opts,
             log,
         }
@@ -78,11 +87,13 @@ impl Connected {
             arg: PatternArg { bucket, glob },
             access,
             endpoint,
+            asked,
             opts,
             log,
         } = self;
         Config {
             settings: opts.settings(endpoint),
+            asked,
             cache: Arc::new(Cache::new(objects.clone(), clock)),
             bucket,
             objects,
@@ -107,11 +118,13 @@ pub async fn connect(
     log: Option<PathBuf>,
     retrier: &retry::Retrier,
 ) -> Result<Connected> {
-    let bucket = connect_bucket(&opts, &arg.bucket, retrier).await?;
+    let (bucket, asked) = open(&opts, &arg.bucket, retrier).await?;
     let access = Access::of(&opts);
     // The command line has no other way to say it.
     let endpoint = Endpoint::AsSet;
-    Ok(Connected::new(bucket, arg, access, endpoint, opts, log))
+    Ok(Connected::new(
+        bucket, arg, access, endpoint, asked, opts, log,
+    ))
 }
 
 /// Which credentials requests are signed with.
@@ -164,11 +177,8 @@ pub async fn connect_bucket(
     bucket: &str,
     retrier: &retry::Retrier,
 ) -> Result<bucket::Bucket> {
-    let (client, endpoint) = create_s3_client(opts, bucket, retrier).await?;
-    Ok(
-        bucket::Bucket::new(client, retrier.clone(), bucket.to_owned(), endpoint)
-            .with_page_size(opts.page_size),
-    )
+    let (bucket, _asked) = open(opts, bucket, retrier).await?;
+    Ok(bucket)
 }
 
 /// As [`credential_process::usual_profile`], of this process.
@@ -176,11 +186,15 @@ pub(crate) fn usual_profile() -> Option<String> {
     credential_process::usual_profile(&Env::real())
 }
 
-/// The names of the profiles of `~/.aws`, in no order. None if it can't be read.
-pub(crate) async fn profile_names() -> Vec<String> {
-    let profiles = load::load_profiles(None).await;
-    let names = profiles.iter().flat_map(ProfileSet::profiles);
-    names.map(str::to_owned).collect()
+/// The regions that this process's environment says.
+pub(crate) fn variables() -> Variables {
+    Variables::of(&Env::real())
+}
+
+/// The profiles of `~/.aws`. None if it can't be read.
+pub(crate) async fn profiles() -> Profiles {
+    let set = load::load_profiles(None).await;
+    set.as_ref().map(Profiles::of).unwrap_or_default()
 }
 
 /// What the sign-in control offers, in order, `present` among it: the usual
@@ -212,26 +226,34 @@ pub(crate) fn access_choices(
     choices.chain([Access::Unsigned]).collect()
 }
 
-/// The client that the options ask for, in the region that the bucket is in.
-///
-/// Also returns the bucket identity's endpoint label (see
-/// [`load::Loaded::client`]).
-async fn create_s3_client(
+/// The bucket, in the region that it is in, by the options alone; and the region
+/// that was asked first.
+async fn open(
     opts: &GlobalOpts,
     bucket: &str,
     retrier: &retry::Retrier,
-) -> Result<(Client, Option<String>)> {
-    let loaded = load(&opts.region, &Access::of(opts)).await?;
+) -> Result<(bucket::Bucket, Asked)> {
     // The command line has no other way to say it.
     let said = Endpoint::AsSet;
-    let (client, endpoint) = loaded.client(&said, opts.force_path_style);
-
-    let bucket_region = match head(&client, bucket, retrier).await {
-        Ok(()) => return Ok((client, endpoint)),
-        Err(err) => region_of(&err)
-            .ok_or_else(|| anyhow!(err).context("failed to extract bucket region"))?,
-    };
-    Ok(loaded.client_in(bucket_region, &said, opts.force_path_style))
+    let settings = opts.settings(said.clone());
+    let loaded = load(&settings.region, None, &Access::of(opts)).await?;
+    let (mut client, mut endpoint) = loaded.client(&said, opts.force_path_style);
+    if let Err(err) = head(&client, bucket, retrier).await {
+        let named = region_of(&err)
+            .and_then(|region| loaded.client_in(region, &said, opts.force_path_style));
+        (client, endpoint) = named.ok_or_else(|| {
+            let mut words = "failed to find the bucket's region".to_owned();
+            if let Some(asked_in) = loaded.asked().asked_in() {
+                words += &format!(", {asked_in}");
+            }
+            anyhow!(err).context(words)
+        })?;
+    }
+    let opened = bucket::Bucket::new(client, retrier.clone(), bucket.to_owned(), endpoint);
+    Ok((
+        opened.with_page_size(opts.page_size),
+        loaded.asked().clone(),
+    ))
 }
 
 async fn head(
@@ -244,10 +266,9 @@ async fn head(
 }
 
 /// Where S3 said the bucket is, as it refused the request.
-fn region_of(err: &RetryError<HeadBucketError>) -> Option<Region> {
+fn region_of(err: &RetryError<HeadBucketError>) -> Option<&str> {
     let answer = err.sdk_error().raw_response()?;
-    let region = answer.headers().get("x-amz-bucket-region")?;
-    Some(Region::new(region.to_owned()))
+    answer.headers().get("x-amz-bucket-region")
 }
 
 /// What the start screen connects to.
@@ -259,6 +280,9 @@ pub(crate) struct Wanted {
     pub(crate) settings: Settings,
     /// Where the log says that a picked search was. It is only compared.
     pub(crate) was_at: Option<Place>,
+    /// The region that the same search ran in, while it counts: it is asked if
+    /// the settings say none.
+    pub(crate) ran_in: Option<String>,
 }
 
 /// The most that the start screen retries a request: a person is there to try
@@ -283,18 +307,23 @@ pub(crate) async fn checked(
     log: Option<PathBuf>,
     retrier: retry::Retrier,
     before_helper: impl Future<Output = ()>,
-) -> Result<Connected, Refusal> {
+) -> Result<Connected, Refused> {
     let Wanted {
         arg,
         access,
         settings,
         was_at,
+        ran_in,
     } = wanted;
     let opts = opts.with(&settings);
-    let prepared = prepared(&settings, &access).await?;
+    let prepared = prepared(&settings, ran_in.as_deref(), &access).await?;
     let may_open = prepared.may_open(&arg.bucket, was_at.as_ref())?;
     let passed = may_open.pass(before_helper).await;
     let (client, endpoint) = passed.client();
+    let refused_for = |why| Refused {
+        why,
+        asked: Some(passed.asked().clone()),
+    };
 
     let few = retrier.with_retries_at_most(START_RETRIES, START_PATIENCE);
     let bucket_of = |client, endpoint, retrier: &retry::Retrier| {
@@ -303,8 +332,10 @@ pub(crate) async fn checked(
     };
     let Err(refused) = head(&client, &arg.bucket, &few).await else {
         let bucket = bucket_of(client, endpoint, &retrier);
-        let endpoint = settings.endpoint;
-        return Ok(Connected::new(bucket, arg, access, endpoint, opts, log));
+        let (endpoint, asked) = (settings.endpoint, passed.asked().clone());
+        return Ok(Connected::new(
+            bucket, arg, access, endpoint, asked, opts, log,
+        ));
     };
     debug!("the bucket was refused: {refused}");
     // An answer to a `HEAD` has no code, so what it says can't be told.
@@ -313,20 +344,19 @@ pub(crate) async fn checked(
         Some(Ok(matcher)) => matcher.literal_lead().as_str(),
         Some(Err(_)) | None => "",
     };
-    let asked = Asked {
+    let request = Request {
         bucket: &arg.bucket,
         uri: format!("s3://{}/{lead}", arg.bucket),
         access: &access,
+        sso: passed.sso(),
         endpoint: passed.origin(),
         bucket_in_host: passed.bucket_in_host(),
     };
     if !refused.was_refused() {
-        return Err(Refusal::of(&refused, &asked));
+        return Err(refused_for(Refusal::of(&refused, &request)));
     }
-    let (client, endpoint) = match region_of(&refused) {
-        Some(region) => passed.client_in(region),
-        None => (client, endpoint),
-    };
+    let named = region_of(&refused).and_then(|region| passed.client_in(region));
+    let (client, endpoint) = named.unwrap_or((client, endpoint));
     let first = PageRequest {
         prefix: lead.to_owned(),
         delimiter: Some(opts.delimiter.to_string()),
@@ -339,8 +369,8 @@ pub(crate) async fn checked(
     if let Err(err) = listed {
         debug!("a listing of it was refused: {err}");
         let refusal = match &err {
-            PageError::List(err) => Refusal::of(err, &asked),
-            PageError::Head(err) => Refusal::of(err, &asked),
+            PageError::List(err) => Refusal::of(err, &request),
+            PageError::Head(err) => Refusal::of(err, &request),
             PageError::Fake(detail) => Refusal::Other {
                 bucket: arg.bucket.clone(),
                 detail: detail.clone(),
@@ -353,12 +383,14 @@ pub(crate) async fn checked(
             Some(Err(_)) => false,
         };
         if asks_for_lead || !matches!(refusal, Refusal::NotAllowed { .. }) {
-            return Err(refusal);
+            return Err(refused_for(refusal));
         }
     }
     let bucket = bucket_of(client, endpoint, &retrier);
-    let endpoint = settings.endpoint;
-    Ok(Connected::new(bucket, arg, access, endpoint, opts, log))
+    let (endpoint, asked) = (settings.endpoint, passed.asked().clone());
+    Ok(Connected::new(
+        bucket, arg, access, endpoint, asked, opts, log,
+    ))
 }
 
 #[cfg(test)]

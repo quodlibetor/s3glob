@@ -172,7 +172,9 @@ async fn a_silent_role_of_a_child() {
     std::fs::write(home.join(".aws/config"), profile).unwrap();
     let asks = async {
         let opts = options(&["--max-retries", "0"]);
-        let loaded = load(PLAIN_REGION, &Access::Usual).await.unwrap();
+        let loaded = load(&RegionSaid::AsFound, None, &Access::Usual)
+            .await
+            .unwrap();
         let endpoint = Endpoint::Typed(TypedUrl::of(&server.url()));
         let (client, _) = loaded.client(&endpoint, true);
         head(&client, "bkt", &new_retrier(&opts).unwrap()).await
@@ -218,6 +220,7 @@ async fn silence_of_a_child() {
                 ..Settings::plain()
             },
             was_at: None,
+            ran_in: None,
         };
         let retrier = new_retrier(&opts(retries)).unwrap();
         checked(opts(retries), wanted, None, retrier, async {})
@@ -226,7 +229,9 @@ async fn silence_of_a_child() {
     // The first request of every command, and the start screen's, which has
     // retries left.
     let server = Quiet::new(|_| Says::Only("")).await;
-    let loaded = load(PLAIN_REGION, &Access::Usual).await.unwrap();
+    let loaded = load(&RegionSaid::AsFound, None, &Access::Usual)
+        .await
+        .unwrap();
     let bucket_of = |server: &Quiet| {
         let typed = Endpoint::Typed(TypedUrl::of(&server.url()));
         let (client, _) = loaded.client(&typed, true);

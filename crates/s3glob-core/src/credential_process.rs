@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use aws_config::SdkConfig;
-use aws_config::profile::ProfileSet;
+use aws_config::profile::{Profile, ProfileSet};
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{
@@ -140,21 +140,18 @@ fn guard_for(config: SdkConfig, helper: Helper) -> SdkConfig {
 /// Whether the selected profile, or one that it takes its credentials from,
 /// has a `credential_process`.
 fn names_a_helper(profiles: &ProfileSet) -> bool {
+    credential_profiles(profiles).any(|profile| profile.get("credential_process").is_some())
+}
+
+/// The selected profile and those that it takes its credentials from, each
+/// once, as far as they are there.
+pub(crate) fn credential_profiles(profiles: &ProfileSet) -> impl Iterator<Item = &Profile> {
     let mut seen = HashSet::new();
-    let mut name = profiles.selected_profile();
-    while seen.insert(name) {
-        let Some(profile) = profiles.get_profile(name) else {
-            return false;
-        };
-        if profile.get("credential_process").is_some() {
-            return true;
-        }
-        let Some(source) = profile.get("source_profile") else {
-            return false;
-        };
-        name = source;
-    }
-    false
+    let first = profiles.get_profile(profiles.selected_profile());
+    let chain = std::iter::successors(first, |profile| {
+        profiles.get_profile(profile.get("source_profile")?)
+    });
+    chain.take_while(move |profile| seen.insert(profile.name()))
 }
 
 /// The SDK's chain, with the errors of a helper in words that quote nothing.

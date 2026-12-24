@@ -24,7 +24,7 @@ pub(crate) struct Settings {
     pub(crate) endpoint: Endpoint,
     /// Whether the bucket goes in the path, and not in the host name.
     pub(crate) path_style: bool,
-    pub(crate) region: String,
+    pub(crate) region: RegionSaid,
     pub(crate) delimiter: char,
     /// Whether `?` and `[!a]` match the delimiter.
     pub(crate) cross_delim: bool,
@@ -37,11 +37,43 @@ impl Settings {
         Settings {
             endpoint: Endpoint::AsSet,
             path_style: false,
-            region: PLAIN_REGION.to_owned(),
+            region: RegionSaid::AsFound,
             delimiter: PLAIN_DELIMITER,
             cross_delim: true,
         }
     }
+}
+
+/// The region, as the flag or the field says it. What is asked then is
+/// `connect::Asked::of`'s to say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RegionSaid {
+    /// What the environment or the profile says, or else [`PLAIN_REGION`].
+    AsFound,
+    Said(String),
+}
+
+impl RegionSaid {
+    pub(crate) fn of(text: &str) -> Self {
+        match named(text) {
+            Some(region) => RegionSaid::Said(region.to_owned()),
+            None => RegionSaid::AsFound,
+        }
+    }
+
+    pub(crate) fn said(&self) -> Option<&str> {
+        match self {
+            RegionSaid::AsFound => None,
+            RegionSaid::Said(region) => Some(region),
+        }
+    }
+}
+
+/// The region that `text` names, whoever wrote it. Spaces around one don't
+/// count, and nothing but spaces is none.
+pub(crate) fn named(text: &str) -> Option<&str> {
+    let region = text.trim();
+    (!region.is_empty()).then_some(region)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,7 +171,7 @@ mod tests {
             let settings = Settings {
                 endpoint: Endpoint::Typed(typed.clone()),
                 path_style: true,
-                region: PLAIN_REGION.to_owned(),
+                region: RegionSaid::AsFound,
                 delimiter: PLAIN_DELIMITER,
                 cross_delim: true,
             };

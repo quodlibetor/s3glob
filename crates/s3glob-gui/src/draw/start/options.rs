@@ -218,7 +218,7 @@ fn text(start: &Start, field: Field, id: &'static str, look: &Look) -> Option<St
     let text_box = field.text_box()?;
     let paint = &look.paint;
     let style = Style {
-        empty: Some((status::field_empty(field), paint.colors.dim)),
+        empty: Some((status::field_empty(start, field).into(), paint.colors.dim)),
         ..paint.box_style()
     };
     let focused = start.has_keys(StartFocus::Field(field));
