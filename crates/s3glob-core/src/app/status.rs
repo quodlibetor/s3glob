@@ -26,10 +26,13 @@ use super::marks::MarkRefusal;
 use super::sheet::{self, PlannedSet, set_words};
 use super::state::{App, LimitShown, Over};
 use crate::retry::NO_ANSWER;
+use crate::run_control::Unfinished;
 use crate::session::history::RanAt;
 use crate::session::{Ended, HistoryEntry, ListedAt, Partial, RunState};
 
 mod start;
+
+use start::characters;
 
 pub(crate) use start::refusal_line;
 #[cfg(test)]
@@ -162,6 +165,13 @@ impl Asks {
 /// Why a query is incomplete, the first that applies.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Why {
+    /// S3 gave no answer for the first of these, and for so many `more`.
+    NoAnswer {
+        part: Part,
+        more: usize,
+        /// The messages of other failures.
+        errors: usize,
+    },
     /// Discovery stopped at the prefix limit.
     Limit,
     Failed {
@@ -170,6 +180,36 @@ pub(crate) enum Why {
     },
     /// Tasks panicked: what they lost, worded by `Lost`'s `Display`.
     Lost(String),
+}
+
+/// What of the bucket is missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Part {
+    /// All that a glob like `*` asks for first.
+    Bucket,
+    /// A prefix or a key, or a whole URI of another bucket's.
+    Named(String),
+    /// The run can't say.
+    Unknown,
+}
+
+impl Part {
+    /// The first of `unfinished` in `bucket`, and how many more there are.
+    fn first(unfinished: &Unfinished, bucket: &str) -> (Self, usize) {
+        let Some((uri, more)) = unfinished.first() else {
+            return (Part::Unknown, 0);
+        };
+        let key = uri
+            .strip_prefix("s3://")
+            .and_then(|rest| rest.strip_prefix(bucket))
+            .and_then(|rest| rest.strip_prefix('/'));
+        let part = match key {
+            Some("") => Part::Bucket,
+            Some(key) => Part::Named(key.to_owned()),
+            None => Part::Named(uri.to_owned()),
+        };
+        (part, more)
+    }
 }
 
 /// The right side's age: of the rows shown.
@@ -224,8 +264,19 @@ fn query_state(app: &App) -> QueryState {
         PhaseView::Ended { matched, outcome } => match outcome {
             Outcome::Complete => QueryState::Complete { matched },
             Outcome::Cancelled => QueryState::Cancelled { matched },
-            Outcome::Incomplete { messages, lost } => {
-                let why = if view.limit_hit() {
+            Outcome::Incomplete {
+                messages,
+                lost,
+                unfinished,
+            } => {
+                let why = if let Some(unfinished) = unfinished {
+                    let (part, more) = Part::first(unfinished, &app.bucket);
+                    Why::NoAnswer {
+                        part,
+                        more,
+                        errors: messages.len(),
+                    }
+                } else if view.limit_hit() {
                     Why::Limit
                 } else if let Some(first) = messages.first() {
                     Why::Failed {
@@ -451,7 +502,7 @@ fn in_unit_of(bytes: u64, of: u64) -> (String, String) {
 
 /// One part of a download's words, in the order they are drawn. What can be
 /// left out, or cut, when they don't fit is told apart.
-enum Part {
+enum Piece {
     /// Never cut.
     Fixed(String),
     Prefixes(String),
@@ -461,9 +512,9 @@ enum Part {
     To(String),
 }
 
-fn to_part(to: &std::path::Path, fit: &dyn Fit) -> Part {
+fn to_part(to: &std::path::Path, fit: &dyn Fit) -> Piece {
     let to = fit.symbols(&to.to_string_lossy()).concat();
-    Part::To(format!("to {to}"))
+    Piece::To(format!("to {to}"))
 }
 
 fn prefixes_left_out(total: Matched) -> Option<String> {
@@ -518,12 +569,12 @@ fn download_words(download: &EntryDownload, fit: &dyn Fit, width: usize) -> Stri
             to,
         } => {
             let files = files_of(*files, *total, *growing, "");
-            parts.push(Part::Fixed(format!("downloading {files}")));
+            parts.push(Piece::Fixed(format!("downloading {files}")));
             if *growing {
-                parts.push(Part::Fixed("still listing".to_owned()));
+                parts.push(Piece::Fixed("still listing".to_owned()));
             }
-            parts.extend(prefixes_left_out(*total).map(Part::Prefixes));
-            parts.push(Part::Sizes(bytes_of(*received, *total, *growing)));
+            parts.extend(prefixes_left_out(*total).map(Piece::Prefixes));
+            parts.push(Piece::Sizes(bytes_of(*received, *total, *growing)));
             parts.extend(to.as_deref().map(|to| to_part(to, fit)));
         }
         EntryDownload::Ended {
@@ -558,30 +609,32 @@ fn download_words(download: &EntryDownload, fit: &dyn Fit, width: usize) -> Stri
                     _,
                 ) => format!("saved {}", files_of(*files, *total, false, kind)),
             };
-            parts.push(Part::Fixed(count));
-            parts.extend(set_part(*set).map(|set| Part::Fixed(set.to_owned())));
-            parts.extend(prefixes_left_out(*total).map(Part::Prefixes));
+            parts.push(Piece::Fixed(count));
+            parts.extend(set_part(*set).map(|set| Piece::Fixed(set.to_owned())));
+            parts.extend(prefixes_left_out(*total).map(Piece::Prefixes));
             let error = || fit.symbols(first_error.as_deref().unwrap_or_default());
             match outcome {
                 DownloadOutcome::Saved => {
-                    parts.push(Part::Sizes(SizeFormatter::new(*bytes, DECIMAL).to_string()));
+                    parts.push(Piece::Sizes(
+                        SizeFormatter::new(*bytes, DECIMAL).to_string(),
+                    ));
                 }
                 DownloadOutcome::SomeFailed if *failed > 0 => {
-                    parts.push(Part::Message(format!("{failed} failed"), error()));
+                    parts.push(Piece::Message(format!("{failed} failed"), error()));
                 }
                 // What it lost says why.
                 DownloadOutcome::SomeFailed => {}
                 DownloadOutcome::StoppedAtFailure => {
-                    parts.push(Part::Message("--fail-fast".to_owned(), error()));
+                    parts.push(Piece::Message("--fail-fast".to_owned(), error()));
                 }
                 DownloadOutcome::NoAnswer => {
-                    parts.push(Part::Message(NO_ANSWER.to_owned(), error()));
+                    parts.push(Piece::Message(NO_ANSWER.to_owned(), error()));
                 }
-                DownloadOutcome::Cancelled => parts.push(Part::Fixed("cancelled".to_owned())),
+                DownloadOutcome::Cancelled => parts.push(Piece::Fixed("cancelled".to_owned())),
             }
             if let Some(first) = lost.first() {
                 let heading = format!("{} lost", lost.len());
-                parts.push(Part::Message(heading, fit.symbols(&first.to_string())));
+                parts.push(Piece::Message(heading, fit.symbols(&first.to_string())));
             }
             parts.extend(to.as_deref().map(|to| to_part(to, fit)));
         }
@@ -592,19 +645,19 @@ fn download_words(download: &EntryDownload, fit: &dyn Fit, width: usize) -> Stri
 /// The parts joined, at most `width` wide if they can be. The
 /// destination goes first, then the sizes, then the ends of the messages,
 /// then the prefixes left out.
-fn fitted(mut parts: Vec<Part>, fit: &dyn Fit, width: usize) -> String {
-    let too_wide = |parts: &[Part]| fit.width(&joined(parts, None)) > width;
+fn fitted(mut parts: Vec<Piece>, fit: &dyn Fit, width: usize) -> String {
+    let too_wide = |parts: &[Piece]| fit.width(&joined(parts, None)) > width;
     if too_wide(&parts) {
-        parts.retain(|part| !matches!(part, Part::To(_)));
+        parts.retain(|part| !matches!(part, Piece::To(_)));
     }
     if too_wide(&parts) {
-        parts.retain(|part| !matches!(part, Part::Sizes(_)));
+        parts.retain(|part| !matches!(part, Piece::Sizes(_)));
     }
     if !too_wide(&parts) {
         return joined(&parts, None);
     }
     if fit.width(&joined(&parts, Some(0))) > width {
-        parts.retain(|part| !matches!(part, Part::Prefixes(_)));
+        parts.retain(|part| !matches!(part, Piece::Prefixes(_)));
     }
     // The most of each message that fits, all cut at the same length.
     (0..width)
@@ -616,15 +669,16 @@ fn fitted(mut parts: Vec<Part>, fit: &dyn Fit, width: usize) -> String {
 
 /// The parts joined, each message cut to `kept` of its symbols; 0 leaves its
 /// heading alone.
-fn joined(parts: &[Part], kept: Option<usize>) -> String {
+fn joined(parts: &[Piece], kept: Option<usize>) -> String {
     let words: Vec<String> = parts
         .iter()
         .map(|part| match part {
-            Part::Fixed(words) | Part::Prefixes(words) | Part::Sizes(words) | Part::To(words) => {
-                words.clone()
-            }
-            Part::Message(heading, _) if kept == Some(0) => heading.clone(),
-            Part::Message(heading, text) => match kept {
+            Piece::Fixed(words)
+            | Piece::Prefixes(words)
+            | Piece::Sizes(words)
+            | Piece::To(words) => words.clone(),
+            Piece::Message(heading, _) if kept == Some(0) => heading.clone(),
+            Piece::Message(heading, text) => match kept {
                 Some(kept) if kept < text.len() => {
                     format!("{heading}: {}{HIDDEN}", text[..kept].concat())
                 }
@@ -744,7 +798,7 @@ pub fn words(line: &StatusLine, fit: &dyn Fit, width: usize) -> StatusWords {
         age,
     } = line;
     let mut tone = Tone::Plain;
-    let left = match state {
+    let left: Left<'_> = match state {
         QueryState::Asked(asks) => {
             let parts = question_words(*asks).parts();
             let words: Vec<String> = parts.into_iter().map(|(words, _)| words).collect();
@@ -754,8 +808,8 @@ pub fn words(line: &StatusLine, fit: &dyn Fit, width: usize) -> StatusWords {
             let words = download_words(download, fit, width);
             return StatusWords::alone(words, entry_tone(Some(download)));
         }
-        QueryState::Prompt => "type a glob".to_owned(),
-        QueryState::Typing => "…".to_owned(),
+        QueryState::Prompt => Left::Cut("type a glob".to_owned()),
+        QueryState::Typing => Left::Cut("…".to_owned()),
         QueryState::Listing {
             matched,
             failures,
@@ -768,31 +822,37 @@ pub fn words(line: &StatusLine, fit: &dyn Fit, width: usize) -> StatusWords {
             if *limit {
                 s.push_str(" · prefix limit");
             }
-            s
+            Left::Cut(s)
         }
-        QueryState::Complete { matched } => count_and_size(*matched),
+        QueryState::Complete { matched } => Left::Cut(count_and_size(*matched)),
         QueryState::Incomplete { matched, why } => {
-            let why = match why {
-                Why::Limit => "prefix limit".to_owned(),
-                Why::Failed { count, first } => format!("{}: {first}", errors(*count)),
-                Why::Lost(lost) => format!("a listing task failed: {lost}"),
+            let cut = |why: String| {
+                let incomplete = state_word(RowsState::Incomplete);
+                Left::Cut(format!(
+                    "{} · {incomplete} · {why}",
+                    count_and_size(*matched)
+                ))
             };
-            format!(
-                "{} · {} · {why}",
-                count_and_size(*matched),
-                state_word(RowsState::Incomplete)
-            )
+            match why {
+                Why::NoAnswer { part, more, errors } => Left::Missing(Missing {
+                    matched: *matched,
+                    part,
+                    more: *more,
+                    errors: *errors,
+                }),
+                Why::Limit => cut("prefix limit".to_owned()),
+                Why::Failed { count, first } => cut(format!("{}: {first}", errors(*count))),
+                Why::Lost(lost) => cut(format!("a listing task failed: {lost}")),
+            }
         }
-        QueryState::Cancelled { matched } => {
-            format!(
-                "{} · {}",
-                count_and_size(*matched),
-                state_word(RowsState::Cancelled)
-            )
-        }
+        QueryState::Cancelled { matched } => Left::Cut(format!(
+            "{} · {}",
+            count_and_size(*matched),
+            state_word(RowsState::Cancelled)
+        )),
         QueryState::ParseError { message } => {
             tone = Tone::Alert;
-            parse_error_words(message)
+            Left::Cut(parse_error_words(message))
         }
     };
     let cache = SizeFormatter::new(*cache_bytes as u64, DECIMAL);
@@ -803,9 +863,9 @@ pub fn words(line: &StatusLine, fit: &dyn Fit, width: usize) -> StatusWords {
             Some(_) => format!(" · {words}"),
             None => words,
         };
-        news.iter().cloned().chain([Said::plain(words)]).collect()
+        (news.iter().cloned().chain([Said::plain(words)])).collect::<Vec<_>>()
     };
-    // What the left says comes first: the least of the right goes for it.
+    // What the left says comes first: the cache and the age go for it.
     let gap = if news.is_some() { NEWS_GAP } else { GAP };
     let room = |right: &[Said]| {
         let right: usize = right.iter().map(|said| fit.width(&said.words)).sum();
@@ -816,17 +876,115 @@ pub fn words(line: &StatusLine, fit: &dyn Fit, width: usize) -> StatusWords {
         };
         width.saturating_sub(taken)
     };
-    let mut right: Vec<Said> = after_news(format!("cache {cache} · {age}"));
-    if fit.width(&left) > room(&right) {
-        right = after_news(age);
-    }
-    if fit.width(&left) > room(&right) {
-        right = news.into_iter().collect();
-    }
+    let only_news: Vec<Said> = news.iter().cloned().collect();
+    let Some(left) = left.within(fit, room(&only_news)) else {
+        let left = first_line(&left.at_most(fit, width), fit, width);
+        return StatusWords::alone(left, tone);
+    };
+    let more = [
+        after_news(format!("cache {cache} · {age}")),
+        after_news(age),
+    ];
+    let right = (more.into_iter())
+        .find(|right| fit.width(&left) <= room(right))
+        .unwrap_or(only_news);
     let left = first_line(&left, fit, room(&right));
     StatusWords {
         left: Said { words: left, tone },
         right,
+    }
+}
+
+/// The left side, and what gives way when it doesn't fit.
+enum Left<'a> {
+    /// Its end.
+    Cut(String),
+    Missing(Missing<'a>),
+}
+
+impl Left<'_> {
+    /// The most of it for `room`; `None` if the news has to go for it.
+    fn within(&self, fit: &dyn Fit, room: usize) -> Option<String> {
+        match self {
+            Left::Cut(words) => Some(words.clone()),
+            Left::Missing(missing) => missing.within(fit, room),
+        }
+    }
+
+    /// The least of it, for a line that has nothing else.
+    fn at_most(&self, fit: &dyn Fit, width: usize) -> String {
+        self.within(fit, width).unwrap_or_else(|| match self {
+            Left::Cut(words) => words.clone(),
+            Left::Missing(missing) => missing.least(fit, width),
+        })
+    }
+}
+
+/// The end of a search that got no answer for a part of the bucket.
+struct Missing<'a> {
+    matched: Matched,
+    part: &'a Part,
+    more: usize,
+    errors: usize,
+}
+
+/// How many characters a missing part's name keeps while news stands beside it.
+const LEAST_OF_A_NAME: usize = 20;
+
+impl Missing<'_> {
+    /// First the size goes, then the other errors, then the name's middle.
+    fn within(&self, fit: &dyn Fit, room: usize) -> Option<String> {
+        let name = self.name(fit);
+        let (sized, count) = (count_and_size(self.matched), count(self.matched.total()));
+        let errors = (self.errors > 0).then_some(self.errors);
+        let whole = [
+            self.with(&sized, &name, errors),
+            self.with(&count, &name, errors),
+            self.with(&count, &name, None),
+        ];
+        if let Some(words) = whole.into_iter().find(|words| fit.width(words) <= room) {
+            return Some(words);
+        }
+        let least = characters(fit, LEAST_OF_A_NAME).min(fit.width(&name));
+        let left = self.room_for_name(fit, room);
+        (left >= least).then(|| self.least(fit, room))
+    }
+
+    /// Without the size and the errors, and the name cut to what is left.
+    fn least(&self, fit: &dyn Fit, room: usize) -> String {
+        let name = middle_cut(&self.name(fit), fit, self.room_for_name(fit, room));
+        self.with(&count(self.matched.total()), &name, None)
+    }
+
+    fn room_for_name(&self, fit: &dyn Fit, room: usize) -> usize {
+        let rest = self.with(&count(self.matched.total()), "", None);
+        room.saturating_sub(fit.width(&rest))
+    }
+
+    /// As the app draws it: a key can hold anything.
+    fn name(&self, fit: &dyn Fit) -> String {
+        match self.part {
+            Part::Bucket => "the bucket".to_owned(),
+            Part::Named(name) => fit.symbols(name).concat(),
+            Part::Unknown => String::new(),
+        }
+    }
+
+    fn with(&self, count: &str, name: &str, errors: Option<usize>) -> String {
+        let incomplete = state_word(RowsState::Incomplete);
+        let mut words = match self.part {
+            Part::Unknown => format!("{count} · {incomplete} · {NO_ANSWER}"),
+            Part::Bucket | Part::Named(_) => {
+                format!("{count} · {incomplete} · no answer for {name}")
+            }
+        };
+        if self.more > 0 {
+            words.push_str(&format!(" and {} more", self.more));
+        }
+        if let Some(count) = errors {
+            words.push_str(&format!(" · {}", self::errors(count)));
+        }
+        words
     }
 }
 
@@ -1313,6 +1471,115 @@ mod tests {
             prefixes,
             bytes: if objects == 0 { 0 } else { 1_500_000 },
         }
+    }
+
+    #[test]
+    fn an_unanswered_part_is_named_at_eighty_columns() {
+        let first = |uris: &[&str]| Part::first(&Unfinished::sample(uris), "team");
+        let line = |part: &(Part, usize), errors, news, width| {
+            let (part, more) = (part.0.clone(), part.1);
+            let line = StatusLine {
+                state: QueryState::Incomplete {
+                    matched: Matched {
+                        objects: 1204,
+                        prefixes: 0,
+                        bytes: 142_800_000,
+                    },
+                    why: Why::NoAnswer { part, more, errors },
+                },
+                news,
+                cache_bytes: 1_200_000,
+                age: Age::Listed(Duration::ZERO),
+            };
+            let said = ends(words(&line, &Chars(1), width));
+            assert_eq!(ends(words(&line, &Chars(9), 9 * width)), said, "{width}");
+            let gap = if said.1.is_empty() { 0 } else { 1 };
+            let whole = Chars(1).width(&said.0) + gap + Chars(1).width(&said.1);
+            assert!(whole <= width, "{said:?}");
+            said
+        };
+        let news = Some(News::NotSaved {
+            missing: 2,
+            total: matched(42, 0),
+        });
+        let four = first(&[
+            "s3://team/logs/b/",
+            "s3://team/logs/api/",
+            "s3://team/x/",
+            "s3://team/y/",
+        ]);
+        let start = "1204 matches · 142.80 MB · incomplete";
+        let few = "1204 matches · incomplete";
+        let (left, right) = line(&four, 0, None, 78);
+        assert_eq!(
+            left,
+            format!("{start} · no answer for logs/api/ and 3 more")
+        );
+        assert_eq!(right, "");
+        let (left, _) = line(&four, 2, None, 200);
+        assert!(left.ends_with(" and 3 more · 2 listing errors"), "{left}");
+        // The size goes, then the errors.
+        let (left, _) = line(&four, 2, None, 90);
+        let sizeless = format!("{few} · no answer for logs/api/ and 3 more");
+        assert_eq!(left, format!("{sizeless} · 2 listing errors"));
+        assert_eq!(line(&four, 2, None, 78).0, sizeless);
+        // Then the news, unless a long name can be cut for it.
+        let not_saved = "2 of 42 files not saved";
+        let (left, right) = line(&four, 0, news, 78);
+        // What the news leaves is room for the size.
+        assert_eq!(
+            left,
+            format!("{start} · no answer for logs/api/ and 3 more")
+        );
+        assert_eq!(right, "");
+        let one = first(&["s3://team/logs/2026-12-24/api/errors/"]);
+        let (left, right) = line(&one, 0, news, 90);
+        assert_eq!(
+            left,
+            format!("{few} · no answer for logs/2026-…api/errors/")
+        );
+        assert_eq!(right, not_saved);
+        assert_eq!(
+            line(&one, 0, news, 78),
+            (
+                format!("{few} · no answer for logs/2026-12-24/api/errors/"),
+                String::new()
+            )
+        );
+        // Of a name with no room the middle goes, and never the number after it.
+        let long = format!("s3://team/{}/z", "a".repeat(300));
+        let long = first(&[&long, "s3://team/zz/"]);
+        let (left, _) = line(&long, 0, None, 78);
+        assert!(left.ends_with("a/z and 1 more"), "{left}");
+        assert_eq!(Chars(1).width(&left), 78);
+        // The bucket itself, another's, a name that would draw, and none.
+        for (uri, want) in [
+            ("s3://team/", "the bucket"),
+            ("s3://teams/a", "s3://teams/a"),
+        ] {
+            let (left, _) = line(&first(&[uri]), 0, None, 78);
+            assert_eq!(left, format!("{start} · no answer for {want}"));
+        }
+        struct Marks;
+        impl Fit for Marks {
+            fn width(&self, text: &str) -> usize {
+                Chars(1).width(text)
+            }
+            fn symbols(&self, text: &str) -> Vec<String> {
+                Chars(1).symbols(&text.replace('\n', "\u{fffd}"))
+            }
+        }
+        let (part, more) = first(&["s3://team/a\nb"]);
+        let missing = Missing {
+            matched: matched(0, 0),
+            part: &part,
+            more,
+            errors: 0,
+        };
+        let drawn = missing.within(&Marks, 78).unwrap();
+        assert!(drawn.ends_with(" for a\u{fffd}b"), "{drawn:?}");
+        let (left, _) = line(&first(&[]), 0, None, 78);
+        assert_eq!(left, format!("{start} · {NO_ANSWER}"));
     }
 
     #[test]

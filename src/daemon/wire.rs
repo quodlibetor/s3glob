@@ -225,10 +225,14 @@ impl Reply {
             TerminalStatus::Failed(Failure::Incomplete {
                 messages,
                 lost,
+                unfinished,
                 limit,
                 report,
             }) => Status::Failed(WireFailure::Incomplete {
-                messages,
+                messages: messages
+                    .into_iter()
+                    .chain(unfinished.map(|parts| parts.to_string()))
+                    .collect(),
                 lost: lost.iter().map(WireLost::from).collect(),
                 limit: limit.as_ref().map(Limit::from),
                 served: Served::from(&report),

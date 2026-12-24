@@ -290,6 +290,7 @@ fn a_restart(before: &[usize], steps: &[Do]) -> Result<(), TestCaseError> {
                     EndAs::Failed => recorder.end(&RunOutcome::Incomplete {
                         messages: Vec::new(),
                         lost: Vec::new(),
+                        unfinished: None,
                     }),
                     EndAs::Dropped => drop(recorder),
                 }

@@ -801,7 +801,7 @@ pub(crate) fn words_of(refused: &Refused, width: usize) -> Vec<String> {
 }
 
 /// How wide so many characters are.
-fn characters(fit: &dyn Fit, count: usize) -> usize {
+pub(super) fn characters(fit: &dyn Fit, count: usize) -> usize {
     fit.width(&"0".repeat(count))
 }
 

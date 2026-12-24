@@ -1589,6 +1589,7 @@ fn finished_cases(status: &TerminalStatus) -> Vec<Case> {
         TerminalStatus::Failed(Failure::Incomplete {
             messages: _,
             lost: _,
+            unfinished: _,
             limit: _,
             report: _,
         }) => Case::FinishedCurrentIncomplete,
@@ -1672,6 +1673,7 @@ fn sample_inputs() -> Vec<Input> {
         finished(TerminalStatus::Failed(Failure::Incomplete {
             messages: Vec::new(),
             lost: vec![Lost::Query],
+            unfinished: None,
             limit: None,
             report: report(),
         })),

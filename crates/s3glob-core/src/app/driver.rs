@@ -43,7 +43,7 @@ use crate::listing::PageSource;
 use crate::object::S3Object;
 use crate::options::pattern_text;
 use crate::query_log::{self, Place, QueryLog};
-use crate::run_control::{ErrorPolicy, Lost, RunControl};
+use crate::run_control::{ErrorPolicy, Lost, RunControl, Unfinished};
 use crate::session::history::{EntryId, Past};
 use crate::session::{
     Failure, HistoryEntry, ListedAt, QueryEvent, QueryHandle, Session, SessionOptions,
@@ -243,6 +243,8 @@ pub enum Outcome {
     Incomplete {
         messages: Vec<String>,
         lost: Vec<Lost>,
+        /// What S3 gave no answer for, if the query gave up for that.
+        unfinished: Option<Unfinished>,
     },
     Cancelled,
     ParseError {
@@ -2396,11 +2398,16 @@ fn outcome_of(status: TerminalStatus) -> (Outcome, Option<ListedAt>) {
         TerminalStatus::Failed(Failure::Incomplete {
             messages,
             lost,
+            unfinished,
             // Its `LimitReached` event put the control in the query's phase.
             limit: _,
             report,
         }) => (
-            Outcome::Incomplete { messages, lost },
+            Outcome::Incomplete {
+                messages,
+                lost,
+                unfinished,
+            },
             report.oldest_listed_at(),
         ),
     }

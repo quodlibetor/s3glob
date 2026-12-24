@@ -28,7 +28,7 @@ use crate::listing::{
     BucketIdentity, Direct, DirectPages, FirstPage, ListingSource, Page, PageSource, PageStream,
 };
 use crate::object::S3Object;
-use crate::run_control::{ErrorPolicy, Lost, RunControl, RunEnd, StopCause};
+use crate::run_control::{ErrorPolicy, Lost, RunControl, RunEnd, StopCause, Unfinished};
 use crate::spawn::spawn_until_cancelled;
 pub use history::{Ended, HistoryEntry, Partial, RunState};
 use history::{History, Log, Past, Recorder};
@@ -823,14 +823,17 @@ impl RunningQuery {
         match outcome {
             RunOutcome::Completed => TerminalStatus::Completed { report },
             RunOutcome::Cancelled => TerminalStatus::Cancelled { report },
-            RunOutcome::Incomplete { messages, lost } => {
-                TerminalStatus::Failed(Failure::Incomplete {
-                    messages,
-                    lost,
-                    limit,
-                    report,
-                })
-            }
+            RunOutcome::Incomplete {
+                messages,
+                lost,
+                unfinished,
+            } => TerminalStatus::Failed(Failure::Incomplete {
+                messages,
+                lost,
+                unfinished,
+                limit,
+                report,
+            }),
         }
     }
 }
@@ -861,6 +864,9 @@ pub enum Failure {
         /// What panicked tasks lost. A loss is not also worded into
         /// `messages`.
         lost: Vec<Lost>,
+        /// What S3 gave no answer for, of a run that gave up for that. It isn't
+        /// worded into `messages` either.
+        unfinished: Option<Unfinished>,
         /// The discovery limit the query stopped at, if it did.
         limit: Option<PrefixLimit>,
         report: CoverageReport,
@@ -876,6 +882,7 @@ enum RunOutcome {
     Incomplete {
         messages: Vec<String>,
         lost: Vec<Lost>,
+        unfinished: Option<Unfinished>,
     },
 }
 
@@ -884,19 +891,19 @@ enum RunOutcome {
 /// a defect, and `Cancelled` would hide it. Otherwise the first stop wins,
 /// so a cancel after a fail-fast stop leaves the query incomplete, and a
 /// fail-fast report after a cancel leaves it cancelled.
-fn terminal_status(end: RunEnd, mut messages: Vec<String>) -> RunOutcome {
-    if end.cause() == StopCause::NoAnswer {
-        messages.push(end.unfinished().to_string());
-    }
+fn terminal_status(end: RunEnd, messages: Vec<String>) -> RunOutcome {
+    let unfinished = (end.cause() == StopCause::NoAnswer).then(|| end.unfinished().clone());
     let (cause, lost) = end.into_parts();
-    if !lost.is_empty() {
-        return RunOutcome::Incomplete { messages, lost };
-    }
     match cause {
-        StopCause::Cancelled => RunOutcome::Cancelled,
-        StopCause::FailFast(_) | StopCause::NoAnswer => RunOutcome::Incomplete { messages, lost },
-        StopCause::None if messages.is_empty() => RunOutcome::Completed,
-        StopCause::None => RunOutcome::Incomplete { messages, lost },
+        StopCause::Cancelled if lost.is_empty() => RunOutcome::Cancelled,
+        StopCause::None if lost.is_empty() && messages.is_empty() => RunOutcome::Completed,
+        StopCause::Cancelled | StopCause::FailFast(_) | StopCause::NoAnswer | StopCause::None => {
+            RunOutcome::Incomplete {
+                messages,
+                lost,
+                unfinished,
+            }
+        }
     }
 }
 
@@ -1647,6 +1654,7 @@ mod tests {
                 == RunOutcome::Incomplete {
                     messages: Vec::new(),
                     lost: vec![Lost::Query],
+                    unfinished: None,
                 }
         );
     }
@@ -2083,6 +2091,7 @@ mod tests {
             RunState::of(&RunOutcome::Incomplete {
                 messages: Vec::new(),
                 lost: Vec::new(),
+                unfinished: None,
             }) == RunState::Incomplete(Partial::Failed)
         );
     }
@@ -2103,6 +2112,7 @@ mod tests {
             RunOutcome::Incomplete {
                 messages: _,
                 lost: _,
+                unfinished: _,
             } => OutcomeKind::Incomplete,
         }
     }
@@ -2227,6 +2237,7 @@ mod tests {
             RunOutcome::Incomplete {
                 messages: Vec::new(),
                 lost: Vec::new(),
+                unfinished: None,
             },
         ];
         let mut events = vec![

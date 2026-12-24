@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::cache::{PassThroughReason, Question, Recording, ServeMode};
+use crate::run_control::Unfinished;
 use crate::session::{CoverageReport, ListedAt};
 
 fn golden(reply: &Reply) -> Value {
@@ -196,6 +197,7 @@ fn incomplete_status_lists_every_loss_kind() {
                 Lost::PendingDownloads,
                 Lost::Query,
             ],
+            unfinished: Some(Unfinished::sample(&["s3://b/e/", "s3://b/f/"])),
             limit: Some(limit()),
             report: report(),
         }),
@@ -205,7 +207,7 @@ fn incomplete_status_lists_every_loss_kind() {
     check!(
         golden(&reply)
             == json!({"id": "q1", "kind": "status", "status": "failed", "failure": "incomplete",
-                "messages": ["m"],
+                "messages": ["m", "no answer for 3.5 min, listing s3://b/e/ and 1 more"],
                 "lost": [
                     {"lost": "subtree", "uri": "s3://b/a/", "message": "everything under s3://b/a/"},
                     {"lost": "candidate", "uri": "s3://b/c", "message": "s3://b/c as a key or a directory"},
@@ -221,6 +223,7 @@ fn incomplete_status_lists_every_loss_kind() {
         TerminalStatus::Failed(Failure::Incomplete {
             messages: vec![],
             lost: vec![],
+            unfinished: None,
             limit: None,
             report: CoverageReport::default(),
         }),

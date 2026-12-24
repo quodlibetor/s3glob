@@ -72,6 +72,7 @@ impl RunState {
             RunOutcome::Incomplete {
                 messages: _,
                 lost: _,
+                unfinished: _,
             } => RunState::Incomplete(Partial::Failed),
         }
     }

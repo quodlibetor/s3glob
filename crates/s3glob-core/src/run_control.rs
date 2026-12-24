@@ -106,10 +106,10 @@ pub struct RunEnd {
 impl std::fmt::Display for Unfinished {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(NO_ANSWER)?;
-        match (self.names.first(), self.count) {
-            (None, _) => Ok(()),
-            (Some(uri), 1) => write!(f, ", listing {uri}"),
-            (Some(uri), n) => write!(f, ", listing {uri} and {} more", n - 1),
+        match self.first() {
+            None => Ok(()),
+            Some((uri, 0)) => write!(f, ", listing {uri}"),
+            Some((uri, more)) => write!(f, ", listing {uri} and {more} more"),
         }
     }
 }
@@ -125,6 +125,15 @@ pub struct Unfinished {
 
 impl Unfinished {
     const NAMED: usize = 10;
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sample(uris: &[&str]) -> Self {
+        let mut unfinished = Unfinished::default();
+        for uri in uris {
+            unfinished.add(&Lost::Subtree((*uri).to_owned()));
+        }
+        unfinished
+    }
 
     fn add(&mut self, what: &Lost) {
         let uri = match what {
@@ -142,6 +151,12 @@ impl Unfinished {
         {
             self.names.pop_last();
         }
+    }
+
+    /// The first in order, and how many more there are.
+    pub(crate) fn first(&self) -> Option<(&str, usize)> {
+        let first = self.names.first()?;
+        Some((first, self.count - 1))
     }
 
     /// The first few, in order, and how many more there are.

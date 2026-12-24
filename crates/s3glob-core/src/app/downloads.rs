@@ -61,6 +61,7 @@ impl SetOf {
             Outcome::Incomplete {
                 messages: _,
                 lost: _,
+                unfinished: _,
             } => SetOf::Incomplete,
             Outcome::Cancelled => SetOf::ListingStopped,
             // Unreachable: a growing download has matches, and a glob that
