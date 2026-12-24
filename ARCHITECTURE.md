@@ -3959,11 +3959,11 @@ Input = Key { key: Key, held: Held, selected }     a key press
                                                    "… and N more" takes one of them
       | Close                                      the person closes the app's window
       | Other                                      an app event with no meaning here
-      | AnswerDue | Deadline | Finished | Past | Progress | Query | StreamEnded | Tick
+      | AnswerDue | Deadline | Finished | Past | Looked | Progress | Query | StreamEnded | Tick
 Held     = No | Yes | Unknown                     the first press, a repeat, or the app can't tell
 Selected = Nothing | InPane
-Target   = Pattern | Limit | Download | Row(RowRef) | Mark(RowRef) | Answer(AnswerRef)
-Flow     = Continue | Quit
+Target   = Pattern | Limit | Download | Row(RowRef) | Mark(RowRef) | Answer(AnswerRef) | Look | CloseLook
+Flow     = Continue | Quit | Scroll(Move)                 the last is a preview's text, which the app moves
 Key      = { code: KeyCode, modifiers: Modifiers }
 ```
 
@@ -3973,7 +3973,7 @@ one is `Row`.
 
 **The input is a key, not an intent.** What a key means depends on the
 focus, the text's cursor, the rows, whether the wheel has left the selected row
-off screen, the open sheet and the question asked.
+off screen, the open sheet or preview and the question asked.
 An app that sent intents would have to work that out, which is the copy this
 design is for avoiding. So `handle_key`, `handle_sheet_key`,
 `line_edit::request` and the hints stay in the core, over the core's own
@@ -3994,9 +3994,9 @@ among its arguments.
   takes away first (E2). The app owns that selection, and drops it itself.
 - `Press(Elsewhere)` ends a question and a refusal's words, wherever the left button went down
   (*The mouse*). The other buttons send nothing.
-- `Click`, `Wheel`, `ScrolledTo` and `Press` do nothing while the sheet is open, but on a
-  question's answers (*Questions, and what answers them*).
-  `App::takes_mouse()` is that rule: `apply` asks it, and so does an app before it
+- `Click`, `Wheel`, `ScrolledTo` and `Press` do nothing while the sheet or a preview is open, but
+  on what is in it (To in the sheet, Close in a preview), and on a question's answers
+  (*Questions, and what answers them*). `App::takes_mouse()` is that rule: `apply` asks it, and so does an app before it
   starts a selection of its own, as the TUI must (M19).
 - **A row is named by a `RowRef`**, which `App` hands out with each row and an
   app can't make: the query's id and an index, the shown marked list's id and an
@@ -4077,7 +4077,7 @@ is not one (below). The core decides the rest:
 | a box | takes the selection's place, or goes in at the cursor, as one undo step |
 | the limit | the same with its ASCII digits alone |
 | To, with the text that it opened with untouched | takes that text's place, as the first character typed does |
-| no box; or a bucket is being opened | nothing at all: a question stays, and so does what a line says |
+| no box, as while a preview is open; or a bucket is being opened | nothing at all: a question stays, and so does what a line says |
 
 - **A box is one line, so every line end of a paste, `\r` and `\n`, is dropped**, inside
   it and at its end. A key that was wrapped over two lines is whole again. Nothing else is
@@ -4174,7 +4174,7 @@ line is each app's own.
 ### The driver's loop
 
 **`Driver::poll_input(&mut self, cx) -> Poll<Input>` is the one place that
-orders the core's own events**: deadline, finishing, past queries, progress, query, tick,
+orders the core's own events**: deadline, finishing, past queries, a preview's answer, progress, query, tick,
 as *The event loop* gives them. `next_input` is `poll_fn` over it.
 
 The TUI's loop is a biased `select!` over `Stops`, the terminal, then
@@ -5752,8 +5752,8 @@ there is one bucket at a time, and no state in which two are half open.
   first, then Back, and the settings' words take what is left, cut as on the start screen. A name
   too long for the room beside Back is cut in its middle. On a terminal of fewer than 32 columns
   the name alone is there, and the key still works.
-- While the sheet is open neither the key, the button nor the menu does anything: Esc closes the
-  sheet first.
+- While the sheet or a preview is open neither the key, the button nor the menu does anything: Esc closes
+  that first.
 
 ```text
 ┏ Pattern ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌──────────┐
@@ -5859,9 +5859,9 @@ These rows continue *States*. *Open* has a `Driver`; *Leaving* waits for it to s
 
 | # | State | Event | Guard | Does | To |
 | --- | --- | --- | --- | --- | --- |
-| B1 | Open | Ctrl-O, a click on Back, the menu | no sheet; no download runs and nothing is marked | `Flow::Back(text)` | Leaving |
-| B2 | Open | the same | no sheet; a download runs or something is marked | asks `Leave` | Open |
-| B3 | Open | the same | the sheet is open | nothing | Open |
+| B1 | Open | Ctrl-O, a click on Back, the menu | no sheet or preview; no download runs and nothing is marked | `Flow::Back(text)` | Leaving |
+| B2 | Open | the same | no sheet or preview; a download runs or something is marked | asks `Leave` | Open |
+| B3 | Open | the same | the sheet or a preview is open | nothing | Open |
 | B4 | Open, `Leave` asked | `y`, or a click on Yes that counts | — | `Flow::Back(text)` | Leaving |
 | B5 | Open, `Leave` asked | Esc, `n`, a click on No | — | withdraws it, and nothing else | Open |
 | B6 | Open, `Leave` asked | Progress, once no download runs | nothing is marked | withdraws it | Open |
@@ -5942,7 +5942,7 @@ same `STOP_WAIT` and `LOG_WAIT`. A second call cancels nothing more, and waits f
 
 | Rule | Decider |
 | --- | --- |
-| Which key goes back, from where | `input::handle_key`, before the focus counts; `handle_sheet_key` has none. With a Mac's keymap none does: its menu has Cmd-O |
+| Which key goes back, from where | `input::handle_key`, before the focus counts; `handle_sheet_key` and `handle_look_key` have none. With a Mac's keymap none does: its menu has Cmd-O |
 | What is lost by going back, whether that asks, and when the question goes | `QueryView::at_stake() -> AtStake { downloads, marks }`, for `Driver::back_or_ask`, B6 and the words |
 | What answers the question | `input::answers` |
 | What closing a bucket stops, and what is waited for | `Driver::close` |
@@ -5962,7 +5962,7 @@ same `STOP_WAIT` and `LOG_WAIT`. A second call cancels nothing more, and waits f
 | What has come whole by the time the bucket has closed is not for the start screen, and what comes later is | `what_is_typed_for_a_bucket_is_not_for_the_start_screen`, with a thousand keys read before the bucket has closed; `each_key_goes_to_the_screen_it_was_typed_on`: text sent with Ctrl-O, and once the start screen is there; `a_long_paste_behind_ctrl_o_opens_nothing`: four kilobytes of lines as keys, then a key | keys for the closed bucket in the start screen's box, or a bucket that they open; one lost there |
 | At most one thing reads the terminal | *What holds it*, and `a_program_that_asks_has_the_terminal`, run after a way back too | a second reader for the bucket or the screen after it, which takes the helper's keys |
 | Back is where it is drawn, and lies over nothing that starts | `back_is_always_shown`; `a_click_on_back_goes_back`; `nothing_that_starts_lies_under_the_button`, for Back under Open; `nothing_that_starts_lies_under_back`, for what the start screen has there; the window's first has both | a double click on Open that goes back |
-| It is on the screen in every state but under the sheet, at every width that has the bucket's name | `back_is_always_shown`, in each app | settings' words that push it out |
+| It is on the screen in every state but under the sheet and a preview, at every width that has the bucket's name | `back_is_always_shown`, in each app | settings' words that push it out |
 | In a window every way back gives the start screen, filled in, with the keys, its title and the window's place; and what was held or half clicked for the bucket does nothing there | `going_back_shows_the_start_screen_filled_in`: by the button, the key and the Mac's menu, on each system, over a composition | a menu item that leaves out what is composed; the bucket's name in the title |
 | A bucket that was left keeps nothing in the window | `rounds_leave_nothing_behind`: ten rounds, the pages, boxes and start screens by weak handles, the tasks by the runtime's count | a page that a callback holds, and with it its subscriptions |
 | The tooltip names the key that the system has, and goes with the page | `the_tooltip_names_the_key_and_goes_with_the_bucket` | a Mac's window that names Ctrl-O |
@@ -6019,7 +6019,7 @@ feature adds crates.
 | --- | --- |
 | Which native event is which `Key` | `tui::keys::key`; the GUI's `keys::key` |
 | Which keystroke is the system's, and not the GUI's | the GUI's `keys::is_systems` |
-| Which control is drawn as having the keys | `App::has_keys`: none while the sheet has them |
+| Which control is drawn as having the keys | `App::has_keys`: none while the sheet or a preview has them |
 | Whether the arrows change the sheet's field, and so are drawn and hinted | `sheet::arrows_change`, for `hints` and, through `Sheet::arrows_change`, for both apps |
 | What the sheet's list of paths says in so many lines, and which end of a line is kept | `Plan::preview` and `PreviewLine` |
 | Which of a result's columns the GUI's pane has room for | `draw::Columns::in_width` |
@@ -6469,8 +6469,9 @@ row of the terminal's makes one.
 
 | Box | State | `Text` does |
 | --- | --- | --- |
-| Pattern | no sheet open | acts; a changed text arms the debounce, or clears when it is empty |
+| Pattern | no sheet or preview open | acts; a changed text arms the debounce, or clears when it is empty |
 | Pattern | a sheet open | nothing: the sheet is about the text in the box |
+| Pattern, Limit | a preview open | nothing: no box has the keys |
 | Limit | shown | keeps the digits of `Replace` and of `Paste`: `1,000` gives `1000` |
 | Limit | hidden | nothing |
 | To | the sheet open | acts |
@@ -6588,7 +6589,7 @@ Linux:
   Shift-Backspace apart from Backspace, so without its row a Backspace with Shift
   still held would be lost. The rest of the terminal's rows, its words, its `C-k` and
   its yank are its own.
-- Left out: `C-t`; `C-o`, which goes back to the start screen; `C-l` and `C-v`, which scroll; PageUp and PageDown;
+- Left out: `C-t`; `C-o`, which goes back to the start screen; `C-l`, which previews a file from the results; `C-v`, which scrolls; PageUp and PageDown;
   Insert, which overwrites in GTK; Ctrl-Shift-A and `C-\`, with which GTK
   deselects. In one line they have no use, or nobody looks for them.
 - **Left out for now**: on Linux, selecting text for the middle button to paste.
@@ -6941,7 +6942,7 @@ through the code `dl` runs on (*Downloading*).
 - The Download button sits to the right of the pattern box at the same
   height, so it adds no row. It is always a Download button, and
   opens the download sheet, which takes the results pane's area while it
-  is open (*Downloading*).
+  is open (*Downloading*). A preview of a file takes both lists' area (*Previewing a file*).
 - When the current query stopped at the prefix limit, the limit control
   sits between the two at the same height, `LIMIT_WIDTH` (22) columns
   wide (*The limit control*). The pattern box gives up the width: on 80
@@ -6963,7 +6964,7 @@ through the code `dl` runs on (*Downloading*).
   what a glob matches there: "s3://bucket · region garage" (*The options*). At the right
   end of the same border is "◂ Back: Ctrl-O", which a click goes back by
   (*Back from an open bucket*). `render::layout` gives its cells as `Areas::back`.
-  It isn't drawn under the open sheet, which Esc closes first.
+  It isn't drawn under the open sheet or a preview, which Esc closes first.
 - A key or glob too long for its pane ends in `…` (*The mouse § What is
   selectable*).
 
@@ -7030,7 +7031,8 @@ limit control shows), and Right finishes the trip.
 the one decider for what a key does. It moves the focus and returns a
 `KeyOutcome` for what the key asks of the driver. While the download sheet
 is open, every key goes to `input::handle_sheet_key` instead
-(*Downloading § Keys in the sheet*). Those two and `input::handle_click`
+(*Downloading § Keys in the sheet*), and while a preview is, to `input::handle_look_key`, which moves no
+focus (*Previewing a file*). The first two and `input::handle_click`
 (*The mouse*) are all that can move the focus. `pattern` is the pattern box's
 `LineBox` (*Line editing*), and
 `limit` the limit control as an `Option<&mut LimitBox>`, `None` while
@@ -7051,6 +7053,7 @@ control*).
 | --- | --- | --- | --- |
 | Ctrl-C | any | unchanged | `Quit(Now)` |
 | Ctrl-O, with no other modifier, except with a Mac's keymap | any | unchanged | `Leave`: goes back to the start screen, or asks first (*Back from an open bucket*) |
+| Ctrl-L, with no other modifier | `Results` | unchanged | `Look`; `Nothing` with no row (*Previewing a file*) |
 | `n` or `N`, while `q`'s or Ctrl-O's question is asked | any | unchanged | none: the question goes, and `handle_key` isn't asked (*Downloading § Focus, `d`, `x` and `q`*) |
 | `y` or `Y`, while Ctrl-O's question is asked | any | unchanged | none: `Driver::apply` goes back, and `handle_key` isn't asked |
 | a key that acts on the selected row (below), that row off screen | `Results`, `History` | unchanged | `Show(pane)`, and nothing else: the rows below don't apply |
@@ -7114,6 +7117,7 @@ on: moving harms nothing. Any other key acts as ever.
 | Space | shows the row; marks nothing | text |
 | Shift+Down, Shift+Up | shows the row; marks nothing and doesn't move, since a run marks the row it starts on | moves, as without Shift |
 | Tab | shows the row; runs nothing | `next()` |
+| Ctrl-L | shows the row; fetches nothing | nothing |
 | Enter | shows the row; the focus stays | shows the entry; the focus stays |
 | `r` | text | shows the entry |
 | `x` | text | shows the entry; cancels nothing |
@@ -7131,7 +7135,7 @@ reads `HistoryAt::OffScreen` as `Query`, whichever the entry is, so Enter, `r`,
 
 | `KeyOutcome` | `needs_row` |
 | --- | --- |
-| `Pick`, `Mark(ToggleAndDown)`, `Mark(RunDown)`, `Mark(RunUp)` | the results |
+| `Pick`, `Look`, `Mark(ToggleAndDown)`, `Mark(RunDown)`, `Mark(RunUp)` | the results |
 | `Recall`, `Rerun`, `OpenSheetForEntry`, `CancelDownloads` | the history |
 | every other | none |
 
@@ -7167,7 +7171,7 @@ it the characters that the focused control's table rows name are commands
 focus to the pattern box and is typed there: typing starts a new ls. The
 limit control ignores it instead. On the Download button only `q` is a
 command. A glob that begins with a command character needs Shift-Tab or Up
-first. Ctrl and Alt chords in the results and the history do nothing: they
+first. Ctrl and Alt chords in the results and the history do nothing, but for Ctrl-L in the results: they
 are line edits only where there is a line.
 
 **Key hints.** The status block's second line, but for the notice of a
@@ -7205,13 +7209,14 @@ that names the wrong control for what is shown, fails. The words, with
 | `History`, the selected entry off screen | "↑↓ j k: move" · "Enter r d x: show selected entry" · "←: results" ⇒ `Results` · "q quit" |
 | `History`, no live download on the selected entry | "↑↓ j k: move" · "Enter: recall" · "r: rerun" · "d: download" · "←: results" ⇒ `Results` · "q quit" |
 | `History`, a live one | "↑↓ j k: move" · "Enter: recall" · "r: rerun" · "x: cancel download" · "q quit" |
+| a preview | "↑↓ PgUp PgDn: scroll", only over text · "Esc: back", or "Esc: stop" while it fetches |
 | the sheet, by field | "Enter: download", only when the plan is `Ok` · "↑↓: field" · "← →: change", except in To and in What with one choice · "type: new glob", except in To · "Esc: back" |
 
 The history's words depend on the selected entry and whether it has a live
 download, and the results' on what they show and whether there are marks, so
 the function is `hints(Focus, LimitShown, Panes, LiveDownload, HasMarks)`. `sheet::hints`
 takes the field, whether the plan is `Ok` and What's choices, and gives
-`Hint`s too.
+`Hint`s too, and `look::hints` takes the preview's state.
 `KeyClass` has a class each for `D`, `X`, `Esc`, `Space`, `ShiftUp` and
 `ShiftDown`, and `SuperChar` for the letters that are commands with any modifier.
 
@@ -7220,11 +7225,11 @@ the selection, so the hint would read as a move. "→" from the pattern box
 to the Download button isn't either: it needs the cursor at the end. PgUp,
 PgDn, Home and End move in both panes and aren't hinted. Nor, for want of
 room, are "→: history" and typing a new glob in the results, moving, Tab and
-Enter there with marks, Ctrl-C on the button, Ctrl-O, which the border names, and `d` and
+Enter there with marks, Ctrl-C on the button, Ctrl-O and Ctrl-L, which the borders name, and `d` and
 "←: results" beside a live download; the keys work all the same. Every
 control's hints fit an 80-column terminal, which
 `every_controls_hints_fit_80_columns` checks, over every value of those enums
-and every field of the sheet.
+every field of the sheet and every state of a preview.
 
 #### Picking a match
 
@@ -7641,7 +7646,7 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 23 | `Idle`, `Running`, `Ended` | the current `Finished` | — | unreachable: only `Ending` has a current finish; a finish that resolves after its query was replaced is another's | — | — |
 | 24 | any | tick | — | if the cache size is stale, reads `Cache::stats()` and clears the mark; redraw | unchanged | `a_tick_refreshes_a_stale_cache_size_and_nothing_else` |
 | 25 | any | terminal resize | — | `Screen` records the size, drops the text selection when it changed (*The mouse § The selection's states*) and sends the pane heights as `Viewport`, which re-follows both scrolls; redraw | unchanged | `a_resize_keeps_the_selection_in_view`, `a_selection_lasts_while_its_lines_stay_put` |
-| 26 | any | any other terminal event (`FocusGained`, `FocusLost`), the sheet open or not | — | nothing; redraw | unchanged | `other_terminal_events_change_nothing` |
+| 26 | any | any other terminal event (`FocusGained`, `FocusLost`), the sheet or a preview open or not | — | nothing; redraw | unchanged | `other_terminal_events_change_nothing` |
 | 26a | any | a mouse event | — | *The mouse*'s table decides. No query effect, but for a press on the Download button: its outcome `OpenSheet` is row 39 or 40. A click in the mark column is row 45 | unchanged, or as row 39 | `mouse_table_is_exhaustive` and the tests it names |
 | 26b | any | a paste | — | as an edit of the box that has the keys, rows 1 to 4; with none, nothing (*The shared app core § A paste, and how long a text is*). In the TUI it drops the text selected with the mouse when a box has the keys, as a key does | as for the edit | `a_paste_is_text_for_the_box_with_the_keys`, `a_paste_is_an_input_and_ends_the_notice_of_a_copy` |
 | 27 | any | `Quit(Now)`, or `Quit(Ask)` | no download is live, or `Quit(Now)`, or the question is already asked | returns; `Driver::close` then stops the live downloads (D11) and every query | — | `ctrl_c_quits_from_the_download_button`, `quitting_cancels_the_running_query`, and 011's `q_is_text_in_the_pattern_and_quits_elsewhere_and_ctrl_c_always_quits` |
@@ -7674,6 +7679,7 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 49 | any | `Past(queries)`, at most once | — | `History::adopt` (H12); no query effect | unchanged | `past_queries_show_below_this_runs_and_run_again` |
 | 50 | any | `Leave`, or a click on Back | no download is live and nothing is marked | `Flow::Back` with the box's text; the app then calls `Driver::close`, which stops every query (B1) | — | `going_back_asks_about_what_it_loses`, `going_back_leaves_nothing_running` |
 | 51 | any | the same | a download is live or something is marked | asks `Question::Leave`, which `y` or a click on Yes answers as row 50. Any other key, a press that is not on an answer, a click on No, or the end of the last thing at stake withdraws it; no query effect (B2 to B6) | unchanged | `going_back_asks_about_what_it_loses` |
+| 52 | any | `Look`, a click on Preview, `Looked`, and every key while a preview is open | — | V1 to V10, and V13 to V17 with a question (*Previewing a file*); no query effect. The deadline stays set, and what it issues runs under the preview | unchanged | `look_table_is_exhaustive`, `new_rows_leave_the_preview_alone` |
 
 Every row that issues a query or empties the pattern goes through
 `Driver::retire_current`, which leaves the marked list and keeps the marks.
@@ -8636,8 +8642,8 @@ selected or copied (*The mouse § What is selectable*), so **copied text never
 holds the marker**.
 
 **The count and size are on the bottom border of the results' place**,
-"3 marked · 12.40 MB", while there are any marks. The download sheet, which
-is drawn in that place, has them on its own border. So they show from every
+"3 marked · 12.40 MB", while there are any marks. The download sheet and a preview, which
+are drawn in that place, have them on their own border. So they show from every
 focus, and beside every use of the status line: the question of `q` and a
 download's progress take the whole of that line, and would hide them there.
 `status::marks_words(Matched)` words them, for the border and for the history's
@@ -8999,8 +9005,8 @@ On an 80-column terminal, while the query lists:
 ```
 
 The sheet is drawn in the results pane's area, so the history, where the
-download will appear, stays in view. It is `App::sheet: Option<Sheet>`,
-and while it is open every key goes to it and the mouse does nothing. It
+download will appear, stays in view. It is `Over::Sheet`, one of the things that
+can cover the lists (*Previewing a file*), and while it is open every key goes to it and the mouse does nothing. It
 has the thick border, and the control it was opened from, which keeps the
 stored focus, is drawn plain.
 
@@ -9402,7 +9408,7 @@ question and does nothing else.
 | a click on Yes, pressed before that | nothing | nothing | nothing | nothing |
 | a click on No | no | no | no | no |
 | a press on an answer | nothing, but that a yes that waits is dropped | the same | the same | the same |
-| a press anywhere else | withdraws it, but under the sheet | the same | the same | the same |
+| a press anywhere else | withdraws it, but under the sheet or a preview | the same | the same | the same |
 | `y` | as with no question, and withdraws it | yes | as with no question, and withdraws it | yes |
 | `n` | no | no | as with no question, and withdraws it | no |
 | Esc | no | no | yes | no |
@@ -9424,7 +9430,7 @@ question and does nothing else.
   release comes doesn't matter. So no double click both asks and answers, whatever lies where
   the answer is then drawn. No loses nothing, and is taken at once.
 - **An answer can be clicked wherever the question is up**, also while `App::takes_mouse()`
-  is false: the open sheet doesn't cover it.
+  is false: neither the open sheet nor a preview covers it.
 - What a yes does is one function's, `Driver::answer`, for a key and a click alike. What
   is asked, and each answer's keys and name, are `status::question`'s, for both apps.
 
@@ -9811,6 +9817,346 @@ alive for its download; pause, resume and retry of failed files only (start
 again); skipping existing files; speed and time left; clicks and text
 selection in the sheet; detecting two keys that map to one path.
 
+### Previewing a file
+
+A person can look inside the selected file before downloading it: Ctrl-L, or a click on "Preview",
+fetches its beginning and shows it in the place of both lists. Text shows in both apps, a common
+image in the window. Of anything else it says what it is, its size and its date.
+
+**It is one thing over the lists, for one file, and what it holds lasts as long as it is open.**
+No pane follows the selection: each file looked at costs a request, so each is asked for.
+
+```text
+┏ Pattern ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌──────────┐
+┃ s3://bucket/logs/*                                               ┃│ Download │
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────┘
+┌ Results: logs/* · 4 ─────────────────┐┌ History ─────────────────────────────┐
+│* 2026-01-02T03:04:05Z   1.2MB logs/a…││logs/*                                │
+│  2026-01-02T03:04:06Z  11.2MB logs/b…││  4 matches · just now                │
+└ 1 marked · 1.24 MB ─ Preview: Ctrl-L ┘└──────────────────────────────────────┘
+```
+
+Then:
+
+```text
+┏ logs/b.log.gz ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ Close: Esc ┓
+┃11.20 MB · 2026-01-02T03:04:06Z · gzip, unpacked · only the first 64.00 kB    ┃
+┃                                                                              ┃
+┃2026-01-02T03:00:00Z INFO  starting worker 1                                  ┃
+┃2026-01-02T03:00:00Z INFO  config {"region":"eu-west-1","buckets":["scratch","┃
+┃logs"],"retries":10}                                                          ┃
+┃2026-01-02T03:00:01Z WARN  �[33mslow disk�[0m                                 ┃
+┗ 1 marked · 1.24 MB ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+┌ s3://bucket ─────────────────────────────────────────────────────────────────┐
+│4 matches · 13.38 MB in 3 objects            cache 1.20 MB · listed just now  │
+│↑↓ PgUp PgDn: scroll · Esc: back                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+#### Opening it
+
+**Ctrl-L in the results previews the selected row**, a search's or the marked list's, dim rows of
+an earlier search included. It is a chord because typing in the results starts a glob: a letter
+would be one more that no glob can begin with, and typed or pasted text could then fetch. No text
+box has Ctrl-L. A terminal's multiplexer may keep it; the click works there all the same.
+
+| | To click | When |
+| --- | --- | --- |
+| TUI | "Preview: Ctrl-L", at the right end of the results' bottom border | the results have the keys and a row, and the border has room beside the marks' count |
+| Window | a gpui-component `Button`, "Preview", at the right end of the results' title. Its tooltip is "Look inside the selected file (Ctrl-L)" | always there; it is off unless the results have the keys and a row |
+
+A click does what the key does. A click on a row selects it and gives the results the keys, so by
+mouse alone it is two clicks. The button takes no keys and is no stop for Tab.
+
+#### What is fetched
+
+**Nothing is fetched until the person asks, and then at most these**, whatever the server sends:
+
+| Constant | Value | Bounds |
+| --- | --- | --- |
+| `LOOK_BYTES` | 64,000 | the bytes read of the first answer; of any answer, those that become text or are unpacked; and those that come out of a gzip |
+| `PICTURE_BYTES` | 16,000,000 | the bytes read of an image. A larger one is only described |
+| `PICTURE_PIXELS` | 50,000,000 | the width times the height that is decoded: photographs of 48 megapixels |
+| `PICTURE_DECODED` | 256,000,000 | the bytes that the decoded image takes, by its decoder's `total_bytes` |
+| `PICTURE_SIDE` | 2,048 | the longer side of what is kept of it. The graphics card limits a texture's side |
+
+`Bucket::read_start(key, most)` is the one request: a GetObject with a `Range` from byte 0,
+through the bucket's `Retrier`. It returns the bytes, the object's whole size, its date and its
+ETag, unquoted as the listing's is (`bucket::unquote_etag`).
+
+- **It counts what it reads.** A server that ignores the range sends the whole object; reading
+  stops at `most`, and the connection is dropped.
+- The whole size is `Content-Range`'s on a 206 and `Content-Length` on a 200. With neither, it is
+  what was read if the body ended before `most`, else the listing's.
+- **An image is asked for again, from byte 0**, up to `PICTURE_BYTES`, when the first answer is of
+  one that fits and hasn't all of it. Everything shown is then of the second answer alone: bytes,
+  size, date, ETag, and `kind`, asked again. So no two versions are ever joined. An app that shows
+  no images never asks again.
+- **There are at most two requests.** An image that isn't whole after the second is
+  `PictureNotShown`: `TooLarge` when its size says so, else `Broken`. The object can have been
+  replaced in between, so the second answer may be 16 MB of text or of a gzip: `Passage::new` and
+  the unpacking take at most `LOOK_BYTES` of whatever they are given.
+- It holds a slot of the shared limit until its bytes are read, as a download does.
+- It asks for no checksum (`ResponseChecksumValidation::WhenRequired`, for this request alone):
+  one that covers the whole object can't be checked against a part of it.
+- Only the request is retried, as in a download. A body that breaks off is a refusal.
+
+Nothing is kept once it is closed, in memory or on disk, and no cache record is read or made:
+looking again asks again.
+
+#### What the bytes are
+
+**`look::kind(&[u8]) -> Kind` decides by the bytes alone.** The key's ending and the
+`Content-Type` are whatever the uploader wrote, and neither is read. The first row that fits is
+it:
+
+| The bytes | `Kind` | Shown |
+| --- | --- | --- |
+| none | `Empty` | "empty" |
+| begin as a PNG, JPEG, GIF or WebP | `Image(Format)` | the image, in the window; in the TUI "a PNG image: only the window shows images" |
+| begin as a gzip | `Gzip` | what it holds, when that is text; else "gzip" |
+| begin as a zip, zstd, bzip2, xz, PDF or Parquet | `Other(name)` | its name |
+| hold a NUL, which is git's rule | `Binary` | "not text" |
+| anything else | `Text` | the text |
+
+So HTML and SVG show as their source: nothing here follows a reference or runs a script. UTF-16
+has NULs, and is not text here.
+
+**A gzip is unpacked, since logs usually are one**, by
+`flate2::bufread::MultiGzDecoder`: joined gzips are one file, and `GzDecoder` would stop after the
+first. At most `LOOK_BYTES` go in, and it stops once `LOOK_BYTES` have come out. `kind` is asked once more, of what came out, and only
+`Text` and `Empty` count: a gzip in a gzip isn't opened. What came out is
+
+- *whole*, when the object fitted in `LOOK_BYTES`, the decoder reached its end without an error,
+  and the output didn't reach the cap;
+- *damaged*, when the object fitted and the decoder failed: what came before shows, and the
+  heading says "damaged: only what could be unpacked". With nothing before it, it is only "gzip";
+- otherwise a beginning, as of a plain text that didn't fit; with nothing unpacked it is only
+  "gzip" too.
+
+zstd isn't unpacked: its window can be large, and the usual crate is C.
+
+**The heading** is the key in the border, then a line: the size and date of the answer, what it
+is, "only the first 64.00 kB" when there is more, and "changed since it was listed" when the
+answer's ETag isn't the listed one. Until there is an answer it has the listing's size and date.
+
+#### Hostile content
+
+Whoever can write to the bucket chooses the bytes.
+
+- **Text has one way out, and it is a safe one.** `Passage` holds the text in a private field, and
+  gives only rows of symbols. `Passage::new` drops a byte order mark, puts `�` for what isn't
+  UTF-8 and for each tag character, and ends lines at `\n` and `\r\n`. It makes the cut at
+  `LOOK_BYTES` itself, and drops a character that the cut left in two.
+- **What a symbol may be is `Passage`'s rule.** `Fit::symbols` (*Words*) makes `�` of a control
+  character, an escape and whatever takes no width by itself, as in a key. It says nothing of what
+  hides in a symbol that has a width, or of its length: one letter with 31,000 accents is one
+  symbol. So a symbol of more than 16 characters (`SYMBOL_CHARS`) is `�` too. Joiners and
+  variation selectors within a shorter visible symbol stay, unseen, since emoji are made with
+  them.
+- **A long line is wrapped, never cut**: much JSON is one line. `Passage::wrap(room, &impl Fit) ->
+  Wrapped` breaks it between two symbols, and `Wrapped::row(i)` gives one row. A row takes at
+  least one symbol, however little room there is. A tab becomes spaces there, to the next multiple
+  of 8 spaces' width from its line's start; each stretch between two tabs is measured once.
+- **A row is measured whole**, since `Measure::width` rounds up and a sum of symbols would come
+  out too wide. The first guess is the number of symbols that the row before took; doubling and
+  then halving finds the most that fit. So a row costs a few measurements of about its own length,
+  never of the rest of its line. The window's `Fit` here is `fit::Fixed`, which counts printable
+  ASCII at the font's one advance and shapes only a text with anything else.
+- An app wraps once for each width, not for each frame.
+- **An image is decoded by `picture::decode`, in `s3glob-gui`, and not by gpui**, whose own
+  decoding sets no limit to a JPEG's or a GIF's pixels and decodes every frame of an animation.
+  `decode`, in this order:
+  1. makes the decoder with `ImageReader::with_format`, of the four formats and never by a guess:
+     gpui builds `image` with more;
+  2. compares width times height with `PICTURE_PIXELS`, and `total_bytes()` with
+     `PICTURE_DECODED`. `image::Limits` can't: reading the turn needs `into_decoder`, and
+     `set_limits` on that checks only the sides;
+  3. reads the turn from the EXIF, then decodes the first frame alone;
+  4. shrinks it with `thumbnail` if a side is longer than `PICTURE_SIDE`, and only then turns it.
+     `resize` would take many times the memory for a picture that is one pixel high.
+- gpui is given the finished pixels (`RenderImage`), so its decoders, its SVG renderer and its
+  loader of paths and URLs never see the object. clippy's `disallowed-methods` has
+  `gpui::Image::from_bytes`, `image::load_from_memory`, and `image::ImageReader`'s `new` and
+  `with_format`; the one `#[expect]` is in `picture::decode`.
+- It runs through `spawn::run_blocking`, so neither the window nor the runtime waits for it, and a
+  decoder that panics is `LookRefusal::Lost`. A progressive JPEG's decoder has buffers beside its
+  output that only the number of pixels bounds, so a decode can hold some hundreds of MB for a
+  moment.
+
+#### Its states
+
+```text
+App::over    = Nothing | Sheet(Sheet) | Look(Look)         what covers the lists: one thing, by type
+Look         = { key: String, listed: Option<S3Object>, state: LookState }      a prefix has no `listed`
+LookState    = Fetching(Work) | Found(Found) | Refused(LookRefusal)
+Work         = { run: RunControl, answer: oneshot::Receiver<Result<Found, LookRefusal>> }     dropping it cancels the run
+Found        = { size, modified, changed: bool, got: Got }
+Got          = Empty | Text { passage: Passage, unpacked: bool, extent: Whole | Beginning | Damaged }
+             | Picture(Arc<Picture>) | PictureNotShown(Format, NotShown) | NotText(Binary | Gzip | Other(name))
+Picture      = { width, height, pixels: Vec<u8> }          at most PICTURE_SIDE a side
+NotShown     = NoImagesHere | TooLarge | TooManyPixels { width, height } | Broken
+Config      += pictures: Option<Decode>                    the window's `picture::decode`; the TUI has none
+Input       += Looked(Result<Found, LookRefusal>)
+Target      += Look | CloseLook
+Flow        += Scroll(Move)                                the preview's text moves; the app has where it is
+```
+
+![A preview's states](docs/diagrams/look.svg)
+
+Source: [`docs/diagrams/look.d2`](docs/diagrams/look.d2).
+
+| # | State | Event | Guard | Does | To |
+| --- | --- | --- | --- | --- | --- |
+| V1 | closed | Ctrl-L in the results, a click on Preview | the selected row is a file, on screen | starts its run; any request is that run's | `Fetching` |
+| V2 | closed | the same | it is a common prefix | sends nothing | `Refused(Prefix)` |
+| V3 | closed | the same | it is off screen | shows the row (*Focus and keys*) | closed |
+| V4 | closed | the same | there is no row; or a click, and the results don't have the keys | nothing | closed |
+| V5 | closed | Ctrl-L anywhere but in the results | — | nothing | closed |
+| V6 | `Fetching` | `Looked(Ok)` | — | shows it, from the top | `Found` |
+| V7 | `Fetching` | `Looked(Err)`, or the run's task is lost | — | says why | `Refused` |
+| V8 | any open | Esc, no question up; a click on Close | — | drops it, and with it the run. The keys are the results' again, and the closing Esc's repeats do nothing (`Driver`'s `answered`). A question that is up when Close is clicked stays | closed |
+| V9 | `Found`, with text | a key that scrolls | — | `Flow::Scroll` | the same |
+| V10 | any open | any other key, Ctrl-L, Ctrl-O and `q` included; a paste; a press or a click on nothing that is a preview's or a question's | — | nothing | the same |
+| V11 | any open | the app ends or is closed: Ctrl-C in the TUI, a signal, the window's close once it doesn't ask or has been answered | — | `Driver::close` cancels the run and waits for it | — |
+| V12 | any open | the deadline, a query's events, a download's progress, a tick, a resize | — | what they do with nothing open. The preview stays: it is of the file that it was opened on | the same |
+| V13 | any open | the window's close, while a download runs | — | asks, over the preview | the same |
+| V14 | any open | with that question up: an answer, by its key or a click on its button, which `takes_mouse` doesn't stop | — | what it answers. Esc and `n` only say no | the same, or V11 |
+| V15 | any open | with it up: a key that is no answer | — | withdraws the question, and does its own work here (V9, V10) | the same |
+| V16 | any open | with it up: a press that is not on an answer | — | withdraws nothing, since `takes_mouse` is false | the same |
+| V17 | closed, `Found`, `Refused` | `Looked` | — | nothing. No receiver is left that could give one | the same |
+
+- **A held Esc closes the preview and nothing more**, where the app can tell that a key is held.
+  In an app that can't tell, as most terminals and gpui under X11, its repeats are Esc pressed again in the results, as after the sheet:
+  with marks the next asks and the one after clears them. `q` isn't a key that closes, because
+  held it would go on to quit.
+- **One decode at a time.** The driver owns a semaphore of one permit. A preview's task takes it
+  just before the decode and moves it into the blocking work, since a decode that has begun runs
+  to its end even when its preview is closed. Nothing else needs it, so a text never waits for a
+  decode.
+- The driver keeps the runs of closed previews until they are over, only so that `Driver::close`
+  waits for them within `STOP_WAIT`.
+- The run's one task is spawned through `crate::spawn`, like the start screen's attempt.
+
+**Keys.** `input::handle_look_key` has every key while it is open:
+
+| Key | Does | `KeyOutcome` |
+| --- | --- | --- |
+| Ctrl-C, in the TUI | | `Quit(Now)` |
+| Esc | closes it. The focus is still the results', and the selected row the same unless the rows have changed | `CloseLook` |
+| Up, `k`, Down, `j`; PgUp, PgDn, Space; Home, End | moves the text by a row, by a page, to an end; Space is PgDn | `Scroll(Move)` |
+| any other, `q` included | nothing: typed text neither closes it nor reaches a box | `Nothing` |
+
+**The app has where the text is scrolled to**, unlike a list's place: no key's meaning turns on
+it. The TUI's `Screen` keeps the first row, and after a resize the row that has the same
+character; the window has gpui's own `uniform_list`. The wheel over the preview moves it by 3
+rows, or by pixels in the window.
+
+#### In place of the lists
+
+**It takes the place of the results and the history**, since a line of text needs the width.
+
+| | While a preview is open |
+| --- | --- |
+| The download sheet | can't be open too (`Over`). `d` does nothing: Esc, then `d` or Space, with the row still selected |
+| Marks | stay. Their count is on the preview's bottom border, as on the sheet's |
+| The status block | goes on: the query, the progress of a download, a question. Its hints are the preview's |
+| Back | isn't drawn, and Ctrl-O does nothing, as with the sheet |
+| The TUI's text selection | dropped by the press or key that opens it, and none begins inside it. Shift+drag selects by the terminal, as everywhere |
+| Copy, in the window | copies nothing (*The clipboard*) |
+| The mouse | reaches Close, the wheel, the scrollbar and a question's answers, and nothing else. `App::takes_mouse` is false |
+
+In the window it is drawn over the cover (gpui's `deferred`), like To: a frame with the key, the
+heading, and a gpui-component `Button` "Close". Text is a `uniform_list` in the fixed font with
+gpui-component's `Scrollbar`; an image is gpui's `img`, no larger than its pixels and the room;
+while it fetches there is a gpui-component `Spinner`. It is no gpui-component `Dialog`, which
+keeps for itself whether it is open and takes Esc first. When it closes, the image is taken out of
+the graphics memory by `App::drop_image`, and `Wires::uncovered` makes the second click of a double
+click on Close do nothing to what was under it.
+
+#### Why it can't be shown
+
+`LookRefusal` is a closed enum, made from S3's answer by `look::refusal`, and worded by
+`look::refusal_words`, an exhaustive `match`:
+
+| `LookRefusal` | From | The words |
+| --- | --- | --- |
+| `Prefix` | V2 | "a prefix, not a file · Esc, then Tab: list what is under it" |
+| `NotAllowed` | `AccessDenied`, or a 403 with no code | "not allowed to read it: this sign-in may list the bucket, but may not get this file" |
+| `Archived { restoring }` | `InvalidObjectState`; `restoring` from the listing | "archived: it has to be restored before anything can read it", or "archived: it is being restored; try again later" |
+| `CustomerKey` | `InvalidRequest` whose message names server-side encryption | "encrypted with a key that its owner sends along, which s3glob can't" |
+| `Gone` | `NoSuchKey`, or a 404 | "gone: it has been deleted since it was listed" |
+| `Failed(brief)` | any other, a body that broke off included | "couldn't read it" |
+| `Lost` | the task panicked | "s3glob failed while reading it" |
+
+What S3 said (`RetryError::brief`) is on a line of its own below the words, through
+`Fit::symbols`, since a server sends it: a 403 can be about the bucket's policy or about a KMS
+key, and only that says which. An empty object answers a range with `InvalidRange`, a 416; that is
+`Got::Empty` and no refusal. The listing's storage class refuses nothing by itself: an object
+restored since then can be read, and S3 knows.
+
+`NotShown` says why an image isn't one: "only the window shows images", "larger than 16.00 MB",
+"too large to decode: 60000 × 60000 pixels", "it can't be decoded".
+
+#### Deciders and invariants of a preview
+
+| Rule | Decider |
+| --- | --- |
+| Whether a row can be previewed, for the key and the click | `input::look`, a `KeyOutcome::Look` that `needs_row`; whether it is a file, `marks::can_mark` |
+| Whether Preview is drawn or on | `App::offers_look` |
+| What a key does while it is open | `input::handle_look_key` |
+| What the bytes are | `look::kind` |
+| How much is fetched, and whether a second request follows | `look::fetch`, over `Bucket::read_start` |
+| Why it can't be shown | `look::refusal`; worded by `look::refusal_words` |
+| What a symbol of its text may be, and how it is broken into rows | `Passage::wrap`, by the app's `Fit` |
+| Whether an image is decoded | `picture::decode` |
+| What covers the lists | `App::over`; `takes_mouse`, `has_keys` and `box_with_keys` read it |
+
+| Invariant | Enforced by |
+| --- | --- |
+| Nothing is fetched unless Ctrl-L or a click on Preview asked | `only_ctrl_l_and_its_click_fetch`: every `KeyClass` from every focus, and the strings of `only_the_listed_strings_start_a_download`, against an S3 that counts GETs |
+| At most `LOOK_BYTES` are read, and for an image `PICTURE_BYTES` more, whatever the server sends | `a_preview_reads_no_more_than_it_says`: a server that ignores the range and never ends, an object that has grown since it was listed, and an image of one byte too many. In the TUI, and for an image of under 64 kB, one request |
+| What shows is of one version of the object | type: a `Found` is made of one answer. `an_image_replaced_between_two_requests_is_the_second`: by another image, by 16 MB of text, which is a `Beginning` of at most 64,000 bytes, and by a server that ignores the range |
+| An answer shows only under the key it was asked for | type: the receiver is in the `Look`. `a_late_answer_is_never_shown`: an answer held, closed, another file opened, the first released |
+| Whatever closes a preview stops its work, and nothing of a closed bucket's runs on | type: dropping `Work` cancels. `every_way_out_of_a_preview_stops_it`: V8 and V11, with the body held and with a decode held; `Driver::close`'s future ends only once each is over |
+| At most one decode runs, and nothing else waits for it | `text_opens_while_a_decode_is_held`: the first image's decode held, it is closed; a text opens, and a second image's decode begins only once the first has ended |
+| A held key that closes a preview does nothing more | `a_held_key_closes_a_preview_and_nothing_more`: Esc and its repeats as `Held::Yes`, with marks and without; and a held `q` does nothing at all |
+| No raw byte of a file reaches a terminal | type: `Passage`'s text is private. `prop_a_passage_is_drawn_whole_and_safe`: over arbitrary bytes, tabs, tag characters and long runs of accents, and widths from the widest symbol up: every symbol is visible and of at most `SYMBOL_CHARS`, no row is wider than the room, and each symbol is in one row, in order. In less room each row has one symbol |
+| A small gzip can't become a large text, and a part is never shown as the whole | `a_gzip_is_unpacked_no_further_than_it_says`: tens of MB of zeros in 64 kB; two members; an empty first one; one cut by the range; one damaged in the middle, and one at its start |
+| A small image can't become a large one | `a_hostile_image_is_refused_or_small`, by refusal or by the peak of what is allocated: a PNG of 7,000 × 7,000 with 16 bits a channel, one of 50,000,000 × 1, for each format a header of 60,000 × 60,000, a GIF of thousands of frames, a cut file, and a decoder that panics |
+| Only `picture::decode` decodes | clippy `disallowed-methods` |
+| Each answer of S3's has its words | `every_look_refusal_has_words`, through `FakeS3`, at 80 columns |
+| Every state decides every event | `look_table_is_exhaustive`: `LookState` with each `Got` × `KeyClass` × the click targets, through exhaustive `match`es; and each hint names a key that does something |
+| A preview is of the file it was opened on, whatever the rows do | `new_rows_leave_the_preview_alone`: another query's rows, an emptied list and a tick while it is open |
+| A closed preview leaves nothing in the window | `rounds_leave_nothing_behind`, with an image looked at in each round, its pixels by a weak handle |
+
+**What it adds.** The core gets [`flate2`](https://crates.io/crates/flate2) with its Rust backend,
+and with it `miniz_oxide`, `crc32fast` and `adler2`: MIT, Apache-2.0, Zlib and 0BSD, all approved.
+`s3glob-gui` names [`image`](https://crates.io/crates/image) 0.25 (MIT or Apache-2.0) with the
+features `png`, `jpeg`, `gif` and `webp`; gpui already builds that version with those.
+`licences/generate.sh` writes the lists again.
+
+#### In what order it is built
+
+Each leaves both apps whole:
+
+1. `app::look` without a screen: `kind`, the unpacking, `Passage`, `Bucket::read_start`,
+   `look::fetch` and the refusals, with a `FakeS3` that answers ranges. It proves by a run that
+   the checksum setting reaches one request: a part of an object that is sent with the checksum of
+   the whole is read without an error, and not without the setting.
+2. `App::over`, the states, the keys, and the TUI's preview.
+3. The window's preview, of text. It times the wrap of 64 kB of short lines that aren't ASCII, the
+   dearest there is, and moves it off the main thread if a person would see it.
+4. Images: `picture::decode`, `Config::pictures`, the second request and the semaphore.
+
+#### What a preview leaves out
+
+Following the selection, or going from file to file while it is open; more than the beginning, or
+the end of a log; finding text in it; selecting and copying its text in the window; downloading or
+marking from inside it; colours, of the terminal's escapes or of syntax; UTF-16; zstd and what is
+in a zip or a Parquet file; animation; images in a terminal; an earlier version of the object;
+restoring an archived one.
+
 ### Results and history scrolling
 
 Both panes show a window onto a list: the results onto `Rows::items`,
@@ -10082,9 +10428,9 @@ Events are the left button's unless the table says otherwise. "On a row"
 means inside a pane's border on a line of an item: the mark, date and size
 columns and an entry's second line count, and so does a row too narrow to
 show any of its key, whose press has no run. "Elsewhere" is any cell not on
-a row and not on a text box: borders, the empty part of a pane, the
+a row and not on a text box: borders but for Preview, the empty part of a pane, the
 "… more" line, the status block but for Back. While the sheet is open every
-cell is "under the open sheet", whatever it holds.
+cell is "under the open sheet", whatever it holds, and while a preview is, "under an open preview".
 
 | Event | Where | `None` | `Pressed` | `Dragging` | `Copied` |
 | --- | --- | --- | --- | --- | --- |
@@ -10093,7 +10439,8 @@ cell is "under the open sheet", whatever it holds.
 | press | the pattern box, or the limit control while shown | focuses it (M16) | `None`, and focuses it (M16) | as M16 | as M16 |
 | press | the Download button | does what Enter on it does (M18) | `None`, and as M18 | as M18 | as M18 |
 | press | "◂ Back: Ctrl-O" in the status block's border | does what Ctrl-O does, and moves no focus (M21) | `None`, and as M21 | as M21 | as M21 |
-| press | an answer's words on the status line, under the open sheet too | answers (M22) | `None`, and as M22 | as M22 | as M22 |
+| press | an answer's words on the status line, under the open sheet or preview too | answers (M22) | `None`, and as M22 | as M22 | as M22 |
+| press | "Preview: Ctrl-L" in the results' border, while it is drawn | does what Ctrl-L does, and moves no focus (M23) | `None`, and as M23 | as M23 | as M23 |
 | drag, same cell as the press | — | nothing (M5) | nothing (M6) | extends (M7) | nothing (M5) |
 | drag, in the pane or out of it | any | nothing (M5) | `Dragging`, extended to the nearest run (M7), or `None` when the press had no run (M17) | extends (M7) | nothing (M5) |
 | release, same cell as the press | — | nothing (M5) | **a click**: `None`, and the row is selected and its pane focused (M8); in the results' mark column, its mark also changes (M20) | as M9: a drag that came back is still a drag | nothing (M5) |
@@ -10103,6 +10450,9 @@ cell is "under the open sheet", whatever it holds.
 | wheel up or down | not over a pane | nothing (M14) | unchanged | unchanged | unchanged |
 | the right or middle button, pointer motion, a sideways wheel | any | nothing (M15) | unchanged | unchanged | unchanged |
 | any | any but an answer, under the open sheet | nothing (M19) | unreachable | unreachable | unreachable |
+| press | "Close: Esc" in an open preview's border | closes it (M24) | unreachable | unreachable | unreachable |
+| wheel up or down | over an open preview | scrolls its text (M25) | unreachable | unreachable | unreachable |
+| any other | any but an answer, under an open preview | nothing (M26) | unreachable | unreachable | unreachable |
 
 Modifiers are ignored: a terminal that uses Shift for itself never sends
 the event. No cell has a query effect but M18, whose `OpenSheet` can issue
@@ -10127,6 +10477,8 @@ the pattern (query rows 39 and 40), and M21 and M22, which can close the bucket 
 | M22 | `a_click_on_the_questions_words_answers_it`: each question, each cell of the words and none beside them, and under the sheet |
 | M8, M20 | `a_click_on_a_row_that_is_gone_does_nothing`: a `RowRef` from before the query was replaced, the marked list shown again or the marks cleared; one of an entry that has moved still selects it. With the sheet open a click and the wheel do nothing |
 | M19 | `the_open_sheet_ignores_the_mouse`: every event over the sheet, the history, the text boxes and the button, the wheel included. No focus, scroll, selected row, field or text selection changes, before or after Esc |
+| M23, M24 | `a_click_previews_and_a_click_closes`: each of their cells and none beside it; with the row off screen it only shows the row, and from another focus Preview isn't there |
+| M25, M26 | `an_open_preview_takes_the_wheel_and_nothing_else` |
 | M16 | `a_press_on_a_text_box_focuses_it`: the pattern box and the shown limit control, from every focus; the cursors and a half-typed limit are unchanged. With the control hidden, a press on the cells it would take focuses the pattern box, which covers them |
 
 `mouse_table_is_exhaustive` enumerates `MouseEventKind` × where × state
@@ -10140,7 +10492,8 @@ pressed, so `Screen` asks `render::in_mark_column(Pane, Rect,
 Position)` once a click is known, and sends `Target::Mark` or `Target::Row`. It acts on the release, since the press
 may start a drag, and a drag, which copies text, must leave the selected row
 and the focus alone. **A control that takes no drag acts on the press**: the
-pattern box and the limit control (M16), the Download button (M18), Back (M21) and an answer (M22).
+pattern box and the limit control (M16), the Download button (M18), Back (M21), an answer (M22),
+Preview (M23) and its Close (M24).
 Without M16 a click into the results could not be undone with the mouse. It
 moves only the focus: the cursor stays where it was, and so does a
 half-typed limit.
@@ -10188,6 +10541,7 @@ drops the selection** itself (query row 25), whatever it shows.
 | a history entry is added above it, moves to the top or folds away | dropped |
 | the terminal changes size | dropped |
 | the download sheet opens | dropped: it opens by a key press or a press on the button (M18) |
+| a preview opens | dropped: by a key press or a press on Preview (M23) |
 | the person goes back, or is asked | dropped: by a key press or a press on Back (M21) or on an answer (M22) |
 
 A **key press** also drops it (`Screen`, which tells the driver with
@@ -10389,7 +10743,8 @@ order (`Driver::poll_input`):
 3. the deadline of an answer that waits, then the debounce's, each a `Timer`, only
    while it is set;
 4. `finishing.next()`, only while it is non-empty, then the past queries, once,
-   when the query log has been read (*History § History across runs*);
+   when the query log has been read (*History § History across runs*), then a
+   preview's answer, only while one fetches (*Previewing a file*);
 5. the progress clock, every 100 ms, only while a download is live
    (*Downloading § Progress*);
 6. the current query's `next()`, only in `Running`;
@@ -10407,8 +10762,8 @@ only after its channel's `recv` returns (its doc comment says so, since the
 loop relies on it).
 
 **The TUI spawns only its reader.** Every future it drives is polled by this one
-loop on `main`'s `block_on` thread; the queries' tasks are the session's
-and the downloads' are `download`'s pools', all spawned through
+loop on `main`'s `block_on` thread; the queries' tasks are the session's,
+the downloads' are `download`'s pools', and a preview has one of `app::look`'s, all spawned through
 `crate::spawn`. Nothing on the loop waits, apart from starting the
 clipboard's program for a copy (*The mouse § Copying*).
 
@@ -10666,7 +11021,7 @@ process-global; its tests rely on nextest's one process per test.
 | No query, re-run or fold cancels or hides a download; replacing the query only ends its later matches | it has its own `RunControl`; the TUI finds its entry by glob, and a kept entry never folds; `a_new_query_leaves_the_download_running`, `an_entry_with_a_download_survives_a_rerun_that_matches_nothing` |
 | A typed string of printable characters, then Enter, starts a download only when every character is a command where it lands and the last is `d` (text typed into To aside; so does a paste from a terminal that sends it as keys, *Downloading § Keys in the sheet*) | on the button and on every sheet field but To, a printable key that is not a command goes to the pattern box; `only_the_listed_strings_start_a_download` |
 | The sheet's count and preview are of what it would download: the current query's, or the marks | keys go to the sheet and the deadline is clear while it is open, so nothing issues; `sheet::plan` reads the rows only when the current query owns them; `opening_the_sheet_issues_the_pattern_in_the_box` |
-| While the sheet is open no text is selected and no mouse event does anything, but a press on a question's answers | each way to open it is a key press or a press on the button, and both drop the selection; `App::takes_mouse` is asked by `Screen::on_mouse` before `Selection::on_mouse`, and only `Screen::answer_at` before it, and by `Driver::apply` for `Press`, `Click` and `Wheel`. `the_open_sheet_ignores_the_mouse`, `a_click_on_a_row_that_is_gone_does_nothing` |
+| While the sheet or a preview is open no text is selected, and the mouse does nothing outside it but on a question's answers | each way to open one is a key press or a press on its button, and both drop the selection; `App::takes_mouse` is asked by `Screen::on_mouse` before `Selection::on_mouse`, and only `Screen::answer_at` and a preview's own cells before it, and by `Driver::apply` for `Press`, `Click` and `Wheel`. `the_open_sheet_ignores_the_mouse`, `an_open_preview_takes_the_wheel_and_nothing_else`, `a_click_on_a_row_that_is_gone_does_nothing` |
 | Text from a key, in the sheet or a download's words, shows every character | the sheet's boxes, keys and paths go through `LineView`, the words through `Fit::symbols`, which is `line_view::graphemes`; `keys_in_the_sheet_and_the_words_are_marked` |
 | A key acts once | `keys::key` makes no `Key` of a release or a repeat; `a_press_is_its_key_and_a_release_or_a_repeat_is_none`; `other_terminal_events_change_nothing` sends a release |
 | Mouse capture is undone on every way out | `TerminalGuard` records it before it asks, and `restore_once` undoes it, first; `the_terminal_is_restored_in_order_and_once`, `a_signal_ends_the_tui_and_restores_the_terminal` |
@@ -11108,6 +11463,8 @@ core*), here `app::…`, and its `stop`, the stop signals; what needs the termin
   control's number, over a `LineBox`.
 - `app::sheet`: `Sheet`, its fields and keys, `plan` with `Plan` and
   `StartRequest`, `refusal_words`, `what_words`, `destination` and `hints`.
+- `app::look`: `Look`, its states, `fetch`, `kind`, `Passage` and `Wrapped`, `LookRefusal` with its words, and
+  `hints`: a preview of a file.
 - `app::downloads`: `Download`, `Feed`, `SetOf`, `DownloadOutcome` and
   `of_entry`.
 - `app::key`: `Key`, `KeyCode` and `Modifiers`, a key press in the app's own
@@ -11157,6 +11514,7 @@ In `s3glob-gui`, whose `main` starts the runtime and gpui:
 - `draw`: draws an `App`, and tells the room and what a click is on; `items_in`,
   `item_height`, `Columns` and `Colors`.
   It reads state only. `draw::start` does the same for a `Start`, with its own `Room`.
+- `picture`: `decode`, an image's bytes to the pixels that gpui draws, within limits.
 - `text_box`: `TextBox`, where a person types, points and composes, behind the
   interface in *The text box*. All of gpui's text input is in it.
 - `clipboard`: `write` and `read`, the one way to the clipboard.
@@ -11198,6 +11556,8 @@ Elsewhere in the core:
 ![TUI: marked files, and what the results pane shows](docs/diagrams/tui-marks.svg)
 
 ![TUI: from the matches to files, and a download's lifecycle](docs/diagrams/tui-download.svg)
+
+A preview's states are in *Previewing a file*.
 
 Sources: [`docs/diagrams/tui.d2`](docs/diagrams/tui.d2),
 [`docs/diagrams/tui-select.d2`](docs/diagrams/tui-select.d2),

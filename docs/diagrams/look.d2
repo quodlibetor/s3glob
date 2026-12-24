@@ -1,0 +1,45 @@
+# A preview of a file: its states, and what its work may fetch and decode.
+# ARCHITECTURE.md § TUI § Previewing a file is the design; V1-V17 are its
+# table's rows.
+
+vars: {d2-config: {layout-engine: elk}}
+
+direction: down
+
+closed: "Closed\nthe results have the keys"
+
+look: "App::over = Look" {
+  fetching: "Fetching\nholds the run and the\nreceiver of its answer"
+  found: "Found\nempty, text, a picture,\nor only what it is"
+  refused: "Refused\na LookRefusal, in words"
+
+  fetching -> found: "an answer (V6)"
+  fetching -> refused: "S3 refused, the body broke off,\nor the task was lost (V7)"
+  found -> found: "a key that scrolls the text (V9)"
+}
+
+work: "the run's one task" {
+  first: "the first 64 kB"
+  kind: "look::kind\nby the bytes alone" {shape: diamond}
+  gunzip: "unpacks at most 64 kB"
+  again: "asks again from byte 0;\nonly this answer counts"
+  permit: "takes the driver's one permit"
+  decode: "picture::decode\non the blocking pool"
+
+  first -> kind
+  kind -> gunzip: "gzip"
+  kind -> again: "an image of at most 16 MB,\nin the window, not all here yet"
+  kind -> permit: "an image, all here"
+  again -> kind: "once"
+  permit -> decode
+}
+
+ended: "the app ends" {shape: oval}
+
+closed -> look.fetching: "Ctrl-L or a click on Preview,\nthe selected row a file on screen (V1)"
+closed -> look.refused: "the same on a prefix:\nnothing is sent (V2)"
+closed -> closed: "the same with the row off screen:\nonly shows it (V3)"
+look -> closed: "Esc or a click on Close: drops it,\nand cancels the run (V8)"
+look -> ended: "Ctrl-C, a signal, closing: Driver::close\ncancels the run and waits for it (V11)"
+look.fetching -> work.first: "spawns"
+work -> look.fetching: "one answer" {style.stroke-dash: 4}
