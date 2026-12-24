@@ -66,7 +66,7 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 humansize.workspace = true
 indicatif = "0.18"
-itertools = "0.15.0"
+itertools = "0.16.0"
 num-format.workspace = true
 regex.workspace = true
 regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "unicode", "hybrid"] }
