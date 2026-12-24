@@ -24,6 +24,7 @@ use crate::session::WallClock;
 use crate::settings::TypedUrl;
 
 mod options;
+mod silence;
 
 fn options(more: &[&str]) -> GlobalOpts {
     let args = ["s3glob-gui"].iter().chain(more);

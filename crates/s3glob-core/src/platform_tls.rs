@@ -39,8 +39,14 @@ type HyperClient = Client<AtMost<ConnectWithin<TlsConnector>>, SdkBody>;
 /// platform's native trust store (macOS Keychain, Windows Cert Store, etc.)
 /// via `rustls-platform-verifier`.
 ///
-/// Of the SDK's [`HttpConnectorSettings`] it honours the connect timeout, and
-/// ignores the read timeout.
+/// It honours both of the SDK's [`HttpConnectorSettings`], as the SDK's own
+/// client does: the connect timeout, and the read timeout, which is for all of
+/// a request up to the head of its answer. The body has no limit here: the
+/// SDK's stalled stream protection watches it, whatever the client.
+///
+/// It speaks HTTP/1.1 only, so that the read timeout is the server's alone. An
+/// h2 connection carries all requests, and one past the server's limit of
+/// streams waits in the client for another's body to end, which would count.
 pub(crate) fn build() -> SharedHttpClient {
     // One for each request there can be, so that no request is without.
     build_with(open_files::requests_at_once(
@@ -62,7 +68,6 @@ fn build_with(most: usize) -> SharedHttpClient {
         .with_tls_config(tls_config)
         .https_or_http()
         .enable_http1()
-        .enable_http2()
         .build();
     SharedHttpClient::new(PlatformTlsClient {
         connector,
@@ -71,21 +76,30 @@ fn build_with(most: usize) -> SharedHttpClient {
     })
 }
 
-/// Opening a connection, TCP and TLS handshake included, took longer than
-/// this.
+/// What took longer than its limit. The words are those of the SDK's own
+/// client, by which `retry::silence` knows either's.
 #[derive(Debug)]
-struct ConnectTimedOut(Duration);
+enum TimedOut {
+    /// Opening a connection, TCP and TLS handshake included.
+    Connect(Duration),
+    /// A request, up to the head of its answer.
+    Read(Duration),
+}
 
-impl fmt::Display for ConnectTimedOut {
+impl fmt::Display for TimedOut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "HTTP connect timeout occurred after {:?}", self.0)
+        let (what, limit) = match self {
+            TimedOut::Connect(limit) => ("connect", limit),
+            TimedOut::Read(limit) => ("read", limit),
+        };
+        write!(f, "HTTP {what} timeout occurred after {limit:?}")
     }
 }
 
-impl Error for ConnectTimedOut {}
+impl Error for TimedOut {}
 
-/// Opens connections with `inner`, and fails with [`ConnectTimedOut`] when one
-/// takes longer than `limit`. What is sent over an open connection is not
+/// Opens connections with `inner`, and fails with [`TimedOut::Connect`] when
+/// one takes longer than `limit`. What is sent over an open connection is not
 /// timed.
 #[derive(Clone)]
 struct ConnectWithin<C> {
@@ -113,7 +127,7 @@ where
             match limit {
                 Some(limit) => tokio::time::timeout(limit, connecting)
                     .await
-                    .map_err(|_| ConnectTimedOut(limit))?,
+                    .map_err(|_| TimedOut::Connect(limit))?,
                 None => connecting.await,
             }
         })
@@ -224,7 +238,7 @@ impl<T: Write + Unpin> Write for Counted<T> {
 fn connector_error(err: hyper_util::client::legacy::Error) -> ConnectorError {
     let mut cause: Option<&(dyn Error + 'static)> = Some(&err);
     while let Some(e) = cause {
-        if e.is::<ConnectTimedOut>() {
+        if e.is::<TimedOut>() {
             return ConnectorError::timeout(err.into());
         }
         cause = e.source();
@@ -235,6 +249,7 @@ fn connector_error(err: hyper_util::client::legacy::Error) -> ConnectorError {
 #[derive(Clone)]
 struct PlatformTlsConnector {
     client: HyperClient,
+    read_limit: Option<Duration>,
 }
 
 impl fmt::Debug for PlatformTlsConnector {
@@ -250,12 +265,16 @@ impl HttpConnector for PlatformTlsConnector {
             Err(e) => return HttpConnectorFuture::ready(Err(ConnectorError::user(e.into()))),
         };
         let mut client = self.client.clone();
+        let read_limit = self.read_limit;
         HttpConnectorFuture::new(async move {
-            let response = client
-                .call(request)
-                .await
-                .map_err(connector_error)?
-                .map(SdkBody::from_body_1_x);
+            let answering = client.call(request);
+            let answer = match read_limit {
+                Some(limit) => tokio::time::timeout(limit, answering)
+                    .await
+                    .map_err(|_| ConnectorError::timeout(TimedOut::Read(limit).into()))?,
+                None => answering.await,
+            };
+            let response = answer.map_err(connector_error)?.map(SdkBody::from_body_1_x);
             SmithyResponse::try_from(response).map_err(|e| ConnectorError::other(e.into(), None))
         })
     }
@@ -299,7 +318,10 @@ impl HttpClient for PlatformTlsClient {
                 })
             })
             .clone();
-        SharedHttpConnector::new(PlatformTlsConnector { client })
+        SharedHttpConnector::new(PlatformTlsConnector {
+            client,
+            read_limit: settings.read_timeout(),
+        })
     }
 }
 
@@ -452,7 +474,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_open_connection_is_reused_and_its_answers_are_not_timed() {
+    async fn no_h2_is_offered() {
+        let http = build();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("https://{}", listener.local_addr().unwrap());
+        let hello = async {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut acceptor = rustls::server::Acceptor::default();
+            loop {
+                let sent = [conn.read_u8().await.unwrap()];
+                acceptor.read_tls(&mut &sent[..]).unwrap();
+                if let Some(accepted) = acceptor.accept().unwrap() {
+                    break accepted;
+                }
+            }
+        };
+        let hello = tokio::select! {
+            hello = hello => hello,
+            answer = head_bucket(&http, endpoint, LIMIT) => panic!("{answer:?}"),
+        };
+        let hello = hello.client_hello();
+        let mut offered = hello.alpn().into_iter().flatten();
+        assert!(offered.all(|protocol| protocol != b"h2"));
+    }
+
+    #[tokio::test]
+    async fn an_open_connection_is_reused_and_the_connect_limit_is_not_its_answers() {
         let http = build();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());

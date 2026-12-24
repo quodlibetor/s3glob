@@ -15,6 +15,7 @@ use aws_credential_types::provider::SharedCredentialsProvider;
 use aws_runtime::env_config::file::EnvConfigFiles;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::endpoint::{DefaultResolver, Params, ParamsBuilder, ResolveEndpoint as _};
+use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::config::{BehaviorVersion, Region};
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use aws_types::os_shim_internal::{Env, Fs};
@@ -357,6 +358,20 @@ pub(crate) struct Wanted {
 /// again.
 const START_RETRIES: u32 = 3;
 
+/// How long the start screen goes on retrying a request that gets no answer. It
+/// is less than [`ANSWER_LIMIT`], so a server that says nothing is waited for
+/// once and not [`START_RETRIES`] times more. A shorter limit for each attempt
+/// would refuse a bucket whose first page is slow, which the argument opens. An
+/// attempt loads the credentials too, so after a `credential_process` that takes
+/// this long the first request isn't retried.
+const START_PATIENCE: Duration = Duration::from_secs(30);
+
+/// How long a request to S3 may take up to the head of its answer: what the AWS
+/// CLI allows. S3 can be slow to begin on a prefix with many deleted versions.
+/// Only [`platform_tls`]'s client has it: the SDK's own speaks h2, with no
+/// supported way to say otherwise, and so would count the wait for a stream.
+const ANSWER_LIMIT: Duration = Duration::from_secs(60);
+
 /// As [`connect`], for the start screen, where a bucket that opens and then
 /// lists nothing would leave no way back: it opens only if what its glob needs
 /// first can be listed. `before_helper` is awaited before a `credential_process`
@@ -406,7 +421,7 @@ pub(crate) async fn checked(
         before_helper.await;
     }
 
-    let few = retrier.with_retries_at_most(START_RETRIES);
+    let few = retrier.with_retries_at_most(START_RETRIES, START_PATIENCE);
     let bucket_of = |client, endpoint, retrier: &retry::Retrier| {
         bucket::Bucket::new(client, retrier.clone(), arg.bucket.clone(), endpoint)
             .with_page_size(opts.page_size)
@@ -583,6 +598,11 @@ fn build_s3_client(
         // parallelism to throttling; SDK retries would hide throttling
         // from it.
         .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled());
+    if platform_tls_enabled() {
+        // It keeps the connect timeout that `config` has.
+        let limit = TimeoutConfig::builder().read_timeout(ANSWER_LIMIT).build();
+        client = client.timeout_config(limit);
+    }
     let used = match endpoint {
         Endpoint::AsSet => s3_endpoint_url(config),
         Endpoint::Aws => {

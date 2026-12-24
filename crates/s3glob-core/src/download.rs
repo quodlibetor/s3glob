@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use aws_sdk_s3::operation::get_object::GetObjectError;
+use aws_sdk_s3::primitives::ByteStreamError;
 use scopeguard::ScopeGuard;
 use tempfile::TempPath;
 use tokio::io::AsyncWriteExt as _;
@@ -23,7 +24,7 @@ use crate::glob_matcher::LiteralLead;
 use crate::object::S3Object;
 use crate::open_files;
 use crate::path_mode::PathMode;
-use crate::retry::RetryError;
+use crate::retry::{self, RetryError};
 use crate::run_control::{FailureKind, Lost, ReportOutcome, RunControl, RunEnd, RunToken};
 use crate::spawn::{clean_up_blocking, run_blocking, spawn_until_cancelled};
 
@@ -342,7 +343,7 @@ impl Downloader {
         let (mut response, _slot) = self.bucket.get_object(key).await?;
         let mut temporary = self.temporary_file(key, dir).await?;
         let (file, temp_path) = &mut *temporary;
-        while let Some(bytes) = response.body.try_next().await? {
+        while let Some(bytes) = response.body.try_next().await.map_err(body_error)? {
             file.write_all(&bytes)
                 .await
                 .with_context(|| format!("writing to file {}", temp_path.display()))?;
@@ -368,6 +369,14 @@ impl Downloader {
             Ok(path)
         })
         .await
+    }
+}
+
+/// Why an object's body ended early.
+fn body_error(err: ByteStreamError) -> anyhow::Error {
+    match retry::silence(&err) {
+        Some(silence) => anyhow::Error::msg(silence),
+        None => err.into(),
     }
 }
 

@@ -18,7 +18,7 @@ aws-sdk-s3 = { version = "1.165", default-features = false, features = [
   "default-https-client",
   "rt-tokio",
 ] }
-hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
 humansize = { version = "2.1.3", features = ["no_alloc"] }
 num-format = "0.4"

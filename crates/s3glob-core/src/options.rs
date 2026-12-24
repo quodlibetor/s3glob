@@ -87,7 +87,8 @@ pub struct GlobalOpts {
     ///
     /// Throttling (SlowDown) and transient errors (timeouts, 500s) are
     /// retried with exponential backoff. Other errors, like access denied,
-    /// are not retried.
+    /// are not retried. A request that the server never begins to answer is
+    /// given up on after 60 seconds, and retried at most 3 times.
     #[clap(long, global = true, default_value = "10")]
     pub(crate) max_retries: u32,
 

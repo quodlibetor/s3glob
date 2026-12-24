@@ -136,7 +136,8 @@ terminal to give: there it can ask by a dialog or in a browser. `--no-sign-reque
 uses no credentials.
 
 TLS certificates are verified using your OS's trust settings (via `rustls-platform-verifier`).
-To use the AWS SDK's built-in verifier instead, set `S3GLOB_PLATFORM_TLS=false`.
+To use the AWS SDK's built-in verifier instead, set `S3GLOB_PLATFORM_TLS=false`. s3glob
+then waits without limit for a server that takes a request and never answers it.
 
 ### Installation
 

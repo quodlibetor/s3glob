@@ -43,6 +43,59 @@ them to `ls` or `dl`.
 - The shared app core: what the TUI and the GUI both run on, and the
   crates that keep it free of terminal types. See *The shared app core*.
 
+### How long a request may take
+
+A server can take the connection and then say nothing. No request of s3glob's own client
+(`platform_tls`) is waited for without end, and none is cut off while its answer keeps
+coming. The SDK's client, which `S3GLOB_PLATFORM_TLS=0` asks for, has no second limit:
+
+| What is waited for | Limit | Whose it is |
+| --- | --- | --- |
+| the connection, TLS included | the SDK's default, a few seconds | the SDK sets it; its client and ours each keep it |
+| the head of the answer | 60 s, as the AWS CLI has it (`connect::ANSWER_LIMIT`) | `build_s3_client` sets it, for S3 alone and our client alone |
+| the body, of an object, a listing or an error | five seconds with less than a byte a second | the SDK's stalled stream protection, over either client |
+
+S3 can be slow to begin on a prefix with many deleted versions, so the second isn't
+shorter, on the start screen either.
+
+**Our client speaks HTTP/1.1 only**, as S3 itself does, so that the second limit measures
+the server. Over h2 all requests share a connection, and those past the server's limit of
+streams wait in the client until the body of another has ended. That wait would count, and a
+download from a healthy store would fail. The SDK's client offers h2 and has no supported way
+not to, so it waits for the head of an answer without end.
+
+**Each is a transient error, which `Retrier` retries** as often as `--max-retries` says, but
+for an answer that never began: such a request is sent again at most three times
+(`SILENT_RETRIES`), or as often as is left of `--max-retries` if that is less. So a silent
+server is given up after four minutes. On the start screen a person is told after one
+(*Connecting, and why it fails*). An object's body isn't retried: that file fails.
+
+**Such a silence lowers what runs at once, as throttling does** (`Retrier::lower`): a server
+that queues more requests than it can answer within a minute is as silent as a dead one. The
+requests that fail together halve it once, and those that are then answered raise it again.
+The other side is a server that dies in the middle of a large download: its files are given
+up one after another once the limit is at one, at four minutes each.
+
+**Those retries are said**, as each takes a minute: "the server did not answer within 60s;
+trying again (1 of 3)", and "with at most 250 requests at once" when the limit fell. It is a
+line on stderr, as throttling's notices are, by the same `progress::get().error`, and one
+`NOTICE_INTERVAL` is for both, so that hundreds of requests
+say it once. `-q` leaves it, and `-qq` doesn't. The TUI holds it until it ends (*The TUI*),
+and neither app has it on its screen. The error that comes in the end says how many retries
+there were.
+
+**The credentials are loaded within an attempt.** Their servers' silence isn't S3's: it
+fails the request at once, in the SDK's words. So does a silent answer to `CreateSession`,
+which the SDK sends by itself for a bucket of S3 Express: after its 60 s the request isn't
+tried again.
+
+**The words are s3glob's**: "the server did not answer within 60s", and "the server
+stopped in the middle of its answer". `retry::silence` is the one that knows these errors,
+for a request (`RetryError`) and for an object's body. Of a request that got no answer it is
+asked only if the request itself timed out. It knows them by their text, since the
+SDK's types are private, and it isn't asked about an error that S3 answered with, which can
+quote anything.
+
 ### Credentials
 
 The SDK's own chain finds them: the environment, the profile, a web identity, a
@@ -4719,7 +4772,7 @@ that nobody who opened the app by a click would look for is left out.
 | `--fail-fast` | none | an app shows an error as it comes, and Esc stops the rest |
 | `--no-history`, `S3GLOB_HISTORY` | none | off for one run only is of little use, and there is no file to remember it in |
 | `-v`, `-q`, `S3GLOB_LOG`, `RUST_LOG` | none | they are about stderr, which an app started by a click doesn't have |
-| `S3GLOB_PLATFORM_TLS` | none | on is right for a store with a company's own certificate; off is for a fault of the system's verifier |
+| `S3GLOB_PLATFORM_TLS` | none | on is right for a store with a company's own certificate; off is for a fault of the system's verifier, and a silent server is then waited for without end |
 | `--min-prefixes`, `--page-size` | none | hidden, for tests and tuning |
 
 `dl`'s own options, `--path-mode` and `--flatten`, are in the download sheet, and `ls`'s are
@@ -5271,7 +5324,8 @@ refused before anything is sent is `checked`'s. `status` has the words.
   `HelperFailed` doesn't, as the helper's words take both lines. Under `--no-sign-request`
   there is no other choice, so the words above that name one are left out.
 - **The detail is `RetryError::brief`**: S3's code and message, or the innermost cause
-  ("Name or service not known"). For credentials it is the innermost cause too.
+  ("Name or service not known"), or s3glob's own words for a server that fell silent. For
+  credentials it is the innermost cause too.
 - **No debug text is on the screen.** The full text, which holds an answer's headers, is
   a `debug!` line, so `s3glob -v tui` prints it when it ends, and `s3glob gui -v` on
   stderr.
@@ -5290,9 +5344,12 @@ refused before anything is sent is `checked`'s. `status` has the words.
 after 44 s. **The start screen's requests are retried three times**, or `--max-retries` if
 that is less, since a person is there to press Enter. They go through a `Retrier` of their
 own; the bucket that opens gets one by the options, which `Connected` carries. A host that
-never takes the connection is given up at the SDK's time limit for connecting, by
-persistence/056. One that takes it and then says nothing has no limit: the seconds show,
-and Esc stops it.
+never takes the connection is given up at the SDK's time limit for connecting, a few
+seconds. One that takes it and then says nothing is waited for once, for a minute
+(*How long a request may take*), and not again: a request is retried only within half a
+minute after its first attempt began (`START_PATIENCE`). That attempt loads the credentials,
+so after a `credential_process` that takes as long, a first request that fails isn't sent
+again. The seconds show, and Esc stops it sooner.
 
 **Helper programs.** A profile's `credential_process` runs in every command, as it does in
 the AWS CLI. An app opened from Finder has the `PATH` of
@@ -10277,7 +10334,7 @@ holds a bounded buffer of the last `CAPTURE_LINES` lines:
   buffer's lock, so a panic inside a `Display` can't happen with the lock
   held;
 - the crate's own stderr writers go through it. `Progress::print` (the
-  throttle notices from `Retrier`, through `progress::get().error`, and
+  notices of throttling and of a silent server from `Retrier`, through `progress::get().error`, and
   `progressln!`) writes through `stderr_capture`'s writer. For `tui`,
   `main` initialises `progress` hidden, so `find_prefixes`'s indicatif
   spinner, which every query makes, is `ProgressBar::hidden()` and draws

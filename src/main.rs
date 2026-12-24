@@ -269,7 +269,8 @@ enum OutputFormat {
 ///
 /// TLS certificates are verified using your OS's trust settings. To use the AWS
 /// SDK's built-in verifier instead, set the S3GLOB_PLATFORM_TLS env var
-/// to `false`.
+/// to `false`. s3glob then waits without limit for a server that takes a request
+/// and never answers it.
 struct Opts {
     #[clap(subcommand)]
     command: Command,

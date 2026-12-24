@@ -16,18 +16,23 @@
 //!   up to [`MAX_SERVER_DELAY`]. The SDKs clamp it to their own backoff
 //!   window; S3 knows better than we do when it will have capacity again.
 //!
+//! A server that takes a request and never begins to answer has retries of its
+//! own, [`SILENT_RETRIES`], since each takes as long as a request may. It lowers
+//! the limit as throttling does: a server can queue what it has no time for.
+//!
 //! The SDK's own retries are disabled (see `build_s3_client`) so that
 //! throttling is visible here rather than absorbed inside the SDK.
 
 use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use aws_runtime::retries::classifiers::{THROTTLING_ERRORS, TRANSIENT_ERRORS};
 use aws_sdk_s3::config::http::HttpResponse;
 use aws_sdk_s3::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 use tracing::debug;
 
 use crate::progress;
@@ -40,8 +45,11 @@ const TRANSIENT_BASE: Duration = Duration::from_millis(50);
 /// are most likely a misbehaving proxy, and would look like a hang.
 pub(crate) const MAX_SERVER_DELAY: Duration = Duration::from_secs(5 * 60);
 
-/// Minimum gap between "S3 asked us to wait" notices, so hundreds of
-/// concurrently throttled requests print one line rather than hundreds.
+/// How often a request whose answer never began is sent again, at most.
+const SILENT_RETRIES: u32 = 3;
+
+/// Minimum gap between notices that a request waits or is sent again, so
+/// hundreds of concurrent ones print one line rather than hundreds.
 const NOTICE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +100,60 @@ fn backoff(base: Duration, retry: u32, cap: Duration) -> Duration {
     ceiling.mul_f64(fastrand::f64())
 }
 
+/// A server that took a request and then said nothing more.
+#[derive(Debug)]
+pub(crate) enum Silence {
+    /// Its answer never began, in this time.
+    Whole { limit: String },
+    /// It stopped in the middle of its answer.
+    CutShort,
+}
+
+impl fmt::Display for Silence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Silence::Whole { limit } => write!(f, "the server did not answer within {limit}"),
+            Silence::CutShort => f.write_str("the server stopped in the middle of its answer"),
+        }
+    }
+}
+
+/// The silence that ended a request, or the reading of a body; `None` for any
+/// other error.
+///
+/// The SDK's types for these are private, and its words are about timeouts and
+/// throughput, so this reads the words. Give it no error that S3 answered
+/// with: that can quote anything.
+pub(crate) fn silence(err: &(dyn std::error::Error + 'static)) -> Option<Silence> {
+    let mut cause = Some(err);
+    while let Some(err) = cause {
+        let said = err.to_string();
+        if let Some(limit) = said.strip_prefix("HTTP read timeout occurred after ") {
+            return Some(Silence::Whole {
+                limit: limit.to_owned(),
+            });
+        }
+        if said.starts_with("minimum throughput was specified at ") {
+            return Some(Silence::CutShort);
+        }
+        cause = err.source();
+    }
+    None
+}
+
+/// [`silence`] of a request, if it was S3's: a `ServiceError` is its answer,
+/// and a dispatch that failed otherwise than by its own timeout can hold the
+/// silence of a server that was asked for credentials.
+fn request_silence<E: std::error::Error + 'static>(
+    err: &SdkError<E, HttpResponse>,
+) -> Option<Silence> {
+    match err {
+        SdkError::ServiceError(_) => None,
+        SdkError::DispatchFailure(failed) if !failed.is_timeout() => None,
+        unanswered => silence(unanswered),
+    }
+}
+
 /// An S3 request that failed for good.
 #[derive(Debug)]
 pub struct RetryError<E> {
@@ -118,8 +180,10 @@ impl<E> RetryError<E> {
             Some(Class::Throttling { .. }) => {
                 format!(" (still throttled after {} retries)", self.retries)
             }
-            Some(_) => format!(" (still failing after {} retries)", self.retries),
-            None => String::new(),
+            Some(_) if self.retries > 0 => {
+                format!(" (still failing after {} retries)", self.retries)
+            }
+            Some(_) | None => String::new(),
         }
     }
 }
@@ -127,8 +191,11 @@ impl<E> RetryError<E> {
 impl<E: ProvideErrorMetadata + std::error::Error + 'static> RetryError<E> {
     /// Only the cause, where `Display` has all there is to know: S3's code and
     /// message, the status of an answer with no code, or the innermost error of
-    /// a request that got no answer to read.
+    /// a request that got no answer to read. [`silence`] has its own words in both.
     pub(crate) fn brief(&self) -> String {
+        if let Some(silence) = request_silence(&self.source) {
+            return format!("{silence}{}", self.after_retries());
+        }
         let refusal = match &*self.source {
             SdkError::ServiceError(refused) => match self.source.code() {
                 Some(code) => Some(code.to_owned()),
@@ -153,8 +220,11 @@ impl<E: ProvideErrorMetadata + std::error::Error + 'static> RetryError<E> {
 
 impl<E: std::error::Error + 'static> fmt::Display for RetryError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let context = DisplayErrorContext(&*self.source);
-        write!(f, "{context}{}", self.after_retries())
+        match request_silence(&self.source) {
+            Some(silence) => write!(f, "{silence}")?,
+            None => write!(f, "{}", DisplayErrorContext(&*self.source))?,
+        }
+        f.write_str(&self.after_retries())
     }
 }
 
@@ -184,6 +254,11 @@ pub struct Retrier {
 struct Inner {
     max_retries: u32,
     max_backoff: Duration,
+    /// How long after its first attempt began, with a slot held, a request that
+    /// gets no good answer may still be sent again; `None` for as long as there
+    /// are retries. Throttling is an answer. Loading the credentials is part of
+    /// an attempt, so it counts.
+    patience: Option<Duration>,
     /// The concurrency limit never grows past this (`--max-parallelism`, or what
     /// `open_files::requests_at_once` allows).
     ceiling: usize,
@@ -198,9 +273,9 @@ struct State {
     /// Permits to discard as they are returned, after a decrease that
     /// found them checked out.
     excess: usize,
-    /// Bumped on every decrease. A throttle only lowers the limit if its
-    /// request was issued under the current generation, so a burst of
-    /// requests throttled together lowers the limit once, not once each.
+    /// Bumped on every decrease. A throttle or a silence only lowers the limit
+    /// if its request was issued under the current generation, so a burst of
+    /// requests that fail together lowers the limit once, not once each.
     generation: u64,
     successes_since_increase: usize,
     last_notice: Option<Instant>,
@@ -209,11 +284,31 @@ struct State {
     lowest_limit: usize,
 }
 
+/// What a decrease of the limit found in flight, and the new limit.
+#[derive(Debug, Clone, Copy)]
+struct Lowered {
+    in_flight: usize,
+    to: usize,
+}
+
+impl State {
+    /// See [`Retrier::notice_is_due`].
+    fn notice_is_due(&mut self) -> bool {
+        let now = Instant::now();
+        let due = (self.last_notice).is_none_or(|t| now.duration_since(t) >= NOTICE_INTERVAL);
+        if due {
+            self.last_notice = Some(now);
+        }
+        due
+    }
+}
+
 impl fmt::Debug for Retrier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Retrier")
             .field("max_retries", &self.inner.max_retries)
             .field("max_backoff", &self.inner.max_backoff)
+            .field("patience", &self.inner.patience)
             .field("ceiling", &self.inner.ceiling)
             .finish_non_exhaustive()
     }
@@ -221,11 +316,21 @@ impl fmt::Debug for Retrier {
 
 impl Retrier {
     pub(crate) fn new(max_parallelism: usize, max_retries: u32, max_backoff: Duration) -> Self {
+        Self::with_patience(max_parallelism, max_retries, max_backoff, None)
+    }
+
+    fn with_patience(
+        max_parallelism: usize,
+        max_retries: u32,
+        max_backoff: Duration,
+        patience: Option<Duration>,
+    ) -> Self {
         let ceiling = max_parallelism.max(1);
         Self {
             inner: Arc::new(Inner {
                 max_retries,
                 max_backoff,
+                patience,
                 ceiling,
                 permits: Arc::new(Semaphore::new(ceiling)),
                 state: Mutex::new(State {
@@ -243,16 +348,19 @@ impl Retrier {
         }
     }
 
-    /// One of its own with these settings, but at most `most` retries.
-    pub(crate) fn with_retries_at_most(&self, most: u32) -> Self {
+    /// One of its own with these settings, but at most `most` retries, and none
+    /// that begins later than `patience` after a request's first attempt began.
+    pub(crate) fn with_retries_at_most(&self, most: u32, patience: Duration) -> Self {
         let Inner {
             max_retries,
             max_backoff,
+            patience: _,
             ceiling,
             permits: _,
             state: _,
         } = &*self.inner;
-        Retrier::new(*ceiling, most.min(*max_retries), *max_backoff)
+        let retries = most.min(*max_retries);
+        Retrier::with_patience(*ceiling, retries, *max_backoff, Some(patience))
     }
 
     /// Run `op` (one S3 request) until it succeeds, fails with an error
@@ -264,7 +372,7 @@ impl Retrier {
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, SdkError<E, HttpResponse>>>,
-        E: ProvideErrorMetadata,
+        E: ProvideErrorMetadata + std::error::Error + 'static,
     {
         self.send_holding(op).await.map(|(v, _slot)| v)
     }
@@ -279,15 +387,18 @@ impl Retrier {
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, SdkError<E, HttpResponse>>>,
-        E: ProvideErrorMetadata,
+        E: ProvideErrorMetadata + std::error::Error + 'static,
     {
         let mut retries = 0;
+        let mut silences = 0;
         let mut throttled = false;
+        let mut began = None;
         loop {
             // Read before waiting for a slot: a decrease that lands while
             // this request is queued must not count as "before" it.
             let generation = self.inner.state.lock().unwrap().generation;
             let slot = self.acquire().await;
+            let began = *began.get_or_insert_with(Instant::now);
             let err = match op().await {
                 Ok(v) => {
                     self.on_success();
@@ -320,12 +431,38 @@ impl Retrier {
                 }
                 Class::Transient => backoff(TRANSIENT_BASE, retries, self.inner.max_backoff),
             };
-            if retries >= self.inner.max_retries {
+            let left = self.inner.max_retries.saturating_sub(retries);
+            let silence = request_silence(&err).filter(|it| matches!(it, Silence::Whole { .. }));
+            // A server that queues more than it can do in time is as silent as
+            // a dead one.
+            let lowered = silence.as_ref().and_then(|_| self.on_silence(generation));
+            let left = match silence {
+                Some(_) => left.min(SILENT_RETRIES.saturating_sub(silences)),
+                None => left,
+            };
+            let out_of_patience = class == Class::Transient
+                && (self.inner.patience).is_some_and(|patience| began.elapsed() >= patience);
+            if left == 0 || out_of_patience {
                 return Err(RetryError {
                     retries,
                     exhausted: Some(class),
                     source: Box::new(err),
                 });
+            }
+            if let Some(silence) = silence {
+                silences += 1;
+                if self.notice_is_due() || lowered.is_some() {
+                    let of = silences + left - 1;
+                    let fewer = match lowered {
+                        Some(Lowered { in_flight, to }) if in_flight > 1 => {
+                            format!(", with at most {to} requests at once")
+                        }
+                        Some(_) | None => String::new(),
+                    };
+                    progress::get().error(format_args!(
+                        "{silence}; trying again ({silences} of {of}){fewer}"
+                    ));
+                }
             }
             retries += 1;
             debug!(?class, retries, ?delay, code = ?err.code(), "retrying S3 request");
@@ -390,6 +527,40 @@ impl Retrier {
         }
     }
 
+    /// Whether nothing was said for [`NOTICE_INTERVAL`]. If so, the caller says
+    /// something now, after the lock is released.
+    fn notice_is_due(&self) -> bool {
+        self.inner.state.lock().unwrap().notice_is_due()
+    }
+
+    /// Halve the limit, unless that was done since `generation`, that of a
+    /// request that failed because too much ran at once.
+    fn lower(&self, state: &mut State, generation: u64) -> Option<Lowered> {
+        if generation != state.generation || state.limit <= 1 {
+            return None;
+        }
+        // Halve what was actually in flight (including this request,
+        // whose slot is already released), not the nominal limit:
+        // halving an unused limit would slow nothing down.
+        let in_flight = state.in_flight + 1;
+        let to = (state.limit.min(in_flight) / 2).max(1);
+        let reduce = state.limit - to;
+        // Permits sitting idle in the semaphore go now; the rest are
+        // discarded as in-flight requests return them.
+        let forgotten = self.inner.permits.forget_permits(reduce);
+        state.excess += reduce - forgotten;
+        state.limit = to;
+        state.lowest_limit = state.lowest_limit.min(to);
+        state.generation += 1;
+        state.successes_since_increase = 0;
+        Some(Lowered { in_flight, to })
+    }
+
+    /// Maybe lower the limit for a request whose answer never began.
+    fn on_silence(&self, generation: u64) -> Option<Lowered> {
+        self.lower(&mut self.inner.state.lock().unwrap(), generation)
+    }
+
     /// Record a throttled response and maybe lower the limit. Returns the
     /// notice to print, which the caller prints after the lock is released
     /// so a slow stderr can't stall every other request.
@@ -413,33 +584,13 @@ impl Retrier {
             Some(d) => format!("; S3 asked for a {d:?} wait before retrying"),
             None => String::new(),
         };
-        let now = Instant::now();
-        if generation == state.generation && state.limit > 1 {
-            // Halve what was actually in flight (including this request,
-            // whose slot is already released), not the nominal limit:
-            // halving an unused limit would slow nothing down.
-            let in_flight = state.in_flight + 1;
-            let new = (state.limit.min(in_flight) / 2).max(1);
-            let reduce = state.limit - new;
-            // Permits sitting idle in the semaphore go now; the rest are
-            // discarded as in-flight requests return them.
-            let forgotten = self.inner.permits.forget_permits(reduce);
-            state.excess += reduce - forgotten;
-            state.limit = new;
-            state.lowest_limit = state.lowest_limit.min(new);
-            state.generation += 1;
-            state.successes_since_increase = 0;
-            state.last_notice = Some(now);
+        if let Some(Lowered { in_flight, to: new }) = self.lower(&mut state, generation) {
+            state.last_notice = Some(Instant::now());
             Some(format!(
                 "S3 is throttling requests ({code}): {in_flight} were in flight, \
                  reducing parallelism to {new}{waiting}"
             ))
-        } else if retry_after.is_some()
-            && state
-                .last_notice
-                .is_none_or(|t| now.duration_since(t) >= NOTICE_INTERVAL)
-        {
-            state.last_notice = Some(now);
+        } else if retry_after.is_some() && state.notice_is_due() {
             Some(format!("S3 is throttling requests ({code}){waiting}"))
         } else {
             None
@@ -449,11 +600,15 @@ impl Retrier {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use assert2::check;
     use aws_sdk_s3::error::ErrorMetadata;
     use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error;
+    use aws_smithy_runtime_api::client::result::ConnectorError;
     use aws_smithy_runtime_api::http::StatusCode;
     use aws_smithy_types::body::SdkBody;
+    use rstest::rstest;
 
     use super::*;
 
@@ -680,6 +835,179 @@ mod tests {
         check!(attempts == 3);
         let err = result.unwrap_err();
         check!(err.to_string().contains("still throttled after 2 retries"));
+    }
+
+    /// What fails at once is tried again as often as may be; what took its time
+    /// to fail is not. Being told to slow down is an answer.
+    #[tokio::test(start_paused = true)]
+    async fn patience_ends_the_retries_of_what_is_slow_to_fail() {
+        let patience = Duration::from_secs(30);
+        let r = Retrier::new(4, 9, Duration::from_millis(1)).with_retries_at_most(3, patience);
+        for (code, takes, tries) in [
+            ("InternalError", Duration::ZERO, 4),
+            ("InternalError", patience, 1),
+            ("SlowDown", patience, 4),
+        ] {
+            let mut attempts = 0;
+            let result: Result<(), _> = r
+                .send(|| {
+                    attempts += 1;
+                    async move {
+                        tokio::time::sleep(takes).await;
+                        Err(service_error(500, Some(code), None))
+                    }
+                })
+                .await;
+            check!(result.is_err());
+            check!(attempts == tries, "{code} {takes:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn patience_begins_with_a_slot() {
+        let patience = Duration::from_secs(30);
+        let r = Retrier::new(1, 9, Duration::from_millis(1)).with_retries_at_most(3, patience);
+        let slot = r.acquire().await;
+        let mut attempts = 0;
+        let queued = r.send(|| {
+            attempts += 1;
+            let first = attempts == 1;
+            async move {
+                match first {
+                    true => Err(service_error(500, None, None)),
+                    false => Ok(()),
+                }
+            }
+        });
+        let others = async {
+            tokio::time::sleep(patience * 2).await;
+            drop(slot);
+        };
+        let (result, ()) = tokio::join!(queued, others);
+        check!(result.is_ok(), "{result:?}");
+    }
+
+    type Failure = SdkError<ListObjectsV2Error, HttpResponse>;
+
+    /// How a request fails, as either client says it.
+    #[derive(Clone, Copy)]
+    enum Fails {
+        Silent,
+        CutShort,
+        NotConnected,
+        ServerError,
+    }
+
+    impl Fails {
+        fn error(self) -> Failure {
+            let timeout = |what| {
+                let words = format!("HTTP {what} timeout occurred after 60s");
+                SdkError::dispatch_failure(ConnectorError::timeout(words.into()))
+            };
+            match self {
+                Fails::Silent => timeout("read"),
+                Fails::CutShort => {
+                    let words = "minimum throughput was specified at 1 B/s, \
+                                 but throughput of 0 B/s was observed";
+                    let ok = StatusCode::try_from(200).unwrap();
+                    SdkError::response_error(words, HttpResponse::new(ok, SdkBody::empty()))
+                }
+                Fails::NotConnected => timeout("connect"),
+                Fails::ServerError => service_error(500, None, None),
+            }
+        }
+    }
+
+    use Fails::{CutShort, NotConnected, ServerError, Silent};
+
+    #[rstest]
+    #[case::silent(10, &[Silent], 4, &["1 of 3", "2 of 3", "3 of 3"])]
+    #[case::fewer_are_allowed(2, &[Silent], 3, &["1 of 2", "2 of 2"])]
+    #[case::none_is_allowed(0, &[Silent], 1, &[])]
+    #[case::fewer_are_left(4, &[CutShort, CutShort, Silent], 5, &["1 of 2", "2 of 2"])]
+    #[case::cut_short(5, &[CutShort], 6, &[])]
+    #[case::not_connected(5, &[NotConnected], 6, &[])]
+    #[case::a_server_error(5, &[ServerError], 6, &[])]
+    #[tokio::test(start_paused = true)]
+    async fn only_silence_has_retries_of_its_own_and_says_so(
+        #[case] max_retries: u32,
+        // The last again and again.
+        #[case] fails: &[Fails],
+        #[case] attempts: usize,
+        #[case] says: &[&str],
+    ) {
+        crate::stderr_capture::sink_to_buffer();
+        let r = Retrier::new(4, max_retries, Duration::from_millis(1));
+        let mut sent = 0;
+        let result: Result<(), _> = r
+            .send(|| {
+                let fails = fails[sent.min(fails.len() - 1)];
+                sent += 1;
+                async move {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    Err(fails.error())
+                }
+            })
+            .await;
+        check!(result.is_err());
+        check!(sent == attempts);
+        let line = |n| format!("the server did not answer within 60s; trying again ({n})\n");
+        let lines: String = says.iter().map(line).collect();
+        check!(crate::stderr_capture::sink_contents() == lines);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn many_silent_requests_say_so_once() {
+        crate::stderr_capture::sink_to_buffer();
+        let r = Retrier::new(100, 10, Duration::from_millis(1));
+        let sent = Cell::new(0);
+        let one = || {
+            r.send(|| async {
+                sent.set(sent.get() + 1);
+                let is_silent = sent.get() <= 100;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                match is_silent {
+                    true => Err(Silent.error()),
+                    false => Ok(()),
+                }
+            })
+        };
+        let all = futures::future::join_all((0..100).map(|_| one())).await;
+        check!(all.iter().all(Result::is_ok));
+        check!(crate::stderr_capture::sink_contents().lines().count() == 1);
+    }
+
+    /// Those that fail together lower it once, and what then succeeds raises it
+    /// again.
+    #[tokio::test(start_paused = true)]
+    async fn silence_halves_what_runs_at_once() {
+        crate::stderr_capture::sink_to_buffer();
+        let r = Retrier::new(100, 10, Duration::from_millis(1));
+        let (sent, running, most) = (Cell::new(0), Cell::new(0), Cell::new(0));
+        let one = || {
+            r.send(|| async {
+                sent.set(sent.get() + 1);
+                let is_first = sent.get() <= 8;
+                running.set(running.get() + 1);
+                if !is_first {
+                    most.set(most.get().max(running.get()));
+                }
+                tokio::time::sleep(Duration::from_secs(if is_first { 60 } else { 1 })).await;
+                running.set(running.get() - 1);
+                match is_first {
+                    true => Err(Silent.error()),
+                    false => Ok(()),
+                }
+            })
+        };
+        let all = futures::future::join_all((0..8).map(|_| one())).await;
+        check!(all.iter().all(Result::is_ok));
+        check!(most.get() == 4);
+        let said = "the server did not answer within 60s; \
+                    trying again (1 of 3), with at most 4 requests at once\n";
+        check!(crate::stderr_capture::sink_contents() == said);
+        // S3 throttled nothing.
+        check!(r.summary() == None);
     }
 
     #[tokio::test]
