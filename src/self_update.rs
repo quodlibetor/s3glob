@@ -173,13 +173,15 @@ fn updater(exe: &Path) -> Result<Option<AxoUpdater>> {
 /// A temporary directory that no other user can write to, whatever the umask: a
 /// script in it is about to be run.
 fn private_dir() -> std::io::Result<tempfile::TempDir> {
-    let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        builder.permissions(std::fs::Permissions::from_mode(0o700));
+        let private = std::fs::Permissions::from_mode(0o700);
+        tempfile::Builder::new().permissions(private).tempdir()
     }
-    builder.tempdir()
+    // A person's own temporary directory is theirs alone there.
+    #[cfg(not(unix))]
+    tempfile::tempdir()
 }
 
 /// The installer of the release `newest`, downloaded into `dir`.

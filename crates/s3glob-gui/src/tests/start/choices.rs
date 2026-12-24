@@ -186,7 +186,7 @@ async fn an_open_list_keeps_its_keys() {
         [""; 0],
         "nothing has “qor”"
     );
-    window.strike("ctrl-a w o r");
+    window.strike("backspace backspace backspace w o r");
     assert_eq!(window.list("sign-in").1.unwrap(), ["work"]);
     window.strike("left right home end");
     assert_eq!(window.exits.all(), []);
