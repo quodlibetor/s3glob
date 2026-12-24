@@ -48,11 +48,12 @@ pub struct GlobalOpts {
     ///
     /// - `-v` will show debug logs from s3glob
     /// - `-vv` will show trace logs from s3glob
-    /// - `-vvv` will show trace logs from s3glob and debug logs from all
-    ///   dependencies
+    /// - `-vvv` will show trace logs from s3glob and from all dependencies.
+    ///   Those can show a password that is part of the endpoint's address
     ///
-    /// If you want more control you can set the S3GLOB_LOG env var
-    /// using rust-tracing's EnvFilter syntax.
+    /// If you want more control you can set the S3GLOB_LOG env var, or else
+    /// RUST_LOG, using rust-tracing's EnvFilter syntax. A level alone, like
+    /// `trace`, is for s3glob and all dependencies.
     #[clap(short, long, global = true, action = ArgAction::Count, verbatim_doc_comment)]
     pub(crate) verbose: u8,
 
@@ -373,14 +374,12 @@ impl GlobalOpts {
 
     /// The log filter that `-v` and `-q` ask for, if they do.
     pub fn log_directive(&self) -> Option<&'static str> {
-        if self.quiet >= 2 {
-            return Some("s3glob=error");
-        }
-        match self.verbose {
-            0 => None,
-            1 => Some("s3glob=debug"),
-            2 => Some("s3glob=trace"),
-            _ => Some("trace"),
+        match (self.quiet, self.verbose) {
+            (2.., _) => Some("s3glob=error"),
+            (1, _) | (0, 0) => None,
+            (0, 1) => Some("s3glob=debug"),
+            (0, 2) => Some("s3glob=trace"),
+            (0, _) => Some("trace"),
         }
     }
 
@@ -504,6 +503,19 @@ mod tests {
         #[clap(flatten)]
         global: GlobalOpts,
         bucket: Option<String>,
+    }
+
+    #[rstest]
+    #[case(&[], None)]
+    #[case(&["-v"], Some("s3glob=debug"))]
+    #[case(&["-vv"], Some("s3glob=trace"))]
+    #[case(&["-vvv"], Some("trace"))]
+    #[case(&["-q"], None)]
+    #[case(&["-q", "-vvv"], None)]
+    #[case(&["-qq", "-vvv"], Some("s3glob=error"))]
+    fn quiet_wins_over_verbose(#[case] flags: &[&str], #[case] asked: Option<&str>) {
+        let command = Command::parse_from([&["s3glob"], flags].concat());
+        assert_eq!(command.global.log_directive(), asked);
     }
 
     proptest! {

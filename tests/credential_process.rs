@@ -149,10 +149,9 @@ fn a_helpers_credentials_list_and_download() {
         r#"echo '{{"Version": 1, "AccessKeyId": "AKIDHELPER", "SecretAccessKey": "{SECRET}key", "SessionToken": "{SECRET}token"}}'"#
     ));
     let (output, asked) = with_bucket(|at| {
-        let mut command = home.command(at, &["dl", "s3://bucket/a*", "."]);
-        // Every line there is: `trace` alone leaves s3glob's own at `warn`.
-        command.env("S3GLOB_LOG", "trace,s3glob=trace");
-        command.output().unwrap()
+        // Every line there is.
+        let args = ["dl", "-vvv", "s3://bucket/a*", "."];
+        home.command(at, &args).output().unwrap()
     });
 
     let log = stderr(&output);
@@ -168,9 +167,10 @@ fn a_helpers_credentials_list_and_download() {
     }
     // One run, though the bucket is in another region than was asked first.
     check!(home.runs() == 1);
-    // The log is the SDK's too.
-    check!(log.contains("lazy_load_identity"));
+    // The SDK's trace lines, and s3glob's debug and trace lines.
+    check!(log.contains("transmitting request"));
     check!(log.contains("the profile has a credential_process"));
+    check!(log.contains("scanning for prefixes within"));
     check!(!log.contains(SECRET));
 }
 
