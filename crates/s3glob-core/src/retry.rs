@@ -18,7 +18,8 @@
 //!
 //! A server that takes a request and never begins to answer has retries of its
 //! own, [`SILENT_RETRIES`], since each takes as long as a request may. It lowers
-//! the limit as throttling does: a server can queue what it has no time for.
+//! the limit as throttling does if the answers that do come are late too: then
+//! the server queues what it has no time for.
 //!
 //! The SDK's own retries are disabled (see `build_s3_client`) so that
 //! throttling is visible here rather than absorbed inside the SDK.
@@ -48,7 +49,20 @@ pub(crate) const MAX_SERVER_DELAY: Duration = Duration::from_secs(5 * 60);
 /// How often a request whose answer never began is sent again, at most.
 const SILENT_RETRIES: u32 = 3;
 
-/// Minimum gap between notices that a request waits or is sent again, so
+/// The answers of a server that queues more than it has time for take longer
+/// than this. One request that takes a minute among quick ones says nothing
+/// about how many run at once.
+const OVERLOADED_WAIT: Duration = Duration::from_secs(10);
+
+/// How much each answer counts in the running mean of their waits.
+const NEWEST_WAIT_COUNTS: f64 = 1.0 / 8.0;
+
+/// Minimum gap between notices that silent requests are sent again, but for
+/// one that says that fewer run at once. Those that fail together do so once a
+/// minute.
+const SILENCE_NOTICE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Minimum gap between notices that a request waits because S3 said so, so
 /// hundreds of concurrent ones print one line rather than hundreds.
 const NOTICE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -88,6 +102,14 @@ fn classify<E: ProvideErrorMetadata>(err: &SdkError<E, HttpResponse>) -> Class {
             }
         }
         _ => Class::Fatal,
+    }
+}
+
+/// Whether the server began to answer a request.
+fn answered<T, E>(result: &Result<T, SdkError<E, HttpResponse>>) -> bool {
+    match result {
+        Ok(_) | Err(SdkError::ServiceError(_) | SdkError::ResponseError(_)) => true,
+        Err(_) => false,
     }
 }
 
@@ -279,6 +301,9 @@ struct State {
     generation: u64,
     successes_since_increase: usize,
     last_notice: Option<Instant>,
+    last_silence_notice: Option<Instant>,
+    /// The running mean of the seconds to the head of an answer.
+    wait: f64,
     throttled_requests: usize,
     throttled_responses: usize,
     lowest_limit: usize,
@@ -291,16 +316,14 @@ struct Lowered {
     to: usize,
 }
 
-impl State {
-    /// See [`Retrier::notice_is_due`].
-    fn notice_is_due(&mut self) -> bool {
-        let now = Instant::now();
-        let due = (self.last_notice).is_none_or(|t| now.duration_since(t) >= NOTICE_INTERVAL);
-        if due {
-            self.last_notice = Some(now);
-        }
-        due
+/// Whether nothing was said for `gap` since `last`, which is then now.
+fn is_due(last: &mut Option<Instant>, gap: Duration) -> bool {
+    let now = Instant::now();
+    let due = last.is_none_or(|t| now.duration_since(t) >= gap);
+    if due {
+        *last = Some(now);
     }
+    due
 }
 
 impl fmt::Debug for Retrier {
@@ -340,6 +363,8 @@ impl Retrier {
                     generation: 0,
                     successes_since_increase: 0,
                     last_notice: None,
+                    last_silence_notice: None,
+                    wait: 0.0,
                     throttled_requests: 0,
                     throttled_responses: 0,
                     lowest_limit: ceiling,
@@ -398,8 +423,17 @@ impl Retrier {
             // this request is queued must not count as "before" it.
             let generation = self.inner.state.lock().unwrap().generation;
             let slot = self.acquire().await;
+            // Silence takes a minute to show, by when those that were queued at
+            // the last decrease are all that is sent: each that is silent too
+            // says that the server still has too much to do.
+            let sent_under = self.inner.state.lock().unwrap().generation;
             let began = *began.get_or_insert_with(Instant::now);
-            let err = match op().await {
+            let sent = Instant::now();
+            let result = op().await;
+            if answered(&result) {
+                self.on_answer(sent.elapsed());
+            }
+            let err = match result {
                 Ok(v) => {
                     self.on_success();
                     return Ok((v, slot));
@@ -433,9 +467,7 @@ impl Retrier {
             };
             let left = self.inner.max_retries.saturating_sub(retries);
             let silence = request_silence(&err).filter(|it| matches!(it, Silence::Whole { .. }));
-            // A server that queues more than it can do in time is as silent as
-            // a dead one.
-            let lowered = silence.as_ref().and_then(|_| self.on_silence(generation));
+            let lowered = silence.as_ref().and_then(|_| self.on_silence(sent_under));
             let left = match silence {
                 Some(_) => left.min(SILENT_RETRIES.saturating_sub(silences)),
                 None => left,
@@ -451,13 +483,13 @@ impl Retrier {
             }
             if let Some(silence) = silence {
                 silences += 1;
-                if self.notice_is_due() || lowered.is_some() {
+                if lowered.is_some() || self.silence_notice_is_due() {
                     let of = silences + left - 1;
                     let fewer = match lowered {
-                        Some(Lowered { in_flight, to }) if in_flight > 1 => {
+                        Some(Lowered { in_flight: _, to }) => {
                             format!(", with at most {to} requests at once")
                         }
-                        Some(_) | None => String::new(),
+                        None => String::new(),
                     };
                     progress::get().error(format_args!(
                         "{silence}; trying again ({silences} of {of}){fewer}"
@@ -527,10 +559,11 @@ impl Retrier {
         }
     }
 
-    /// Whether nothing was said for [`NOTICE_INTERVAL`]. If so, the caller says
-    /// something now, after the lock is released.
-    fn notice_is_due(&self) -> bool {
-        self.inner.state.lock().unwrap().notice_is_due()
+    /// Whether no silence was said for [`SILENCE_NOTICE_INTERVAL`]. If so, the
+    /// caller says this one now, after the lock is released.
+    fn silence_notice_is_due(&self) -> bool {
+        let mut state = self.inner.state.lock().unwrap();
+        is_due(&mut state.last_silence_notice, SILENCE_NOTICE_INTERVAL)
     }
 
     /// Halve the limit, unless that was done since `generation`, that of a
@@ -556,9 +589,23 @@ impl Retrier {
         Some(Lowered { in_flight, to })
     }
 
-    /// Maybe lower the limit for a request whose answer never began.
+    /// Lower the limit for a request whose answer never began, if the server
+    /// has too much to do.
     fn on_silence(&self, generation: u64) -> Option<Lowered> {
-        self.lower(&mut self.inner.state.lock().unwrap(), generation)
+        let mut state = self.inner.state.lock().unwrap();
+        // Its own slot is released, so none in flight is a lone request.
+        if state.in_flight == 0 || state.wait <= OVERLOADED_WAIT.as_secs_f64() {
+            return None;
+        }
+        let lowered = self.lower(&mut state, generation)?;
+        state.last_silence_notice = Some(Instant::now());
+        Some(lowered)
+    }
+
+    /// An answer began, `wait` after its request was sent.
+    fn on_answer(&self, wait: Duration) {
+        let mut state = self.inner.state.lock().unwrap();
+        state.wait += (wait.as_secs_f64() - state.wait) * NEWEST_WAIT_COUNTS;
     }
 
     /// Record a throttled response and maybe lower the limit. Returns the
@@ -590,7 +637,7 @@ impl Retrier {
                 "S3 is throttling requests ({code}): {in_flight} were in flight, \
                  reducing parallelism to {new}{waiting}"
             ))
-        } else if retry_after.is_some() && state.notice_is_due() {
+        } else if retry_after.is_some() && is_due(&mut state.last_notice, NOTICE_INTERVAL) {
             Some(format!("S3 is throttling requests ({code}){waiting}"))
         } else {
             None
@@ -961,7 +1008,8 @@ mod tests {
         crate::stderr_capture::sink_to_buffer();
         let r = Retrier::new(100, 10, Duration::from_millis(1));
         let sent = Cell::new(0);
-        let one = || {
+        let one = async |i| {
+            tokio::time::sleep(Duration::from_millis(500) * i).await;
             r.send(|| async {
                 sent.set(sent.get() + 1);
                 let is_silent = sent.get() <= 100;
@@ -971,18 +1019,32 @@ mod tests {
                     false => Ok(()),
                 }
             })
+            .await
         };
-        let all = futures::future::join_all((0..100).map(|_| one())).await;
+        let all = futures::future::join_all((0..100).map(one)).await;
         check!(all.iter().all(Result::is_ok));
         check!(crate::stderr_capture::sink_contents().lines().count() == 1);
     }
 
-    /// Those that fail together lower it once, and what then succeeds raises it
-    /// again.
+    /// Those that fail together lower it once.
+    #[rstest]
+    #[case::a_server_that_queues(40, 4, ", with at most 4 requests at once")]
+    #[case::a_quick_one(1, 8, "")]
     #[tokio::test(start_paused = true)]
-    async fn silence_halves_what_runs_at_once() {
+    async fn silence_halves_what_runs_at_once_if_answers_are_late_too(
+        #[case] answered_after: u64,
+        #[case] at_once: usize,
+        #[case] fewer: &str,
+    ) {
         crate::stderr_capture::sink_to_buffer();
         let r = Retrier::new(100, 10, Duration::from_millis(1));
+        for _ in 0..8 {
+            let answer = r.send(|| async {
+                tokio::time::sleep(Duration::from_secs(answered_after)).await;
+                Ok::<_, Failure>(())
+            });
+            check!(answer.await.is_ok());
+        }
         let (sent, running, most) = (Cell::new(0), Cell::new(0), Cell::new(0));
         let one = || {
             r.send(|| async {
@@ -1002,12 +1064,39 @@ mod tests {
         };
         let all = futures::future::join_all((0..8).map(|_| one())).await;
         check!(all.iter().all(Result::is_ok));
-        check!(most.get() == 4);
-        let said = "the server did not answer within 60s; \
-                    trying again (1 of 3), with at most 4 requests at once\n";
+        check!(most.get() == at_once);
+        let said = format!("the server did not answer within 60s; trying again (1 of 3){fewer}\n");
         check!(crate::stderr_capture::sink_contents() == said);
         // S3 throttled nothing.
         check!(r.summary() == None);
+    }
+
+    /// Those that waited for a slot when the limit fell are sent under the new
+    /// one, so their silence lowers it again.
+    #[tokio::test(start_paused = true)]
+    async fn silence_lowers_again_for_what_was_queued() {
+        crate::stderr_capture::sink_to_buffer();
+        let r = Retrier::new(8, 10, Duration::from_millis(1));
+        for _ in 0..8 {
+            let answer = r.send(|| async {
+                tokio::time::sleep(Duration::from_secs(40)).await;
+                Ok::<_, Failure>(())
+            });
+            check!(answer.await.is_ok());
+        }
+        let one = |_| {
+            r.send(|| async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Err::<(), _>(Silent.error())
+            })
+        };
+        let all = futures::future::join_all((0..16).map(one));
+        check!(
+            tokio::time::timeout(Duration::from_secs(130), all)
+                .await
+                .is_err()
+        );
+        check!(r.inner.state.lock().unwrap().lowest_limit == 2);
     }
 
     #[tokio::test]

@@ -70,19 +70,22 @@ for an answer that never began: such a request is sent again at most three times
 server is given up after four minutes. On the start screen a person is told after one
 (*Connecting, and why it fails*). An object's body isn't retried: that file fails.
 
-**Such a silence lowers what runs at once, as throttling does** (`Retrier::lower`): a server
-that queues more requests than it can answer within a minute is as silent as a dead one. The
-requests that fail together halve it once, and those that are then answered raise it again.
-The other side is a server that dies in the middle of a large download: its files are given
-up one after another once the limit is at one, at four minutes each.
+**An unlucky request or too many of them.** A connection can die unseen, as while a laptop
+sleeps, and one prefix can take S3 minutes to list. A server can also queue more requests
+than it can answer within a minute. Only that server is helped by fewer at once, and the
+answers tell them apart, since a server that queues answers all of them late. **So a silence
+halves the limit, as throttling does (`Retrier::lower`), when the answers have lately taken
+more than ten seconds each** (`OVERLOADED_WAIT`, over a running mean), and else is only sent
+again. Each decrease is followed by another if what was sent after it is silent too. A
+request that was alone never lowers it. The requests that fail together halve it
+once, and those that are then answered raise it again.
 
-**Those retries are said**, as each takes a minute: "the server did not answer within 60s;
-trying again (1 of 3)", and "with at most 250 requests at once" when the limit fell. It is a
-line on stderr, as throttling's notices are, by the same `progress::get().error`, and one
-`NOTICE_INTERVAL` is for both, so that hundreds of requests
-say it once. `-q` leaves it, and `-qq` doesn't. The TUI holds it until it ends (*The TUI*),
-and neither app has it on its screen. The error that comes in the end says how many retries
-there were.
+**Such a retry is said** when the limit falls, and else once a minute
+(`SILENCE_NOTICE_INTERVAL`): "the server did not answer within 60s; trying again (1 of 3)",
+and "with at most 250 requests at once" when it fell. It is a line on stderr, as
+throttling's notices are, by the same `progress::get().error`. `-q` leaves it, and `-qq`
+doesn't. The TUI holds it until it ends (*The TUI*), and neither app has it on its screen.
+The error that comes in the end says how many retries there were.
 
 **The credentials are loaded within an attempt.** Their servers' silence isn't S3's: it
 fails the request at once, in the SDK's words. So does a silent answer to `CreateSession`,

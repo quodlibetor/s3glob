@@ -49,10 +49,7 @@ type HyperClient = Client<AtMost<ConnectWithin<TlsConnector>>, SdkBody>;
 /// streams waits in the client for another's body to end, which would count.
 pub(crate) fn build() -> SharedHttpClient {
     // One for each request there can be, so that no request is without.
-    build_with(open_files::requests_at_once(
-        usize::MAX,
-        open_files::Client::Ours,
-    ))
+    build_with(open_files::most_requests(open_files::Client::Ours))
 }
 
 /// [`build`], with at most `most` connections to one server.

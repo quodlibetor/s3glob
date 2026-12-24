@@ -61,6 +61,15 @@ fn raises(current: Option<u64>, maximum: Option<u64>) -> impl Iterator<Item = u6
 /// The one decider of how many requests may run at once: `asked`, or as many as
 /// the open files allow if that is less.
 pub(crate) fn requests_at_once(asked: usize, client: Client) -> usize {
+    let allowed = most_requests(client);
+    if allowed < asked {
+        tracing::debug!(asked, allowed, "the open files bound the requests");
+    }
+    asked.min(allowed)
+}
+
+/// How many requests the open files allow at once.
+pub(crate) fn most_requests(client: Client) -> usize {
     #[cfg(unix)]
     let limit = {
         let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
@@ -69,11 +78,7 @@ pub(crate) fn requests_at_once(asked: usize, client: Client) -> usize {
     // Windows has no limit that a run comes near.
     #[cfg(not(unix))]
     let limit = None;
-    let allowed = limit.map_or(asked, |limit| within(limit, client));
-    if allowed < asked {
-        tracing::debug!(asked, allowed, ?limit, "the open files bound the requests");
-    }
-    asked.min(allowed)
+    limit.map_or(usize::MAX, |limit| within(limit, client))
 }
 
 /// Each request may have a file that it writes beside its connections.
