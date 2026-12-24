@@ -52,7 +52,7 @@ coming. The SDK's client, which `S3GLOB_PLATFORM_TLS=0` asks for, has no second 
 | What is waited for | Limit | Whose it is |
 | --- | --- | --- |
 | the connection, TLS included | the SDK's default, a few seconds | the SDK sets it; its client and ours each keep it |
-| the head of the answer | 60 s, as the AWS CLI has it (`connect::ANSWER_LIMIT`) | `build_s3_client` sets it, for S3 alone and our client alone |
+| the head of the answer | 60 s, as the AWS CLI has it (`connect::load::ANSWER_LIMIT`) | `build_s3_client` sets it, for S3 alone and our client alone |
 | the body, of an object, a listing or an error | five seconds with less than a byte a second | the SDK's stalled stream protection, over either client |
 
 S3 can be slow to begin on a prefix with many deleted versions, so the second isn't
@@ -616,7 +616,7 @@ tokens.
   for the fake.
 - `identity() -> BucketIdentity`: bucket name, region and endpoint. The
   endpoint is a best-effort label: the client resolves its own endpoint,
-  and `connect::s3_endpoint_url` repeats the SDK's precedence to name it, so
+  and `connect::load::s3_endpoint_url` repeats the SDK's precedence to name it, so
   a new SDK endpoint source could make the two differ. On-disk storage
   (task 015) must settle exactly how the identity is obtained before a
   cache outlives its process.
@@ -5188,7 +5188,7 @@ brought back by itself:
     a typed endpoint comes back with auto, the path, and the person chooses it again if the store
     needs it.
   - **That is only the default. What decides is the address that the SDK resolved**
-    (`connect::resolved`), for some names take no notice of the path style: a directory bucket's
+    (`Prepared::may_open`), for some names take no notice of the path style: a directory bucket's
     (`evil--use1-az4--x-s3`) goes before the endpoint's host, and the alias of an access point on
     an Outpost (`…--op-s3`) there or to a host of AWS's, whatever the endpoint is. With an
     endpoint, whoever set it, and the bucket in the path, the address has to have the endpoint's
@@ -5231,8 +5231,8 @@ bucket*).
 | What a pick does to the fields | `Fields::take_row`; where the bucket goes, there and as a remedy fills the endpoint, `Fields::follow_path_style` |
 | Whether a click on a refusal's line counts | `Start::on_click`, by the `Remedy` it names |
 | Which endpoint is used | `build_s3_client`, from `Endpoint` |
-| Whether a row's endpoint may be used | `connect::checked`, by `was_at` |
-| Whether a bucket may be asked for at an endpoint with the path style | `connect::resolved`, by the address that the SDK gives |
+| Whether a row's endpoint may be used | `Prepared::may_open`, by `was_at` |
+| Whether a bucket may be asked for at an endpoint with the path style | `Prepared::may_open`, by the address that the SDK gives |
 | What a row still expects | `Fields::expects`, given the bucket named at Open |
 | Where a refusal leads | `Refusal::remedy` |
 | What is said to be changed | `status::settings_words` |
@@ -5241,7 +5241,7 @@ bucket*).
 | --- | --- |
 | Every option has a control or a reason | `every_option_has_a_control_or_a_reason`: `GuiOpts`' own list of arguments against the table's |
 | A setting that isn't plain is always said, and no password is | `settings_words` takes `Settings` apart with no `..`; `a_changed_setting_shows`, each alone and all at once, on the closed line and after an open bucket's name; an endpoint with a user name, a path and a query. `a_typed_delimiter_decides_what_a_glob_matches`: the environment's endpoint, after an open bucket's name |
-| With an endpoint, no bucket that only the log named chooses the host that is asked. The exception is its name before the person's own host, or, for an Outposts alias, a host of AWS's, where they chose "host name", or where the environment or a profile names the endpoint and no path style is set | The decider, `connect::resolved`: `a_name_that_leaves_the_path_is_never_asked_for`, by rows whose names the SDK keeps out of the path: a server hears nothing, and no helper runs; `only_the_endpoints_own_host_gets_a_bucket_in_the_path`, each kind of such a name, and ordinary ones. The default, `Fields`: `a_rows_bucket_stays_out_of_the_host`, by the `Host` that a server hears: the endpoint typed before the pick and after it, offered, typed and undone, one row after another, an attempt after a refusal, and one in the environment with `--force-path-style`. `no_row_puts_the_bucket_in_the_host`: every order of four acts on the fields, under each setting of the person's |
+| With an endpoint, no bucket that only the log named chooses the host that is asked. The exception is its name before the person's own host, or, for an Outposts alias, a host of AWS's, where they chose "host name", or where the environment or a profile names the endpoint and no path style is set | The decider, `Prepared::may_open`: `a_name_that_leaves_the_path_is_never_asked_for`, by rows whose names the SDK keeps out of the path: a server hears nothing, and no helper runs; `only_the_endpoints_own_host_gets_a_bucket_in_the_path`, each kind of such a name, and ordinary ones. The default, `Fields`: `a_rows_bucket_stays_out_of_the_host`, by the `Host` that a server hears: the endpoint typed before the pick and after it, offered, typed and undone, one row after another, an attempt after a refusal, and one in the environment with `--force-path-style`. `no_row_puts_the_bucket_in_the_host`: every order of four acts on the fields, under each setting of the person's |
 | No request, and no credential, goes to a host that only the log named, until the person agrees to it with that sign-in | `a_rows_endpoint_waits_for_the_person`, against a server that counts what reaches it: each way to pick a row, then Enter twice; a double click; `e` and Enter; the bucket's name changed and put back. Then an unsigned row agreed to and opened, and a second row there whose line names a profile: nothing more arrives until it is agreed to. The same with a path added to the endpoint before it is agreed to, and with a slip in it corrected, undone or typed over. `what_was_offered_is_never_the_persons_own`: each way that the text comes to name the store again. A profile changed by hand asks nothing |
 | `with(s)` lists with exactly `s` | `with_puts_every_setting_over_the_flags`: the region, path style, delimiter and `cross_delim` that come out, for each of `--cross-delim`, `--no-cross-delim`, its variable, `--force-path-style`, `--region` and `--delimiter`, given or not, in every combination |
 | A row pins no default | `an_ordinary_row_leaves_the_bucket_automatic`: a row of AWS's, then a typed endpoint; a row of a store's, with its endpoint typed, offered and set in a profile |
@@ -5351,7 +5351,7 @@ helper may run, the profiles, and what was asked.
   call nothing else of the start screen's and take `a.b` with `--force-path-style` today. There is
   no other way to a client, and no `SdkConfig` leaves the module, so a provider of credentials
   can't be polled for a region that `load` refused.
-- `UsableRegion::of` asks the SDK's resolver what `connect::resolved` asks it now: that region, a plain
+- `UsableRegion::of` asks the SDK's resolver what `connect::prepared` asks it now: that region, a plain
   name, no endpoint, and the bucket in the host name, so that only one DNS label passes. A region
   that an answer names goes through it too, and counts as none named if it doesn't pass.
 - **With FIPS endpoints on it is asked again, with that flag.** AWS's Chinese partition has none, which

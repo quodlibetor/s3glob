@@ -8,6 +8,7 @@ use rstest::rstest;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
+use super::super::load::{ANSWER_LIMIT, platform_tls_enabled};
 use super::*;
 use crate::app::driver::{Driver, Phase, Viewport};
 use crate::app::status;
@@ -171,9 +172,9 @@ async fn a_silent_role_of_a_child() {
     std::fs::write(home.join(".aws/config"), profile).unwrap();
     let asks = async {
         let opts = options(&["--max-retries", "0"]);
-        let config = load_config(&opts, &Access::Usual).await.config;
+        let loaded = load(PLAIN_REGION, &Access::Usual).await.unwrap();
         let endpoint = Endpoint::Typed(TypedUrl::of(&server.url()));
-        let (client, _) = build_s3_client(&config, &endpoint, true);
+        let (client, _) = loaded.client(&endpoint, true);
         head(&client, "bkt", &new_retrier(&opts).unwrap()).await
     };
     let (refused, _) = server.while_it(asks).await;
@@ -225,10 +226,10 @@ async fn silence_of_a_child() {
     // The first request of every command, and the start screen's, which has
     // retries left.
     let server = Quiet::new(|_| Says::Only("")).await;
-    let config = load_config(&opts("0"), &Access::Usual).await.config;
+    let loaded = load(PLAIN_REGION, &Access::Usual).await.unwrap();
     let bucket_of = |server: &Quiet| {
         let typed = Endpoint::Typed(TypedUrl::of(&server.url()));
-        let (client, _) = build_s3_client(&config, &typed, true);
+        let (client, _) = loaded.client(&typed, true);
         // The SDK's own, which a limit of ours must not take away.
         let limits = client.config().timeout_config().unwrap();
         assert!(limits.connect_timeout().is_some());

@@ -37,7 +37,7 @@ pub struct Bucket {
 }
 
 impl Bucket {
-    /// `endpoint` labels the bucket's identity; see `connect::s3_endpoint_url`.
+    /// `endpoint` labels the bucket's identity; see `connect::load::s3_endpoint_url`.
     pub(crate) fn new(
         client: Client,
         retrier: Retrier,

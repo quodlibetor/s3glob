@@ -18,10 +18,11 @@ use super::*;
 use crate::app::sheet::SheetSettings;
 use crate::app::status::refusal_line;
 use crate::download::fake::FakeS3;
+use crate::listing::BucketIdentity;
 use crate::options::{GuiOpts, split_pattern};
 use crate::run_control::ErrorPolicy;
 use crate::session::WallClock;
-use crate::settings::TypedUrl;
+use crate::settings::{PLAIN_REGION, TypedUrl};
 
 mod options;
 mod silence;

@@ -5,6 +5,8 @@
 use assert2::check;
 use aws_sdk_s3::presigning::PresigningConfig;
 
+use super::super::prepared::{At, is_in_path};
+use super::super::resolve::Flags;
 use super::*;
 use crate::app::driver::{self, Driver, Held, Phase, Selected, Viewport};
 use crate::app::input::KeyClass;
@@ -26,7 +28,7 @@ async fn uris_of_a_child() {
     let Ok(endpoints) = std::env::var(ENDPOINTS) else {
         return;
     };
-    let config = load_config(&options(&[]), &Access::Usual).await.config;
+    let loaded = load(PLAIN_REGION, &Access::Usual).await.unwrap();
     let soon = PresigningConfig::expires_in(Duration::from_secs(60)).unwrap();
     let mut said = Vec::new();
     for word in endpoints.lines() {
@@ -35,7 +37,7 @@ async fn uris_of_a_child() {
             other @ (Endpoint::AsSet | Endpoint::Aws) => other,
         };
         for path_style in [false, true] {
-            let (client, label) = build_s3_client(&config, &used, path_style);
+            let (client, label) = loaded.client(&used, path_style);
             let request = client.get_object().bucket("bkt").key("k");
             let request = request.presigned(soon.clone()).await.unwrap();
             let uri = request.uri().split('?').next().unwrap();
@@ -608,13 +610,14 @@ async fn a_name_that_leaves_the_path_is_never_asked_for() {
 /// Which names go where they may, by the address that the SDK gives for each.
 #[test]
 fn only_the_endpoints_own_host_gets_a_bucket_in_the_path() {
-    let config = SdkConfig::builder().build();
     let goes = |endpoint: Option<&str>, path_style, bucket: &str| {
-        let settings = Settings {
+        let at = At {
+            endpoint,
             path_style,
-            ..Settings::plain()
+            region: PLAIN_REGION,
+            flags: Flags::NONE,
         };
-        match resolved(&settings, &config, endpoint, bucket) {
+        match at.takes(bucket) {
             Ok(_) => "goes".to_owned(),
             Err(refusal) => format!("{refusal:?}"),
         }
