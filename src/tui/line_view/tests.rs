@@ -6,7 +6,7 @@ use ratatui::layout::Rect;
 use ratatui::widgets::{Paragraph, Widget as _};
 
 use super::*;
-use s3glob::app::look::Passage;
+use s3glob::app::look::{Entries, Passage};
 
 /// Distinct pieces of text, so what is shown can be found in the whole: one,
 /// two and three columns wide, a base with a combining mark, a joined emoji
@@ -186,6 +186,11 @@ fn rows(passage: &Passage, width: usize) -> Vec<String> {
     (0..wrapped.len()).map(row).collect()
 }
 
+/// About as long as what is kept of one, or longer.
+fn long_name() -> impl Strategy<Value = Vec<u8>> {
+    prop::collection::vec(any::<u8>(), 1000..1100)
+}
+
 proptest! {
     #![proptest_config(s3glob::proptest_support::config(500))]
 
@@ -224,6 +229,29 @@ proptest! {
                 prop_assert_eq!(buffer[(at, 0)].symbol(), &symbol.symbol);
                 at += u16::try_from(columns(&symbol.symbol)).unwrap();
             }
+        }
+    }
+
+    /// The invariant's name in ARCHITECTURE.md § Previewing a file, for each way that a
+    /// name can be written in an archive.
+    #[test]
+    fn prop_an_entry_is_drawn_safe(
+        names in prop::collection::vec(prop_oneof![file_bytes(), long_name()], 1..4),
+        is_utf8: bool,
+    ) {
+        let entries = Entries::of(&names, is_utf8);
+        prop_assert_eq!(entries.len(), names.len());
+        for (i, bytes) in names.iter().enumerate() {
+            let name = entries.row(i, &Columns).unwrap().name;
+            for symbol in graphemes(&name) {
+                prop_assert!(columns(&symbol.symbol) > 0, "{:?}", symbol.symbol);
+                prop_assert!(symbol.symbol.chars().count() <= 16, "{:?}", symbol.symbol);
+            }
+            prop_assert!(!name.contains(char::is_control), "{name:?}");
+            prop_assert!(!name.contains('\u{e0041}'), "{name:?}");
+            // S3's longest key, and a mark for what is left out.
+            prop_assert!(name.chars().count() <= 1025);
+            prop_assert!(bytes.len() <= 1024 || name.starts_with('…'));
         }
     }
 }

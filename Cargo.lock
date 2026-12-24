@@ -7104,6 +7104,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rawzip"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebe3170012078772481d436f07d89252ed3334a1173de1ea99247459a2931313"
+
+[[package]]
 name = "rayon"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7713,6 +7719,7 @@ dependencies = [
  "num-format",
  "parking_lot",
  "proptest",
+ "rawzip",
  "regex",
  "regex-automata",
  "rstest",
@@ -7723,6 +7730,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook",
+ "tar-core",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -8569,6 +8577,16 @@ dependencies = [
  "serde",
  "slotmap",
  "smallvec",
+]
+
+[[package]]
+name = "tar-core"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a870b96d9b5bd13e81517d63a18da0f0c33de072eeb5a293a2e40f3830befa0e"
+dependencies = [
+ "thiserror 2.0.21",
+ "zerocopy",
 ]
 
 [[package]]

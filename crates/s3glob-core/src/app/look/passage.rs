@@ -49,14 +49,7 @@ impl Passage {
         let mut text = String::with_capacity(taken.len());
         let mut chunks = taken.utf8_chunks().peekable();
         while let Some(chunk) = chunks.next() {
-            // They spell out what no terminal and no font shows.
-            let tag = |c| matches!(c, '\u{E0000}'..='\u{E007F}');
-            text.extend(
-                chunk
-                    .valid()
-                    .chars()
-                    .map(|c| if tag(c) { UNSHOWN } else { c }),
-            );
+            text.extend(chunk.valid().chars().map(without_tag));
             let is_cut = more && chunks.peek().is_none() && begins_a_character(chunk.invalid());
             if !chunk.invalid().is_empty() && !is_cut {
                 text.push(UNSHOWN);
@@ -145,8 +138,17 @@ fn begins_a_character(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_err_and(|e| e.error_len().is_none())
 }
 
+/// `c`, or a mark for one of the tags, which spell out what no terminal and no font
+/// shows.
+pub(super) fn without_tag(c: char) -> char {
+    match c {
+        '\u{E0000}'..='\u{E007F}' => UNSHOWN,
+        c => c,
+    }
+}
+
 /// What is shown of a text without a tab or a line's end: the one decider.
-fn symbols(stretch: &str, fit: &impl Fit) -> impl Iterator<Item = String> {
+pub(super) fn symbols(stretch: &str, fit: &impl Fit) -> impl Iterator<Item = String> {
     fit.symbols(stretch).into_iter().map(|symbol| {
         if symbol.chars().nth(SYMBOL_CHARS).is_some() {
             UNSHOWN.into()

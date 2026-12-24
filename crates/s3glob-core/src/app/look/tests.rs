@@ -13,7 +13,10 @@ use rstest::rstest;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
+mod archives;
+
 use super::fake::Reply;
+use super::kind::{Kind, kind, unpack};
 use super::*;
 use crate::app::testing::Chars;
 use crate::download::fake::{FakeS3, object};
@@ -52,14 +55,55 @@ async fn look_at(s3: &FakeS3, reply: Reply) -> Result<Found, LookRefusal> {
 }
 
 /// As an app that has `images`.
-async fn look_as(s3: &FakeS3, reply: Reply, images: Option<&Images>) -> Looked {
+async fn look_as(s3: &FakeS3, reply: Reply, images: Option<&Images>) -> Result<Found, LookRefusal> {
     s3.objects.put("d/key", reply);
     fetched(s3, &listed("d/key", 5), images).await
 }
 
-async fn fetched(s3: &FakeS3, listed: &S3Object, images: Option<&Images>) -> Looked {
+async fn fetched(
+    s3: &FakeS3,
+    listed: &S3Object,
+    images: Option<&Images>,
+) -> Result<Found, LookRefusal> {
     let run = RunControl::new(ErrorPolicy::KeepGoing);
-    fetch(&s3.bucket(), listed, images, run.root_token()).await
+    look_in(&s3.bucket(), listed, images, &run, Limits::unasked()).await
+}
+
+/// What a preview of it comes to, once it has ended.
+async fn look_in(
+    bucket: &Bucket,
+    listed: &S3Object,
+    images: Option<&Images>,
+    run: &RunControl,
+    limits: Limits,
+) -> Result<Found, LookRefusal> {
+    let source = Source {
+        bucket,
+        listed,
+        token: run.root_token(),
+        limits,
+    };
+    let (tell, first) = oneshot::channel();
+    let ends = async {
+        let mut look = Look {
+            key: listed.key.clone(),
+            listed: Some(listed.clone()),
+            state: LookState::Fetching {
+                run: Run(run.clone()),
+                first,
+            },
+        };
+        loop {
+            let looked = std::future::poll_fn(|cx| look.poll_answer(cx)).await;
+            look.arrive(looked);
+            match look.state {
+                LookState::Found(found) => break Ok(found),
+                LookState::Refused(refusal) => break Err(refusal),
+                LookState::Fetching { .. } | LookState::Reading(_) => {}
+            }
+        }
+    };
+    tokio::join!(fetch(&source, images, Teller::new(tell)), ends).1
 }
 
 /// A decoder that takes anything, and says how many bytes it was given.
@@ -128,8 +172,8 @@ fn text(found: &Found) -> (Vec<String>, bool, Extent) {
 #[case(b"RIFF\x10\0\0\0WEBPVP8 ", Kind::Image(Format::WebP))]
 #[case(b"RIFF\x10\0\0\0WAVEfmt ", Kind::Binary)]
 #[case(b"\x1f\x8b\x08\0", Kind::Gzip)]
-#[case(b"PK\x03\x04\x14\0", Kind::Other("zip"))]
-#[case(b"PK\x05\x06\0\0", Kind::Other("zip"))]
+#[case(b"PK\x03\x04\x14\0", Kind::Zip)]
+#[case(b"PK\x05\x06\0\0", Kind::Zip)]
 #[case(b"\x28\xb5\x2f\xfd\x04", Kind::Other("zstd"))]
 #[case(b"BZh91AY&SY\0", Kind::Other("bzip2"))]
 #[case(b"BZh9 is how a text can begin", Kind::Text)]
@@ -299,7 +343,11 @@ async fn a_preview_reads_no_more_than_it_says() {
     let beginning = |found: &Found, size: u64| {
         let (rows, unpacked, extent) = text(found);
         check!((rows.concat().len(), unpacked) == (LOOK_BYTES, false));
-        check!((extent, found.size) == (Extent::Beginning, size));
+        check!((extent, found.version.size) == (Extent::Beginning, size));
+    };
+    let endless = |range| Reply::Endless {
+        begins: vec![],
+        range,
     };
     // It has grown since it was listed with 5 bytes.
     let s3 = FakeS3::default();
@@ -330,7 +378,7 @@ async fn a_preview_reads_no_more_than_it_says() {
         let ignores = Reply::IgnoresRange { bytes, says_size };
         let found = look_at(&s3, ignores).await.unwrap();
         check!(text(&found).2 == Extent::Whole);
-        check!(found.size == size);
+        check!(found.version.size == size);
     }
     // One that breaks off once what was asked for is here.
     let breaks_off = Reply::BreaksOff {
@@ -339,16 +387,12 @@ async fn a_preview_reads_no_more_than_it_says() {
     };
     beginning(&look_at(&s3, breaks_off).await.unwrap(), 64_001);
     let s3 = FakeS3::default();
-    beginning(
-        &look_at(&s3, Reply::Endless { range: None }).await.unwrap(),
-        5,
-    );
+    beginning(&look_at(&s3, endless(None)).await.unwrap(), 5);
     check!(s3.objects.sent() <= LOOK_BYTES + 1000);
     check!(s3.objects.gets().len() == 1);
     // They say that it is all there is, and go on.
     for range in ["bytes 0-4/5", "bytes 0-63999/64000"] {
-        let endless = Reply::Endless { range: Some(range) };
-        let found = look_at(&s3, endless).await.unwrap();
+        let found = look_at(&s3, endless(Some(range))).await.unwrap();
         check!(text(&found).2 == Extent::Beginning, "{range}");
         check!(found_words(&found).contains("only the first 64 kB"));
     }
@@ -383,7 +427,7 @@ async fn an_image_is_read_whole_or_only_described() {
         let reply = Reply::Object { bytes, etag };
         let found = look_as(&s3, reply, shows.then_some(&images)).await.unwrap();
         check!(decoded(&found) == want, "{len}");
-        check!(found.size == len as u64);
+        check!(found.version.size == len as u64);
         let ranges: Vec<_> = s3.objects.gets().into_iter().map(|get| get.range).collect();
         check!(ranges == [first.clone(), second.clone()][..asks]);
     }
@@ -414,7 +458,7 @@ async fn an_image_replaced_between_two_requests_is_the_second() {
     gif.resize(70_000, 0);
     let found = after_an_image(object(gif)).await;
     check!(decoded(&found) == Ok((Format::Gif, 70_000)));
-    check!((found.size, found.changed) == (70_000, true));
+    check!((found.version.size, found.changed) == (70_000, true));
 
     // 16 MB of text are no more than any other, whether the range is heeded.
     let long = vec![b'x'; PICTURE_BYTES + 5];
@@ -483,14 +527,14 @@ async fn what_is_no_text_is_named() {
     for (bytes, name) in [
         (&b"a\0b"[..], "not text"),
         (b"\x1f\x8b", "gzip"),
-        (b"PK\x03\x04", "zip"),
+        (b"PK\x03\x04", "zip: its index can't be read"),
     ] {
         let words = found_words(&look_at_bytes(bytes).await);
         check!(words.ends_with(&format!("Z · {name}")), "{words}");
     }
     // S3 refuses the range of an empty object. It was listed with 5 bytes.
     let empty = look_at_bytes(b"").await;
-    check!((empty.size, &empty.got) == (0, &Got::Empty));
+    check!((empty.version.size, &empty.got) == (0, &Got::Empty));
     check!(found_words(&empty).ends_with(" · empty · changed since it was listed"));
 }
 
@@ -623,7 +667,7 @@ async fn a_server_that_falls_silent_is_given_up_on(#[case] answer: &str, #[case]
     let listed = listed("d/key", 100);
     let run = RunControl::new(ErrorPolicy::KeepGoing);
     let looked = tokio::select! {
-        looked = fetch(&bucket, &listed, None, run.root_token()) => looked,
+        looked = look_in(&bucket, &listed, None, &run, Limits::unasked()) => looked,
         () = falls_silent(listener, answer) => panic!("it was never given up"),
     };
     check!(looked == Err(LookRefusal::Failed(want.to_owned())));

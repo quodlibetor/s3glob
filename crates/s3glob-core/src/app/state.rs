@@ -103,7 +103,7 @@ pub enum BoxId {
 pub(crate) enum Over {
     Nothing,
     Sheet(Sheet),
-    Look(Look),
+    Look(Box<Look>),
 }
 
 pub struct App {

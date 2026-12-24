@@ -503,7 +503,7 @@ pub(crate) fn handle_look_key(look: &Look, key: Key) -> KeyOutcome {
         code => selection_move(code),
     };
     match step {
-        Some(step) if look.passage().is_some() => KeyOutcome::Scroll(step),
+        Some(step) if look.scrolls() => KeyOutcome::Scroll(step),
         Some(_) | None => KeyOutcome::Nothing,
     }
 }

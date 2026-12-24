@@ -82,13 +82,15 @@ fn inside(open: &look::Look, look: &Look) -> Div {
         let spinner = Spinner::new().color(look.paint.colors.dim);
         return whole.flex().items_center().justify_center().child(spinner);
     }
-    if let Some(refusal) = open.refusal() {
-        let words = look::refusal_words(refusal).to_owned();
-        let said = |words, tone| Said { words, tone };
-        let why = refusal.said().map(|why| said(why.to_owned(), Tone::Plain));
-        let lines: Vec<Said> = std::iter::once(said(words, Tone::Alert))
-            .chain(why)
-            .collect();
+    let look::Trouble { words, said } = open.trouble();
+    let line = |words: &str, tone| Said {
+        words: words.to_owned(),
+        tone,
+    };
+    let lines: Vec<Said> = (words.map(|words| line(words, Tone::Alert)).into_iter())
+        .chain(said.map(|said| line(said, Tone::Plain)))
+        .collect();
+    if !lines.is_empty() && look.hooks.preview.is_none() {
         return whole.child(empty(&lines, &look.paint));
     }
     whole.map(|whole| match &look.hooks.preview {

@@ -1,7 +1,7 @@
 //! An open preview as a terminal shows it: its frame, its words, and how far its
 //! text is scrolled. The mouse's part is in [`super::mouse`].
 
-use s3glob::app::look::fake::Reply;
+use s3glob::app::look::fake::{Reply, Then, tar_header, tar_of};
 
 use super::*;
 
@@ -49,6 +49,10 @@ async fn what_a_preview_says_is_whole_at_80_columns() {
             "14 B · 2026-01-02T03:04:06Z || one |         two\u{FFFD}[31m",
         ),
         (text(""), "0 B · 1970-01-01T00:00:00Z · empty"),
+        (
+            text("PK\u{3}\u{4}"),
+            "4 B · 2026-01-02T03:04:06Z · zip: its index can't be read",
+        ),
         (
             text("GIF89a\x01"),
             "7 B · 2026-01-02T03:04:06Z · a GIF image: only the window shows images",
@@ -150,6 +154,73 @@ async fn a_previews_text_scrolls_and_stays_where_it_is_after_a_resize() {
     h.step_until(|h| h.app().look().unwrap().passage().is_some())
         .await;
     assert_eq!(first(&h), 0);
+}
+
+/// Each entry is one line, whose name keeps its end. A list that grows stays where it
+/// is scrolled to.
+#[tokio::test(start_paused = true)]
+async fn a_list_is_a_line_an_entry_and_stays_where_it_is_as_it_grows() {
+    let long = format!("{}/its-name", "d".repeat(80));
+    let header = |name: &str, kind| tar_header(name.as_bytes(), 0, kind).to_vec();
+    let mut tar = [
+        header("etc/", b'5'),
+        header("etc/link", b'2'),
+        header("bell\u{7}", b'3'),
+        header(&long, b'0'),
+    ]
+    .concat();
+    tar.extend(tar_of(200));
+    let etag = "e1";
+    let (at, then) = (100_000, Then::Waits);
+    let bytes = tar.clone();
+    let reply = Reply::StopsAt {
+        bytes,
+        etag,
+        at,
+        then,
+    };
+    let mut h = opened(reply, 90, 24).await;
+    let lines = inside(&h);
+    let size = tar.len() as f64 / 1000.;
+    let want = [
+        &format!(
+            "{size:.2} kB · 2026-01-02T03:04:06Z · tar · reading: 100 kB of {size:.2} kB · 67 files"
+        ),
+        "",
+        "2021-05-07T22:56:00Z          folder  etc/",
+        "2021-05-07T22:56:00Z            link  etc/link",
+        "2021-05-07T22:56:00Z         special  bell\u{FFFD}",
+        &format!(
+            "2021-05-07T22:56:00Z             0 B  …{}/its-name",
+            "d".repeat(40)
+        ),
+        "2021-05-07T22:56:00Z            1 kB  f/0",
+    ];
+    assert_eq!(lines[..want.len()], want);
+    let hints = row(&h.drawn(), 22);
+    assert!(
+        hints.contains("↑↓ PgUp PgDn: scroll · Esc: back"),
+        "{hints}"
+    );
+
+    h.press(KeyCode::PageDown).await;
+    h.press(KeyCode::Down).await;
+    let entry = |h: &Harness<_>| {
+        let mut lines = inside(h).into_iter();
+        lines.find(|line| line.is_empty());
+        lines.next().unwrap()
+    };
+    let first = entry(&h);
+    assert!(first.ends_with("  f/10"), "{first}");
+    h.fixture.s3.objects.release.notify_waiters();
+    h.step_until(|h| h.app().look().unwrap().entries().unwrap().len() == 204)
+        .await;
+    assert_eq!(entry(&h), first);
+    h.resize(60, 30).await;
+    assert!(entry(&h).ends_with("  f/10"));
+    h.press(KeyCode::End).await;
+    let last = inside(&h);
+    assert!(last.last().unwrap().ends_with("  f/199"), "{last:?}");
 }
 
 /// The place is the one that was last scrolled to: no width on the way back takes the

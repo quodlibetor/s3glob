@@ -6,7 +6,7 @@ use std::io::Read as _;
 
 use flate2::bufread::MultiGzDecoder;
 
-use super::{Extent, LOOK_BYTES};
+use super::{Extent, LOOK_BYTES, tar};
 
 /// An image's format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,8 +32,10 @@ impl Format {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Empty,
+    Tar,
     Image(Format),
     Gzip,
+    Zip,
     /// Something that is only named.
     Other(&'static str),
     Binary,
@@ -50,6 +52,8 @@ pub(super) fn kind(bytes: &[u8]) -> Kind {
     let begins = |with: &[u8]| bytes.starts_with(with);
     if bytes.is_empty() {
         Kind::Empty
+    } else if tar::begins(bytes) {
+        Kind::Tar
     } else if begins(b"\x89PNG\r\n\x1a\n") {
         Kind::Image(Format::Png)
     } else if begins(b"\xff\xd8\xff") {
@@ -61,7 +65,7 @@ pub(super) fn kind(bytes: &[u8]) -> Kind {
     } else if begins(b"\x1f\x8b") {
         Kind::Gzip
     } else if ZIP.into_iter().any(begins) {
-        Kind::Other("zip")
+        Kind::Zip
     } else if begins(b"\x28\xb5\x2f\xfd") {
         Kind::Other("zstd")
     } else if is_bzip2(bytes) {

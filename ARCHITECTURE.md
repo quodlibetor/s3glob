@@ -10376,7 +10376,7 @@ need:**
 | --- | --- | --- |
 | zip | [`rawzip`](https://crates.io/crates/rawzip) (MIT) | reads the index entry by entry out of a buffer that it is given, and depends on nothing. An index that is broken after 5 entries gives those 5 |
 | tar | [`tar-core`](https://crates.io/crates/tar-core) (MIT or Apache-2.0), of `tar`'s maintainers | takes bytes and gives entries, with limits for what stands before one: `x` and `g` headers, long names, sparse maps. It adds nothing else to the lock file |
-| gzip | `flate2::write::MultiGzDecoder` | is pushed bytes as they arrive, and passes on 32 kB at a time |
+| gzip | `flate2::write::GzDecoder`, one for each member | is pushed bytes as they arrive, and gives about 32 kB at a time. `MultiGzDecoder` takes the zeros that `gzip` allows after the last member for a broken one |
 
 | Not used | Why |
 | --- | --- |
@@ -10395,6 +10395,10 @@ notes the first place that was missed, and that is where the next request begins
 - **All parts are of one `Version`**: ETag, whole size and date (*Past the limits, when asked*). Else it is `Replaced`.
 - An answer that isn't a part from the byte asked for is `Failed`: "the server sends no part of a
   file".
+- **What was put before a zip** (a program that unpacks it, say) isn't in the places that the zip gives.
+  So the index is asked for by its length, back from its end record (`index_before`), and by the
+  place that it gives only where so many entries can't have that length. While `rawzip` looks for the index, it is given zeros for what isn't here, and
+  not an error: at an error it doesn't look at the second place.
 - **The index decides, not what stands before each file, and not the numbers about it.** Its place
   is tried as it says, and by its size before its end. How long it is is measured, from the place
   that holds an entry to the end record, since `rawzip` ignores the size that it claims: one that
@@ -10408,8 +10412,8 @@ notes the first place that was missed, and that is where the next request begins
 **A tar is read from its start.** One that the first answer has whole is listed from that. Of any other
 there is one more GetObject from byte 0, whose body goes through
 `look::tar::Lister::push(&[u8])` as it arrives, and is not kept. So everything shown is of that
-second answer, as with an image. The task gives way after each 16 kB of the body: unpacking and
-reading that takes a few milliseconds at the most.
+second answer, as with an image. The task gives way after each 1 kB of the body (`PIECE`): a gzip makes
+up to 1 MB of that. The worst that was tried, full of sparse maps, took 54 ms for one such piece in a build without optimization.
 
 - Its contents are skipped by counting. Long names, of GNU's and of pax headers, and a file's size
   from a pax header, are `tar-core`'s work. A `g` header is no entry, and what it sets for all is
@@ -10424,8 +10428,17 @@ reading that takes a few milliseconds at the most.
   `tar-core` falls back to the header's, which is then 1970 or nonsense.
 - **It ends at its end mark**, as for every tar. Up to `AFTER_END` more is unpacked, to see whether
   anything but zeros follows: a second tar put behind the first is not listed, and that is said.
-- Joined gzips are one tar.
-- **`tar-core` can't follow every sparse file in pax format 1.0**, and the list ends there, in words that don't blame the archive (`PastSparse`):
+- **What holds nothing is followed by the next header, whatever size it gives**: a folder, a link of
+  either kind, a device and a pipe. GNU tar, Python and busybox do the same with the header's size. By a
+  pax `size` GNU tar goes on all the same, and the others don't, nor does the lister: where
+  there are no contents, files would be missing unsaid. POSIX lets a hard link have its file's
+  contents. After such a one GNU tar looks for the next header and says so, and
+  Python stops; the list ends there, `Damaged`. GNU's `D`, a folder of a backup, does have contents.
+- Joined gzips are one tar. Zeros after the last are padding. After zeros `gzip` ignores anything else, another
+  gzip too, and says "trailing garbage ignored"; the list then has what came before, and is `Damaged`, as after any other bytes there.
+- **An `x` header, or a long name, before a `g` header is lost in `tar-core`**, though it is the next
+  entry's: its name or its size. The list ends there (`CantFollow`).
+- **`tar-core` can't follow every sparse file in pax format 1.0**, and the list ends there, in words that don't blame the archive (`CantFollow`):
   - with its size in a pax record, it counts the map twice, and the entries that follow would be missing unsaid.
     So the list ends after this file;
   - with more than 8 GiB stored, GNU tar writes 0 as the header's size. `tar-core` compares the map with that before it looks at
@@ -10479,8 +10492,8 @@ often has no time zone, and is then shown without the `Z`.
 | `Stopped` | Esc | "the first 34,211 files, from the first 1.20 GB: stopped" |
 | `BrokeOff` | the body broke off, or a request for more was refused | the same, with "couldn't read on", and what was said on a line of its own |
 | `CutShort` | the object ends before an end mark | "212 files · it has no end mark: it may be cut short" |
-| `Damaged` | a header, a pax `size` or the gzip can't be read, or headers of more than `HEAD_BYTES` | "the first 212 files · damaged after them" |
-| `PastSparse` | a sparse file, as above | "the first 212 files · s3glob can't read on after them"; with none before it "s3glob can't read what is in it" |
+| `Damaged` | a header, a pax `size` or the gzip can't be read, or headers of more than `HEAD_BYTES` | "the first 212 files · damaged after them"; with none before it "damaged: nothing in it can be read". Where only folders came, here and in the others: "only folders · damaged after them" |
+| `CantFollow` | a sparse file, or a `g` header after an `x`, as above | "the first 212 files · s3glob can't read on after them"; with none before it "s3glob can't read what is in it" |
 | `MoreAfterEnd` | anything but zeros after a tar's end mark | "212 files · more follows its end mark, which tar doesn't read either" |
 | `Miscounted { says }` | a zip's index has another number of entries than it says; without zip64 only the last 16 bits count | "212 files · its index says 213" |
 
@@ -10759,8 +10772,9 @@ be read, and S3 knows.
 | Each answer of S3's has its words | `every_look_refusal_has_words`, through `FakeS3`, at 80 columns |
 | Every state decides every event | `look_table_is_exhaustive`: `LookState` with each `Got` × `KeyClass` × the click targets × a question up or not, through exhaustive `match`es; and each hint names a key that does something |
 | A preview is of the file it was opened on, whatever the rows do | `new_rows_leave_the_preview_alone`: another query's rows, an emptied list and a tick while it is open |
-| A list that isn't whole says so | `every_cut_list_says_so`: each `Ended`, by an archive that ends so. `the_list_is_what_tar_and_zip_say`: against fixed archives made by GNU tar in each of its formats and by Info-ZIP, with their own listings beside them; the pax sparse files that `tar-core` misreads among them, `paxsize.tar` and the first 8 kB of `zz-gnu-9gib.tar`, which say `PastSparse`; and by libarchive, busybox, Python, Go and `git archive`, with dates before 1970 and the header of a file of more than 8 GB |
-| A small archive can't take much memory, or go on without end | `a_hostile_archive_costs_little`, by the peak of what is allocated, as for images: a zip whose index lies of its place, size and count, with and without zip64; a comment of false ends; a tar with a pax header, a long name and a global header of 8 GB, with `x` and `g` headers without end, with a sparse map without a line end, one with a long line (`m-longline.tar`) and empty sparse blocks without end, and with a pax `size` that is no number; a gzip bomb; a million entries, and more |
+| A list that isn't whole says so | `every_cut_list_says_so`: each `Ended`, by an archive that ends so. `the_list_is_what_tar_and_zip_say`: against the fixed archives that `look/archives/make.py` makes, by GNU tar in each of its formats and by Info-ZIP, with their own listings beside them; the pax sparse files that `tar-core` misreads among them, `hand-sparse-size.tar` and `gnutar-pax-9GiB-sparse.tar`, which say `CantFollow`; and by libarchive, busybox, Python, Go and `git archive`, with dates before 1970 and the header of a file of more than 8 GB |
+| A small archive can't take much memory, or go on without end | `a_hostile_archive_costs_little`, by the peak of what is allocated, as for images: a zip whose index lies of its place, size and count, with and without zip64; a comment of false ends; a tar with a pax header, a long name and a global header of 8 GB, with `x` and `g` headers without end, with a sparse map without a line end, one with a long line (`hand-sparse-long-line.tar`) and empty sparse blocks without end, and with a pax `size` that is no number; a gzip bomb; a million entries, and more |
+| A gzip ends where `gzip` has its end, and a damaged one gives what it has | `a_gzip_ends_as_gzip_has_it`: zeros, members, zeros between them, other bytes and a missing trailer. `a_damaged_gzips_list_is_the_same_in_any_pieces`: from one byte at a time to all at once |
 | A zip is read by at most three requests, and at most `LIST_BYTES` of its index unless asked | `a_zip_is_read_from_its_end`: the ranges asked for, of one that is small, one with a comment of 65,535 bytes, one whose index is further off, and one whose index is over the limit; and that the size offered is what is then read beside the tail, also when the index lies about it, or is longer than `INDEX_BYTES` |
 | An asked read is of what was offered | type: `Version`. `an_asked_read_is_of_what_was_offered`: replaced by a larger tar, and by another kind, for each kind that is offered; with an ETag, without one, and by a server that ignores `If-Match`. It counts the bytes read, which are none of the new one's, and what shows is unchanged |
 | A list only grows | type: `More` has nothing that takes from it. `an_asked_list_goes_on_where_it_was`: the list after an asked read is the one that a single read gives, with each entry once; stopped before it has counted as far, it is unchanged. A list that was stopped just below `ENTRIES`, and one just below `NAMES_BYTES`, end at the same entry when they are read on as when read at once |

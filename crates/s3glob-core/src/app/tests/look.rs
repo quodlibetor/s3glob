@@ -6,8 +6,8 @@ use assert_fs::TempDir;
 use super::*;
 use crate::app::driver::{DOUBLE_CLICK, Question, QuitBy, STOP_WAIT};
 use crate::app::input::Says;
-use crate::app::look::fake::Reply;
-use crate::app::look::{Decode, Got, Look, NotShown, NotText, Picture, heading, refusal_words};
+use crate::app::look::fake::{Reply, Then, tar_of};
+use crate::app::look::{Decode, First, Got, Look, Looked, NotShown, NotText, Picture, heading};
 use crate::cache::Cache;
 
 const LOOK: KeyClass = KeyClass::CtrlL;
@@ -36,13 +36,15 @@ fn bytes(bytes: &[u8]) -> Reply {
 fn said(look: &Look) -> String {
     let mut lines = vec![look.key().to_owned()];
     lines.extend(heading(look));
-    if let Some(refusal) = look.refusal() {
-        lines.push(refusal_words(refusal).to_owned());
-        lines.extend(refusal.said().map(str::to_owned));
-    }
+    let trouble = look.trouble();
+    lines.extend(trouble.words.map(str::to_owned));
+    lines.extend(trouble.said.map(str::to_owned));
     if let Some(passage) = look.passage() {
         let text = passage.wrap(usize::MAX, &Chars(1));
         lines.extend((0..text.len()).map(|i| text.row(i).unwrap().to_owned()));
+    }
+    if let Some(entries) = look.entries() {
+        lines.extend((0..entries.len()).map(|i| entries.row(i, &Chars(1)).unwrap().name));
     }
     lines.join("\n")
 }
@@ -249,7 +251,18 @@ fn states() -> Vec<(&'static str, Reply)> {
         ("broken", bytes(GIF)),
         ("binary", bytes(b"a\0b")),
         ("gzip", bytes(b"\x1f\x8b\0")),
-        ("zip", bytes(b"PK\x03\x04")),
+        ("other", bytes(b"%PDF-1.7")),
+        ("not listed", bytes(b"PK\x03\x04")),
+        ("list", bytes(&tar_of(3))),
+        (
+            "growing list",
+            Reply::StopsAt {
+                bytes: tar_of(200),
+                etag: "e1",
+                at: 100_000,
+                then: Then::Waits,
+            },
+        ),
         ("refused", refuses),
     ]
 }
@@ -283,7 +296,12 @@ fn state_of(got: Option<&Got>, look: &Look) -> &'static str {
         },
         Some(Got::NotText(NotText::Binary)) => "binary",
         Some(Got::NotText(NotText::Gzip)) => "gzip",
-        Some(Got::NotText(NotText::Other(_))) => "zip",
+        Some(Got::NotText(NotText::Other(_))) => "other",
+        Some(Got::NotListed(_)) => "not listed",
+        Some(Got::Archive { ended, .. }) => match ended {
+            None => "growing list",
+            Some(_) => "list",
+        },
         None if look.refusal().is_some() => "refused",
         None => "fetching",
     }
@@ -337,7 +355,7 @@ fn look_row(class: KeyClass, state: &str) -> Does {
         | K::Unused => return Does::Nothing,
     };
     match state {
-        "text" => Does::Scrolls(step),
+        "text" | "list" | "growing list" => Does::Scrolls(step),
         _ => Does::Nothing,
     }
 }
@@ -418,7 +436,7 @@ async fn look_table_is_exhaustive() {
         }
         if state != "fetching" {
             // V17: it has its answer.
-            let late = Input::Looked(Err(LookRefusal::Lost));
+            let late = Input::Looked(Looked::First(First::Refused(LookRefusal::Lost)));
             assert_eq!(did(late).await, Does::Nothing, "{state}");
         }
 
@@ -426,7 +444,7 @@ async fn look_table_is_exhaustive() {
         let words: Vec<&str> = hints.iter().map(|hint| hint.words).collect();
         let want = match state {
             "fetching" => "Esc: stop",
-            "text" => "↑↓ PgUp PgDn: scroll · Esc: back",
+            "text" | "list" | "growing list" => "↑↓ PgUp PgDn: scroll · Esc: back",
             _ => "Esc: back",
         };
         assert_eq!(words.join(" · "), want);
@@ -437,7 +455,9 @@ async fn look_table_is_exhaustive() {
 
     // With none open.
     let mut h = listed().await;
-    h.feed(Input::Looked(Err(LookRefusal::Lost)));
+    h.feed(Input::Looked(Looked::First(First::Refused(
+        LookRefusal::Lost,
+    ))));
     assert!(h.app().look().is_none());
 }
 
@@ -523,6 +543,33 @@ async fn every_way_out_of_a_preview_stops_it() {
         h.feed(way);
         h.pass(SENT).await;
         assert_eq!(h.driver().runs().len(), 0);
+    }
+
+    // While a list grows by itself: nothing more of the body is read.
+    for way in [press(ESC), Input::Click(Target::CloseLook)] {
+        let mut h = listed().await;
+        let (at, then) = (100_000, Then::Waits);
+        let (bytes, etag) = (tar_of(20_000), "e1");
+        h.holds(
+            "d/a",
+            Reply::StopsAt {
+                bytes,
+                etag,
+                at,
+                then,
+            },
+        );
+        h.look_at("d/a").await;
+        assert_eq!(h.driver().runs().len(), 1);
+        h.feed(way);
+        h.fixture().s3.objects.release.notify_waiters();
+        h.pass(SENT).await;
+        assert_eq!(h.driver().runs().len(), 0);
+        assert!(h.app().look().is_none());
+        assert_eq!(
+            h.fixture().s3.objects.sent(),
+            crate::app::look::LOOK_BYTES + at
+        );
     }
 
     // The driver waits for one that is slow to end, closed before or not.

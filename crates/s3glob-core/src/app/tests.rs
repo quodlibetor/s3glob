@@ -40,7 +40,7 @@ use super::input::{
 use super::key::{Key, KeyCode, Modifiers};
 use super::limit::LimitBox;
 use super::line_edit::{Keymap, LineBox, TextAct};
-use super::look::LookRefusal;
+use super::look::{First, LookRefusal, Looked};
 use super::marks::Marking;
 use super::scroll::{Move, Scroll, Wheel};
 use super::sheet::{self, Field, StartRequest, refusal_words};
@@ -1666,7 +1666,7 @@ fn sample_inputs() -> Vec<Input> {
             message: String::new(),
         })),
         Input::Past(Vec::new()),
-        Input::Looked(Err(LookRefusal::Lost)),
+        Input::Looked(Looked::First(First::Refused(LookRefusal::Lost))),
         Input::Progress,
         Input::Tick,
     ]

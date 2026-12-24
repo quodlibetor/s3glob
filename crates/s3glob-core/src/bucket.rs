@@ -10,6 +10,7 @@
 //! private to this module, so nothing else can build one from SDK output.
 
 use std::num::NonZeroU16;
+use std::ops::Range;
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::ResponseChecksumValidation;
@@ -17,8 +18,9 @@ use aws_sdk_s3::error::BoxError;
 use aws_sdk_s3::operation::get_object::{GetObjectError, GetObjectOutput};
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
-use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
+use aws_sdk_s3::primitives::{ByteStream, DateTime, DateTimeFormat};
 use aws_sdk_s3::types::Object;
+use bytes::Bytes;
 use tracing::warn;
 
 use crate::listing::{BucketIdentity, PageError, PageRequest, PageSource, Position, RawPage};
@@ -93,18 +95,34 @@ impl Bucket {
     /// server sends. It holds a slot of the concurrency limit until they are read.
     /// Only the request is retried.
     pub(crate) async fn read_start(&self, key: &str, most: usize) -> Result<Start, StartError> {
-        let last = most.saturating_sub(1);
+        let mut part = self.read_part(key, 0..most.max(1) as u64, None).await?;
+        part.fill(most).await?;
+        Ok(part.into_start(most))
+    }
+
+    /// Ask for the bytes `range` of `key`, which is not empty, and with `etag` only of
+    /// that version. The answer can be of others: [`Part::from`] and what it says of
+    /// itself tell. It holds a slot of the concurrency limit until it is dropped. Only the
+    /// request is retried.
+    pub(crate) async fn read_part(
+        &self,
+        key: &str,
+        range: Range<u64>,
+        etag: Option<&str>,
+    ) -> Result<Part, StartError> {
         // A checksum of the whole object can't be checked against a part of it.
         let unchecked = aws_sdk_s3::config::Builder::new()
             .response_checksum_validation(ResponseChecksumValidation::WhenRequired);
-        let (output, _slot) = self
+        let Range { start, end } = range;
+        let (output, slot) = self
             .retrier
             .send_holding(|| {
                 self.client
                     .get_object()
                     .bucket(&self.identity.name)
                     .key(key)
-                    .range(format!("bytes=0-{last}"))
+                    .range(format!("bytes={start}-{}", end.saturating_sub(1)))
+                    .set_if_match(etag.map(|etag| format!("\"{etag}\"")))
                     .customize()
                     .config_override(unchecked.clone())
                     .send()
@@ -112,44 +130,129 @@ impl Bucket {
             .await
             .map_err(StartError::Refused)?;
         let size = whole_size(&output);
-        let is_part = output.content_range().is_some();
-        let modified = output.last_modified;
-        let etag = output.e_tag.map(unquote_etag);
-        let mut body = output.body;
-        let mut bytes = Vec::new();
-        let ended = loop {
-            // A server that ignores the range sends all of it, and one can send more
-            // than it said.
-            if bytes.len() > most {
-                bytes.truncate(most);
-                break false;
-            }
-            match body.next().await {
-                Some(Ok(chunk)) => bytes.extend_from_slice(&chunk),
+        let from = first_byte(&output);
+        Ok(Part {
+            size,
+            modified: output.last_modified,
+            is_part: output.content_range().is_some(),
+            etag: output.e_tag.map(unquote_etag),
+            from,
+            expects: size.map(|size| size.min(end).saturating_sub(from.unwrap_or(0))),
+            held: Vec::new(),
+            read: 0,
+            ended: false,
+            body: output.body,
+            slot,
+        })
+    }
+}
+
+/// An answer of a part of an object, or of all of it, whose body is still to be read.
+pub(crate) struct Part {
+    /// Of the whole object. `None` if the answer doesn't say.
+    pub(crate) size: Option<u64>,
+    pub(crate) modified: Option<DateTime>,
+    pub(crate) etag: Option<String>,
+    /// The place in the object of its first byte. `None` if it says nothing that can
+    /// be read.
+    pub(crate) from: Option<u64>,
+    /// It says that it is a part.
+    is_part: bool,
+    /// How many bytes it has at the least, unless it breaks off.
+    expects: Option<u64>,
+    /// Read, and not taken yet.
+    held: Vec<u8>,
+    /// The bytes that have come.
+    read: u64,
+    /// The body has come to its end.
+    ended: bool,
+    body: ByteStream,
+    slot: Slot,
+}
+
+impl Part {
+    /// Read on until more than `most` bytes are held, or the body ends.
+    pub(crate) async fn fill(&mut self, most: usize) -> Result<(), StartError> {
+        // A server that ignores the range sends all of it, and one can send more
+        // than it said.
+        while self.held.len() <= most {
+            match self.receive().await {
+                Some(Ok(chunk)) => self.held.extend_from_slice(&chunk),
                 // What was asked for is here.
-                Some(Err(_)) if bytes.len() == most => break false,
-                Some(Err(e)) => return Err(StartError::BrokeOff(e.into())),
-                None => break true,
+                Some(Err(_)) if self.held.len() == most => break,
+                Some(Err(e)) => return Err(e),
+                None => break,
             }
-        };
-        let read = bytes.len() as u64;
-        let asked = most as u64;
-        if ended && size.is_some_and(|size| read < size.min(asked)) {
-            return Err(StartError::BrokeOff("the answer ended too soon".into()));
         }
+        Ok(())
+    }
+
+    /// What is held.
+    pub(crate) fn held(&self) -> &[u8] {
+        &self.held
+    }
+
+    /// The next bytes, those that are held first.
+    pub(crate) async fn next(&mut self) -> Option<Result<Bytes, StartError>> {
+        if self.held.is_empty() {
+            self.receive().await
+        } else {
+            Some(Ok(std::mem::take(&mut self.held).into()))
+        }
+    }
+
+    async fn receive(&mut self) -> Option<Result<Bytes, StartError>> {
+        if self.ended {
+            return None;
+        }
+        match self.body.next().await {
+            Some(Ok(chunk)) => {
+                self.slot.heard();
+                self.read += chunk.len() as u64;
+                Some(Ok(chunk))
+            }
+            Some(Err(e)) => Some(Err(StartError::BrokeOff(e.into()))),
+            None if self.expects.is_some_and(|expects| self.read < expects) => Some(Err(
+                StartError::BrokeOff("the answer ended too soon".into()),
+            )),
+            None => {
+                self.ended = true;
+                None
+            }
+        }
+    }
+
+    /// The first `most` bytes at the most, of what [`Self::fill`] with as many holds.
+    pub(crate) fn into_start(self, most: usize) -> Start {
+        let Part {
+            size,
+            modified,
+            etag,
+            from: _,
+            is_part,
+            expects: _,
+            held: mut bytes,
+            read: _,
+            ended,
+            body: _,
+            slot: _,
+        } = self;
+        let ended = ended && bytes.len() <= most;
+        bytes.truncate(most);
+        let read = bytes.len() as u64;
         let more = !ended
             || match size {
                 Some(size) => size > read,
                 // A part that is all that was asked for says nothing of the rest.
-                None => is_part && read == asked,
+                None => is_part && read == most as u64,
             };
-        Ok(Start {
+        Start {
             bytes,
             size: size.or((!more).then_some(read)),
             more,
             modified,
             etag,
-        })
+        }
     }
 }
 
@@ -165,7 +268,7 @@ pub(crate) struct Start {
     pub(crate) etag: Option<String>,
 }
 
-/// Why [`Bucket::read_start`] read nothing.
+/// Why nothing, or not all, was read of an object.
 #[derive(Debug)]
 pub(crate) enum StartError {
     Refused(RetryError<GetObjectError>),
@@ -180,6 +283,18 @@ fn whole_size(output: &GetObjectOutput) -> Option<u64> {
         // `bytes 0-9/100`, or `*` for a size it doesn't know.
         Some(range) => range.rsplit_once('/')?.1.parse().ok(),
         None => u64::try_from(output.content_length()?).ok(),
+    }
+}
+
+/// The place in the object of the answer's first byte.
+fn first_byte(output: &GetObjectOutput) -> Option<u64> {
+    match output.content_range() {
+        // `bytes 5-9/100`.
+        Some(range) => {
+            let from = range.strip_prefix("bytes ")?.split_once('-')?.0;
+            from.parse().ok()
+        }
+        None => Some(0),
     }
 }
 
@@ -331,9 +446,13 @@ pub fn s3_object_for_test(obj: Object) -> S3Object {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use rstest::rstest;
 
     use super::*;
+    use crate::download::fake::FakeS3;
+    use crate::retry::silent_attempt;
 
     #[rstest]
     #[case("\"abc123\"", "abc123")]
@@ -341,6 +460,31 @@ mod tests {
     #[case("", "")]
     fn test_unquote_etag(#[case] input: &str, #[case] expected: &str) {
         assert_eq!(unquote_etag(input.to_owned()), expected);
+    }
+
+    /// A long body keeps other requests from being given up as a dead server's.
+    #[tokio::test(start_paused = true)]
+    async fn a_part_that_still_comes_is_a_sign_of_life() {
+        crate::stderr_capture::sink_to_buffer();
+        let s3 = FakeS3 {
+            max_retries: 10,
+            ..FakeS3::default()
+        };
+        s3.objects.put_bytes("key", vec![b'x'; 1_000_000]);
+        let bucket = s3.bucket();
+        let mut part = bucket.read_part("key", 0..1_000_000, None).await.unwrap();
+        let body = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(50)).await;
+                part.next().await.unwrap().unwrap();
+            }
+        };
+        let silent = bucket.retrier.send(silent_attempt::<(), GetObjectError>);
+        let failed = tokio::select! {
+            failed = silent => failed.unwrap_err(),
+            () = body => unreachable!(),
+        };
+        assert!(failed.no_answer().is_none());
     }
 
     #[test]

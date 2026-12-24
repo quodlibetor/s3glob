@@ -1220,6 +1220,7 @@ pub enum Input {
     /// The query log has been read, once: what earlier apps ran here.
     Past(Vec<Past>),
     /// What the open preview's fetch came to.
+    #[expect(private_interfaces, reason = "only a preview's own work makes one")]
     Looked(Looked),
     /// Time to read the running downloads.
     Progress,
@@ -1977,7 +1978,7 @@ impl<S: PageSource> Driver<S> {
             }
             Err(prefix) => Look::of_prefix(ResultsRow::Match(prefix).key()),
         };
-        self.app.over = Over::Look(look);
+        self.app.over = Over::Look(Box::new(look));
     }
 
     /// Row D1.
