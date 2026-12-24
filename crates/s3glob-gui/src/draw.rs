@@ -38,7 +38,7 @@ use gpui_component::button::Button;
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::{ActiveTheme as _, Theme};
 use s3glob::app::downloads;
-use s3glob::app::driver::{HistoryItem, ResultsRow, RowRef, Target};
+use s3glob::app::driver::{HistoryItem, Matched, ResultsRow, RowRef, Target};
 use s3glob::app::input::{Pane, Says};
 use s3glob::app::line_edit::LineBox;
 use s3glob::app::sheet::{self, Field, Sheet};
@@ -621,7 +621,7 @@ fn text_box(
 fn pane(
     id: &'static str,
     title: &str,
-    aside: Option<String>,
+    aside: Option<AnyElement>,
     focused: bool,
     paint: &Paint,
 ) -> (Stateful<Div>, Div) {
@@ -651,10 +651,16 @@ fn pane(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(paint.colors.text),
                 )
-                .children(aside.map(|words| paint.aside("aside", words).flex_none())),
+                .children(aside),
         );
     let body = div().relative().flex_1().min_h_0().my(px(4.));
     (frame, body)
+}
+
+/// How many files are marked, at the right of a pane's title.
+fn marks(total: Matched, paint: &Paint) -> Option<AnyElement> {
+    let words = status::marks_words(total)?;
+    Some(paint.aside("aside", words).flex_none().into_any_element())
 }
 
 /// The items of `pane`, `len` of them: those in view, and a scrollbar while
@@ -760,7 +766,7 @@ fn results(app: &App, now: ListedAt, look: &Rc<Look>) -> Stateful<Div> {
     let view = app.view();
     let (title, _) = status::results_title(app);
     let focused = app.has_keys(Focus::Results);
-    let marks = status::marks_words(view.marks().total());
+    let marks = marks(view.marks().total(), &look.paint);
     let (frame, body) = pane("results", &title, marks, focused, &look.paint);
     let frame = has_keys(frame, focused).flex_1();
     let body = body.child(look.measured(Part::Results));
@@ -942,7 +948,7 @@ fn directory(sheet: &Sheet, look: &Look) -> Option<Div> {
 /// can't, then the first local paths.
 fn sheet_pane(app: &App, sheet: &Sheet, look: &Look) -> Stateful<Div> {
     let view = app.view();
-    let marks = status::marks_words(view.marks().total());
+    let marks = marks(view.marks().total(), &look.paint);
     let (frame, body) = pane("sheet", "Download", marks, true, &look.paint);
     let plan = sheet::plan(sheet, view);
     let said = match &plan {

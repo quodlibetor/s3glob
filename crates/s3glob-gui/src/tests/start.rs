@@ -301,6 +301,7 @@ async fn the_start_screen_is_drawn() {
             "AWS default",
             "(Options: endpoint, region, delimiter)",
             "Recent searches · 5",
+            "(List buckets)",
             "logs/2026-*/*.gz  42 matches · ran 1h ago",
             &format!("{GOES}  24 matches · ran 2h ago · no credentials"),
             "logs/2025-12-*/api/**/error-*.json.gz  1204 matches · ran 5h ago",
@@ -323,7 +324,7 @@ async fn the_start_screen_is_drawn() {
     assert_eq!(Seen::of(&mut window.cx).focused(), "open");
     window.strike("tab down");
     assert_eq!(Seen::of(&mut window.cx).focused(), "searches");
-    assert!(window.lines()[7].starts_with(&format!("> {GOES}")));
+    assert!(window.lines()[8].starts_with(&format!("> {GOES}")));
     assert_eq!(
         window.foot(),
         ["↑↓ j k: move · Enter or click: open this search · e: edit · Esc: back · q quit"]
@@ -405,6 +406,7 @@ async fn a_list_with_no_rows_says_why_and_none_is_not_there() {
         lines[5..],
         [
             "Recent searches · 0",
+            "(List buckets)",
             "No searches yet: they show here once one has matched something",
             "Enter: open what you type · Tab: sign in",
         ]
@@ -522,13 +524,83 @@ async fn a_click_is_on_what_is_under_the_pointer_here() {
     assert_eq!(window.text(), GOES);
     assert_eq!(access(&mut window), "no credentials");
     // The row that was picked shows it, and nothing that is clicked now acts.
-    assert!(window.lines()[7].starts_with(&format!("> {GOES}")));
+    assert!(window.lines()[8].starts_with(&format!("> {GOES}")));
     for part in ["search-0", "sign-in", "bucket"] {
         window.click(part);
         assert!(window.attempted().is_none(), "{part}");
         assert_eq!(window.text(), GOES);
         assert_eq!(window.state(Start::focus), StartFocus::List);
     }
+}
+
+/// The button lists the buckets, and Ctrl-L does on every system, a Mac too. The
+/// pane has them in place of the searches, and the button brings those back.
+#[tokio::test(start_paused = true)]
+async fn the_panes_button_is_ctrl_l() {
+    for (os, by_key) in [(LINUX, false), (OperatingSystem::Mac, true), (LINUX, true)] {
+        let mut window = with(os, Some(LOG), false, pending()).await;
+        let change = |window: &mut Choosing, button| match by_key {
+            true => window.strike("ctrl-l"),
+            false => window.click(button),
+        };
+        change(&mut window, "list-buckets");
+        assert_eq!(window.foot(), ["Listing the buckets…", "Esc: stop"]);
+        // It takes nothing now, and the pane has what it had.
+        window.click("list-buckets");
+        window.click("search-0");
+        assert_eq!(window.lines()[5], "Recent searches · 5");
+        let asked = window.probe.asked_for_buckets().unwrap();
+        asked.answer(&["team", "b\u{1b}[0m", "team/x", "logs"]);
+        wait(&mut window.cx, |cx| {
+            Seen::of(cx).lines().iter().any(|line| line == "team")
+        })
+        .await;
+        assert_eq!(
+            window.lines()[5..],
+            [
+                "Buckets · 3 · 1 can't be opened",
+                "(Recent searches)",
+                "b\u{fffd}[0m",
+                "logs",
+                "team",
+                "Enter: open what you type · ↓: buckets · click: open one · Tab: sign in",
+            ]
+        );
+        assert_eq!(Seen::of(&mut window.cx).focused(), "bucket");
+        tokio::time::advance(DOUBLE_CLICK).await;
+        change(&mut window, "show-searches");
+        assert_eq!(window.lines()[5], "Recent searches · 5");
+        assert_eq!(Seen::of(&mut window.cx).focused(), "bucket");
+        assert!(window.probe.asked_for_buckets().is_none());
+    }
+}
+
+/// A bucket opens as a search does, and only the one that was pressed: typing puts
+/// others under the pointer.
+#[tokio::test(start_paused = true)]
+async fn a_press_on_a_bucket_is_no_click_on_another() {
+    let mut window = choosing().await;
+    window.click("list-buckets");
+    let asked = window.probe.asked_for_buckets().unwrap();
+    asked.answer(&["a1", "a2", "b1"]);
+    wait(&mut window.cx, |cx| {
+        Seen::of(cx).lines().iter().any(|line| line == "b1")
+    })
+    .await;
+    tokio::time::advance(DOUBLE_CLICK).await;
+    let first = window.place("search-0");
+    window.down(first, MouseButton::Left);
+    window.strike("b");
+    assert_eq!(window.lines()[5], "Buckets · 1 of 3");
+    let held = Some(MouseButton::Left);
+    window
+        .cx
+        .simulate_mouse_move(first, held, Modifiers::none());
+    window.up(first, MouseButton::Left);
+    assert!(window.attempted().is_none());
+    window.click("search-0");
+    let _attempt = window.begun();
+    assert_eq!(window.text(), "b1/");
 }
 
 /// Open becomes Stop where it is, and a press on the one that is let go on the

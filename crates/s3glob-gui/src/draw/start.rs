@@ -5,14 +5,16 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App as Gpui, Div, Entity, FocusHandle, FontWeight, InteractiveElement as _, Length,
-    ParentElement, Pixels, Role, Size, Stateful, StatefulInteractiveElement as _, Styled, Text,
-    UniformListScrollHandle, Window, div, px,
+    App as Gpui, Div, ElementId, Entity, FocusHandle, FontWeight, InteractiveElement as _,
+    IntoElement as _, Length, ParentElement, Pixels, Role, Size, Stateful,
+    StatefulInteractiveElement as _, Styled, Text, UniformListScrollHandle, Window, div, px,
 };
+use gpui_component::button::Button;
 use gpui_component::select::Select;
+use gpui_component::{Disableable as _, Sizable as _};
 use s3glob::app::scroll::Scroll;
-use s3glob::app::start::{Action, Start, StartBox, StartFocus, Target};
-use s3glob::app::status::{self, Said, Tone};
+use s3glob::app::start::{Action, PaneAct, Start, StartBox, StartFocus, Target};
+use s3glob::app::status::{self, Fit as _, Said, Tone};
 use s3glob::session::ListedAt;
 
 use super::{
@@ -35,6 +37,12 @@ const LEAST_SIGN_IN: Pixels = px(200.);
 const MOST_SIGN_IN: Pixels = px(440.);
 /// Wider than the control, for names that begin alike.
 const SIGN_IN_LIST: Pixels = px(480.);
+/// Of the button in the title of the list's pane, which is less high than the
+/// title.
+const ACT_HEIGHT: Pixels = px(22.);
+const ACT_INSET: Pixels = px(8.);
+/// What is beside the button's words and the title's in their line.
+const ACT_AROUND: Pixels = px(60.);
 /// Between a label and what it is of.
 const LABEL_GAP: Pixels = px(6.);
 const LINE_HEIGHT: Pixels = px(18.);
@@ -316,10 +324,19 @@ fn choices(
         }))
 }
 
+/// The searches or the account's buckets, and the button that changes which.
 fn searches(start: &Start, now: ListedAt, look: &Rc<Look>) -> Stateful<Div> {
     let focused = start.has_keys(StartFocus::List);
-    let title = status::pane_title(start, &look.paint.small(), look.width(Part::Searches));
-    let (frame, body) = pane("searches", &title, None, focused, &look.paint);
+    let fit = look.paint.small();
+    let act = start.pane_act();
+    // Beside the button.
+    let taken = act.map_or(0, |act| {
+        fit.width(status::pane_act_words(act)) + pixels(ACT_AROUND)
+    });
+    let room = look.width(Part::Searches).saturating_sub(taken);
+    let title = status::pane_title(start, &fit, room);
+    let button = act.map(|act| pane_act(start, act, look).into_any_element());
+    let (frame, body) = pane("searches", &title, button, focused, &look.paint);
     let frame = has_keys(frame, focused).flex_1().min_h_0();
     let body = body.child(look.measured(Part::Searches));
     if let Some(words) = status::no_rows(start) {
@@ -343,10 +360,45 @@ fn searches(start: &Start, now: ListedAt, look: &Rc<Look>) -> Stateful<Div> {
     frame.child(body.child(scrolled(id, bar, start.rows(), handle, items, &look.paint)))
 }
 
-/// A search, and at its right what is said of it.
+/// The button in the pane's title: an element for each thing that it does, so that
+/// a press on the one and a release on the other is no click. As Ctrl-L does the
+/// same, it is no stop for Tab, and a click leaves the keys to the core.
+fn pane_act(start: &Start, act: PaneAct, look: &Look) -> impl gpui::IntoElement + use<> {
+    let clicked = Rc::clone(&look.hooks.clicked);
+    let (id, tooltip) = match act {
+        PaneAct::ListBuckets => ("list-buckets", "List the buckets of this account (Ctrl-L)"),
+        PaneAct::ShowSearches => ("show-searches", "Show the recent searches again (Ctrl-L)"),
+    };
+    let words = status::pane_act_words(act);
+    Button::new(id)
+        .debug_selector(|| id.to_owned())
+        .xsmall()
+        .label(words)
+        .accessibility_label(words)
+        .tooltip(tooltip)
+        .tab_stop(false)
+        .disabled(start.is_connecting())
+        .flex_none()
+        .h(ACT_HEIGHT)
+        .px(ACT_INSET)
+        .border_color(look.paint.colors.edge)
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            clicked(Target::Pane(act), window, cx);
+        })
+}
+
+/// A search with what is said of it at its right, or a bucket.
 fn search(start: &Start, index: usize, now: ListedAt, look: &Look) -> Option<Stateful<Div>> {
     let paint = &look.paint;
     let target = start.row_target(index)?;
+    // Which buckets there are changes as a person types, so that the row under the
+    // pointer may be another at the release.
+    let id: ElementId = if let Target::Bucket(bucket) = &target {
+        format!("bucket {}", bucket.name()).into()
+    } else {
+        ("search", index).into()
+    };
     let (search, words) = status::row_words(
         start,
         index,
@@ -365,7 +417,7 @@ fn search(start: &Start, index: usize, now: ListedAt, look: &Look) -> Option<Sta
         paint.colors.dim
     };
     let row = div()
-        .id(("search", index))
+        .id(id)
         .debug_selector(|| format!("search-{index}"))
         .role(Role::ListItem)
         .aria_selected(selected)
@@ -382,7 +434,13 @@ fn search(start: &Start, index: usize, now: ListedAt, look: &Look) -> Option<Sta
                 .font_family(paint.keys.clone())
                 .text_size(KEY_SIZE),
         )
-        .child(paint.aside("state", words).flex_none().text_color(beside));
+        .children(
+            // A bucket has none, which a screen reader needn't stop at.
+            (!words.is_empty()).then(|| {
+                let state = paint.aside("state", words);
+                state.flex_none().text_color(beside)
+            }),
+        );
     let row = look.clicked(row, target);
     let row = if selected {
         row.bg(paint.colors.selected)
