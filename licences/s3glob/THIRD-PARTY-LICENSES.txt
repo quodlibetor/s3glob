@@ -427,6 +427,7 @@ license each is offered under. The license it is used under follows.
   signal-hook-mio: MIT OR Apache-2.0
   signal-hook-registry: MIT OR Apache-2.0
   signal-hook: Apache-2.0 OR MIT
+  signal-hook: MIT OR Apache-2.0
   simd-adler32: MIT
   slab: MIT
   smallvec: MIT OR Apache-2.0

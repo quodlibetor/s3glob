@@ -567,7 +567,7 @@ license each is offered under. The license it is used under follows.
   sharded-slab: MIT
   shellexpand: MIT OR Apache-2.0
   signal-hook-registry: MIT OR Apache-2.0
-  signal-hook: Apache-2.0 OR MIT
+  signal-hook: MIT OR Apache-2.0
   simd-adler32: MIT
   simdutf8: MIT OR Apache-2.0
   similar: Apache-2.0
