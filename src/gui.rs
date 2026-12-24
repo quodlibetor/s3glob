@@ -22,9 +22,7 @@ or with
 /// Become `s3glob-gui`, or on Windows run it and exit with its status.
 /// Returns only when it could not be started.
 pub(crate) fn run() -> Result<()> {
-    let own = std::env::current_exe().ok();
-    let path = std::env::var_os("PATH");
-    let Some(program) = program(own.as_deref(), path.as_deref()) else {
+    let Some(program) = installed() else {
         message_err!("{NOT_INSTALLED}");
         std::process::exit(1);
     };
@@ -32,6 +30,13 @@ pub(crate) fn run() -> Result<()> {
     command.args(arguments(std::env::args_os()));
     Err(anyhow::Error::from(start(&mut command)))
         .with_context(|| format!("could not run {}", program.display()))
+}
+
+/// The program `s3glob gui` runs, if there is one.
+pub(crate) fn installed() -> Option<PathBuf> {
+    let own = std::env::current_exe().ok();
+    let path = std::env::var_os("PATH");
+    program(own.as_deref(), path.as_deref())
 }
 
 #[cfg(unix)]

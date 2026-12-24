@@ -35,6 +35,7 @@ use s3glob::{
 #[cfg(unix)]
 mod daemon;
 mod gui;
+mod self_update;
 mod tui;
 
 #[derive(Debug, Subcommand)]
@@ -238,6 +239,16 @@ enum Command {
         /// earlier search.
         pattern: Option<String>,
     },
+
+    /// Update s3glob to the newest release
+    ///
+    /// It works for a copy that s3glob's install script put here (.sh or
+    /// .ps1), and runs the new release's. For any other copy it changes
+    /// nothing and says how to update it. It never installs a prerelease,
+    /// and leaves the desktop app, s3glob-gui, as it is.
+    ///
+    /// Only this command asks GitHub for anything.
+    SelfUpdate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -531,6 +542,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
         }
         Command::Tui { pattern } => return run_tui(&opts, pattern.as_deref(), retrier).await,
         Command::Gui { pattern: _ } => return gui::run(),
+        Command::SelfUpdate => return self_update::run().await,
     };
     let (bucket, raw_pattern) = split_for_listing(pat)?;
 
@@ -921,6 +933,9 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
         Command::Gui { .. } => {
             // `run` returned from its first match: another program ran.
         }
+        Command::SelfUpdate => {
+            // `run` returned from its first match: it lists nothing.
+        }
     }
 
     Ok(())
@@ -1287,13 +1302,22 @@ mod tests {
     #[case(&["tui", "b"])]
     #[case(&["gui", "b"])]
     #[case(&["gui"])]
+    #[case(&["self-update"])]
     #[cfg_attr(unix, case(&["daemon", "--socket", "s", "--bucket", "b"]))]
     fn every_subcommand_parses(#[case] args: &[&str]) {
         let all: Vec<String> = Opts::command()
             .get_subcommands()
             .map(|c| c.get_name().to_owned())
             .collect();
-        let tested = ["ls", "dl", "parallelism", "tui", "gui", "daemon"];
+        let tested = [
+            "ls",
+            "dl",
+            "parallelism",
+            "tui",
+            "gui",
+            "self-update",
+            "daemon",
+        ];
         assert!(all.iter().all(|c| tested.contains(&c.as_str())), "{all:?}");
         let opts = Opts::try_parse_from(["s3glob"].iter().chain(args));
         assert!(opts.is_ok(), "{:?}", opts.err());

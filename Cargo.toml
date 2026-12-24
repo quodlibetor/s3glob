@@ -71,6 +71,12 @@ eula = false
 [dependencies]
 s3glob-core = { path = "crates/s3glob-core" }
 anyhow.workspace = true
+# `s3glob self-update`. Its TLS is reqwest's default: rustls with aws-lc and the
+# system's verifier, which `platform_tls` uses too. `dist` refuses a release whose
+# axoupdater is too old for its installers.
+axoupdater = "0.10.3"
+# The one that axoupdater uses, with nothing more turned on.
+reqwest = { version = "0.13", default-features = false }
 clap.workspace = true
 humansize.workspace = true
 num-format.workspace = true
@@ -79,6 +85,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tokio-util.workspace = true
+tempfile = "3"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
 # Exact: the crate is young, and an upgrade should be read before it is
 # taken. No default features: its `TerminalGuard` installs a panic hook of

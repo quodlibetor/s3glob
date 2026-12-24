@@ -38,6 +38,8 @@ them to `ls` or `dl`.
   connection. See *Daemon*.
 - The TUI (`src/tui.rs`): an interactive terminal app for one bucket.
   See *TUI*.
+- `s3glob self-update` (`src/self_update.rs`): the only code that asks
+  GitHub for anything. See *Self-update*.
 - The shared app core: what the TUI and the GUI both run on, and the
   crates that keep it free of terminal types. See *The shared app core*.
 
@@ -3663,6 +3665,62 @@ review:
 
 Source: [`docs/diagrams/daemon.d2`](docs/diagrams/daemon.d2).
 Render it with `d2 docs/diagrams/daemon.d2 docs/diagrams/daemon.svg`.
+
+## Self-update
+
+`s3glob self-update` (`src/self_update.rs`) replaces the program that runs with
+the newest release. The crate `axoupdater` does the work: it reads the receipt
+that dist's shell and PowerShell installers leave, asks GitHub's API for the
+newest release that isn't a prerelease, and runs that release's
+`s3glob-installer.sh` or `.ps1`, told to install where the receipt says. s3glob
+downloads that script itself, from the same repository. TLS is what
+`platform_tls` has: rustls with aws-lc and the system's verifier.
+
+**What vouches for the program that is installed is TLS to GitHub.** The shell installer
+also checks it against a SHA-256 checksum that the script holds, but skips that where
+there is no `sha256sum`. The PowerShell installer has no checksum, and relies on TLS alone.
+
+**Only a copy that those installers put there is replaced.** What decides, in order:
+
+| The copy | Known by | What happens |
+| --- | --- | --- |
+| Homebrew's | `Cellar/s3glob` in its path | refused, with the command to run |
+| mise's | `mise/installs` in its path | refused, with the command to run |
+| the `.msi`'s | it is in `s3glob` under `%ProgramFiles%` | refused, with the file to get |
+| cargo's | `.crates.toml` beside its `bin` has this version | refused, with the command to run |
+| an installer's | it is named `s3glob`, in `bin` under the prefix that the receipt names | updated |
+| any other | none of these | refused: update it the way it was installed |
+
+- The path is the one without symlinks, so a link to Homebrew's copy is Homebrew's.
+- cargo and the installers share a directory, `~/.cargo/bin`, so the receipt
+  can't tell their copies apart. An older version in cargo's record is from
+  before the installer ran.
+- `bin` is where both installers write when they are given a prefix, whatever layout the receipt
+  names. axoupdater alone would take a program in the prefix itself too.
+- A refusal comes before any request, and changes nothing.
+- A program that somebody copies over the installer's own is taken for it.
+
+Every failure exits 1 and leaves the reason on stderr. The directory is tried before the
+installer is asked for, so that one without write access is named. The installer's output
+is shown only when it fails.
+
+**"Updated" is said only of a program that is there.** Left to download the script itself,
+`axoupdater` runs whatever comes back, an error's page too, and takes an exit status of 0 for an update.
+So `installer` refuses an HTTP error and an empty file, and `check_installed` runs the
+installed program with `--version` and fails if it doesn't run or still says the old version. It reads
+nothing else in the answer, so that a later release can say there what it likes.
+
+On Windows a program that runs can't be written over, so axoupdater renames it to
+`s3glob.exe.previous.exe` first. It puts it back if the installer fails and deletes it if not.
+An update that is cut off between the two leaves no `s3glob.exe`, and nor does an installer that
+exits with 0 and installed nothing. The install script puts one there again.
+
+The desktop app is never updated. If `gui::installed` finds it, or it is in
+`/Applications`, the command says that it is a separate download.
+
+The tests (`tests/self_update.rs`) run a copy of the program in a home of their own.
+`S3GLOB_INSTALLER_GHE_BASE_URL`, which dist's installers read too, sends it to a
+loopback port instead of GitHub.
 
 ## The shared app core
 
