@@ -41,7 +41,9 @@ trap cleanup EXIT
 app=$work/image/s3glob.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$program" "$app/Contents/MacOS/s3glob-gui"
-cp "$(dirname "$0")/../../crates/s3glob-gui/icon/s3glob.icns" "$app/Contents/Resources/s3glob.icns"
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+cp "$repo/crates/s3glob-gui/icon/s3glob.icns" "$app/Contents/Resources/s3glob.icns"
+cp "$repo/licences/s3glob-gui/THIRD-PARTY-LICENSES.txt" "$app/Contents/Resources/THIRD-PARTY-LICENSES.txt"
 chmod 755 "$app/Contents/MacOS/s3glob-gui"
 # Apple wants numbers only here, so a prerelease's suffix goes. The oldest macOS
 # is the one that package-macos.yml builds for.

@@ -61,6 +61,7 @@ publish = false
 
 [package.metadata.dist]
 dist = true
+include = ["licences/s3glob/THIRD-PARTY-LICENSES.txt"]
 
 [package.metadata.wix]
 upgrade-guid = "52B953CD-E011-4E0F-B58F-C28AE9AD5A91"

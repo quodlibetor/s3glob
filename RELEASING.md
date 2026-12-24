@@ -300,6 +300,24 @@ winget-pkgs: the texts in `winget-manifests.sh` are for the first version only.
 
 To take a newer komac, change the version and the checksum in `.github/scripts/fetch-komac.sh`.
 
+## Third-party licences
+
+Every archive, both `.msi` installers, the Mac app and the AppImage hold a `THIRD-PARTY-LICENSES.txt`:
+which code of others is in the program, and its licences. The two, `licences/s3glob` and
+`licences/s3glob-gui`, are committed, so a release needs neither the network nor another tool for
+them. Each covers every system that the program is released for. Homebrew's formula puts the file in its
+`share/s3glob`, and the cask has it in the app. The install scripts, `s3glob self-update` and `cargo install`
+leave only the program.
+
+After a change to `Cargo.lock` run `mise run licences` and commit what it changes. It asks
+[cargo-about](https://embarkstudios.github.io/cargo-about/) for the licences, and adds `licences/notes`
+for what isn't a package of Cargo's. The CI job `Licences` fails while a file is out of date, or if a
+dependency's licence isn't one that `licences/about.toml` approves. The files name no versions, so most upgrades
+don't change them.
+
+`about.toml` also says what a package embeds under a licence that it doesn't declare, such as icons or C code.
+Nothing finds that by itself: look for it when you add a dependency.
+
 ## The icon
 
 `crates/s3glob-gui/icon/s3glob.svg` is the drawing. After a change to it run `mise run icon`, which

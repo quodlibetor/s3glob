@@ -63,6 +63,29 @@ jobs:
       - name: Test the query log's files and the local paths
         run: cargo nextest run -p s3glob-core -E 'test(query_log) or test(local_path)'
 
+  # That every dependency's licence is approved, and that the files with their
+  # texts, which go in the downloads, are up to date. Nothing is compiled.
+  licences:
+    name: Licences
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: stable
+
+      - name: Install cargo-about
+        uses: jdx/mise-action@v5
+        with:
+          install_args: github:EmbarkStudios/cargo-about
+
+      - name: Check
+        run: licences/generate.sh --check
+
   # The GUI is outside the workspace's default members, so no other job builds
   # it or its toolkit. Its tests need no display.
   gui:

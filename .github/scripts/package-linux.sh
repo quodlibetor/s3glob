@@ -13,7 +13,8 @@
 set -euo pipefail
 
 # Both by version and checksum. The runtime is the start of the image: it mounts
-# the rest, and needs only `fusermount3` or `fusermount` for that.
+# the rest, and needs only `fusermount3` or `fusermount` for that. Its version and
+# licence are in licences/notes/s3glob-gui.txt too.
 tool_url=https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
 tool_sha256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
 runtime_url=https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
@@ -100,7 +101,8 @@ StartupWMClass=s3glob
 X-AppImage-Version=$version
 DESKTOP
 install -Dm644 "$app/s3glob.desktop" "$app/usr/share/applications/s3glob.desktop"
-install -Dm644 -t "$app/usr/share/licenses/s3glob" "$repo/LICENSE-APACHE" "$repo/LICENSE-MIT"
+install -Dm644 -t "$app/usr/share/licenses/s3glob" "$repo/LICENSE-APACHE" "$repo/LICENSE-MIT" \
+    "$repo/licences/s3glob-gui/THIRD-PARTY-LICENSES.txt"
 for package in libxkbcommon0 libxkbcommon-x11-0 libxcb-xkb1; do
     install -Dm644 "/usr/share/doc/$package/copyright" "$app/usr/share/licenses/$package/copyright"
 done

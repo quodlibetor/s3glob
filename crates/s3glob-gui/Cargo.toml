@@ -19,6 +19,7 @@ release = false
 dist = true
 installers = ["msi"]
 targets = ["x86_64-pc-windows-msvc"]
+include = ["../../licences/s3glob-gui/THIRD-PARTY-LICENSES.txt"]
 
 [package.metadata.wix]
 upgrade-guid = "87C7FA93-F723-4BBF-9837-02F109FD2BF2"

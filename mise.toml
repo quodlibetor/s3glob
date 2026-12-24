@@ -6,6 +6,7 @@ lockfile = true
 "cargo:cargo-nextest" = "latest"
 "cargo:cargo-release" = "latest"
 "github:axodotdev/cargo-dist" = { version = "0.34", exe = "dist" }
+"github:EmbarkStudios/cargo-about" = "0.9.3"
 gh = "latest"
 git-cliff = "latest"
 uv = "latest"
@@ -85,6 +86,15 @@ cargo clippy -p s3glob-gui -- -D warnings
 cargo nextest run -p s3glob-gui --no-fail-fast
 cargo build -p s3glob-gui
 """
+
+[tasks.licences]
+description = """
+Write the licences of all dependencies again after a change to them
+
+The files are committed, for the packages to use. Fails for a dependency
+whose licence isn't approved in licences/about.toml.
+"""
+run = "licences/generate.sh"
 
 [tasks.icon]
 description = """

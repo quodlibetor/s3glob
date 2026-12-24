@@ -1,0 +1,13 @@
+s3glob itself is under the MIT license or the Apache License 2.0, at your option:
+https://github.com/quodlibetor/s3glob
+
+This file covers the code of others in it, for every system that it is released
+for, so some of what is listed is not in the program for yours.
+
+The Rust standard library, https://github.com/rust-lang/rust, is in every program.
+Copyright The Rust Project Developers (see https://thanks.rust-lang.org). It is
+used under the Apache License 2.0, whose text is below. Parts of it are
+under other terms:
+  - Unicode data: Copyright 1991-2024 Unicode, Inc., Unicode-3.0, also below.
+  - Code from LLVM: Copyright 2003-2019 University of Illinois at Urbana-Champaign,
+    Apache-2.0 WITH LLVM-exception.
