@@ -19,11 +19,13 @@ use hyper::body::Frame;
 use parking_lot::{Condvar, Mutex};
 
 use super::{DownloadQueue, Downloads, Settings, begin};
+use crate::app::look::fake::Objects;
 use crate::bucket::Bucket;
 use crate::object::S3Object;
 use crate::run_control::RunControl;
 
-/// An S3 whose `GetObject` answers by the key's file name:
+/// An S3 whose `GetObject` answers for the [`Objects`] it has, and else by the key's
+/// file name:
 ///
 /// - `whole`, and any name that starts with `whole-`: the body `whole`;
 /// - `held`, and any name that starts with `held-`: the chunk `part`, then
@@ -35,10 +37,14 @@ use crate::run_control::RunControl;
 #[derive(Clone, Debug, Default)]
 pub struct FakeS3 {
     pub release: Arc<tokio::sync::Notify>,
+    pub objects: Objects,
 }
 
 impl HttpConnector for FakeS3 {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        if let Some(answer) = self.objects.answer(&request) {
+            return HttpConnectorFuture::ready(Ok(answer));
+        }
         let path = request.uri().split('?').next().unwrap();
         let name = path.rsplit('/').next().unwrap();
         let (status, body) = match name.split('-').next().unwrap() {

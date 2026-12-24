@@ -12,6 +12,8 @@
 use std::num::NonZeroU16;
 
 use aws_sdk_s3::Client;
+use aws_sdk_s3::config::ResponseChecksumValidation;
+use aws_sdk_s3::error::BoxError;
 use aws_sdk_s3::operation::get_object::{GetObjectError, GetObjectOutput};
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
@@ -85,6 +87,99 @@ impl Bucket {
                     .send()
             })
             .await
+    }
+
+    /// Read the start of `key`, at most `most` bytes and at least one, whatever the
+    /// server sends. It holds a slot of the concurrency limit until they are read.
+    /// Only the request is retried.
+    pub(crate) async fn read_start(&self, key: &str, most: usize) -> Result<Start, StartError> {
+        let last = most.saturating_sub(1);
+        // A checksum of the whole object can't be checked against a part of it.
+        let unchecked = aws_sdk_s3::config::Builder::new()
+            .response_checksum_validation(ResponseChecksumValidation::WhenRequired);
+        let (output, _slot) = self
+            .retrier
+            .send_holding(|| {
+                self.client
+                    .get_object()
+                    .bucket(&self.identity.name)
+                    .key(key)
+                    .range(format!("bytes=0-{last}"))
+                    .customize()
+                    .config_override(unchecked.clone())
+                    .send()
+            })
+            .await
+            .map_err(StartError::Refused)?;
+        let size = whole_size(&output);
+        let is_part = output.content_range().is_some();
+        let modified = output.last_modified;
+        let etag = output.e_tag.map(unquote_etag);
+        let mut body = output.body;
+        let mut bytes = Vec::new();
+        let ended = loop {
+            // A server that ignores the range sends all of it, and one can send more
+            // than it said.
+            if bytes.len() > most {
+                bytes.truncate(most);
+                break false;
+            }
+            match body.next().await {
+                Some(Ok(chunk)) => bytes.extend_from_slice(&chunk),
+                // What was asked for is here.
+                Some(Err(_)) if bytes.len() == most => break false,
+                Some(Err(e)) => return Err(StartError::BrokeOff(e.into())),
+                None => break true,
+            }
+        };
+        let read = bytes.len() as u64;
+        let asked = most as u64;
+        if ended && size.is_some_and(|size| read < size.min(asked)) {
+            return Err(StartError::BrokeOff("the answer ended too soon".into()));
+        }
+        let more = !ended
+            || match size {
+                Some(size) => size > read,
+                // A part that is all that was asked for says nothing of the rest.
+                None => is_part && read == asked,
+            };
+        Ok(Start {
+            bytes,
+            size: size.or((!more).then_some(read)),
+            more,
+            modified,
+            etag,
+        })
+    }
+}
+
+/// The first bytes of an object, and what the same answer said of all of it.
+pub(crate) struct Start {
+    pub(crate) bytes: Vec<u8>,
+    /// Of the whole object. `None` if the answer didn't say and there was more.
+    pub(crate) size: Option<u64>,
+    /// The object goes on after `bytes`, or may: the body decides that before the
+    /// size, which is only what the server says.
+    pub(crate) more: bool,
+    pub(crate) modified: Option<DateTime>,
+    pub(crate) etag: Option<String>,
+}
+
+/// Why [`Bucket::read_start`] read nothing.
+#[derive(Debug)]
+pub(crate) enum StartError {
+    Refused(RetryError<GetObjectError>),
+    /// The answer began, and its body didn't come to its end.
+    BrokeOff(BoxError),
+}
+
+/// The object's size, from an answer of a part of it, which says so in its
+/// `Content-Range`, or of all.
+fn whole_size(output: &GetObjectOutput) -> Option<u64> {
+    match output.content_range() {
+        // `bytes 0-9/100`, or `*` for a size it doesn't know.
+        Some(range) => range.rsplit_once('/')?.1.parse().ok(),
+        None => u64::try_from(output.content_length()?).ok(),
     }
 }
 

@@ -6,6 +6,7 @@ use ratatui::layout::Rect;
 use ratatui::widgets::{Paragraph, Widget as _};
 
 use super::*;
+use s3glob::app::look::Passage;
 
 /// Distinct pieces of text, so what is shown can be found in the whole: one,
 /// two and three columns wide, a base with a combining mark, a joined emoji
@@ -135,6 +136,87 @@ proptest! {
         match whole.chars().nth(cursor) {
             Some(c) => prop_assert!(under.contains(c), "{under:?} not {c:?}: {view:?}"),
             None => prop_assert_eq!(under, " "),
+        }
+    }
+}
+
+/// What a file can hold to harm a terminal or to hide something, and what it holds
+/// when it does neither.
+fn file_bytes() -> impl Strategy<Value = Vec<u8>> {
+    let pieces: Vec<Vec<u8>> = [
+        "a",
+        " ",
+        "\t",
+        "\n",
+        "\r\n",
+        "\r",
+        "\u{1b}[2J",
+        "\u{1b}]52;c;aGk=\u{7}",
+        "\u{9b}31m",
+        "\u{200b}",
+        "\u{202e}",
+        "\u{e0041}",
+        "\u{301}",
+        "日",
+        "ｶﾞ",
+        "👩\u{200d}💻",
+        "🇳🇿",
+    ]
+    .iter()
+    .map(|piece| piece.as_bytes().to_vec())
+    .chain([
+        format!("e{}", "\u{301}".repeat(15)).into_bytes(),
+        format!("e{}", "\u{301}".repeat(16)).into_bytes(),
+        format!("e{}", "\u{fe0f}".repeat(300)).into_bytes(),
+        b"\xff".to_vec(),
+        b"\xe2\x82".to_vec(),
+    ])
+    .collect();
+    let piece = prop_oneof![
+        8 => prop::sample::select(pieces),
+        1 => prop::collection::vec(any::<u8>(), 0..8),
+    ];
+    prop::collection::vec(piece, 0..40).prop_map(|pieces| pieces.concat())
+}
+
+/// The rows of `passage`, `width` columns wide.
+fn rows(passage: &Passage, width: usize) -> Vec<String> {
+    let wrapped = passage.wrap(width, &Columns);
+    let row = |i| wrapped.row(i).unwrap().to_owned();
+    (0..wrapped.len()).map(row).collect()
+}
+
+proptest! {
+    #![proptest_config(s3glob::proptest_support::config(500))]
+
+    /// The invariant's name in ARCHITECTURE.md § Previewing a file.
+    #[test]
+    fn prop_a_passage_is_drawn_whole_and_safe(bytes in file_bytes(), more in 0..60_usize) {
+        let passage = Passage::of(&bytes);
+        // With no room each row has one symbol.
+        let symbols = rows(&passage, 0);
+        for symbol in &symbols {
+            prop_assert!(graphemes(symbol).len() <= 1, "{symbol:?}");
+            prop_assert!(symbol.is_empty() || columns(symbol) > 0, "{symbol:?}");
+            prop_assert!(symbol.chars().count() <= 16, "{symbol:?}");
+            prop_assert!(!symbol.contains(char::is_control), "{symbol:?}");
+            prop_assert!(!symbol.contains('\u{e0041}'), "{symbol:?}");
+        }
+        let widest = symbols.iter().map(|s| columns(s)).max().unwrap_or(0);
+        let width = widest + more;
+        let rows = rows(&passage, width);
+        prop_assert_eq!(rows.concat(), symbols.concat());
+        for row in &rows {
+            prop_assert!(columns(row) <= width, "{row:?} in {width}");
+            // All of it is in the cells, and each symbol in one of its own.
+            let area = Rect::new(0, 0, u16::try_from(width).unwrap(), 1);
+            let mut buffer = Buffer::empty(area);
+            Paragraph::new(row.as_str()).render(area, &mut buffer);
+            let mut at = 0;
+            for symbol in graphemes(row) {
+                prop_assert_eq!(buffer[(at, 0)].symbol(), &symbol.symbol);
+                at += u16::try_from(columns(&symbol.symbol)).unwrap();
+            }
         }
     }
 }

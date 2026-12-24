@@ -9840,7 +9840,7 @@ Then:
 
 ```text
 ┏ logs/b.log.gz ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ Close: Esc ┓
-┃11.20 MB · 2026-01-02T03:04:06Z · gzip, unpacked · only the first 64.00 kB    ┃
+┃11.20 MB · 2026-01-02T03:04:06Z · gzip, unpacked · only the first 64 kB       ┃
 ┃                                                                              ┃
 ┃2026-01-02T03:00:00Z INFO  starting worker 1                                  ┃
 ┃2026-01-02T03:00:00Z INFO  config {"region":"eu-west-1","buckets":["scratch","┃
@@ -9885,9 +9885,11 @@ through the bucket's `Retrier`. It returns the bytes, the object's whole size, i
 ETag, unquoted as the listing's is (`bucket::unquote_etag`).
 
 - **It counts what it reads.** A server that ignores the range sends the whole object; reading
-  stops at `most`, and the connection is dropped.
+  stops at the first chunk past `most`, and the connection is dropped.
+- **Whether there is more is the body's to say, then the size's** (`Start::more`): a server that
+  says it sends 5 bytes of 5 and goes on is shown as a beginning.
 - The whole size is `Content-Range`'s on a 206 and `Content-Length` on a 200. With neither, it is
-  what was read if the body ended before `most`, else the listing's.
+  what was read if that is all, else the listing's.
 - **An image is asked for again, from byte 0**, up to `PICTURE_BYTES`, when the first answer is of
   one that fits and hasn't all of it. Everything shown is then of the second answer alone: bytes,
   size, date, ETag, and `kind`, asked again. So no two versions are ever joined. An app that shows
@@ -9899,7 +9901,9 @@ ETag, unquoted as the listing's is (`bucket::unquote_etag`).
 - It holds a slot of the shared limit until its bytes are read, as a download does.
 - It asks for no checksum (`ResponseChecksumValidation::WhenRequired`, for this request alone):
   one that covers the whole object can't be checked against a part of it.
-- Only the request is retried, as in a download. A body that breaks off is a refusal.
+- Only the request is retried, as in a download. A body that breaks off is a refusal. The limits
+  of *How long a request may take* hold for both, since the setting above leaves the client's
+  others as they are; `a_server_that_falls_silent_is_given_up_on` has the words.
 
 Nothing is kept once it is closed, in memory or on disk, and no cache record is read or made:
 looking again asks again.
@@ -9937,7 +9941,7 @@ first. At most `LOOK_BYTES` go in, and it stops once `LOOK_BYTES` have come out.
 zstd isn't unpacked: its window can be large, and the usual crate is C.
 
 **The heading** is the key in the border, then a line: the size and date of the answer, what it
-is, "only the first 64.00 kB" when there is more, and "changed since it was listed" when the
+is, "only the first 64 kB" when there is more, and "changed since it was listed" when the
 answer's ETag isn't the listed one. Until there is an answer it has the listing's size and date.
 
 #### Hostile content
@@ -10089,13 +10093,15 @@ click on Close do nothing to what was under it.
 | `Failed(brief)` | any other, a body that broke off included | "couldn't read it" |
 | `Lost` | the task panicked | "s3glob failed while reading it" |
 
-What S3 said (`RetryError::brief`) is on a line of its own below the words, through
-`Fit::symbols`, since a server sends it: a 403 can be about the bucket's policy or about a KMS
-key, and only that says which. An empty object answers a range with `InvalidRange`, a 416; that is
-`Got::Empty` and no refusal. The listing's storage class refuses nothing by itself: an object
-restored since then can be read, and S3 knows.
+What S3 said (`RetryError::brief`), or `retry::silence` of a body that stopped, is on a line of
+its own below the words, through `Fit::symbols`, since a server sends it: a 403 can be about the
+bucket's policy or about a KMS key, and only that says which. `look::refusal` keeps its first
+1,000 characters (`SAID_CHARS`), with `…` when there were more, since an app wraps it for every
+frame. An empty object answers a range with `InvalidRange`, a 416; that is `Got::Empty` and no
+refusal. The listing's storage class refuses nothing by itself: an object restored since then can
+be read, and S3 knows.
 
-`NotShown` says why an image isn't one: "only the window shows images", "larger than 16.00 MB",
+`NotShown` says why an image isn't one: "only the window shows images", "larger than 16 MB",
 "too large to decode: 60000 × 60000 pixels", "it can't be decoded".
 
 #### Deciders and invariants of a preview

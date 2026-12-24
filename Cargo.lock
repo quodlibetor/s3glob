@@ -7699,6 +7699,7 @@ dependencies = [
  "bytes",
  "clap",
  "fastrand",
+ "flate2",
  "futures",
  "futures-util",
  "http-body-util",
