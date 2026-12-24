@@ -4216,8 +4216,8 @@ are the TUI's.
 ### The start screen
 
 What `s3glob tui`, `s3glob gui` and a double-clicked app show when they are given no
-bucket, and when a person goes back from one: a box to type one in, a button that opens it, and
-the searches of earlier runs.
+bucket, and when a person goes back from one: a box to type one in, a button that opens it,
+the searches of earlier runs, and in their place, when asked for, the account's buckets.
 
 **With an argument the TUI is as before**: it connects on the normal screen and prints why it
 can't. **The GUI opens its argument on this screen**, as if it had been typed and Enter pressed
@@ -4245,6 +4245,7 @@ start::Input  = Key { key, held } | Click(start::Target) | Wheel | ScrolledTo
 start::Target = Box | Button(Action) | SignIn | Change(Previous | Next) | Row(SavedRef)
               | Options | Field(Field) | Turn(Field, Previous | Next) | Remedy(Remedy)
               | Choose(StartFocus, Choice)     a pick in a window's list
+              | Pane(PaneAct) | Bucket(BucketRef)     *The account's buckets*
 start::Action = Open | Stop
 start::Flow   = Continue | Copy(String) | LendTerminal | Quit | Open(Connected) | Fail(String)
 ```
@@ -4301,10 +4302,12 @@ refused, or **Connecting**. Once a bucket is open the screen is gone.
   the one by S1's function, with the keys gone to the box first, and the other by S10's. So
   the focus after a click is what it is after the key: the box, whatever had the keys before
   Open; and where it was, after Stop. *The button* has the clicks that do nothing.
+- The pane of the searches can have the account's buckets instead: S24 to S31, in *The account's
+  buckets*. Asking for them is an attempt too, so what is said here of Connecting holds for it.
 - **An attempt belongs to its state.** `Connecting` holds the attempt's `RunControl`
   and the receiver of its answer, and leaving the state cancels the one and drops the
-  other. So a late answer has nowhere to go, and no id has to be compared. S1 and S2
-  exist only in Choosing, so one attempt never overtakes another: Esc, then Enter.
+  other. So a late answer has nowhere to go, and no id has to be compared. S1, S2,
+  S24 and S28 exist only in Choosing, so one attempt never overtakes another: Esc, then Enter.
 - Cancelling drops the request at its next await. A file being read is read to its end,
   and a helper program of `credential_process` that has begun runs to its end; nobody
   reads either.
@@ -4337,7 +4340,7 @@ Choosing, just started:
 ┃▏                                             ┃│ Open ││◂     AWS default    ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▸ Options  endpoint, region, delimiter
-┌ Recent searches · 6 ─────────────────────────────────────────────────────────┐
+┌ Recent searches · 6 ─────────────────────────────────── List buckets: Ctrl-L ┐
 │  slow/a/*                  2 matches · ran 1m ago · at http://127.0.0.1:19000│
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
 │  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
@@ -4368,7 +4371,7 @@ Choosing, with a profile chosen and then Down, Down:
 │nosuch/a                                      ││ Open ││◂ company-…nistrator ▸│
 └──────────────────────────────────────────────┘└──────┘└──────────────────────┘
   ▸ Options  endpoint, region, delimiter
-┏ Recent searches · 6 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┏ Recent searches · 6 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ List buckets: Ctrl-L ┓
 ┃  slow/a/*                  2 matches · ran 1m ago · at http://127.0.0.1:19000┃
 ┃  logs/2026-*/*.gz                                     42 matches · ran 3m ago┃
 ┃> noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials┃
@@ -4390,7 +4393,7 @@ Connecting, from the first of them:
 │slow/a/*                                      ││ Stop ││◂     AWS default    ▸│
 └──────────────────────────────────────────────┘└──────┘└──────────────────────┘
   ▸ Options  endpoint, region, delimiter
-┌ Recent searches · 6 ─────────────────────────────────────────────────────────┐
+┌ Recent searches · 6 ─────────────────────────────────── List buckets: Ctrl-L ┐
 │> slow/a/*                  2 matches · ran 1m ago · at http://127.0.0.1:19000│
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
 │  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
@@ -4412,7 +4415,7 @@ Refused, with what was typed kept:
 ┃nosuch/a▏                                     ┃│ Open ││◂     AWS default    ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▸ Options  endpoint, region, delimiter
-┌ Recent searches · 6 ─────────────────────────────────────────────────────────┐
+┌ Recent searches · 6 ─────────────────────────────────── List buckets: Ctrl-L ┐
 │  slow/a/*                  2 matches · ran 1m ago · at http://127.0.0.1:19000│
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
 │  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
@@ -4427,13 +4430,16 @@ Refused, with what was typed kept:
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-With `--no-history`, the box alone:
+With `--no-history`, no searches, and with `--no-sign-request` too no pane:
 
 ```text
 ┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
 ┃▏                                             ┃│ Open ││◂     AWS default    ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▸ Options  endpoint, region, delimiter
+┌ Buckets ─────────────────────────────────────────────── List buckets: Ctrl-L ┐
+│Ctrl-L lists the buckets of this account                                      │
+└──────────────────────────────────────────────────────────────────────────────┘
 ┌ s3glob ──────────────────────────────────────────────────────────────────────┐
 │                                                                              │
 │                                                                              │
@@ -4452,7 +4458,7 @@ The frame of the list has its title in it, as every pane of a window has.
 │ ║ bucket, or bucket/glob         ║ │ Open │ Sign in with │ AWS default     ⌄ │ │   choosing: the words
 │ ╚════════════════════════════════╝ ╰──────╯              ╰───────────────────╯ │   in the box are dim
 │ › Options   endpoint, region, delimiter                                        │   *The options*
-│ Recent searches · 5                                                            │
+│ Recent searches · 5                                           [ List buckets ] │
 │ ╭────────────────────────────────────────────────────────────────────────────╮ │
 │ │ logs/2026-*/*.gz                                  42 matches · ran 3m ago  ▐ │
 │ │ noaa-goes16/ABI-L1b-RadC/…    24 matches · ran 2h ago · no credentials     ▐ │
@@ -4469,7 +4475,7 @@ connecting   the box, the control and the options are dim, and take no keys; the
 refused      No AWS credentials were found                              in the alert colour
              Choose a profile, or “no credentials” for a public bucket (Tab, then ←→)
              Enter: try again · ↓: recent · Tab: sign in
-no history   the box, the button, the control, the options and the lines at the foot
+no history   no searches: the pane is for the buckets (*The account's buckets*)
 open         the bucket's own screen, in the same window
 ```
 
@@ -4509,7 +4515,7 @@ none, here as everywhere. While a bucket is being opened nothing is outlined, an
 the box and one over the control keep the box's menu shut. Stop has none. The wheel still
 scrolls.
 
-`status::search_words` cuts a row by two measures, since a window has the search in its fixed
+`status::row_words` cuts a row by two measures, since a window has the search in its fixed
 font and the words beside it in the proportional one. 20 characters, and not 20 of whatever
 the app counts in, are the search's.
 
@@ -4557,9 +4563,11 @@ to wait for: a click on a screen just made acts, on Stop too when it opened its 
 | the second of a double click on Stop | begins it again |
 | one meant for Stop, as the refusal arrives | tries again what was refused |
 
-It holds for the button alone. Esc and Enter always act. The rest of the screen means the same
-in both states, so clicks there have nothing to wait for. An empty box changes no action, so
-there a second click says the same again.
+Esc and Enter always act. An empty box changes no action, so there a second click says the same
+again. Of the rest of the screen only the list's pane comes to mean another thing under a
+pointer. Its label waits as the button does, and the label and the rows wait once the pane has
+other rows than before (*The account's buckets*). A row waits for no change of the button's
+action, so one that is clicked just after a refusal opens.
 
 **A click that lands as the bucket opens starts nothing on the next screen.** The button is
 drawn to the left of the control, so that what comes to lie there starts nothing: in a terminal
@@ -4596,7 +4604,7 @@ connects. The button is beside the box in the tree, as it is drawn.
 
 `start::handle_key` is the one decider. The focus is on the box, the sign-in control, *The
 options* with its own keys, the button or the list, in that order for Tab, which wraps;
-Shift-Tab goes back. A list with no rows, or none under `--no-history`, is passed over, and
+Shift-Tab goes back. A list with no rows, or none at all, is passed over, and
 the hint doesn't name it.
 
 **Tab from the box goes to the sign-in control, though the button is drawn between them.** On
@@ -4607,6 +4615,7 @@ later for Tab than it is drawn. Left and Right go by what is drawn.
 
 | Key | Focus | Does |
 | --- | --- | --- |
+| Ctrl-L | any | lists the account's buckets, or brings the searches back (*The account's buckets*) |
 | Down, or Right at the end of the text | box | goes to the list, on its first row, and with no rows does nothing; goes to the button. With modifiers as in the pattern box |
 | Copy, and a key that types its character | box | `Start::copied` and `Start::types_in_box`, the deciders that `App` has for the screen after it: what is selected, and whether the platform may compose. While it connects, neither |
 | Left, Right | control | the previous or next choice, wrapping, as the sheet's fields do |
@@ -4638,7 +4647,7 @@ and there are `PAST_SHOWN` at most. A row for each bucket would lose the globs.
 - The words are the history's (`status`: "42 matches · incomplete · ran 1d ago"), then the
   sign-in if the line has `none` or a profile, then "at <endpoint>" for a store that isn't
   AWS's.
-- **The box never changes the list.** Enter in the box opens what is typed, whatever rows
+- **The box never changes these rows.** Enter in the box opens what is typed, whatever rows
   there are.
 - **A search longer than `SAVED_LIMIT`** (4 KiB), with its bucket and its endpoint, isn't
   shown. A key ends at 1,024 bytes, and a glob picked from one is at most three times as long.
@@ -4656,6 +4665,232 @@ and there are `PAST_SHOWN` at most. A row for each bucket would lose the globs.
 | --- | --- |
 | the log is still being read | nothing |
 | it has no search | "No searches yet: they show here once one has matched something" |
+
+#### The account's buckets
+
+**The start screen lists the buckets of the account that is signed in to, when the person asks**,
+for one who doesn't know a name. They take the place of the recent searches, in the same pane, and
+typing narrows them. Nothing else depends on it: typing a name works as without it.
+
+**It is never asked by itself.** It sends a signed request to whatever endpoint is set, and can start
+a `credential_process`, which may ask the person for something.
+
+| | Key | To click | Where that is |
+| --- | --- | --- | --- |
+| TUI | Ctrl-L, from every control | "List buckets: Ctrl-L" | at the right end of the list's top border |
+| Window, every system | the same | a gpui-component `Button`, "List buckets" | at the right end of the list's title line. Its tooltip is "List the buckets of this account (Ctrl-L)" |
+
+- **While the buckets are shown, both bring back the recent searches**, and say so: "Recent searches:
+  Ctrl-L". Asking again is Ctrl-L twice, with a pause between. No list is held behind the searches,
+  so none is shown that wasn't just asked for.
+- Ctrl-L is free in every text box (*The keys*). On a Mac it is the same key, so no menu has to
+  have it.
+- It is no stop for Tab, as no key needs it, and the hints don't name it, since it names its key.
+  In a terminal too narrow for the title and the label together the title alone is there, and the
+  key still works.
+- Under `--no-history` there are no searches to go back to. The pane is "Buckets" from the start,
+  and both list them, again too.
+- Under `--no-sign-request` there is neither label nor key, as the option promises that nothing is
+  signed. With `--no-history` as well there is no pane.
+
+```text
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┃logs▏                                         ┃│ Open ││◂        work        ▸│
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
+  ▸ Options  endpoint, region, delimiter
+┌ Buckets · 3 of 214 ───────────────────────────────── Recent searches: Ctrl-L ┐
+│  acme-logs                                                                   │
+│  acme-logs-archive                                                           │
+│  logs                                                                        │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌ s3glob ──────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+│                                                                              │
+│Enter: open what you type · ↓: buckets · Tab: sign in · Ctrl-C quit           │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+In a window the same is at the right end of the title line:
+
+```text
+│ Buckets · 3 of 214                                         [ Recent searches ] │
+```
+
+**Asking is an attempt, as opening a bucket is.** The screen is Connecting, with "Listing the buckets…
+3s", and the attempt and its message (`Message::Connecting`) have what is asked for,
+`Tried = Bucket(name) | Buckets`. All that holds for opening so holds here, by the same code: Stop and
+Esc, the seconds, three retries, the `HelperGate` and the lent terminal, the refusals, and that quitting
+waits for nothing. Meanwhile the pane keeps what it had, and the sign-in and the options can't change.
+An attempt that is stopped has nowhere to leave its answer, **so a late one can't show another
+account's buckets**.
+
+**What is asked.**
+
+- **The settings are judged as for a bucket, by `connect::prepared`** (*The region*): a profile that
+  isn't in `~/.aws`, then the region, then the endpoint, before anything is sent. What needs a bucket's
+  name (`Prepared::may_open`) isn't asked. `Prepared::pass_to_list(before_helper)` is the list's own way
+  on, as `MayOpen::pass` is a bucket's, and announces a helper by the same function. **It gives no client:
+  its `Lists` can only make a `ListBuckets` request**, so no bucket is asked for by a way round
+  `may_open`. `connect::buckets` sends the request.
+- **`Start` refuses before there is an attempt**: `Fields::read`, and `UnsignedList` for "no
+  credentials", as a store has no list for somebody it doesn't know. Only then `Fields::agree` runs, so
+  what was refused there agrees to nothing.
+- **An endpoint out of the log is asked only once the person has agreed to it.** Picking a row puts
+  none in the field, so Ctrl-L after a refused row asks the store that this app uses, with the sign-in
+  and region that the row brought, which the screen shows. The region that the row ran in counts here
+  whatever the box names by now, until it ends (`Fields::ran_in_last`). Once Tab has put the row's endpoint there,
+  Ctrl-L is a second act, as Enter is, and agrees to that host with the sign-in shown.
+- Up to 10,000 names in one request (`max-buckets`). A store that gives fewer has a token for the rest,
+  and is asked again until there is none or there are 10,000 names; one that ignores the number may
+  give more, and the first 10,000 count. **Every end is said or refused.** The token's rule is the one of
+  `listing::page_end`, in a function of its own for both: an empty one is none, and one that repeats is
+  stuck. A token with no new name is stuck too. A stuck listing (`Other`) and a page that is refused
+  refuse the whole, since a part would look like all. The SDK's paginator isn't used: it ends quietly
+  at a token that repeats.
+- They are sorted by name, each once, since a row is known by its name.
+- S3 lists what the account owns. Another account's bucket, a public one and a directory bucket
+  aren't there, so the words never say that a bucket doesn't exist.
+
+**What came is a `Buckets { of, asked, names, unshown, more }`**: what it was asked with, the region that
+came to (`Asked`), the names, how many can't be shown, and whether there are more than 10,000. The pane
+has it as a `Listed`, with what narrows it and the rows that leaves.
+
+**The names are the server's, and so untrusted.** They are drawn by the functions that draw keys, so a
+control character is a mark in both apps and never reaches the terminal. One too long for the pane is
+cut in its middle. They are written nowhere: not in the query log, on disk or in a log line.
+
+- **A name is shown only if the box can hold it and gives it back**: `pattern_text` of it, with nothing
+  after the `/`, passes the decider of what a text box takes (4,096 bytes of UTF-8), and `split_pattern`
+  makes the same name of it. One with a `/` in it would open another bucket.
+- A bucket's name is no glob, so nothing in it has to be escaped. `connect::checked` judges it when it is
+  opened, as one that is typed.
+- **The title counts them**: "Buckets · 214", "Buckets · 3 of 214", "Buckets · 3 of the first 10000", and
+  with names that aren't shown "Buckets · 214 · 1 can't be opened". That last part goes first where there
+  is no room, and then the label.
+
+**Typing narrows them.** `start::narrowed` keeps a name that has `narrowed_by` anywhere in it, without
+regard to case. That is empty as the list comes. An edit of the bucket's box, and of no other, sets it
+to the bucket that the box then names (what is before the first `/`, without `s3://`). So what the box
+had before doesn't narrow, or the list would begin with the one bucket that was just left; and a pick
+leaves the rows as they are, so that another can follow it.
+
+- When the list comes, the box has the keys and its text is selected, so that what is typed takes its
+  place. Undo brings that back.
+- **Enter in the box opens what is typed**, whichever rows there are. Down goes to the first row.
+
+**A pick opens the bucket**, as it does a search: the box gets its name and a `/`, and it opens with an
+empty pattern box. `e` puts the same in the box and gives it the keys, to add a glob. The sign-in and the
+fields stay. **The bucket is expected at the store that listed it** (`Fields::take_bucket`), as a picked
+search is at its own (`Fields::expects`), and in the place of a search that was picked before, which can
+be of a bucket with the same name. The region that the list was asked in, `Asked`'s, becomes the bucket's
+`ran_in` while the region's field is empty. So a `~/.aws` that was changed meanwhile doesn't send the pick
+elsewhere: with another region there it is asked in the list's, and with another endpoint there
+`Prepared::may_open` refuses it, `ListedElsewhere`, before a helper runs or anything is sent. AWS itself is
+another store than any endpoint. After that refusal the list goes, as no bucket of it would open, and the
+region goes with it. Ctrl-L lists at the store that is in force now. The bucket in the box still expects its
+own store, until the person changes the endpoint's field or picks another row.
+
+**The list goes when the sign-in, the endpoint or the region is another than it was asked with.**
+`Buckets::of` is what the request was sent with (`AskedWith`), given back by `connect::buckets`. At the end
+of every `Start::apply` it is compared with the control and with `Fields::store`, the usable endpoint and
+the region that `Fields::read` is made of; the text itself would differ, as `usable` completes it. Endpoints
+are compared whole, since a `Place` leaves out the path. The region is compared as the field says it,
+"as found" too, and not by the name that was asked, which the field doesn't have. Beside it the `ran_in`
+that counted has to be the same, or the region that the list was asked in, as a pick makes it. An edit that is undone doesn't bring the list
+back. Nothing else ages it: a new bucket shows when it is asked for again. It goes with the screen too,
+so after a way back the pane has the searches.
+
+**A `credential_process` runs for the list, and again for the bucket that is opened**, as each
+attempt loads its own credentials and keeps none.
+
+| No rows, and | The pane says |
+| --- | --- |
+| nothing was asked yet, under `--no-history` | "Ctrl-L lists the buckets of this account" |
+| there are none | "This account has no buckets. One of another account opens by its name" |
+| none has `narrowed_by` | "None of these has “lgos” in its name. Enter opens what you type" |
+
+These rows continue *States*. What the pane has is no state of the screen:
+`Pane = None | Reading | Searches | NotListed | Buckets(Listed)`, which `Start::pane` tells.
+
+| Event | Choosing, searches shown | Choosing, buckets shown | Connecting |
+| --- | --- | --- | --- |
+| Ctrl-L, a click on the label | S24: refused before there is an attempt: the line says why, the box has the keys, and nothing is sent. Else Connecting, for `Buckets` | S25: the searches, from the top; the box has the keys. Under `--no-history` S24 | nothing |
+| Ctrl-L less than `DOUBLE_CLICK` after another, or held; either under `--no-sign-request` | nothing | nothing | nothing |
+| the buckets come | — | — | S26: Choosing with no line, buckets shown, not narrowed, from the top; the box has the keys, its text selected |
+| they are refused | — | — | S8: the pane keeps what it had |
+| Esc, a click on Stop | S9 | S9 | S10: the pane keeps what it had |
+| an edit of the bucket's box | S3 | S27: S3, and it narrows the rows, from the top | nothing |
+| Enter on a bucket, a click on one | — | S28: its name in the box, then Connecting, for `Bucket` | nothing |
+| `e` on a bucket | — | S29: its name in the box, which has the keys. The line goes | nothing |
+| the sign-in, the endpoint or the region is another | S5, S21, S22 | S30: the same, and searches are shown, from the top | nothing |
+| a picked bucket is refused, as another store is in force than listed it | — | — | S31: S8, but searches are shown, from the top |
+| the saved searches are read | S16 | S16, unseen | S16 |
+
+- **Ctrl-L acts only if none has come for `DOUBLE_CLICK`**, and one that did nothing counts, while it
+  connects too. A terminal can't tell a held key, and this one doesn't leave the screen when it
+  succeeds, as Enter does: held, it would send request after request and run helper after helper. Where
+  the system waits longer than that before it repeats a key, the first repeat acts once more, and no
+  other does.
+- **The end of an attempt that had the terminal lent starts that wait too.** The app heard no repeats
+  meanwhile, so a key that is still down would ask again, and under `--no-history` run the helper again.
+- **A click on the label or on a row counts only once the pane has had what it has for `DOUBLE_CLICK`**,
+  since S25, S26, S30 or S31, and only if it names what is there: `Target::Pane` what the label says,
+  `Target::Row` a search while searches are shown, `Target::Bucket` one of the rows, by its name. **One on
+  the label waits for the button's action too**, as one on the button does. So the second click of a
+  double click neither puts away a list that came quickly nor opens a bucket that nobody chose. The
+  searches that are read (S16) start no wait: until then the pane had no row to click. In a window a row's element id is made of the name, so that a press and a release
+  on two buckets are no click.
+
+**Why it is refused.** `Refusal::of` decides, told what was `Tried`, which `Refused` keeps beside the
+reason for the words. There are two reasons more.
+Neither is in the alert colour, since the person has done nothing wrong:
+
+| `Refusal` | When | The first line | The second line | Remedy |
+| --- | --- | --- | --- | --- |
+| `UnsignedList` | "no credentials" is chosen | "Listing buckets needs credentials" | "Choose them (Tab, then ←→), or type a bucket's name" | `SignIn` |
+| `MayNotList` | `AccessDenied` or `AllAccessDisabled`, for `Buckets`: many may open a bucket and not list them (`s3:ListAllMyBuckets`) | "These credentials may not list the buckets" | "You may still open one: type its name, then press Enter" | none: the box has the keys |
+
+The others keep their remedy. Where words name a bucket or what to press, they are an exhaustive `match`
+over `Tried`. For `Buckets`:
+
+- `NoCredentials`, `CredentialsFailed`, `Rejected` and `Expired` say "choose others (Tab, then ←→)" and
+  not “no credentials”, which can't list.
+- To try again is Ctrl-L, since Enter opens what the box has; the hint isn't "Enter: try again".
+- `WrongRegion` is "The store is in another region", and its second line asks for the store's. `Other` is
+  "Could not list the buckets", after a panic too. `NoSuchBucket`, which no store should answer, is
+  `Other` here.
+- `status::lent_words` begins "Listing the buckets: running the profile's credential_process". For a bucket
+  it begins "Connecting to s3://logs", with the name marked as a row marks it.
+
+On a bucket's row the hint is "Enter or click: open this bucket".
+
+| Rule | Decider |
+| --- | --- |
+| What the label and Ctrl-L do now, and whether they are there | `Start::pane_act() -> Option<PaneAct>`, `ListBuckets` or `ShowSearches` |
+| Whether a key is Ctrl-L, here and in the results (*Previewing a file*) | `Key::is_ctrl_l`: Ctrl and nothing else, as `is_ctrl_o`. AltGr is Ctrl and Alt on Windows, and with L types `ł` |
+| Whether the pane is there | `Start::has_list`: a history is kept, or `pane_act` has something |
+| Whether a profile, a region and an endpoint can be used | `connect::prepared`, for a bucket and for the list |
+| When a request may be sent | `MayOpen::pass` for a bucket, `Prepared::pass_to_list` for the list |
+| Which names are shown | `Buckets::of`, over what the store gave |
+| Which rows there are | `start::narrowed` |
+| Whether the list is still of what is set | `Buckets::is_of`, at the end of `Start::apply` |
+| What a pick does | `Start::take_row`, for either kind of row |
+| Whether a Ctrl-L, or a click on the pane, is one that counts | `Start::on_key`, by `Start::pane_key`; `Start::on_click`, by `Start::pane_since` |
+
+| Invariant | Test | The fault it catches |
+| --- | --- | --- |
+| No request for a list but by Ctrl-L or a click, and one for each act | `only_asking_lists_the_buckets`: an S3 that counts, over a start, each control turned, each row picked, a way back; then Ctrl-L every 30 ms over answers that come at once, with and without a history: one request. A first repeat after 660 ms: at most one more | a list fetched at the start; a held key that asks again and again |
+| Nothing is asked of a host that only the log named until the person agrees, and none is asked unsigned | `a_rows_endpoint_waits_for_the_person`, with Ctrl-L after each way to pick a row; then Tab and Ctrl-L, after which a row there with another sign-in still asks; Ctrl-L with "no credentials" agrees to nothing. `nothing_on_the_screen_signs` | an `agree` left out, or before the refusal |
+| The endpoint in force is the one asked, and a region with a dot asks none | `the_list_is_of_the_store_in_force`: a typed one, with a path too, and the environment's; `a_region_is_one_label`, for the list too | a client of its own |
+| No list is shown but for the sign-in, endpoint and region that are set | `prop_the_buckets_are_of_what_is_set`: any order of inputs, answers late and early, each naming what it was asked with; after every step the rows are those of the last answer for what is set, or the searches. A typed endpoint without its last `/`, and one that differs in its path | a field that is changed another way; an answer after Esc; a list that goes as it comes |
+| A picked bucket is the one opened, at the store that listed it | `a_picked_bucket_is_the_one_that_opens`: names with `s3:`, a space, a `/`, a control character, one too long; after a refused search of the same name at another store; in the region that the list was asked in. `a_picked_bucket_is_not_opened_at_another_store`: `endpoint_url` in the profile is another by then; `a_saved_endpoint_is_only_compared`, with AWS against an endpoint both ways; `buckets_of_another_store_go`. A `Place` leaves out the endpoint's path, so two stores that differ in it alone count as one, as for a picked search | `expects` left from the row before; a region found anew; an endpoint read anew |
+| Every name that the store gave is shown or counted, and the asking ends | `the_whole_list_or_its_reason`, against `Store`: one page, several, an empty token, one that repeats, a new token with no new name, a store that ignores `max-buckets`, 10,000 names and one more, a second page refused | a part shown as all; a store that is asked for ever |
+| No name reaches the terminal raw, or is logged | `a_buckets_name_is_drawn_as_a_key_is`: an escape sequence in a name, by the bytes written and s3glob's own log lines | a title or a refusal that quotes one raw |
+| Only an edit of the bucket's box narrows, and Enter opens what is typed | `typing_narrows_the_buckets`: after a way back with a text in the box, an edit, an undo, a delimiter typed, a pick refused while narrowed | a list that begins with the bucket just left; a delimiter that narrows |
+| Every key has an answer, and one gesture does one thing | the tests of *What holds it*, with buckets shown as another list; a click on each kind of row while the other is shown, and on each before `DOUBLE_CLICK` has gone by since S25, S26 and S30, and at once after S16 and a refusal; Ctrl-L after a terminal that was lent | a second click that puts the list away or opens a bucket; a row that is dead after a refusal; a held key that runs a helper again |
+| A helper runs for the list only once it has the terminal | type: `Lists` comes of `Prepared::pass_to_list` alone; `a_helper_waits_for_the_terminal`, for `Buckets` too | a gate for buckets alone |
+| Every error has its reason, for both of `Tried` | `each_refusal_has_its_reason`; `each_failure_to_ask_has_its_reason`, a profile that isn't there among them | "There is no bucket named" for a list; a missing profile asked with other credentials |
+| The label is where it is drawn, in each app | `a_click_is_on_what_is_drawn_there`, `a_click_is_on_what_is_under_the_pointer_here` | a border that takes no click |
 
 #### Signing in
 
@@ -4724,7 +4959,8 @@ The log's `sign_in` (*History across runs*), which every app writes, for an argu
 
 **A row is never connected to where the log says**, unless the person agrees to it (*The
 options*). The client's endpoint comes from its field, the environment and `~/.aws`. Before
-anything is sent, `connect::checked` settles these, in this order:
+anything is sent, these are settled in this order, the first two by `connect::prepared` and the others
+by `connect::checked`:
 
 1. The region is one that the SDK can't use: `BadRegion`. The SDK's own resolver
    (`config::endpoint::DefaultResolver`) is asked for it with a plain bucket's name, **no
@@ -4737,7 +4973,8 @@ anything is sent, `connect::checked` settles these, in this order:
    can be at fault. It takes only an `http` or `https` address, so each that passes has a
    `Place`, and "no place" is never compared as if it were AWS.
 3. The bucket's name is one that the SDK can't use: `BadName`. It is asked with both.
-4. The row's endpoint isn't the client's, both as `Place` has them: `OtherEndpoint`.
+4. The row's endpoint isn't the client's, both as `Place` has them: `OtherEndpoint` for a
+   search, and `ListedElsewhere` for one of the account's buckets.
    Neither credentials nor a request go to a host that was read from a file, and the search
    doesn't run on another store's bucket of the same name.
 
@@ -4746,7 +4983,7 @@ when it finds one, the client is given it, and what is compared is what is used.
 
 Rows of another endpoint are shown, with it. Hiding them would look like lost history, and
 which they are depends on the profile, whose `endpoint_url` can be the one that fits.
-After the refusal the box has the text, and still expects the row's store.
+After the refusal the box has the text, and still expects the row's store, or the list's.
 
 #### The options
 
@@ -4791,7 +5028,7 @@ for each bucket; a region only if it checks the one that is signed for, and most
 ┃▏                                             ┃│ Open ││◂     AWS default    ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▸ Options  endpoint, region, delimiter
-┌ Recent searches · 3 ─────────────────────────────────────────────────────────┐
+┌ Recent searches · 3 ─────────────────────────────────── List buckets: Ctrl-L ┐
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
 │  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
 │  scratch/tmp/*                  3 matches · ran 2d ago · at http://minio:9000│
@@ -4810,7 +5047,7 @@ Closed, with settings changed. Nothing that is changed is hidden:
 ┃▏                                             ┃│ Open ││◂       minio        ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▸ Options  endpoint http://minio:9000 · region garage · delimiter “|”
-┌ Recent searches · 3 ─────────────────────────────────────────────────────────┐
+┌ Recent searches · 3 ─────────────────────────────────── List buckets: Ctrl-L ┐
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
 │  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
 │  scratch/tmp/*                  3 matches · ran 2d ago · at http://minio:9000│
@@ -4831,7 +5068,7 @@ are dim:
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▾ Options  Endpoint [AWS, unless set elsewhere     ]  Region [us-east-1      ]
   Bucket in ◂ auto (host name) ▸  Delimiter [/ ]  ? and [!a] ◂    match it    ▸
-┌ Recent searches · 3 ─────────────────────────────────────────────────────────┐
+┌ Recent searches · 3 ─────────────────────────────────── List buckets: Ctrl-L ┐
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
 │  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
 │  scratch/tmp/*                  3 matches · ran 2d ago · at http://minio:9000│
@@ -4850,7 +5087,7 @@ Refused, after a click on the last row, in an app that uses AWS. Nothing was sen
 ┃scratch/tmp/*▏                                ┃│ Open ││◂     AWS default    ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▸ Options  endpoint, region, delimiter
-┌ Recent searches · 3 ─────────────────────────────────────────────────────────┐
+┌ Recent searches · 3 ─────────────────────────────────── List buckets: Ctrl-L ┐
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
 │  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
 │  scratch/tmp/*                  3 matches · ran 2d ago · at http://minio:9000│
@@ -4870,7 +5107,7 @@ Then Tab, which puts that endpoint in place and gives it the keys. Enter opens t
 └──────────────────────────────────────────────┘└──────┘└──────────────────────┘
   ▾ Options >Endpoint [http://minio:9000▏            ]  Region [us-east-1      ]
   Bucket in ◂    auto (path)   ▸  Delimiter [/ ]  ? and [!a] ◂    match it    ▸
-┌ Recent searches · 3 ─────────────────────────────────────────────────────────┐
+┌ Recent searches · 3 ─────────────────────────────────── List buckets: Ctrl-L ┐
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
 │  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
 │  scratch/tmp/*                  3 matches · ran 2d ago · at http://minio:9000│
@@ -4911,7 +5148,7 @@ list, as the sign-in control is:
 │ ║ bucket, or bucket/glob         ║ │ Open │ Sign in with │ AWS default     ⌄ │ │
 │ ╚════════════════════════════════╝ ╰──────╯              ╰───────────────────╯ │
 │ › Options   endpoint, region, delimiter                                        │   closed
-│ Recent searches · 3                                                            │
+│ Recent searches · 3                                           [ List buckets ] │
 │ ╭────────────────────────────────────────────────────────────────────────────╮ │
 ╰────────────────────────────────────────────────────────────────────────────────╯
 
@@ -5131,8 +5368,8 @@ the next start has the flags' values or the plain ones.
 **What a picked row brings back**: its text, its sign-in and those four. Its endpoint is never
 brought back by itself:
 
-- **The row expects its store.** `Fields` keeps the row's `Place` as `expects`. An Open whose
-  text names that `Place`'s bucket gives it to `checked` as `was_at`. **No edit of the text ends it**: a name that is changed and put back is still the
+- **The row expects its store.** `Fields` keeps the row's bucket and where that was, a `WasAt`, as
+  `expects`. An Open whose text names that bucket gives it to `checked` as `was_at`. **No edit of the text ends it**: a name that is changed and put back is still the
   row's. It ends when the person changes the `Place` in the endpoint's field, agrees, or picks
   another row.
 - **A pick leaves the endpoint's field alone, or empties it** (`Fields::take_row`). It stays
@@ -5304,9 +5541,9 @@ picked row ran in (*A row runs where it ran*, below).
 
 ```text
 Settings.region: RegionSaid = AsFound | Said(String)       what the flag or the field gives
-Wanted.ran_in: Option<String>                              the region of the row that was picked
+Wanted.ran_in: Option<Asked>                               the region of the row that was picked, `Row` or `Listed`
 Asked      = { name: String, from: RegionFrom }            what one run asks first
-RegionFrom = Said | Row | AwsRegion | AwsDefaultRegion | Profile(name) | Plain
+RegionFrom = Said | Row | Listed | AwsRegion | AwsDefaultRegion | Profile(name) | Plain
 UsableRegion                                               a name that the SDK's resolver took
 NotLoaded  = NoProfile(name) | BadRegion { asked: Asked, why: NotOne | NoFips }
 ```
@@ -5337,7 +5574,7 @@ region that the loader of the settings is given, so the region is judged before 
 `connect/load.rs`, a module of its own whose types have private fields.
 
 ```text
-load(said: &RegionSaid, ran_in: Option<&str>, access) -> Result<Loaded, NotLoaded>
+load(said: &RegionSaid, ran_in: Option<&Asked>, access) -> Result<Loaded, NotLoaded>
   1. load_profiles; a picked profile that isn't there is NoProfile
   2. Asked::of: what was said, or ran_in, or what is found
   3. UsableRegion::of(name), or BadRegion NotOne
@@ -5372,8 +5609,9 @@ helper may run, whether the credentials come of an SSO login, and what was asked
 
 ```text
 prepared(settings, ran_in, access) -> Prepared        load, and the endpoint judged
-Prepared::may_open(self, bucket, was_at) -> MayOpen   BadName, NotInPath, OtherEndpoint
+Prepared::may_open(self, bucket, was_at) -> MayOpen   BadName, NotInPath, OtherEndpoint, ListedElsewhere
 MayOpen::pass(self, before_helper) -> Passed          the only way to a client for a bucket
+Prepared::pass_to_list(self, before_helper) -> Lists  makes a ListBuckets request, and gives no client
 ```
 
 `may_open` takes the `Prepared`, so that no client for a bucket is had without it.
@@ -5401,6 +5639,7 @@ alike. The settings alone would say `AsFound`, which is no region to write in a 
 | a row is picked that ran in the region now found for its sign-in | nothing; `ran_in` is the row's | emptied; `ran_in` is the row's |
 | a row is picked that ran in another | the row's | the row's |
 | a row is picked that doesn't say | the person's own, which may be empty; no `ran_in` | the same |
+| one of the account's buckets is picked | nothing; `ran_in` is the region that the list was asked in | nothing |
 | Open, and the region can't be one | `BadRegion`, by its source; nothing is sent | `BadRegion`; nothing is sent |
 | back from an open bucket | as it was; `~/.aws` is read again | as it was |
 
@@ -5416,10 +5655,12 @@ form doesn't change, and an older s3glob reads it. Where the name came from isn'
 - **The comparison at the pick decides only what the field shows.** If the row's region is the one
   found, as far as the screen has read, the field is emptied, so an ordinary row pins nothing. If it is
   another, or nothing has been read yet, it is put in the field, where it is said.
-- If the two are still the same at Open, `Asked` has the source that was found, and else `Row`.
+- If the two are still the same at Open, `Asked` has the source that was found, and else `Row`, or
+  `Listed` for one of the account's buckets.
 - **`ran_in` ends** when the sign-in changes, when the field is edited, though the edit is undone, and
   when another row is picked. It counts only for an Open whose text names the row's bucket, as `expects`
-  does: a name that is changed and put back is still the row's. A refusal doesn't end it, nor does
+  does: a name that is changed and put back is still the row's. For the account's buckets, which have
+  no name to compare, it counts until it ends. A refusal doesn't end it, nor does
   the way back from the bucket.
 - While it counts, the dim words are `ran_in`, so that they are what will be asked.
 - **A line from before says `us-east-1`** unless a flag or the field said otherwise, and its bucket
@@ -5429,23 +5670,24 @@ form doesn't change, and an older s3glob reads it. Where the name came from isn'
 **What the words say.**
 
 - The closed line and an open bucket's name have the region if it was **said**, `us-east-1` too,
-  as they have `AWS` typed for an endpoint. An open bucket's have a `Row`'s too, since it isn't what
+  as they have `AWS` typed for an endpoint. An open bucket's have a `Row`'s and a `Listed` one too, since it isn't what
   the environment would give. One that was found isn't there: it changes neither the matches nor,
   within a partition, the store.
 - **A refusal says where the region came from if nobody typed it**: `from` is neither `Said` nor
   `Plain`. `AWS_REGION=us-east-1` is found, and is said. The words are "asked in cn-north-1, from
-  AWS_REGION", "from the profile “work”", or "where this search ran" of a row's.
+  AWS_REGION", "from the profile “work”", "where this search ran" of a picked
+  search's, or "where it was listed" of a picked bucket's.
 - `status::asked_in` decides it, by an exhaustive `match` over `Refusal`:
 
 | `Refusal` | Typed, or `us-east-1` by itself | Else |
 | --- | --- | --- |
-| `BadRegion`, `NotOne` | "“us east” is not a region", "Correct it in Options (Tab): us-east-1, eu-west-2" | the same, then "AWS_REGION says it: correct that, or type one in Options (Tab)"; of a profile, "~/.aws says it for “work”: …"; of a picked row, "The search that was picked says it: type one in Options (Tab)" |
+| `BadRegion`, `NotOne` | "“us east” is not a region", "Correct it in Options (Tab): us-east-1, eu-west-2" | the same, then "AWS_REGION says it: correct that, or type one in Options (Tab)"; of a profile, "~/.aws says it for “work”: …"; of a picked search, "The search that was picked says it: type one in Options (Tab)"; of a picked bucket, "The buckets were listed in it: type one in Options (Tab)" |
 | `BadRegion`, `NoFips` | "FIPS endpoints are on, and cn-north-1 has none", "Choose a profile without it, or type another region in Options (Tab)"; under `--no-sign-request` "Type another region in Options (Tab)" | the same: the first line names it |
 | `WrongRegion` | as it is | "s3glob asked in eu-west-1, from AWS_REGION. Type the bucket's in Options (Tab)", or where that has no room "Asked in eu-west-1, where this search ran · type the bucket's (Tab)" |
 | `NoSuchBucket` | as it is | "Correct the name · asked in cn-north-1, from AWS_REGION" |
 | `CredentialsFailed`: STS that is asked in the wrong partition is among them | as it is | "Asked in …", then the detail, STS's own words. With an SSO login, "Run `aws sso login` first" comes before both (*Connecting, and why it fails*) |
 | `Rejected`; `Other`, which has a store's own code for a region that it doesn't take; `Unreachable` with no endpoint | as they are | the detail, then "· asked in …" |
-| `NothingNamed`, `NotAllowed`, `NoCredentials`, `HelperFailed`, `Expired`, `BadEndpoint`, `BadDelimiter`, `BadName`, `NotInPath`, `OtherEndpoint`; `Unreachable` with an endpoint | as they are | the same: another region wouldn't help |
+| `NothingNamed`, `NotAllowed`, `NoCredentials`, `HelperFailed`, `Expired`, `BadEndpoint`, `BadDelimiter`, `BadName`, `NotInPath`, `OtherEndpoint`, `ListedElsewhere`; `Unreachable` with an endpoint | as they are | the same: another region wouldn't help |
 
 **What is cut where there is no room**, in this order: the detail, down to 20 characters where it
 stands before the region; a profile's name, in its middle, down to 9; then what said the region
@@ -5554,6 +5796,7 @@ refused before anything is sent is `checked`'s. `status` has the words.
 | `BadName` | the resolver takes the endpoint and refuses the name: the SDK reads it as an ARN | "“arn:aws:s3:::my-bucket” is not a bucket s3glob can open" | the detail | none |
 | `NotInPath` | there is an endpoint and the bucket is to go in the path, but the resolver gives another host for this name, as for a directory bucket | "“data--use1-az4--x-s3” can't go in the path at this endpoint", the name cut in its middle | "If the server wants it in its host name, set Bucket in to host name (Tab)" | Bucket in |
 | `OtherEndpoint` | a picked row's isn't the present one | "That search was at http://minio:9000, and s3glob now uses AWS" | "To search there, press Tab to use that endpoint, then Enter". For a row of AWS's, "press Tab to use AWS". Each endpoint is cut in its middle, never at its end, so that `https://s3.us-east-1.amazonaws.com.….evil.com` shows its end too | `UsePlace`, the row's |
+| `ListedElsewhere` | a picked bucket was listed at another store than the present one | "These buckets were listed at http://minio:9000, and s3glob now uses AWS", each endpoint cut as above | "To list again, press Ctrl-L. Or type the endpoint to use in Options (Tab)" | Endpoint |
 | `Other` | anything else, throttling, a clock that is wrong and a panic among them | "Could not open s3://logs" | the detail | none |
 
 - **A refusal that a public bucket can meet when it is tried with credentials names
@@ -5677,7 +5920,7 @@ dialog, and has a minute. So the attempt stops before the first request that cou
 | How many rows a window's list has room for | `draw::start::Room::rows` |
 | Where a keystroke goes in a window | `page::route`, as on the screen after it |
 | What a text names | `options::split_pattern` |
-| Which rows there are, and their order | `query_log::saved`, over the function `newest` is over |
+| Which searches there are, and their order | `query_log::saved`, over the function `newest` is over |
 | Which credentials are used | `connect::Access`, and `--no-sign-request` over it |
 | Whether a bucket opens, and why not | `connect::checked`, over `prepared` and `may_open`, `Refusal::of`, `Matcher::asks_for_lead` |
 | What each refusal says | `status::refusal_words`, an exhaustive `match` |
@@ -5783,7 +6026,7 @@ Then the start screen, with the search that has just run as the first row:
 ┃scratch/tmp/*▏                                ┃│ Open ││◂       minio        ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▸ Options  endpoint http://minio:9000
-┌ Recent searches · 3 ─────────────────────────────────────────────────────────┐
+┌ Recent searches · 3 ─────────────────────────────────── List buckets: Ctrl-L ┐
 │  scratch/tmp/*    3 matches · ran just now · profile minio · at http://minio…│
 │  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
 │  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
@@ -5969,7 +6212,9 @@ same `STOP_WAIT` and `LOG_WAIT`. A second call cancels nothing more, and waits f
 
 #### What is left out
 
-Filtering the list by what is typed, which can come later; typing a key; a configuration file, and
+Filtering the searches by what is typed, which can come later; keeping the list of buckets when one is
+opened, or on disk; what else S3 says of a bucket, its region and its age; directory buckets, which
+have a list of their own; typing a key; a configuration file, and
 so an endpoint that is trusted from one run to the next, or a history that stays off;
 `--endpoint-url` and `--profile` for the command line; removing a row; `aws login`'s sessions, whose
 feature adds crates.
@@ -6589,7 +6834,7 @@ Linux:
   Shift-Backspace apart from Backspace, so without its row a Backspace with Shift
   still held would be lost. The rest of the terminal's rows, its words, its `C-k` and
   its yank are its own.
-- Left out: `C-t`; `C-o`, which goes back to the start screen; `C-l`, which previews a file from the results; `C-v`, which scrolls; PageUp and PageDown;
+- Left out: `C-t`; `C-o`, which goes back to the start screen; `C-l`, which lists the buckets there and previews a file from the results; `C-v`, which scrolls; PageUp and PageDown;
   Insert, which overwrites in GTK; Ctrl-Shift-A and `C-\`, with which GTK
   deselects. In one line they have no use, or nobody looks for them.
 - **Left out for now**: on Linux, selecting text for the middle button to paste.

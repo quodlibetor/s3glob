@@ -8,19 +8,22 @@ direction: down
 program: "s3glob tui, s3glob gui\nor a double-clicked app" {shape: oval}
 
 start: "app::start::Start" {
-  choosing: "Choosing\nthe box, Open, the sign-in control, the options,\nthe list; and why the last attempt was refused"
-  connecting: "Connecting\nOpen has become Stop;\nholds the attempt: its RunControl\nand the receiver of its answer"
+  choosing: "Choosing\nthe box, Open, the sign-in control, the options,\nthe pane: recent searches, or the account's buckets;\nand why the last attempt was refused"
+  connecting: "Connecting\nto a bucket, or for the list of buckets;\nOpen has become Stop;\nholds the attempt: its RunControl\nand the receiver of its answer"
 
   choosing -> choosing: "a text that names no bucket, or an option\nthat can't be read: nothing is sent"
   choosing -> choosing: "a row of another store was refused: Tab puts\nits endpoint in the field, and connects nothing"
   choosing -> connecting: "Enter in the box, or a click on Open;\na row picked, by Enter or a click"
+  choosing -> connecting: "Ctrl-L, or a click on List buckets"
+  connecting -> choosing: "the buckets came:\nthe pane has them"
+  choosing -> choosing: "Ctrl-L again, or another sign-in,\nendpoint or region: the searches are back"
   connecting -> choosing: "refused"
   connecting -> choosing: "Esc, or a click on Stop"
   connecting -> connecting: "a credential_process is next:\nin the TUI, the terminal is lent first"
 }
 
 query_log: "query_log\nevery bucket's searches, which each Driver adds to;\na line's endpoint is only compared,\nor offered to the person" {shape: cylinder}
-connect: "connect::checked\nthe endpoint can be used, and is the row's,\nor nothing is sent;\nHEAD, then a listing of one key if refused"
+connect: "connect::prepared\nthe profile, the region and the endpoint\ncan be used, or nothing is sent\n\nchecked: the endpoint is the row's too;\nHEAD, then a listing of one key if refused\n\nbuckets: ListBuckets"
 connected: "Connected\nbucket, glob, options, access, log"
 driver: "app::driver::Driver\nthe bucket's own screen; one at a time"
 kept: "start::Kept\nthe flags' options, the sign-in, the fields\nand what was agreed to"
@@ -32,9 +35,9 @@ program -> connected: "an argument, in the TUI:\nconnect on the normal screen"
 program -> start.connecting: "an argument, in the GUI"
 query_log -> start.choosing: "rows"
 start.connecting <-> connect: "a task"
-connect -> connected: "it answered"
+connect -> connected: "a bucket answered"
 connected -> driver: "into_config"
-start.connecting -> kept: "it answered"
+start.connecting -> kept: "a bucket answered"
 driver -> leaving: "Ctrl-O or Back, on a Mac Cmd-O; first a question,\nif a download runs or files are marked"
 leaving -> start.choosing: "the box's text"
 kept -> start.choosing: "Start::again"
