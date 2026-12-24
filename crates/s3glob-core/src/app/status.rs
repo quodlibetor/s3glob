@@ -9,13 +9,14 @@
 //! the one rule from a listing's time to an [`Age`]. A line that must fit is
 //! measured by the app's [`Fit`]. [`Said`] is words with their [`Tone`].
 
+use std::fmt;
 use std::time::Duration;
 
 use humansize::{DECIMAL, FixedAt, SizeFormatter};
 
 use super::downloads::{self, DownloadEnd, DownloadOutcome, EntryDownload, News, SetOf};
 use super::driver::{
-    AtStake, Matched, Outcome, PhaseView, QueryView, Question, QuitBy, Refused, RowsState,
+    AtStake, Matched, Outcome, PhaseView, QueryView, Question, QuitBy, Refused, RowsState, Target,
 };
 use super::input::{self, HasMarks, LiveDownload, ResultsShow, Says};
 use super::limit::{LimitBox, NotALimit};
@@ -1054,6 +1055,54 @@ pub fn look_hint(app: &App) -> Option<&'static str> {
         && app.view.asked().is_none()
         && !app.view.panes().off_screen(input::Pane::Results);
     previews.then_some("Ctrl-L: preview")
+}
+
+/// The hint for something that the open preview offers. In full it has the size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfferHint {
+    /// A click on it.
+    pub target: Target,
+    /// Without the size.
+    pub short: &'static str,
+    size: Option<u64>,
+}
+
+impl fmt::Display for OfferHint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.short)?;
+        match self.size {
+            Some(size) => write!(f, " ({})", SizeFormatter::new(size, DECIMAL)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The hints for what the open preview offers. Apart from [`current_hints`]: an app has
+/// them only for what it doesn't name where it offers it.
+pub fn offer_hints(app: &App) -> Vec<OfferHint> {
+    use look::ReadOn::{ListAll, ListMore, ViewAnyway};
+    let (Some(look), None) = (app.look(), app.view.asked()) else {
+        return Vec::new();
+    };
+    let look::Offers { read_on, download } = look::offers(look);
+    let read_on = read_on.map(|what| {
+        let (short, size) = match what {
+            ListAll(size) => ("Ctrl-R: list all", size),
+            ListMore(size) => ("Ctrl-R: list more", size),
+            ViewAnyway(size) => ("Ctrl-R: view anyway", size),
+        };
+        OfferHint {
+            target: Target::ReadOn,
+            short,
+            size: Some(size),
+        }
+    });
+    let download = download.then_some(OfferHint {
+        target: Target::DownloadLooked,
+        short: "d: download",
+        size: None,
+    });
+    read_on.into_iter().chain(download).collect()
 }
 
 /// How a query of an earlier app ended, and when.

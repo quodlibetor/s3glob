@@ -923,7 +923,7 @@ fn a_hostile_archive_costs_little() {
         let bytes = zip.bytes();
         let mut parts = zip::Parts::new(bytes.len() as u64);
         parts.add(0, bytes);
-        let (_, peak) = costs(|| zip::list(&parts, &limits, 0, false));
+        let (_, peak) = costs(|| zip::list(&parts, &limits, 0, zip::Ask::No));
         check!(peak == 0);
     }
     // Ends that are none, more than are tried.
@@ -934,7 +934,7 @@ fn a_hostile_archive_costs_little() {
     let bytes = zip.bytes();
     let mut parts = zip::Parts::new(bytes.len() as u64);
     parts.add(0, bytes);
-    let (step, peak) = costs(|| zip::list(&parts, &limits, 0, false));
+    let (step, peak) = costs(|| zip::list(&parts, &limits, 0, zip::Ask::No));
     check!(matches!(step, zip::Step::NotListed));
     check!(peak == 0);
 }
@@ -1024,4 +1024,434 @@ fn a_damaged_gzips_list_is_the_same_in_any_pieces() {
         lengths.push(all.1);
     }
     check!(lengths.is_sorted() && lengths[0] > 0);
+}
+
+/// A preview that is driven without an app, under `limits` of its own.
+struct Opened {
+    s3: FakeS3,
+    look: Look,
+    images: Images,
+}
+
+impl Opened {
+    async fn on(reply: Reply, limits: Limits) -> Self {
+        let s3 = FakeS3::default();
+        s3.objects.put("d/key", reply);
+        let file = Mark {
+            object: listed("d/key", 5),
+            source: crate::app::marks::Source::of("d/*"),
+        };
+        let images = Images::new(Arc::new(|_, bytes, limits: &Limits| {
+            let (width, height) = (9_000, 9_000);
+            if limits.pixels < 81_000_000 {
+                return Err(NotShown::TooManyPixels {
+                    width,
+                    height,
+                    decoded: 81_000_000,
+                });
+            }
+            let pixels = bytes[..9].to_vec();
+            Ok(Picture {
+                width,
+                height,
+                pixels,
+            })
+        }));
+        let (look, _run) = Look::start_in(&s3.bucket(), file, Some(&images), limits);
+        let mut opened = Opened { s3, look, images };
+        opened.until(|look| !look.is_fetching()).await;
+        opened.ends().await;
+        opened
+    }
+
+    async fn until(&mut self, is_there: impl Fn(&Look) -> bool) {
+        while !is_there(&self.look) {
+            let looked = std::future::poll_fn(|cx| self.look.poll_answer(cx)).await;
+            self.look.arrive(looked);
+        }
+    }
+
+    async fn ends(&mut self) {
+        self.until(|look| !matches!(look.state, LookState::Reading(_)))
+            .await;
+    }
+
+    /// Read on, to the end. Whether there is more to read.
+    async fn read_on(&mut self, limits: Limits) -> bool {
+        let bucket = self.s3.bucket();
+        let run = self.look.read_on_in(&bucket, Some(&self.images), limits);
+        self.ends().await;
+        run.is_some()
+    }
+
+    fn found(&self) -> Found {
+        self.look.found().unwrap().clone()
+    }
+
+    fn offers(&self) -> (Option<String>, bool) {
+        let Offers { read_on, download } = offers(&self.look);
+        (read_on.map(|what| what.to_string()), download)
+    }
+
+    /// The ranges asked for since the first `n` requests, each with its `If-Match`.
+    fn ranges_after(&self, n: usize) -> Vec<(String, Option<String>)> {
+        let gets = self.s3.objects.gets().into_iter().skip(n);
+        gets.map(|get| (get.range.unwrap(), get.etag)).collect()
+    }
+}
+
+/// Under these a list of what follows is cut, and nothing else is.
+const LITTLE: Limits = Limits {
+    list: 100_000,
+    ..Limits::unasked()
+};
+
+/// A zip whose index [`LITTLE`] cuts.
+fn long() -> Zip {
+    Zip {
+        files: 9000,
+        before: 200_000,
+        ..ZIP
+    }
+}
+
+/// The invariant's name in ARCHITECTURE.md.
+#[tokio::test]
+async fn an_asked_read_is_of_what_was_offered() {
+    let tar = tar_of(200);
+    let tgz = gzip(&[member("a", b'0', &noise(120_000)), tar_of(200)].concat());
+    let mut gif = b"GIF89a".to_vec();
+    gif.resize(1000, 1);
+    for (name, was, other) in [
+        ("tar", tar.clone(), tar_of(201)),
+        ("tar", tar.clone(), long().bytes()),
+        ("tar.gz", tgz, tar.clone()),
+        (
+            "zip",
+            long().bytes(),
+            Zip {
+                files: 9001,
+                ..long()
+            }
+            .bytes(),
+        ),
+        ("zip", long().bytes(), gif.clone()),
+        ("image", gif, tar),
+    ] {
+        let object = |bytes: &[u8], etag| Reply::Object {
+            bytes: bytes.to_vec(),
+            etag,
+        };
+        for (etag, then) in [
+            ("e1", object(&other, "e2")),
+            // The one that ignores `If-Match`.
+            (
+                "e1",
+                Reply::IgnoresMatch {
+                    bytes: other.clone(),
+                    etag: "e2",
+                },
+            ),
+            // Its size tells.
+            ("", object(&other, "")),
+        ] {
+            let mut open = Opened::on(object(&was, etag), LITTLE).await;
+            check!(offers(&open.look).read_on.is_some(), "{name}");
+            let before = open.found();
+            open.s3.objects.put("d/key", then);
+            let (gets, sent) = (open.s3.objects.gets().len(), open.s3.objects.sent());
+            check!(open.read_on(Limits::asked()).await);
+            check!(open.s3.objects.sent() == sent, "{name}");
+            check!(open.s3.objects.gets().len() == gets + 1);
+            let found = open.found();
+            check!(found.stuck == Some(LookRefusal::Replaced), "{name}");
+            check!((&found.got, &found.version) == (&before.got, &before.version));
+            check!(open.offers() == (None, true));
+            let words = refusal_words(&LookRefusal::Replaced);
+            check!(open.look.trouble().words == Some(words));
+        }
+
+        // The very same one.
+        let mut open = Opened::on(object(&was, "e1"), LITTLE).await;
+        let gets = open.s3.objects.gets().len();
+        check!(open.read_on(Limits::asked()).await);
+        check!(open.found().stuck.is_none(), "{name}");
+        check!(open.offers() == (None, true), "{name}");
+        let asked = open.ranges_after(gets);
+        check!(asked.iter().all(|(_, etag)| etag.as_deref() == Some("e1")));
+        match open.found().got {
+            Got::Picture(Format::Gif, picture) => {
+                check!(picture.width == 9_000);
+            }
+            Got::Archive { ended, .. } => {
+                check!(ended == Some(Ended::All));
+            }
+            got => panic!("{got:?}"),
+        }
+    }
+
+    // Where nothing tells the two apart but that it has fewer files.
+    let object = |bytes| Reply::Object { bytes, etag: "" };
+    let mut open = Opened::on(object(tar_of(200)), LITTLE).await;
+    let before = open.found();
+    let mut other = tar_of(3);
+    other.resize(tar_of(200).len(), 0);
+    open.s3.objects.put("d/key", object(other));
+    check!(open.read_on(Limits::asked()).await);
+    check!(open.found().stuck == Some(LookRefusal::Replaced));
+    check!(open.found().got == before.got);
+}
+
+/// The invariant's name in ARCHITECTURE.md.
+#[tokio::test]
+async fn an_asked_list_goes_on_where_it_was() {
+    let noisy = gzip(&[member("a", b'0', &noise(120_000)), tar_of(200)].concat());
+    for bytes in [tar_of(200), noisy, long().bytes()] {
+        let object = || Reply::Object {
+            bytes: bytes.clone(),
+            etag: "e1",
+        };
+        let all = Limits::asked();
+        let few = Limits { entries: 80, ..all };
+        let short = Limits { names: 400, ..all };
+        for limits in [all, few, short] {
+            // What a single read gives.
+            let whole = Opened::on(object(), limits).await.found();
+            let mut open = Opened::on(
+                object(),
+                Limits {
+                    list: LITTLE.list,
+                    ..limits
+                },
+            )
+            .await;
+            if !open.read_on(limits).await {
+                // The other limit had ended it.
+                check!(limits != all);
+            }
+            check!(list(&open.found()) == list(&whole));
+            same(&open.found().got, &whole.got);
+        }
+    }
+
+    // Stopped before it has counted as far, it is unchanged.
+    let object = Reply::Object {
+        bytes: tar_of(200),
+        etag: "e1",
+    };
+    let mut open = Opened::on(object, LITTLE).await;
+    let before = open.found();
+    open.s3.objects.put(
+        "d/key",
+        Reply::StopsAt {
+            bytes: tar_of(200),
+            etag: "e1",
+            at: 50_000,
+            then: Then::Waits,
+        },
+    );
+    let bucket = open.s3.bucket();
+    let _run = open.look.read_on(&bucket, None).unwrap();
+    let is_on_its_way = |look: &Look| match &look.state {
+        LookState::Reading(reading) => reading.read == 50_000,
+        _ => false,
+    };
+    open.until(is_on_its_way).await;
+    let heading = heading(&open.look).unwrap();
+    let words = "tar · the first 65 files, from the first 100 kB · reading: 50 kB of 308.22 kB";
+    check!(heading.ends_with(words), "{heading}");
+    check!(!open.look.close());
+    check!(open.found() == before);
+    check!(open.offers() == (Some("List all (308.22 kB)".to_owned()), true));
+}
+
+/// The entries themselves are the same, with their dates and sizes.
+fn same(is: &Got, want: &Got) {
+    let (Got::Archive { entries, .. }, Got::Archive { entries: all, .. }) = (is, want) else {
+        panic!("no lists: {is:?} {want:?}");
+    };
+    check!(entries.raw() == all.raw());
+}
+
+/// What the offer says is what is then read beside the end, whatever the zip says of its
+/// index.
+#[tokio::test]
+async fn an_asked_zip_reads_the_index_that_was_measured() {
+    for (zip, limits, offered) in [
+        (long(), Limits::asked(), "List all (513 kB)"),
+        (
+            Zip {
+                size: Some(5),
+                ..long()
+            },
+            Limits::asked(),
+            "List all (513 kB)",
+        ),
+        (
+            Zip {
+                shift: -7,
+                ..long()
+            },
+            Limits::asked(),
+            "List all (513 kB)",
+        ),
+        // One that is longer than what is read of one.
+        (
+            long(),
+            Limits {
+                list: 300_000,
+                ..Limits::asked()
+            },
+            "List all (513 kB)",
+        ),
+    ] {
+        let (bytes, index) = zip.with_index();
+        let size = bytes.len();
+        let reply = Reply::Object { bytes, etag: "e1" };
+        let mut open = Opened::on(reply, LITTLE).await;
+        check!(open.offers() == (Some(offered.to_owned()), true));
+        let gets = open.s3.objects.gets().len();
+        check!(open.read_on(limits).await);
+        let end = index.end.min(index.start + limits.list);
+        let want = [
+            format!("bytes={}-{}", size - 128_000, size - 1),
+            format!("bytes={}-{}", index.start, end - 1),
+        ];
+        let ranges: Vec<_> = open.ranges_after(gets).into_iter().map(|it| it.0).collect();
+        check!(ranges == want);
+        if end < index.end {
+            check!(list(&open.found()).0 == Some(Ended::AtBytes));
+            // It is not read any further.
+            check!(open.offers() == (None, true));
+        } else {
+            check!(list(&open.found()).1.len() == 9000);
+            check!(list(&open.found()).0 == Some(Ended::All));
+        }
+    }
+}
+
+/// The table of ARCHITECTURE.md § Past the limits, when asked, but for what is refused
+/// and what is being read.
+#[test]
+fn what_is_offered_goes_by_what_shows() {
+    const KB_5: u64 = 5_000;
+    let size = 42_000_000;
+    let version = |size| Version {
+        etag: None,
+        size,
+        modified: DateTime::from_secs(0),
+    };
+    let offered = |size, asked, stuck: Option<LookRefusal>, got: &Got| {
+        let found = Found {
+            version: version(size),
+            changed: false,
+            asked,
+            got: got.clone(),
+            stuck,
+        };
+        let look = Look::new("k".to_owned(), None, LookState::Found(found));
+        let Offers { read_on, download } = offers(&look);
+        (read_on.map(|what| what.to_string()), download)
+    };
+    let archive = |of, ended| Got::Archive {
+        of,
+        entries: Entries::default(),
+        read: 0,
+        ended: Some(ended),
+    };
+    let zip = |index| ArchiveOf::Zip { index, says: 0 };
+    let all = |words: &str| Some(words.to_owned());
+    for ended in [
+        Ended::All,
+        Ended::AtBytes,
+        Ended::AtEntries,
+        Ended::Stopped,
+        Ended::BrokeOff,
+        Ended::CutShort,
+        Ended::Damaged,
+        Ended::CantFollow,
+        Ended::MoreAfterEnd,
+        Ended::Miscounted { says: 1 },
+    ] {
+        let goes_on = matches!(ended, Ended::AtBytes | Ended::Stopped | Ended::BrokeOff);
+        for asked in [false, true] {
+            for (of, words) in [
+                (ArchiveOf::Tar, "List all (42 MB)"),
+                (ArchiveOf::TarGz, "List all (42 MB)"),
+                (zip(KB_5), "List all (5 kB)"),
+                (zip(INDEX_BYTES), "List all (250 MB)"),
+                (zip(INDEX_BYTES + 1), "List more (250 MB)"),
+            ] {
+                let got = archive(of, ended);
+                let is_done = matches!(of, ArchiveOf::Zip { .. }) && asked;
+                let is_done = is_done && ended == Ended::AtBytes;
+                let read_on = all(words).filter(|_| goes_on && !is_done);
+                let case = format!("{of:?} {ended:?} {asked}");
+                check!(
+                    offered(size, asked, None, &got) == (read_on, true),
+                    "{case}"
+                );
+                let replaced = Some(LookRefusal::Replaced);
+                check!(
+                    offered(size, asked, replaced, &got) == (None, true),
+                    "{case}"
+                );
+            }
+        }
+    }
+    let image = |why| Got::PictureNotShown(Format::Png, why);
+    let deep = |width, height, decoded| {
+        image(NotShown::TooManyPixels {
+            width,
+            height,
+            decoded,
+        })
+    };
+    let many = |width, height| deep(width, height, 1);
+    let anyway = all("View anyway (42 MB)");
+    for (size, got, want) in [
+        (size, image(NotShown::TooLarge), anyway.clone()),
+        (
+            ASKED_BYTES,
+            image(NotShown::TooLarge),
+            all("View anyway (256 MB)"),
+        ),
+        (ASKED_BYTES + 1, image(NotShown::TooLarge), None),
+        (size, many(20_000, 10_000), anyway),
+        (size, many(20_001, 10_000), None),
+        (ASKED_BYTES + 1, many(1, 1), None),
+        (
+            size,
+            deep(12_500, 10_000, ASKED_DECODED),
+            all("View anyway (42 MB)"),
+        ),
+        // 16 bits a channel, of fewer pixels than are allowed.
+        (size, deep(12_501, 10_000, ASKED_DECODED + 1), None),
+        (size, image(NotShown::Broken), None),
+        (size, image(NotShown::NoImagesHere), None),
+    ] {
+        check!(offered(size, false, None, &got) == (want, true), "{got:?}");
+        check!(offered(size, true, None, &got) == (None, true), "{got:?}");
+    }
+    // `d` does the same over whatever was found.
+    let text = |extent| Got::Text {
+        passage: Passage::new(b"text", false),
+        unpacked: false,
+        extent,
+    };
+    let picture = Picture {
+        width: 1,
+        height: 1,
+        pixels: vec![0; 4],
+    };
+    for got in [
+        Got::Empty,
+        text(Extent::Whole),
+        text(Extent::Beginning),
+        Got::Picture(Format::Png, Arc::new(picture)),
+        Got::NotText(NotText::Binary),
+        Got::NotListed(ArchiveKind::Zip),
+    ] {
+        check!(offered(size, false, None, &got) == (None, true));
+    }
 }

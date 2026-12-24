@@ -4,28 +4,24 @@
 
 use std::io::Cursor;
 
-use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader, Limits};
-use s3glob::app::look::{Format, NotShown, Picture};
-
-/// The most pixels that are decoded.
-const PICTURE_PIXELS: u64 = 50_000_000;
-
-/// The most bytes that the decoded image takes, and that its decoder takes beside
-/// them where it asks. Most don't: ARCHITECTURE.md has what a decode takes at its peak.
-const PICTURE_DECODED: u64 = 256_000_000;
+use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader};
+use s3glob::app::look::{Format, Limits, NotShown, Picture};
 
 /// The longer side of what is kept. A graphics card limits a texture's side.
 const PICTURE_SIDE: u32 = 2048;
 
-/// The core's [`Decode`](s3glob::app::look::Decode).
-pub fn decode(format: Format, bytes: &[u8]) -> Result<Picture, NotShown> {
+/// The core's [`Decode`](s3glob::app::look::Decode). At most `allowed.pixels` are decoded.
+/// The decoded image takes at most `allowed.decoded` bytes, and its decoder as many
+/// beside them where it asks. Most don't: ARCHITECTURE.md has what a decode takes at its
+/// peak.
+pub fn decode(format: Format, bytes: &[u8], allowed: &Limits) -> Result<Picture, NotShown> {
     if format == Format::WebP && !webp_is_whole(bytes) {
         return Err(NotShown::Broken);
     }
     let broken = |_| NotShown::Broken;
-    let mut limits = Limits::no_limits();
+    let mut limits = image::Limits::no_limits();
     // A GIF's frame has a size of its own, and room is made for it.
-    limits.max_alloc = Some(PICTURE_DECODED);
+    limits.max_alloc = Some(allowed.decoded);
     #[expect(
         clippy::disallowed_methods,
         reason = "the one decoder: what it is given is checked below"
@@ -42,12 +38,15 @@ pub fn decode(format: Format, bytes: &[u8]) -> Result<Picture, NotShown> {
     reader.limits(limits);
     let mut decoder = reader.into_decoder().map_err(broken)?;
     let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) > PICTURE_PIXELS
-        || decoder.total_bytes() > PICTURE_DECODED
-    {
-        return Err(NotShown::TooManyPixels { width, height });
+    let decoded = decoder.total_bytes();
+    if u64::from(width) * u64::from(height) > allowed.pixels || decoded > allowed.decoded {
+        return Err(NotShown::TooManyPixels {
+            width,
+            height,
+            decoded,
+        });
     }
-    if format == Format::WebP && lossy_frames(bytes).any(|pixels| pixels > PICTURE_PIXELS) {
+    if format == Format::WebP && lossy_frames(bytes).any(|pixels| pixels > allowed.pixels) {
         return Err(NotShown::Broken);
     }
     let orientation = decoder.orientation().map_err(broken)?;

@@ -9,9 +9,14 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::codecs::webp::WebPEncoder;
 use image::{ExtendedColorType, ImageEncoder as _};
-use s3glob::app::look::{Format, NotShown, Picture};
+use s3glob::app::look::{Format, Limits, NotShown, Picture};
 
-use crate::picture::decode;
+use crate::picture;
+
+/// An image that nobody asked for by name.
+fn decode(format: Format, bytes: &[u8]) -> Result<Picture, NotShown> {
+    picture::decode(format, bytes, &Limits::unasked())
+}
 
 /// The system's allocator, which counts what the thread holds and held at its most.
 struct Counting;
@@ -78,13 +83,16 @@ fn png(width: u32, height: u32, color: ExtendedColorType) -> Vec<u8> {
 
 /// A PNG that says it has these sides, and has one pixel.
 fn png_header(width: u32, height: u32, color: ExtendedColorType) -> Vec<u8> {
-    let mut bytes = png(1, 1, color);
-    bytes[16..20].copy_from_slice(&width.to_be_bytes());
-    bytes[20..24].copy_from_slice(&height.to_be_bytes());
+    with_sides(png(1, 1, color), width, height)
+}
+
+fn with_sides(mut png: Vec<u8>, width: u32, height: u32) -> Vec<u8> {
+    png[16..20].copy_from_slice(&width.to_be_bytes());
+    png[20..24].copy_from_slice(&height.to_be_bytes());
     // Its checksum.
-    let crc = crc32(&bytes[12..29]);
-    bytes[29..33].copy_from_slice(&crc.to_be_bytes());
-    bytes
+    let crc = crc32(&png[12..29]);
+    png[29..33].copy_from_slice(&crc.to_be_bytes());
+    png
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
@@ -168,22 +176,30 @@ fn a_hostile_image_is_refused_or_small() {
         assert_eq!(made, Err(want), "{format:?}");
         assert!(peak <= 1, "{format:?}: {peak} MB");
     };
-    let too_many = |width, height| NotShown::TooManyPixels { width, height };
-    let huge = too_many(60_000, 60_000);
-    refused(Format::Png, &png_header(60_000, 60_000, Rgba16), huge);
+    let too_many = |width, height, bytes: u32| NotShown::TooManyPixels {
+        width,
+        height,
+        decoded: u64::from(width) * u64::from(height) * u64::from(bytes),
+    };
+    let huge = |bytes| too_many(60_000, 60_000, bytes);
+    refused(Format::Png, &png_header(60_000, 60_000, Rgba16), huge(8));
     let mut bytes = jpeg(8, 8, None);
     let frame = find(&bytes, b"\xff\xc0");
     let side = 60_000_u16.to_be_bytes();
     bytes[frame + 5..frame + 9].copy_from_slice(&[side, side].concat());
-    refused(Format::Jpeg, &bytes, huge);
+    refused(Format::Jpeg, &bytes, huge(1));
     let mut bytes = gif(1);
     u16_at(&mut bytes, 6, 60_000);
     u16_at(&mut bytes, 8, 60_000);
-    refused(Format::Gif, &bytes, huge);
-    refused(Format::WebP, &webp(60_000, 60_000, b"VP8L", b"\x2f"), huge);
+    refused(Format::Gif, &bytes, huge(4));
+    refused(
+        Format::WebP,
+        &webp(60_000, 60_000, b"VP8L", b"\x2f"),
+        huge(3),
+    );
 
     // Few enough pixels, and 8 bytes for each.
-    let deep = too_many(7000, 7000);
+    let deep = too_many(7000, 7000, 8);
     refused(Format::Png, &png_header(7000, 7000, Rgba16), deep);
 
     // A frame that is larger than its image says, for which room would be made.
@@ -225,7 +241,7 @@ fn a_hostile_image_is_refused_or_small() {
     assert_eq!((made.width, made.height), (2048, 1));
     assert!((50..260).contains(&peak), "{peak} MB");
     let bytes = png_header(50_000_001, 1, L8);
-    refused(Format::Png, &bytes, too_many(50_000_001, 1));
+    refused(Format::Png, &bytes, too_many(50_000_001, 1, 1));
 
     // Thousands of frames, of which one is made.
     let (one, two) = (gif(1), gif(2));
@@ -241,6 +257,36 @@ fn a_hostile_image_is_refused_or_small() {
     for format in [Format::Png, Format::Jpeg, Format::Gif, Format::WebP] {
         refused(format, b"", NotShown::Broken);
         refused(format, b"no image at all", NotShown::Broken);
+    }
+}
+
+/// The larger limits hold as the smaller ones do.
+#[test]
+fn an_image_that_was_asked_for_may_be_larger() {
+    use ExtendedColorType::{L8, Rgba16};
+    let asked = |bytes: &[u8]| picture::decode(Format::Png, bytes, &Limits::asked());
+    // 8 pixels in a byte, by its depth.
+    let mut just_over = png(6_250_001, 1, L8);
+    just_over[24] = 1;
+    let just_over = with_sides(just_over, 50_000_008, 1);
+    let refused = decode(Format::Png, &just_over).unwrap_err();
+    assert!(matches!(refused, NotShown::TooManyPixels { .. }));
+    let made = asked(&just_over).unwrap();
+    assert_eq!((made.width, made.height), (2048, 1));
+    for (width, height, color, bytes) in [
+        // Too many pixels, and too many bytes.
+        (200_000_001, 1, L8, 1),
+        (12_501, 10_000, Rgba16, 8),
+    ] {
+        let refused = NotShown::TooManyPixels {
+            width,
+            height,
+            decoded: u64::from(width) * u64::from(height) * bytes,
+        };
+        assert_eq!(asked(&png_header(width, height, color)), Err(refused));
+        // Its pixels are missing, and nothing else is wrong.
+        let most = asked(&png_header(width - 1, height, color));
+        assert_eq!(most, Err(NotShown::Broken));
     }
 }
 

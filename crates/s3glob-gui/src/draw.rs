@@ -1255,6 +1255,11 @@ fn status_lines(app: &App, now: ListedAt, look: &Look) -> impl gpui::IntoElement
                 // Before how to quit.
                 hints.insert(hints.len().saturating_sub(1), preview);
             }
+            let offers = status::offer_hints(app);
+            let offers: Vec<String> = offers.iter().map(ToString::to_string).collect();
+            // Before how to close.
+            let at = hints.len().saturating_sub(1);
+            hints.splice(at..at, offers.iter().map(String::as_str));
             let words: Vec<&str> = keys.chain(hints).collect();
             look.paint.aside("hints", words.join(status::SEPARATOR))
         }

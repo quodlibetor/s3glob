@@ -310,6 +310,16 @@ pub fn tar_of(files: usize) -> Vec<u8> {
     tar
 }
 
+/// A tar of 200 files, 308.22 kB, of which only the first `at` bytes come, `then`.
+pub fn cut_tar(at: usize, then: Then) -> Reply {
+    Reply::StopsAt {
+        bytes: tar_of(200),
+        etag: "e1",
+        at,
+        then,
+    }
+}
+
 /// A tar's header for a file or, by `kind`, for what else it may be.
 pub fn tar_header(name: &[u8], size: u64, kind: u8) -> [u8; 512] {
     let mut header = [0; 512];

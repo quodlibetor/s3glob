@@ -1,7 +1,8 @@
 //! An open preview as a terminal shows it: its frame, its words, and how far its
 //! text is scrolled. The mouse's part is in [`super::mouse`].
 
-use s3glob::app::look::fake::{Reply, Then, tar_header, tar_of};
+use s3glob::app::look::fake::{Reply, Then, cut_tar, tar_header, tar_of};
+use s3glob::app::look::offers;
 
 use super::*;
 
@@ -285,4 +286,76 @@ async fn the_borders_words_never_overlap() {
             );
         }
     }
+
+    // Beside what an open one offers. What has no room is left out whole.
+    for (marked, beside) in [(false, 0), (true, 16)] {
+        let mut h = opened(cut_tar(100_000, Then::Breaks), 80, 24).await;
+        h.step_until(|h| offers(h.app().look().unwrap()).read_on.is_some())
+            .await;
+        if marked {
+            h.press(KeyCode::Esc).await;
+            h.mark("d/log").await;
+            h.class(KeyClass::CtrlL).await;
+            h.step_until(|h| {
+                let look = h.app().look().unwrap();
+                offers(look).read_on.is_some()
+            })
+            .await;
+        }
+        for width in 0..=100 {
+            h.resize(width, 24).await;
+            let bottom = row(&h.drawn(), 24 - 5);
+            let count = bottom.contains(" 1 marked · 0 B ");
+            assert_eq!(count, marked && width >= 18, "{bottom}");
+            let download = bottom.ends_with("━ Download: d ━━┛");
+            assert_eq!(download, width >= 18 + beside, "{bottom}");
+            assert_eq!(bottom.contains("Download"), download, "{bottom}");
+            let read_on = bottom.contains("━ List all (308.22 kB): Ctrl-R ━ Download");
+            assert_eq!(read_on, width >= 49 + beside, "{bottom}");
+            assert_eq!(bottom.contains("List"), read_on, "{bottom}");
+            // The hints name what the border doesn't, whole, and nothing twice.
+            let hints = row(&h.drawn(), 24 - 2);
+            assert_eq!(hints.contains("Ctrl-R"), !read_on && width >= 8, "{hints}");
+            let named = hints.contains("Ctrl-R: list all");
+            assert_eq!(named, !read_on && width >= 18, "{hints}");
+            assert!(
+                !hints.contains('(') || hints.contains("(308.22 kB)"),
+                "{hints}"
+            );
+            if download {
+                assert!(!hints.contains("d: down"), "{hints}");
+            } else {
+                assert_eq!(hints.contains(" d"), width >= 22, "{hints}");
+            }
+        }
+    }
+}
+
+/// On narrow terminals no key that works goes unnamed.
+#[tokio::test(start_paused = true)]
+async fn what_a_narrow_border_leaves_out_is_in_the_hints() {
+    let mut h = opened(cut_tar(100_000, Then::Breaks), 80, 24).await;
+    h.step_until(|h| offers(h.app().look().unwrap()).read_on.is_some())
+        .await;
+    let mut hints = async |width| {
+        h.resize(width, 24).await;
+        let hints = row(&h.drawn(), 24 - 2);
+        hints.trim_matches(['│', ' ']).to_owned()
+    };
+    assert_eq!(hints(80).await, "↑↓ PgUp PgDn: scroll · Esc: back");
+    assert_eq!(
+        hints(48).await,
+        "Ctrl-R: list all · ↑↓ PgUp PgDn: scroll · Esc:"
+    );
+    assert_eq!(hints(44).await, "Ctrl-R: list all · ↑↓ PgUp PgDn: scroll ·");
+    assert_eq!(hints(30).await, "Ctrl-R: list all · ↑↓ PgUp P");
+    h.press(KeyCode::Esc).await;
+    h.mark("d/log").await;
+    h.fixture.s3.objects.put("d/log", text("one"));
+    h.class(KeyClass::CtrlL).await;
+    h.step_until(|h| h.app().look().unwrap().passage().is_some())
+        .await;
+    h.resize(30, 24).await;
+    let hints = row(&h.drawn(), 24 - 2);
+    assert_eq!(hints, "│d: download · ↑↓ PgUp PgDn: │");
 }

@@ -44,7 +44,8 @@ fn button(
 
 /// `open` in a pane of its own.
 pub(super) fn pane(app: &App, open: &look::Look, look: &Look) -> Stateful<Div> {
-    let close = button("close-look", "Close", "Esc", Target::CloseLook, look);
+    let label = if open.is_asked() { "Stop" } else { "Close" };
+    let close = button("close-look", label, "Esc", Target::CloseLook, look);
     let end = marks(app.view().marks().total(), &look.paint)
         .into_iter()
         .chain([close.into_any_element()]);

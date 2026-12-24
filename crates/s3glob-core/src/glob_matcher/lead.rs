@@ -10,7 +10,7 @@
 use super::glob::Glob;
 
 /// The text of a pattern before its first glob, with escapes read.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiteralLead(String);
 
 impl LiteralLead {

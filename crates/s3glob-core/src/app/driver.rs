@@ -23,7 +23,8 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 use super::downloads::{self, Download, DownloadOf, EntryDownload, SetOf};
 use super::input::{
     Click, HistoryAt, KeyOutcome, Pane, Panes, Quit, ResultsAt, ResultsShow, Says, Then, answers,
-    handle_click, handle_key, handle_look_key, handle_sheet_key, look, pattern_outcome,
+    handle_click, handle_key, handle_look_key, handle_sheet_key, look, look_download,
+    pattern_outcome, read_on,
 };
 use super::key::Key;
 use super::limit::LimitBox;
@@ -31,7 +32,7 @@ use super::line_edit::{Applied, Keymap, LineBox, TextAct};
 use super::look::{Decode, Images, Look, Looked};
 use super::marks::{ListId, Mark, MarkRefusal, MarkedList, Marking, Marks, Source, can_mark};
 use super::scroll::{Height, Move, Scroll, Wheel};
-use super::sheet::{self, About, BoxHolds, Opener, Sheet, SheetSettings, StartRequest};
+use super::sheet::{self, About, BoxHolds, Opener, Sheet, SheetSettings, StartRequest, What};
 use super::state::{App, BoxId, Over};
 use crate::bucket::Bucket;
 use crate::cache::Cache;
@@ -406,6 +407,8 @@ pub struct AnswerRef {
 pub enum PressOn {
     /// What answers the question that is up.
     Answer,
+    /// What reads on in the preview.
+    ReadOn,
     Elsewhere,
 }
 
@@ -545,8 +548,11 @@ pub enum Target {
     Back,
     /// The control that previews the selected row.
     Look,
-    /// The one that closes the preview, which takes no other click.
+    /// The one that closes the preview, or stops what was asked for in it.
     CloseLook,
+    /// The preview's offer to read on, and to download the file.
+    ReadOn,
+    DownloadLooked,
     /// An answer to a question. It takes a click whatever covers the rest.
     Answer(AnswerRef),
 }
@@ -1619,6 +1625,11 @@ impl<S: PageSource> Driver<S> {
                     asked.pressed_late = asked.since.elapsed() >= DOUBLE_CLICK;
                 }
             }
+            Input::Press(PressOn::ReadOn) => {
+                if let Over::Look(look) = &mut self.app.over {
+                    look.press();
+                }
+            }
             Input::Press(PressOn::Elsewhere) => {
                 if self.app.takes_mouse() {
                     self.app.view.asked = None;
@@ -1865,10 +1876,15 @@ impl<S: PageSource> Driver<S> {
             KeyOutcome::StartDownload(request) => self.start_download(request),
             KeyOutcome::Look => self.open_look(),
             KeyOutcome::CloseLook => {
-                self.app.over = Over::Nothing;
-                // Its repeats would clear the marks, or ask to.
+                self.close_look();
+                // Its repeats would close it, clear the marks, or ask to.
                 self.answered = true;
             }
+            KeyOutcome::ReadOn => {
+                self.read_on();
+                self.answered = true;
+            }
+            KeyOutcome::OpenSheetForLook => self.open_sheet_for_look(),
             KeyOutcome::Scroll(step) => return Flow::Scroll(step),
             // Rows D6 and D8.
             KeyOutcome::CancelDownloads => {
@@ -1952,28 +1968,77 @@ impl<S: PageSource> Driver<S> {
         let in_box = self.app.pattern.value();
         let holds = view.box_holds(in_box);
         let offer = sheet::offer(opener, view.results_show(), in_box, holds, view.marks());
-        match (offer.about, holds) {
+        match (&offer.about, holds) {
             (About::Search, BoxHolds::Other) => self.issue(),
-            (About::Search, BoxHolds::Issued) | (About::Marked, _) => {
+            (About::Search, BoxHolds::Issued) | (About::Marked | About::File(_), _) => {
                 self.app.view.debounce.clear();
             }
         }
         let sheet = Sheet::open(&self.sheet_settings, offer, self.app.keymap);
-        self.app.over = Over::Sheet(sheet);
+        self.app.over = Over::Sheet(Box::new(sheet));
+    }
+
+    /// Row V25: a sheet for the previewed file, in the preview's place. As under any
+    /// sheet, no search begins.
+    fn open_sheet_for_look(&mut self) {
+        let Over::Look(look) = &self.app.over else {
+            return;
+        };
+        let Some(file) = look.listed() else {
+            return;
+        };
+        let offer = sheet::Offer {
+            about: About::File(file.clone()),
+            first: What::File,
+        };
+        self.app.view.debounce.clear();
+        let sheet = Sheet::open(&self.sheet_settings, offer, self.app.keymap);
+        self.app.over = Over::Sheet(Box::new(sheet));
+    }
+
+    /// Rows V8, V21 and V24.
+    fn close_look(&mut self) {
+        if let Over::Look(look) = &mut self.app.over
+            && look.close()
+        {
+            self.app.over = Over::Nothing;
+        }
+    }
+
+    /// Row V22.
+    fn read_on(&mut self) {
+        if let Over::Look(look) = &mut self.app.over
+            && let Some(run) = look.read_on(&self.objects, self.images.as_ref())
+        {
+            self.keep_look(run);
+        }
+    }
+
+    /// Keep the run of a preview's work until it is over, for [`Self::close`].
+    fn keep_look(&mut self, run: RunControl) {
+        self.looks.retain(|run| !run.is_over());
+        self.looks.push(run);
     }
 
     /// Rows V1, V2 and V4: preview the selected row, if there is one.
     fn open_look(&mut self) {
-        let file = match self.app.view.selected_row() {
-            Some(ResultsRow::Match(row)) => can_mark(row).map_err(|_| row),
-            Some(ResultsRow::Marked(mark)) => Ok(&mark.object),
-            None => return,
+        let view = &self.app.view;
+        let file = match (view.selected_row(), &view.rows) {
+            (Some(ResultsRow::Match(row)), Some(rows)) => match can_mark(row) {
+                Ok(object) => Ok(Mark {
+                    object: object.clone(),
+                    source: Arc::clone(&rows.source),
+                }),
+                Err(_) => Err(row),
+            },
+            (Some(ResultsRow::Marked(mark)), _) => Ok(mark.clone()),
+            // Only rows have a row of theirs.
+            (Some(ResultsRow::Match(_)) | None, _) => return,
         };
         let look = match file {
-            Ok(object) => {
-                let (look, run) = Look::start(&self.objects, object, self.images.as_ref());
-                self.looks.retain(|run| !run.is_over());
-                self.looks.push(run);
+            Ok(file) => {
+                let (look, run) = Look::start(&self.objects, file, self.images.as_ref());
+                self.keep_look(run);
                 look
             }
             Err(prefix) => Look::of_prefix(ResultsRow::Match(prefix).key()),
@@ -2060,7 +2125,19 @@ impl<S: PageSource> Driver<S> {
                 return Flow::Continue;
             }
             (Over::Look(_), Target::CloseLook) => {
-                self.app.over = Over::Nothing;
+                self.close_look();
+                return Flow::Continue;
+            }
+            (Over::Look(look), Target::ReadOn) => {
+                if look.pressed_late() && read_on(look) == KeyOutcome::ReadOn {
+                    self.read_on();
+                }
+                return Flow::Continue;
+            }
+            (Over::Look(look), Target::DownloadLooked) => {
+                if look_download(look) == KeyOutcome::OpenSheetForLook {
+                    self.open_sheet_for_look();
+                }
                 return Flow::Continue;
             }
             (Over::Sheet(_) | Over::Look(_), _) => return Flow::Continue,
@@ -2101,7 +2178,12 @@ impl<S: PageSource> Driver<S> {
             Target::Download => Click::Download(pattern),
             // It is no place for the keys.
             Target::Back => return self.back_or_ask(),
-            Target::To | Target::Look | Target::CloseLook | Target::Answer(_) => {
+            Target::To
+            | Target::Look
+            | Target::CloseLook
+            | Target::ReadOn
+            | Target::DownloadLooked
+            | Target::Answer(_) => {
                 return Flow::Continue;
             }
             Target::Row(row) => match view.select_row(row) {

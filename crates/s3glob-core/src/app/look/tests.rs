@@ -85,14 +85,11 @@ async fn look_in(
     };
     let (tell, first) = oneshot::channel();
     let ends = async {
-        let mut look = Look {
-            key: listed.key.clone(),
-            listed: Some(listed.clone()),
-            state: LookState::Fetching {
-                run: Run(run.clone()),
-                first,
-            },
+        let state = LookState::Fetching {
+            run: Run(run.clone()),
+            first,
         };
+        let mut look = Look::new(listed.key.clone(), None, state);
         loop {
             let looked = std::future::poll_fn(|cx| look.poll_answer(cx)).await;
             look.arrive(looked);
@@ -108,7 +105,7 @@ async fn look_in(
 
 /// A decoder that takes anything, and says how many bytes it was given.
 fn counting() -> Images {
-    Images::new(Arc::new(|_, bytes| {
+    Images::new(Arc::new(|_, bytes, _| {
         Ok(Picture {
             width: u32::try_from(bytes.len()).unwrap(),
             height: 1,
@@ -512,13 +509,14 @@ async fn what_is_no_text_is_named() {
             Err(NotShown::TooManyPixels {
                 width: 60_000,
                 height: 6,
+                decoded: 360_000,
             }),
             "a PNG image: too large to decode: 60000 × 6 pixels",
         ),
         (Err(NotShown::Broken), "a PNG image: it can't be decoded"),
     ] {
         let made = parking_lot::Mutex::new(Some(made));
-        let images = Images::new(Arc::new(move |_, _| made.lock().take().unwrap()));
+        let images = Images::new(Arc::new(move |_, _, _| made.lock().take().unwrap()));
         let (bytes, etag) = (png(9), "e1");
         let reply = Reply::Object { bytes, etag };
         let found = look_as(&FakeS3::default(), reply, Some(&images)).await;

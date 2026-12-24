@@ -6,12 +6,18 @@ use assert_fs::TempDir;
 use super::*;
 use crate::app::driver::{DOUBLE_CLICK, Question, QuitBy, STOP_WAIT};
 use crate::app::input::Says;
-use crate::app::look::fake::{Reply, Then, tar_of};
-use crate::app::look::{Decode, First, Got, Look, Looked, NotShown, NotText, Picture, heading};
+use crate::app::look::fake::{Reply, Then, cut_tar, tar_of};
+use crate::app::look::{
+    Decode, Ended, First, Got, Limits, Look, Looked, NotShown, NotText, Picture, heading, offers,
+};
 use crate::cache::Cache;
 
 const LOOK: KeyClass = KeyClass::CtrlL;
 const ESC: KeyClass = KeyClass::Esc;
+const READ_ON: KeyClass = KeyClass::CtrlR;
+
+/// What stops nothing any more closes the preview after this.
+const AFTER_STOP: Duration = Duration::from_millis(800);
 
 fn key(class: KeyClass, held: Held) -> Input {
     Input::Key {
@@ -115,7 +121,7 @@ impl HeldDecodes {
         let (go, wait) = std::sync::mpsc::channel();
         let begun = Arc::new(AtomicUsize::new(0));
         let (wait, counts) = (parking_lot::Mutex::new(wait), Arc::clone(&begun));
-        let decode = move |_, _: &[u8]| {
+        let decode = move |_, _: &[u8], _: &Limits| {
             counts.fetch_add(1, Ordering::SeqCst);
             // An error is that the test is over.
             let _ = wait.lock().recv();
@@ -233,6 +239,9 @@ async fn what_is_no_file_on_screen_is_not_fetched() {
     assert!(h.look_says().unwrap().ends_with("\nof b"));
 }
 
+/// How large the tar of [`cut_tar`] is.
+const TAR: usize = 308_224;
+
 /// Every state that an open preview can be in. An app that shows images has
 /// what [`decode_of`] makes of [`GIF`].
 fn states() -> Vec<(&'static str, Reply)> {
@@ -263,6 +272,9 @@ fn states() -> Vec<(&'static str, Reply)> {
                 then: Then::Waits,
             },
         ),
+        ("cut list", cut_tar(100_000, Then::Breaks)),
+        // What was asked for, of the one before.
+        ("asked list", cut_tar(100_000, Then::Breaks)),
         ("refused", refuses),
     ]
 }
@@ -276,10 +288,14 @@ fn decode_of(state: &'static str) -> Option<Decode> {
             pixels: vec![0; 4],
         }),
         "too large" => Err(NotShown::TooLarge),
-        "too many pixels" => Err(NotShown::TooManyPixels { width, height }),
+        "too many pixels" => Err(NotShown::TooManyPixels {
+            width,
+            height,
+            decoded: 4,
+        }),
         _ => Err(NotShown::Broken),
     };
-    (state != "no images").then(|| Arc::new(move |_, _: &[u8]| made()) as Decode)
+    (state != "no images").then(|| Arc::new(move |_, _: &[u8], _: &Limits| made()) as Decode)
 }
 
 /// Which of [`states`] `look` is in: a new `Got` fails to compile here.
@@ -298,9 +314,11 @@ fn state_of(got: Option<&Got>, look: &Look) -> &'static str {
         Some(Got::NotText(NotText::Gzip)) => "gzip",
         Some(Got::NotText(NotText::Other(_))) => "other",
         Some(Got::NotListed(_)) => "not listed",
+        Some(Got::Archive { .. }) if look.is_asked() => "asked list",
         Some(Got::Archive { ended, .. }) => match ended {
             None => "growing list",
-            Some(_) => "list",
+            Some(Ended::All) => "list",
+            Some(_) => "cut list",
         },
         None if look.refusal().is_some() => "refused",
         None => "fetching",
@@ -312,6 +330,9 @@ fn state_of(got: Option<&Got>, look: &Look) -> &'static str {
 enum Does {
     Nothing,
     Closes,
+    Stops,
+    ReadsOn,
+    OpensSheet,
     Scrolls(Move),
     Quits,
 }
@@ -322,7 +343,20 @@ fn look_row(class: KeyClass, state: &str) -> Does {
     use KeyClass as K;
     let step = match class {
         K::CtrlC => return Does::Quits,
+        K::Esc if state == "asked list" => return Does::Stops,
         K::Esc => return Does::Closes,
+        K::CtrlR => {
+            return match state {
+                "cut list" | "too large" | "too many pixels" => Does::ReadsOn,
+                _ => Does::Nothing,
+            };
+        }
+        K::D => {
+            return match state {
+                "fetching" | "growing list" | "asked list" | "refused" => Does::Nothing,
+                _ => Does::OpensSheet,
+            };
+        }
         K::Up | K::ShiftUp | K::K => Move::Up,
         K::Down | K::ShiftDown | K::CtrlDown | K::J => Move::Down,
         K::PageUp => Move::PageUp,
@@ -342,7 +376,6 @@ fn look_row(class: KeyClass, state: &str) -> Does {
         | K::Enter
         | K::Q
         | K::R
-        | K::D
         | K::E
         | K::X
         | K::Char
@@ -355,28 +388,38 @@ fn look_row(class: KeyClass, state: &str) -> Does {
         | K::Unused => return Does::Nothing,
     };
     match state {
-        "text" | "list" | "growing list" => Does::Scrolls(step),
+        "text" | "list" | "growing list" | "cut list" | "asked list" => Does::Scrolls(step),
         _ => Does::Nothing,
     }
 }
 
-/// The invariant's name in ARCHITECTURE.md: V6 to V10 and V17.
+/// The invariant's name in ARCHITECTURE.md: V6 to V10, V17, V21 to V23, V25 and V26.
 #[tokio::test(start_paused = true)]
 async fn look_table_is_exhaustive() {
+    let goes_on = cut_tar(100_000, Then::Waits);
     for (state, reply) in states() {
         let mut h = match decode_of(state) {
             Some(decode) => listed_with(decode).await,
             None => listed().await,
         };
-        h.holds("d/a", reply);
         let row = h.app().view().row_ref(Pane::Results, 1).unwrap();
         let open = async |h: &mut Harness<_>| {
+            h.holds("d/a", reply.clone());
             if state == "fetching" {
                 h.select_row("d/a").await;
                 h.feed(press(LOOK));
                 h.pass(SENT).await;
             } else {
                 h.look_at("d/a").await;
+                if state.contains("cut") || state.contains("asked") {
+                    h.step_until(|h| offers(h.app().look().unwrap()).read_on.is_some())
+                        .await;
+                }
+            }
+            if state == "asked list" {
+                h.holds("d/a", goes_on.clone());
+                h.feed(press(READ_ON));
+                h.pass(SENT).await;
             }
         };
         open(&mut h).await;
@@ -387,16 +430,35 @@ async fn look_table_is_exhaustive() {
 
         let mut did = async |input: Input| {
             let gets = h.gets();
+            let was_asked = h.app().look().unwrap().is_asked();
+            h.holds("d/a", goes_on.clone());
             let flow = h.feed(input);
+            let look = h.app().look();
+            let is_asked = look.is_some_and(Look::is_asked);
+            let does = if h.app().sheet().is_some() {
+                Some(Does::OpensSheet)
+            } else if look.is_none() {
+                Some(Does::Closes)
+            } else if was_asked && !is_asked {
+                Some(Does::Stops)
+            } else if is_asked && !was_asked {
+                Some(Does::ReadsOn)
+            } else {
+                None
+            };
             h.pass(SENT).await;
             assert_eq!(h.app().focus(), Focus::Results);
             assert_eq!(h.app().pattern().value(), pattern);
-            assert_eq!(h.gets(), gets);
+            assert_eq!(h.gets(), gets + usize::from(does == Some(Does::ReadsOn)));
             assert_eq!((h.marks(), h.selected_file()), (0, 0));
-            if h.app().look().is_none() {
+            if let Some(does) = does {
                 assert_eq!(flow, Flow::Continue);
+                while h.app().look().is_some() || h.app().sheet().is_some() {
+                    h.feed(press(ESC));
+                    h.pass(AFTER_STOP).await;
+                }
                 open(&mut h).await;
-                return Does::Closes;
+                return does;
             }
             assert_eq!(h.look_says(), before);
             match flow {
@@ -423,8 +485,16 @@ async fn look_table_is_exhaustive() {
             let does = did(Input::Click(target)).await;
             assert_eq!(does, Does::Nothing, "{state} {target:?}");
         }
-        let close = Input::Click(Target::CloseLook);
-        assert_eq!(did(close).await, Does::Closes, "{state}");
+        for (target, class) in [
+            (Target::CloseLook, ESC),
+            (Target::DownloadLooked, KeyClass::D),
+        ] {
+            let does = did(Input::Click(target)).await;
+            assert_eq!(does, look_row(class, state), "{state} {target:?}");
+        }
+        // One whose press was too early.
+        let read_on = Input::Click(Target::ReadOn);
+        assert_eq!(did(read_on).await, Does::Nothing, "{state}");
         let (pane, wheel) = (Pane::Results, Wheel::Down(1));
         for (name, input) in [
             ("press", Input::Press(PressOn::Elsewhere)),
@@ -442,9 +512,19 @@ async fn look_table_is_exhaustive() {
 
         let hints = status::current_hints(h.app());
         let words: Vec<&str> = hints.iter().map(|hint| hint.words).collect();
+        let offered = status::offer_hints(h.app());
+        for class in [READ_ON, KeyClass::D] {
+            let is_named = offered.iter().any(|hint| match class {
+                READ_ON => hint.short.starts_with("Ctrl-R: "),
+                _ => hint.to_string() == "d: download",
+            });
+            let does = look_row(class, state) != Does::Nothing;
+            assert_eq!(is_named, does, "{state} {offered:?}");
+        }
         let want = match state {
             "fetching" => "Esc: stop",
-            "text" | "list" | "growing list" => "↑↓ PgUp PgDn: scroll · Esc: back",
+            "asked list" => "↑↓ PgUp PgDn: scroll · Esc: stop",
+            "text" | "list" | "growing list" | "cut list" => "↑↓ PgUp PgDn: scroll · Esc: back",
             _ => "Esc: back",
         };
         assert_eq!(words.join(" · "), want);
@@ -572,6 +652,28 @@ async fn every_way_out_of_a_preview_stops_it() {
         );
     }
 
+    // Nor while what was asked for is read, of each kind, whatever stops it.
+    for is_image in [false, true] {
+        for stop in [
+            Some(press(ESC)),
+            Some(Input::Click(Target::CloseLook)),
+            None,
+        ] {
+            let mut h = asked_for(is_image).await;
+            let sent = h.fixture().s3.objects.sent();
+            let closes = stop.is_none();
+            match stop {
+                Some(stop) => drop(h.feed(stop)),
+                None => h.driver_mut().close().await,
+            }
+            h.fixture().s3.objects.release.notify_waiters();
+            h.pass(SENT).await;
+            assert_eq!(h.driver().runs().len(), 0, "{is_image}");
+            assert_eq!(h.fixture().s3.objects.sent(), sent, "{is_image}");
+            assert!(closes || !h.app().look().unwrap().is_asked());
+        }
+    }
+
     // The driver waits for one that is slow to end, closed before or not.
     for closed_before in [false, true] {
         let mut h = listed().await;
@@ -691,7 +793,7 @@ async fn a_preview_whose_task_panics_says_so() {
     assert!(says.ends_with("\ns3glob failed while reading it"), "{says}");
 
     // A decoder that does is no different, and another can run after it.
-    let mut h = listed_with(Arc::new(|_, _| {
+    let mut h = listed_with(Arc::new(|_, _, _| {
         panic!("a decode panicked, as the test asked")
     }))
     .await;
@@ -701,4 +803,283 @@ async fn a_preview_whose_task_panics_says_so() {
         assert_eq!(h.look_says(), Some(says.clone()));
         h.feed(press(ESC));
     }
+}
+
+/// A preview of "d/a" that reads on because it was asked to: a tar, whose list shows
+/// already, or an image. 200 kB of it have come, and the rest does when it is let go.
+async fn asked_for(is_image: bool) -> Harness<FakeKeyspace> {
+    let mut h = offered(is_image).await;
+    h.pass(DOUBLE_CLICK).await;
+    h.holds("d/a", kept(is_image, 200_000, Then::Waits));
+    h.feed(press(READ_ON));
+    h.step_until(|h| h.look_says().unwrap().contains("reading: 200 kB of "))
+        .await;
+    h
+}
+
+/// What [`offered`] is of, of which only the first `at` bytes come.
+fn kept(is_image: bool, at: usize, then: Then) -> Reply {
+    let bytes = if is_image {
+        [GIF, &vec![1; 300_000]].concat()
+    } else {
+        tar_of(200)
+    };
+    let etag = "e1";
+    Reply::StopsAt {
+        bytes,
+        etag,
+        at,
+        then,
+    }
+}
+
+/// A preview of "d/a" that offers to read on: a tar, whose list was cut, or an image.
+async fn offered(is_image: bool) -> Harness<FakeKeyspace> {
+    let mut h = listed_with(decode_of("too many pixels").unwrap()).await;
+    h.mark("d/b").await;
+    let at = if is_image { usize::MAX } else { 100_000 };
+    h.holds("d/a", kept(is_image, at, Then::Breaks));
+    h.look_at("d/a").await;
+    h.step_until(|h| offers(h.app().look().unwrap()).read_on.is_some())
+        .await;
+    h
+}
+
+/// The invariant's name in ARCHITECTURE.md.
+#[tokio::test(start_paused = true)]
+async fn only_ctrl_r_and_a_late_click_read_on() {
+    let cut = async || {
+        let h = listed().await;
+        h.holds("d/a", cut_tar(100_000, Then::Breaks));
+        h
+    };
+    let click = |h: &mut Harness<_>| {
+        h.feed(Input::Press(PressOn::ReadOn));
+        h.feed(Input::Click(Target::ReadOn));
+    };
+
+    // Ctrl-L that is held over the opening, then what is typed for a glob, and a paste.
+    let mut h = cut().await;
+    h.look_at("d/a").await;
+    for held in [Held::Yes, Held::Unknown] {
+        for _ in 0..20 {
+            h.feed(key(LOOK, held));
+            h.pass(Duration::from_millis(30)).await;
+        }
+    }
+    let (gets, says) = (h.gets(), h.look_says());
+    assert!(!offers(h.app().look().unwrap()).read_on.is_none());
+    for c in "list*/{a,r}?[0-9] ".chars().filter(|c| *c != 'd') {
+        h.feed(Input::Key {
+            key: Key::new(KeyCode::Char(c), Modifiers::NONE),
+            held: Held::Unknown,
+            selected: Selected::Nothing,
+        });
+    }
+    h.feed(Input::Paste("\u{12}r\u{12}".to_owned()));
+    h.pass(SENT).await;
+    assert_eq!((h.gets(), h.look_says()), (gets, says));
+
+    // A click where the offer has just appeared, and each of a double one.
+    let mut h = cut().await;
+    h.look_at("d/a").await;
+    h.step_until(|h| offers(h.app().look().unwrap()).read_on.is_some())
+        .await;
+    let gets = h.gets();
+    for wait in [0, 200, 250] {
+        h.pass(Duration::from_millis(wait)).await;
+        click(&mut h);
+        h.pass(SENT).await;
+        assert_eq!(h.gets(), gets, "{wait}");
+    }
+    h.pass(DOUBLE_CLICK).await;
+    // A click whose press was on nothing.
+    h.feed(Input::Click(Target::ReadOn));
+    h.pass(SENT).await;
+    assert_eq!(h.gets(), gets);
+    h.holds("d/a", cut_tar(200_000, Then::Waits));
+    click(&mut h);
+    h.pass(SENT).await;
+    assert_eq!(h.gets(), gets + 1);
+    let last = h.fixture().s3.objects.gets().pop().unwrap();
+    assert_eq!(last.etag.as_deref(), Some("e1"));
+    assert_eq!(last.range, Some(format!("bytes=0-{}", TAR - 1)));
+
+    // The key does so at once, and its repeats nothing.
+    let mut h = cut().await;
+    h.look_at("d/a").await;
+    h.step_until(|h| offers(h.app().look().unwrap()).read_on.is_some())
+        .await;
+    let gets = h.gets();
+    h.feed(press(READ_ON));
+    for _ in 0..20 {
+        h.pass(Duration::from_millis(30)).await;
+        h.feed(key(READ_ON, Held::Unknown));
+    }
+    // It broke off again meanwhile, and offers the same.
+    assert!(offers(h.app().look().unwrap()).read_on.is_some());
+    assert_eq!(h.gets(), gets + 1);
+}
+
+/// The invariant's name in ARCHITECTURE.md: V21 and V24.
+#[tokio::test(start_paused = true)]
+async fn esc_stops_then_closes() {
+    let ms = Duration::from_millis;
+    for is_image in [false, true] {
+        for held in [Held::Yes, Held::Unknown] {
+            for first in [200, 700] {
+                let mut h = asked_for(is_image).await;
+                let case = format!("{is_image} {held:?} {first}");
+                h.feed(key(ESC, if held == Held::Yes { Held::No } else { held }));
+                let says = h.look_says().unwrap();
+                let words = if is_image {
+                    "a GIF image: too large to decode: 1 × 1 pixels"
+                } else {
+                    "tar · the first 130 files, from the first 200 kB: stopped"
+                };
+                assert!(says.contains(words), "{case}: {says}");
+                assert!(offers(h.app().look().unwrap()).read_on.is_some());
+                h.pass(ms(first)).await;
+                for _ in 0..40 {
+                    h.feed(key(ESC, held));
+                    h.pass(ms(30)).await;
+                }
+                assert_eq!(h.look_says(), Some(says), "{case}");
+                assert_eq!((h.asked(), h.marks()), (None, 1), "{case}");
+                h.pass(ms(200)).await;
+                h.feed(key(ESC, if held == Held::Yes { Held::No } else { held }));
+                assert!(h.app().look().is_none(), "{case}");
+                assert_eq!((h.asked(), h.marks()), (None, 1), "{case}");
+            }
+        }
+
+        // It ends by itself just before somebody stops it.
+        for held in [Some(Held::No), Some(Held::Unknown), None] {
+            let mut h = asked_for(is_image).await;
+            h.fixture().s3.objects.release.notify_waiters();
+            h.step_until(|h| !h.app().look().unwrap().is_asked()).await;
+            let stop = || held.map_or(Input::Click(Target::CloseLook), |held| key(ESC, held));
+            for wait in [0, 300, 499] {
+                h.pass(ms(wait)).await;
+                h.feed(stop());
+                assert!(h.app().look().is_some(), "{is_image} {held:?} {wait}");
+            }
+            h.pass(ms(200)).await;
+            h.feed(stop());
+            assert!(h.app().look().is_none(), "{is_image} {held:?}");
+        }
+    }
+}
+
+/// The invariant's name in ARCHITECTURE.md.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_breaks_off_keeps_the_list() {
+    let refuses = Reply::Refuses {
+        status: 403,
+        says: Some(("AccessDenied", "Not you")),
+    };
+    for is_image in [false, true] {
+        for (reply, words) in [
+            (kept(is_image, 100_000, Then::Breaks), "bytes were received"),
+            (refuses.clone(), "AccessDenied: Not you"),
+        ] {
+            let mut h = offered(is_image).await;
+            let look = h.app().look().unwrap();
+            let (offer, shown) = (offers(look), look.entries().cloned());
+            h.holds("d/a", reply);
+            h.feed(press(READ_ON));
+            while h.app().look().unwrap().is_asked() {
+                h.step().await;
+            }
+            let look = h.app().look().unwrap();
+            let says = said(look);
+            assert_eq!(look.entries().cloned(), shown);
+            assert!(!is_image || says.contains("1 × 1 pixels"), "{says}");
+            assert!(says.contains(words), "{says}");
+            assert_eq!(offers(look), offer, "{says}");
+        }
+    }
+}
+
+/// The invariant's name in ARCHITECTURE.md: V25 and V26.
+#[tokio::test(start_paused = true)]
+async fn the_sheet_is_of_the_file_looked_at() {
+    let paths = [
+        ("from first glob", "out/b.zip"),
+        ("absolute", "out/d/sub/b.zip"),
+        ("shortest", "out/b.zip"),
+    ];
+    for from_marks in [false, true] {
+        for by_key in [false, true] {
+            let mut h = Harness::listing(&["d/sub/a", "d/sub/b.zip", "e/x"], "d/sub/*").await;
+            h.focus_on(Focus::Results).await;
+            h.holds("d/sub/b.zip", bytes(b"PK\x03\x04"));
+            if from_marks {
+                h.mark("d/sub/b.zip").await;
+                h.search("e/*").await;
+                h.show_marked().await;
+            } else {
+                // It is searched for once the preview is open.
+                h.focus_on(Focus::Pattern).await;
+                h.type_text("zz").await;
+            }
+            if from_marks {
+                h.feed(press(LOOK));
+                h.looked().await;
+            } else {
+                h.look_at("d/sub/b.zip").await;
+            }
+            h.step_until(|h| !h.app().view().typing()).await;
+            h.feed(if by_key {
+                press(KeyClass::D)
+            } else {
+                Input::Click(Target::DownloadLooked)
+            });
+            assert!(h.app().look().is_none());
+            let requests = h.gets();
+            h.feed(press(KeyClass::Down));
+            h.type_text("out").await;
+            h.feed(press(KeyClass::Down));
+            for (words, path) in paths {
+                let (sheet, view) = (h.app().sheet().unwrap(), h.app().view());
+                assert_eq!(sheet::what_words(sheet, view), "d/sub/b.zip");
+                assert_eq!(sheet.paths_words(), words);
+                let plan = sheet::plan(sheet, view).unwrap();
+                assert_eq!(plan.total().objects, 1);
+                let lines = plan.preview(5).lines;
+                assert_eq!(lines, [sheet::PreviewLine::Path(path.to_owned())]);
+                h.feed(press(KeyClass::Right));
+            }
+            assert_eq!(h.gets(), requests);
+
+            // Without a directory it can't, and Esc is back to the results.
+            h.feed(press(KeyClass::Up));
+            for _ in 0..3 {
+                h.feed(press(KeyClass::Backspace));
+            }
+            let sheet = h.app().sheet().unwrap();
+            let refused = sheet::plan(sheet, h.app().view()).unwrap_err();
+            assert_eq!(refused, sheet::StartRefusal::NoDestination);
+            h.feed(press(ESC));
+            assert!(h.app().sheet().is_none() && h.app().look().is_none());
+            assert_eq!(h.app().focus(), Focus::Results);
+        }
+    }
+
+    // What starts is the one file, under the glob that found it.
+    let dir = TempDir::new().unwrap();
+    let mut h = Harness::sheet_on(&["d/a", "d/whole-1"], "d/*", dir.path()).await;
+    h.feed(press(ESC));
+    h.holds("d/whole-1", bytes(b"PK\x03\x04"));
+    h.look_at("d/whole-1").await;
+    h.feed(press(KeyClass::D));
+    h.feed(press(KeyClass::Enter));
+    assert_eq!(h.app().focus(), Focus::History);
+    let [download] = h.app().view().downloads() else {
+        panic!("not one download");
+    };
+    assert_eq!(
+        *download.of(),
+        crate::app::downloads::DownloadOf::Glob("d/*".to_owned())
+    );
 }

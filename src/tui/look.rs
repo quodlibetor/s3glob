@@ -10,14 +10,19 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 
 use super::line_view::{Columns, columns};
 use super::render::{at_right_end, inside, wrapped};
+use s3glob::app::driver::Target;
 use s3glob::app::look::{self, Look, Place, Row, Trouble, Wrapped};
 use s3glob::app::scroll::{Move, Wheel};
+use s3glob::app::state::App;
 use s3glob::app::status;
 
-/// Closes the preview, in its top border.
-const CLOSE: &str = " Close: Esc ";
-/// The columns that the key has at the least beside [`CLOSE`], its spaces too.
+/// The columns that the key has at the least beside [`close_words`], its spaces too.
 const LEAST_KEY: usize = 6;
+
+/// The words in the bottom border that open the sheet for the file.
+const DOWNLOAD: &str = " Download: d ";
+/// How much of the border stays at the right of what is offered.
+const BESIDE_OFFERS: u16 = 2;
 
 /// The columns of an entry's date, and of its size.
 const DATE: usize = 20;
@@ -157,14 +162,79 @@ fn entry(row: &Row, width: usize) -> String {
     before + &status::last_lines(name, &Columns, room, 1).concat()
 }
 
-/// Where [`CLOSE`] is, of a preview in `area`: nowhere on a terminal so narrow that
-/// the key has no room beside it.
-fn close_in(area: Rect) -> Option<Rect> {
-    at_right_end(CLOSE, area, LEAST_KEY)
+/// What Esc does, in the top border.
+fn close_words(open: &Look) -> &'static str {
+    if open.is_asked() {
+        " Stop: Esc "
+    } else {
+        " Close: Esc "
+    }
 }
 
-pub(crate) fn close_at(area: Rect, at: Position) -> bool {
-    close_in(area).is_some_and(|close| close.contains(at))
+/// Where [`close_words`] are, of a preview in `area`: nowhere on a terminal so narrow
+/// that the key has no room beside them.
+fn close_in(open: &Look, area: Rect) -> Option<Rect> {
+    at_right_end(close_words(open), area, LEAST_KEY)
+}
+
+/// What the preview `open` in `area` offers, in its bottom border: the words, where they
+/// are, and what a click on them is. Reading on gives way first where they have no room
+/// beside each other and `beside` columns: the keys work all the same.
+fn offers_in(open: &Look, area: Rect, beside: usize) -> Vec<(String, Rect, Target)> {
+    let look::Offers { read_on, download } = look::offers(open);
+    let read_on = read_on.map(|what| (format!(" {what}: Ctrl-R "), Target::ReadOn));
+    let download = download.then(|| (DOWNLOAD.to_owned(), Target::DownloadLooked));
+    let Some(mut border) = area.rows().next_back() else {
+        return Vec::new();
+    };
+    border.width = border.width.saturating_sub(BESIDE_OFFERS);
+    let mut offered = Vec::new();
+    for (words, target) in download.into_iter().chain(read_on) {
+        // A bit of the border stays, to tell each from what is beside it.
+        let Some(place) = at_right_end(&words, border, beside + 1) else {
+            break;
+        };
+        border.width = place.x.saturating_sub(border.x);
+        offered.push((words, place, target));
+    }
+    offered
+}
+
+/// The hints for what `open` in `area` offers and has no room for in its border: with
+/// their sizes where `width` columns have room for these and `others` too.
+pub(crate) fn hints(
+    app: &App,
+    open: &Look,
+    area: Rect,
+    beside: usize,
+    others: usize,
+    width: usize,
+) -> Vec<String> {
+    let named = offers_in(open, area, beside);
+    let mut hints = status::offer_hints(app);
+    hints.retain(|hint| !named.iter().any(|(_, _, target)| *target == hint.target));
+    let full: Vec<String> = hints.iter().map(ToString::to_string).collect();
+    let taken: usize = full
+        .iter()
+        .map(|hint| columns(hint) + columns(status::SEPARATOR))
+        .sum();
+    if taken + others <= width {
+        full
+    } else {
+        hints.iter().map(|hint| hint.short.to_owned()).collect()
+    }
+}
+
+/// Which control of the preview in `area` is at `at`. `beside` is what
+/// [`offers_in`] says.
+pub(crate) fn control_at(open: &Look, area: Rect, beside: usize, at: Position) -> Option<Target> {
+    if close_in(open, area).is_some_and(|close| close.contains(at)) {
+        return Some(Target::CloseLook);
+    }
+    let mut offered = offers_in(open, area, beside).into_iter();
+    offered
+        .find(|(_, place, _)| place.contains(at))
+        .map(|(_, _, target)| target)
 }
 
 /// The lines above a preview's text or list: what is said of the file, why there is not
@@ -191,15 +261,17 @@ fn above(open: &Look, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// Draw `open` in `area`, in `block`, with its text as far as it is `scrolled`.
+/// Draw `open` in `area`, in `block`, with its text as far as it is `scrolled`. The
+/// block has `beside` columns of its own in the bottom border.
 pub(crate) fn draw(
     frame: &mut Frame,
     open: &Look,
     scrolled: Option<&Scrolled>,
     block: Block,
+    beside: usize,
     area: Rect,
 ) {
-    let close = close_in(area);
+    let close = close_in(open, area);
     let taken = close.map_or(0, |close| usize::from(close.width));
     // Inside the corners, with a space on either side.
     let room = usize::from(area.width).saturating_sub(taken + 4);
@@ -214,6 +286,9 @@ pub(crate) fn draw(
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(lines).block(block), area);
     if let Some(close) = close {
-        frame.render_widget(CLOSE, close);
+        frame.render_widget(close_words(open), close);
+    }
+    for (words, place, _) in offers_in(open, area, beside) {
+        frame.render_widget(words, place);
     }
 }

@@ -315,8 +315,8 @@ fn offer_row(opener: Opener, show: ResultsShow, holds: BoxHolds, made: Made) -> 
     }
 }
 
-fn choices_row(about: About, listing: Listing, made: Made) -> Vec<What> {
-    if about == About::Marked {
+fn choices_row(about: &About, listing: Listing, made: Made) -> Vec<What> {
+    if *about == About::Marked {
         return vec![What::Marked];
     }
     let mut choices = vec![What::Matched];
@@ -348,8 +348,8 @@ async fn the_sheet_offers_what_the_person_is_working_on() {
                     let offer = sheet::offer(opener, show, "a/*", holds, &marks);
                     assert_eq!(offer, offer_row(opener, show, holds, made), "{case}");
                     for listing in [Listing::Yes, Listing::No] {
-                        let choices = sheet::choices(offer.about, listing, &marks);
-                        assert_eq!(choices, choices_row(offer.about, listing, made), "{case}");
+                        let choices = sheet::choices(&offer.about, listing, &marks);
+                        assert_eq!(choices, choices_row(&offer.about, listing, made), "{case}");
                         assert!(choices.contains(&offer.first), "{case}");
                     }
                 }

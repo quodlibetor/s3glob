@@ -268,6 +268,10 @@ impl<S: PageSource> Screen<S> {
     /// Apply a mouse event that is on no answer while a preview is open.
     fn on_look_mouse(&mut self, kind: MouseEventKind, at: Position) -> Flow {
         let area = self.look_area();
+        let app = self.driver.app();
+        let control = app
+            .look()
+            .and_then(|open| look::control_at(open, area, render::marks_columns(app), at));
         let mut turn = |wheel: fn(usize) -> Wheel| {
             if area.contains(at)
                 && let Some(scrolled) = &mut self.scrolled
@@ -276,9 +280,16 @@ impl<S: PageSource> Screen<S> {
             }
         };
         let input = match kind {
-            MouseEventKind::Down(MouseButton::Left) if look::close_at(area, at) => {
-                driver::Input::Click(Target::CloseLook)
-            }
+            MouseEventKind::Down(MouseButton::Left) => match control {
+                Some(control) => {
+                    if control == Target::ReadOn {
+                        // The press alone changes nothing that the loop has to hear of.
+                        self.send(driver::Input::Press(PressOn::ReadOn));
+                    }
+                    driver::Input::Click(control)
+                }
+                None => driver::Input::Other,
+            },
             MouseEventKind::ScrollUp => {
                 turn(Wheel::Up);
                 driver::Input::Other
@@ -287,7 +298,7 @@ impl<S: PageSource> Screen<S> {
                 turn(Wheel::Down);
                 driver::Input::Other
             }
-            MouseEventKind::Down(_)
+            MouseEventKind::Down(MouseButton::Right | MouseButton::Middle)
             | MouseEventKind::Drag(_)
             | MouseEventKind::Up(_)
             | MouseEventKind::Moved

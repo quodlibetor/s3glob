@@ -1566,6 +1566,7 @@ fn sheet_row(field: Field, class: KeyClass, startable: bool, choices: &[What]) -
             | K::PageDown
             | K::CtrlO
             | K::CtrlL
+            | K::CtrlR
             | K::CtrlChar
             | K::AltChar
             | K::SuperChar
@@ -1576,10 +1577,11 @@ fn sheet_row(field: Field, class: KeyClass, startable: bool, choices: &[What]) -
 
 /// Some lists What can have; `the_sheet_offers_what_the_person_is_working_on`
 /// says when it has which.
-const CHOICES: [&[What]; 3] = [
+const CHOICES: [&[What]; 4] = [
     &[What::Matched, What::WithLater, What::Row, What::Marked],
     &[What::Matched, What::Row],
     &[What::Marked],
+    &[What::File],
 ];
 
 #[tokio::test(start_paused = true)]

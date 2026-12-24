@@ -7543,7 +7543,7 @@ that names the wrong control for what is shown, fails. The words, with
 | `History`, the selected entry off screen | "↑↓ j k: move" · "Enter r d x: show selected entry" · "←: results" ⇒ `Results` · "q quit" |
 | `History`, no live download on the selected entry | "↑↓ j k: move" · "Enter: recall" · "r: rerun" · "d: download" · "←: results" ⇒ `Results` · "q quit" |
 | `History`, a live one | "↑↓ j k: move" · "Enter: recall" · "r: rerun" · "x: cancel download" · "q quit" |
-| a preview | "↑↓ PgUp PgDn: scroll", only over text or a list · "Esc: back", or "Esc: stop" while it fetches or does what was asked for (V21). What it offers is in its border, by key and size |
+| a preview | "↑↓ PgUp PgDn: scroll", only over text or a list · "Esc: back", or "Esc: stop" while it fetches or does what was asked for (V21). What it offers is in the TUI's border, by key and size. What has no room there comes first here (`tui::look::hints`), without its size where that would leave no room for the rest: "Ctrl-R: list all" · "d: download". The window has all of it here, with the sizes. Both are `status::offer_hints` |
 | the sheet, by field | "Enter: download", only when the plan is `Ok` · "↑↓: field" · "← →: change", except in To and in What with one choice · "type: new glob", except in To · "Esc: back" |
 
 The history's words depend on the selected entry and whether it has a live
@@ -10501,21 +10501,18 @@ often has no time zone, and is then shown without the `Z`.
 
 #### Past the limits, when asked
 
-**Where a limit cut something off, the preview offers to go on, and to download the file.** Never by
-itself, and the size is said before. `look::offers(&Look) -> Offers { read_on: Option<ReadOn>,
+**Where a limit cut something off, the preview offers to go on**, never by itself, and the size is said before.
+**Whatever was found, it offers to download the file**, so `d` does the same over each. `look::offers(&Look) -> Offers { read_on: Option<ReadOn>,
 download: bool }` is the one decider, for the keys, the clicks and what is drawn. While a preview
 fetches or reads, and where it was refused, there are none. Else:
 
 | What shows | Read on | Download |
 | --- | --- | --- |
-| a list: `All` | no | no |
 | a tar: `AtBytes`, `Stopped`, `BrokeOff` | "List all (5.20 GB)": the object's size | yes |
 | a zip: the same, but not `AtBytes` once it was asked for | "List all (86 MB)": its index's length, as measured. Of an index longer than `INDEX_BYTES`, "List more (250 MB)" | yes |
-| a list: any other `Ended`; `NotListed` | no | yes |
-| an image that is `TooLarge` or has `TooManyPixels`, wasn't asked for yet, and is within `ASKED_BYTES` and `ASKED_PIXELS` | "View anyway (42 MB)" | yes |
-| any other `PictureNotShown`, `NoImagesHere` included | no | yes |
-| anything that is `stuck` because it was `Replaced` | no | as above |
-| a text, or anything else | no | no: Esc, then `d` |
+| an image that is `TooLarge` or has `TooManyPixels`, wasn't asked for yet, and is within `ASKED_BYTES`, `ASKED_PIXELS` and `ASKED_DECODED` | "View anyway (42 MB)" | yes |
+| anything that is `stuck` because it was `Replaced` | no | yes |
+| anything else: a text, an empty file, an image, a whole list | no | yes |
 
 | Constant | Value | Bounds | Why this |
 | --- | --- | --- | --- |
@@ -10523,7 +10520,9 @@ fetches or reads, and where it was refused, there are none. Else:
 | `ASKED_DECODED` | 1,000,000,000 | the bytes that it takes once decoded, in place of `PICTURE_DECODED` | the memory of a usual computer |
 | `ASKED_PIXELS` | 200,000,000 | its pixels, in place of `PICTURE_PIXELS` | the largest photograph that a phone takes, 16,320 × 12,240 |
 
-**All of it together is at most about 2.5 GB**, for as long as the decode runs: a progressive JPEG in four colours has 256 MB
+**All of it together is at most about 2.8 GB**, for as long as a decode runs: up to 256 MB of it is the file
+of another image, which was read and waits for the one decode to end; the preview that it was for may be closed. The rest is
+the decode's, about 2.5 GB: a progressive JPEG in four colours has 256 MB
 of file, 600 MB of pixels, and 1.6 GB of its decoder's own, 2 bytes for each colour of each pixel.
 In three colours, from 58 MB, it took 1.9 GB and 3 s; a usual JPEG of as many pixels 0.7 GB and 1 s.
 
@@ -10575,7 +10574,7 @@ In three colours, from 58 MB, it took 1.9 GB and 3 s; a usual JPEG of as many pi
 
 ```text
 App::over    = Nothing | Sheet(Sheet) | Look(Look)         what covers the lists: one thing, by type
-Look         = { key: String, listed: Option<S3Object>, state: LookState }      a prefix has no `listed`
+Look         = { key: String, listed: Option<Mark>, state: LookState }          the file, and the glob that found it; a prefix has none
 LookState    = Fetching { run: Run, first: oneshot::Receiver<First> } | Reading(Reading) | Found(Found) | Refused(LookRefusal)
 Run          = RunControl, cancelled when it is dropped
 First        = Found(Found) | GoesOn(Found, mpsc::Receiver<More>) | Refused(LookRefusal)     what it is. Only an archive goes on
@@ -10594,7 +10593,7 @@ ArchiveOf    = Zip { index: u64, says: u64 } | Tar | TarGz     how long its inde
 ArchiveKind  = Zip | Tar | TarGz
 Entry        = { name, what: File(size) | Folder | Link | Special, modified: Option<Utc | Local> }     private but for `Entries`' ways out
 Picture      = { width, height, pixels: Vec<u8> }          at most PICTURE_SIDE a side
-NotShown     = NoImagesHere | TooLarge | TooManyPixels { width, height } | Broken
+NotShown     = NoImagesHere | TooLarge | TooManyPixels { width, height, decoded } | Broken
 Decode       = Fn(Format, &[u8], &Limits) -> Result<Picture, NotShown>
 Config      += decode: Option<Decode>                      the window's `picture::decode`, by `showing_images`; the TUI has none
 Input       += Looked(First | More) | Press(PressOn::ReadOn)
@@ -10679,7 +10678,7 @@ of the text.
 
 | | While a preview is open |
 | --- | --- |
-| The download sheet | can't be open too (`Over`). `d` opens it in the preview's place where Download is offered; else Esc, then `d` or Space, with the row still selected |
+| The download sheet | can't be open too (`Over`). `d` opens it in the preview's place, for the file; Esc, then `d` or Space, for the search, with the row still selected |
 | Marks | stay. Their count is on the preview's bottom border in the TUI and at the right of its title in the window, as on the sheet's |
 | The status block | goes on: the query, the progress of a download, a question. Its hints are the preview's |
 | Back | does nothing, and nor does Ctrl-O, as with the sheet. The TUI doesn't draw it, and the window dims it, and Download, under the cover |
@@ -10699,7 +10698,7 @@ shows the right rows up to the last, in under 1 ms a frame. Its place is an `f32
 there a touchpad moved very slowly, by a pixel an event or less, moves nothing; the wheel, the scrollbar and the keys do. It has no
 selection, sorting or menu, and `Preview::scroll` moves it, as the text. What is offered are two `Button`s in the heading's
 row, away from Close and from where Preview was; Close reads "Stop" while what was asked for is read, in the same place. In the TUI a list's row is one line, whose name loses its start, marked `…`,
-when it is too long, and the offers are words in the bottom border; where they have no room the keys work all the same.
+when it is too long, and the offers are words in the bottom border; where one has no room there it is in the key hints.
 
 When it closes, nothing holds the
 image any more, and gpui takes one that nothing holds out of the graphics memory. `Wires::uncovered`
@@ -10744,7 +10743,7 @@ be read, and S3 knows.
 | Which limits hold | `look::Limits`, made by `fetch` of whether it was asked for, and handed to the listers and to `Decode` |
 | Whether an answer is of the same version | `Version`'s equality |
 | Whether Esc or Close closes it yet | `Look::may_close` |
-| What is offered beside what shows, and with which size | `look::offers` |
+| What is offered beside what shows, and with which size | `look::offers`; its table is `what_is_offered_goes_by_what_shows` |
 | What is in a zip, and where to read next | `look::zip::list` |
 | What is in a tar, and when to stop | `look::tar::Lister` |
 | Why it can't be shown | `look::refusal`; worded by `look::refusal_words` |
@@ -10767,20 +10766,20 @@ be read, and S3 knows.
 | No raw byte of a file reaches a terminal or the window | type: `Passage`'s text is private. `prop_a_passage_is_drawn_whole_and_safe`: over arbitrary bytes, tabs, tag characters and long runs of accents, and widths from the widest symbol up: every symbol is visible and of at most `SYMBOL_CHARS`, no row is wider than the room, and each symbol is in one row, in order. In less room each row has one symbol. The unwrapped text has the same symbols |
 | The window's text takes no key and no edit | `the_text_takes_no_key_and_no_edit`: after a press in it, letters, the keys of edits, of the clipboard and of the library's search, a middle and a right click |
 | A small gzip can't become a large text, and a part is never shown as the whole | `a_gzip_is_unpacked_no_further_than_it_says`: tens of MB of zeros in 64 kB; two members; an empty first one; one cut by the range; one damaged in the middle, and one at its start |
-| An image's sides, pixels and lengths of chunks are checked before room is made by them, and what is kept is at most 2,048 pixels a side. A decode's peak is only as small as *Hostile content* says | `a_hostile_image_is_refused_or_small`, by refusal or by the peak of what is allocated: a PNG of 7,000 × 7,000 with 16 bits a channel, one of 50,000,000 × 1, for each format a header of 60,000 × 60,000, a GIF of thousands of frames, a GIF and a WebP whose frame is larger than they say, a WebP whose chunk says it is longer than the file, and a cut file. `a_preview_whose_task_panics_says_so` has a decoder that panics |
+| An image's sides, pixels and lengths of chunks are checked before room is made by them, and what is kept is at most 2,048 pixels a side. A decode's peak is only as small as *Hostile content* says | `a_hostile_image_is_refused_or_small`, by refusal or by the peak of what is allocated: a PNG of 7,000 × 7,000 with 16 bits a channel, one of 50,000,000 × 1, for each format a header of 60,000 × 60,000, a GIF of thousands of frames, a GIF and a WebP whose frame is larger than they say, a WebP whose chunk says it is longer than the file, and a cut file. `an_image_that_was_asked_for_may_be_larger` decodes a PNG of just over 50 megapixels with the asked limits, and has headers of just over 200 megapixels and 1 GB refused. `a_preview_whose_task_panics_says_so` has a decoder that panics |
 | Only `picture::decode` decodes, and gpui's image element is given only its pixels | clippy `disallowed-methods` and `disallowed-types`, for the ways that *Hostile content* names. A codec's own decoder and a widget that takes an image's source are left to the review |
 | Each answer of S3's has its words | `every_look_refusal_has_words`, through `FakeS3`, at 80 columns |
-| Every state decides every event | `look_table_is_exhaustive`: `LookState` with each `Got` × `KeyClass` × the click targets × a question up or not, through exhaustive `match`es; and each hint names a key that does something |
+| Every state decides every event | `look_table_is_exhaustive`: `LookState` with each `Got` × `KeyClass` × the click targets × a question up or not, through exhaustive `match`es; and each hint names a key that does something. `the_hints_name_what_a_preview_offers` is the window's: its hints name Ctrl-R and `d` exactly while they do something. In a narrow terminal `the_borders_words_never_overlap` has each offer in the border or in the hints at every width that has room, and `what_a_narrow_border_leaves_out_is_in_the_hints` the words |
 | A preview is of the file it was opened on, whatever the rows do | `new_rows_leave_the_preview_alone`: another query's rows, an emptied list and a tick while it is open |
-| A list that isn't whole says so | `every_cut_list_says_so`: each `Ended`, by an archive that ends so. `the_list_is_what_tar_and_zip_say`: against the fixed archives that `look/archives/make.py` makes, by GNU tar in each of its formats and by Info-ZIP, with their own listings beside them; the pax sparse files that `tar-core` misreads among them, `hand-sparse-size.tar` and `gnutar-pax-9GiB-sparse.tar`, which say `CantFollow`; and by libarchive, busybox, Python, Go and `git archive`, with dates before 1970 and the header of a file of more than 8 GB |
+| A list that isn't whole says so | `every_cut_list_says_so`: each `Ended`, by an archive that ends so, and `Stopped` by `esc_stops_then_closes`. `the_list_is_what_tar_and_zip_say`: against the fixed archives that `look/archives/make.py` makes, by GNU tar in each of its formats and by Info-ZIP, with their own listings beside them; the pax sparse files that `tar-core` misreads among them, `hand-sparse-size.tar` and `gnutar-pax-9GiB-sparse.tar`, which say `CantFollow`; and by libarchive, busybox, Python, Go and `git archive`, with dates before 1970 and the header of a file of more than 8 GB |
 | A small archive can't take much memory, or go on without end | `a_hostile_archive_costs_little`, by the peak of what is allocated, as for images: a zip whose index lies of its place, size and count, with and without zip64; a comment of false ends; a tar with a pax header, a long name and a global header of 8 GB, with `x` and `g` headers without end, with a sparse map without a line end, one with a long line (`hand-sparse-long-line.tar`) and empty sparse blocks without end, and with a pax `size` that is no number; a gzip bomb; a million entries, and more |
 | A gzip ends where `gzip` has its end, and a damaged one gives what it has | `a_gzip_ends_as_gzip_has_it`: zeros, members, zeros between them, other bytes and a missing trailer. `a_damaged_gzips_list_is_the_same_in_any_pieces`: from one byte at a time to all at once |
-| A zip is read by at most three requests, and at most `LIST_BYTES` of its index unless asked | `a_zip_is_read_from_its_end`: the ranges asked for, of one that is small, one with a comment of 65,535 bytes, one whose index is further off, and one whose index is over the limit; and that the size offered is what is then read beside the tail, also when the index lies about it, or is longer than `INDEX_BYTES` |
+| A zip is read by at most three requests, and at most `LIST_BYTES` of its index unless asked | `a_zip_is_read_from_its_end`: the ranges asked for, of one that is small, one with a comment of 65,535 bytes, one whose index is further off, and one whose index is over the limit; and `an_asked_zip_reads_the_index_that_was_measured`: the size offered is what is then read beside the tail, also when the index lies about it, or is longer than is read of one |
 | An asked read is of what was offered | type: `Version`. `an_asked_read_is_of_what_was_offered`: replaced by a larger tar, and by another kind, for each kind that is offered; with an ETag, without one, and by a server that ignores `If-Match`. It counts the bytes read, which are none of the new one's, and what shows is unchanged |
 | A list only grows | type: `More` has nothing that takes from it. `an_asked_list_goes_on_where_it_was`: the list after an asked read is the one that a single read gives, with each entry once; stopped before it has counted as far, it is unchanged. A list that was stopped just below `ENTRIES`, and one just below `NAMES_BYTES`, end at the same entry when they are read on as when read at once |
 | No raw byte of a name reaches a terminal or the window | type: `Entries`' names are private. `prop_an_entry_is_drawn_safe`: arbitrary bytes, in each format |
 | A click or a held key never reads on by accident | `only_ctrl_r_and_a_late_click_read_on`: Ctrl-L held over the preview's opening, a double click where the offer appears, typed text and a paste, against an S3 that counts bytes |
-| Esc stops a read that was asked for, and the list outlives it | `esc_stops_then_closes`: a tar and an image, with the body held; Esc held, as `Held::Yes` and as `Unknown`, with a first repeat after 200 and after 700 ms; and a read that ends just before Esc or a click on Close, for each `Held`. `a_read_that_breaks_off_keeps_the_list`: a body that breaks off, a silent server, a 403 for the second request |
+| Esc stops a read that was asked for, and the list outlives it | `esc_stops_then_closes`: a tar and an image, with the body held; Esc held, as `Held::Yes` and as `Unknown`, with a first repeat after 200 and after 700 ms; and a read that ends just before Esc or a click on Close, for each `Held`. `a_read_that_breaks_off_keeps_the_list`: a body that breaks off, and a 403 for the second request, of a tar and of an image. A silent server breaks the body off (`a_server_that_falls_silent_is_given_up_on`) |
 | Download gets the file that was looked at | `the_sheet_is_of_the_file_looked_at`: with other rows since, from a search and from the marked list, in each path mode |
 | A closed preview leaves nothing in the window | `a_closed_preview_leaves_nothing_in_the_window`: a text and an image in turn, closed by the key and the button, by weak handles |
 
@@ -11125,7 +11124,7 @@ the pattern (query rows 39 and 40), and M21 and M22, which can close the bucket 
 | M19 | `the_open_sheet_ignores_the_mouse`: every event over the sheet, the history, the text boxes and the button, the wheel included. No focus, scroll, selected row, field or text selection changes, before or after Esc |
 | M23, M24 | `a_click_previews_and_a_click_closes`: each of their cells and none beside it; with the row off screen it only shows the row, and from another focus Preview isn't there |
 | M25, M26 | `an_open_preview_takes_the_wheel_and_nothing_else` |
-| M27 | `only_ctrl_r_and_a_late_click_read_on`, and `the_sheet_is_of_the_file_looked_at` |
+| M27 | `a_click_on_an_offer_takes_it`: each cell of both, and none beside them. When a click is too early, `only_ctrl_r_and_a_late_click_read_on`; which file the sheet is of, `the_sheet_is_of_the_file_looked_at` |
 | M16 | `a_press_on_a_text_box_focuses_it`: the pattern box and the shown limit control, from every focus; the cursors and a half-typed limit are unchanged. With the control hidden, a press on the cells it would take focuses the pattern box, which covers them |
 
 `mouse_table_is_exhaustive` enumerates `MouseEventKind` × where × state

@@ -88,6 +88,17 @@ pub(super) enum Step {
     Listed(Listed),
 }
 
+/// Which parts of a zip can be asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ask {
+    /// None: what is here is all that there will be.
+    No,
+    /// Its index, whose place is what the zip says.
+    Place,
+    /// Its index, which was measured to be so long, whatever the zip says.
+    Index(u64),
+}
+
 pub(super) struct Listed {
     /// How long its index is, as measured.
     pub(super) index: u64,
@@ -98,8 +109,8 @@ pub(super) struct Listed {
 }
 
 /// List the zip that `parts` are of, for a list that has the first `shown` entries.
-/// `may_ask` says whether more parts can be had. It may take a while.
-pub(super) fn list(parts: &Parts, limits: &Limits, shown: usize, may_ask: bool) -> Step {
+/// It may take a while.
+pub(super) fn list(parts: &Parts, limits: &Limits, shown: usize, ask: Ask) -> Step {
     let mut buffer = vec![0; BUFFER];
     let lowest = parts.size.saturating_sub(END_BYTES);
     let mut end = parts.size;
@@ -114,10 +125,14 @@ pub(super) fn list(parts: &Parts, limits: &Limits, shown: usize, may_ask: bool) 
             Ok(archive) => Some(archive.eocd_offset()),
             Err((_, e)) => e.eocd_offset(),
         };
-        if may_ask && let Some(missed) = parts.missed.get() {
-            let start = place.and_then(|place| index_before(parts, place));
-            let start = start.unwrap_or(missed);
-            if parts.from(start).is_none() {
+        if let Some(missed) = parts.missed.get() {
+            let start = match (ask, place) {
+                (Ask::No, _) => None,
+                (Ask::Index(length), Some(place)) => Some(place.saturating_sub(length)),
+                (Ask::Place, Some(place)) => Some(index_before(parts, place).unwrap_or(missed)),
+                (Ask::Place | Ask::Index(_), None) => Some(missed),
+            };
+            if let Some(start) = start.filter(|&start| parts.from(start).is_none()) {
                 let end = place.filter(|&place| place > start);
                 return Step::Ask(start..end.unwrap_or(parts.size));
             }

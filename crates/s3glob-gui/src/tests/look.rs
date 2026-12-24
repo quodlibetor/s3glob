@@ -6,7 +6,8 @@
 use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, point};
 use image::ImageEncoder as _;
 use s3glob::app::driver::Question;
-use s3glob::app::look::fake::Reply;
+use s3glob::app::look::fake::{Reply, Then, cut_tar};
+use s3glob::app::look::offers;
 use s3glob::app::scroll::Move;
 
 use super::*;
@@ -121,6 +122,39 @@ async fn a_preview_takes_the_place_of_the_lists() {
     }
 }
 
+/// An archive shows no less than its heading, and the hints name each key while it does
+/// something. ARCHITECTURE.md: V21, V22 and V25.
+#[tokio::test(start_paused = true)]
+async fn the_hints_name_what_a_preview_offers() {
+    let mut h = listed().await;
+    let hints = |h: &mut Harness<_>| h.lines().pop().unwrap();
+    h.fixture
+        .s3
+        .objects
+        .put("d/a", cut_tar(100_000, Then::Breaks));
+    h.look_at("d/a").await;
+    h.step_until(|h| offers(h.app().look().unwrap()).read_on.is_some())
+        .await;
+    let shown = h.preview();
+    assert!(shown[2].contains("tar · the first 65 files"), "{shown:?}");
+    let offered = "Ctrl-R: list all (308.22 kB) · d: download · Esc: back";
+    assert!(hints(&mut h).ends_with(offered), "{}", hints(&mut h));
+
+    h.fixture
+        .s3
+        .objects
+        .put("d/a", cut_tar(100_000, Then::Waits));
+    h.strike("ctrl-r");
+    assert_eq!(h.preview()[1], "(Stop)");
+    assert!(hints(&mut h).ends_with("scroll · Esc: stop"));
+    h.click("close-look");
+    assert_eq!(h.preview()[1], "(Close)");
+    assert!(hints(&mut h).ends_with(offered));
+
+    h.strike("d");
+    assert!(h.app().look().is_none() && h.app().sheet().is_some());
+}
+
 /// The rest of a double click on Close is not for what was under it.
 #[tokio::test(start_paused = true)]
 async fn a_double_click_on_close_does_nothing_more() {
@@ -199,7 +233,7 @@ async fn the_text_takes_no_key_and_no_edit() {
         assert_eq!(h.preview(), before, "{stroke}");
     }
     h.act(|cx, _| {
-        cx.simulate_input("typed");
+        cx.simulate_input("type");
         cx.simulate_mouse_down(place(30.), MouseButton::Middle, Modifiers::none());
         cx.simulate_mouse_up(place(30.), MouseButton::Middle, Modifiers::none());
         cx.simulate_mouse_down(place(30.), MouseButton::Right, Modifiers::none());

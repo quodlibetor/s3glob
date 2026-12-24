@@ -102,7 +102,7 @@ pub enum BoxId {
 /// in it.
 pub(crate) enum Over {
     Nothing,
-    Sheet(Sheet),
+    Sheet(Box<Sheet>),
     Look(Box<Look>),
 }
 

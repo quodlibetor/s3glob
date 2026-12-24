@@ -1045,7 +1045,9 @@ fn key_row(
         {
             return (focus, O::Show(Pane::Results));
         }
-        (F::History, K::Enter | K::R | K::D | K::X) if panes.history == HistoryAt::OffScreen => {
+        (F::History, K::Enter | K::R | K::CtrlR | K::D | K::X)
+            if panes.history == HistoryAt::OffScreen =>
+        {
             return (focus, O::Show(Pane::History));
         }
         _ => {}
@@ -1099,6 +1101,7 @@ fn key_row(
             | K::Home
             | K::End
             | K::CtrlChar
+            | K::CtrlR
             | K::AltChar
             | K::SuperChar
             | K::Esc
@@ -1131,6 +1134,7 @@ fn key_row(
             | K::Digit
             | K::ShiftChar
             | K::CtrlChar
+            | K::CtrlR
             | K::AltChar
             | K::Backspace
             | K::Unused,
@@ -1155,6 +1159,7 @@ fn key_row(
             | K::RightNotAtEnd
             | K::CtrlRight
             | K::CtrlChar
+            | K::CtrlR
             | K::AltChar
             | K::Up
             | K::ShiftUp
@@ -1195,7 +1200,7 @@ fn key_row(
             HistoryAt::Marked => (F::Results, O::ShowMarked),
             HistoryAt::OffScreen => unreachable!("{off}"),
         },
-        (F::History, K::R) => match panes.history {
+        (F::History, K::R | K::CtrlR) => match panes.history {
             HistoryAt::Query => (F::History, O::Rerun),
             HistoryAt::Marked => (F::History, O::Nothing),
             HistoryAt::OffScreen => unreachable!("{off}"),
@@ -1217,7 +1222,8 @@ fn key_row(
         }
         // The pattern box takes a printable key only with no modifier but
         // Shift.
-        (F::Results | F::History, K::CtrlChar | K::AltChar)
+        (F::Results, K::CtrlR)
+        | (F::Results | F::History, K::CtrlChar | K::AltChar)
         | (F::History, K::Esc)
         | (F::Results, K::Left | K::LeftNotAtStart | K::CtrlLeft | K::Backspace | K::Unused)
         | (F::History, K::Right | K::RightNotAtEnd | K::CtrlRight | K::Backspace | K::Unused) => {
@@ -1252,6 +1258,7 @@ fn did(focus: Focus, class: KeyClass, panes: Panes, shown: LimitShown, limit_tex
         KeyClass::CtrlC
         | KeyClass::CtrlO
         | KeyClass::CtrlL
+        | KeyClass::CtrlR
         | KeyClass::Tab
         | KeyClass::BackTab
         | KeyClass::RightNotAtEnd
@@ -1504,7 +1511,7 @@ enum Case {
     Tick,
 }
 
-fn key_outcomes() -> [KeyOutcome; 29] {
+fn key_outcomes() -> [KeyOutcome; 31] {
     [
         KeyOutcome::Nothing,
         KeyOutcome::Edited,
@@ -1531,6 +1538,8 @@ fn key_outcomes() -> [KeyOutcome; 29] {
         KeyOutcome::CancelDownloads,
         KeyOutcome::Look,
         KeyOutcome::CloseLook,
+        KeyOutcome::ReadOn,
+        KeyOutcome::OpenSheetForLook,
         KeyOutcome::Scroll(Move::Down),
         KeyOutcome::Leave,
         KeyOutcome::Quit(Quit::Now),
@@ -1562,7 +1571,11 @@ fn key_cases(outcome: KeyOutcome) -> Vec<Case> {
         KeyOutcome::OpenSheetForEntry => vec![Case::EntrySheetNonEmpty, Case::EntrySheetEmpty],
         KeyOutcome::StartDownload(_) => vec![Case::StartDownload],
         KeyOutcome::CancelDownloads => vec![Case::CancelDownloads],
-        KeyOutcome::Look | KeyOutcome::CloseLook | KeyOutcome::Scroll(_) => vec![Case::LookKey],
+        KeyOutcome::Look
+        | KeyOutcome::CloseLook
+        | KeyOutcome::ReadOn
+        | KeyOutcome::OpenSheetForLook
+        | KeyOutcome::Scroll(_) => vec![Case::LookKey],
         KeyOutcome::Leave => vec![Case::Leave, Case::LeaveAsks],
         KeyOutcome::Quit(Quit::Now) => vec![Case::Quit],
         KeyOutcome::Quit(Quit::Ask) => vec![Case::Quit, Case::QuitAsks],

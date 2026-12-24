@@ -11,7 +11,7 @@ use super::driver::{Question, QuitBy};
 use super::key::{Key, KeyCode, Modifiers};
 use super::limit::LimitBox;
 use super::line_edit::{Applied, Keymap, LineBox};
-use super::look::Look;
+use super::look::{Look, offers};
 use super::marks::Marking;
 use super::scroll::Move;
 use super::sheet::{self, Plan, SheetOutcome, StartRefusal, StartRequest, What};
@@ -153,8 +153,12 @@ pub(crate) enum KeyOutcome {
     StartDownload(StartRequest),
     /// Preview the selected row of the results.
     Look,
-    /// Close the preview.
+    /// Close the preview, or stop what was asked for in it.
     CloseLook,
+    /// Read on past the preview's limit. It is offered.
+    ReadOn,
+    /// `d` in the preview: open the sheet for its file. That is offered.
+    OpenSheetForLook,
     /// Move the preview's text.
     Scroll(Move),
     /// `x` in the history: stop the selected entry's downloads.
@@ -196,6 +200,8 @@ impl KeyOutcome {
             | KeyOutcome::OpenSheet
             | KeyOutcome::StartDownload(_)
             | KeyOutcome::CloseLook
+            | KeyOutcome::ReadOn
+            | KeyOutcome::OpenSheetForLook
             | KeyOutcome::Scroll(_)
             | KeyOutcome::Quit(_) => None,
         }
@@ -491,20 +497,41 @@ pub(crate) fn handle_sheet_key(
     outcome
 }
 
-/// What `key` does while `look` is open: V8 to V10 of ARCHITECTURE.md § TUI §
-/// Previewing a file. It leaves the focus where it was.
+/// What `key` does while `look` is open: V8 to V10 and V21 to V26 of ARCHITECTURE.md §
+/// TUI § Previewing a file. It leaves the focus where it was.
 pub(crate) fn handle_look_key(look: &Look, key: Key) -> KeyOutcome {
     if key.is_ctrl_c() {
         return KeyOutcome::Quit(Quit::Now);
     }
+    if key.is_ctrl_r() {
+        return read_on(look);
+    }
     let step = match key.code {
         KeyCode::Esc => return KeyOutcome::CloseLook,
+        KeyCode::Char('d') if key.modifiers == Modifiers::NONE => return look_download(look),
         KeyCode::Char(' ') if key.modifiers.at_most_shift() => Some(Move::PageDown),
         code => selection_move(code),
     };
     match step {
         Some(step) if look.scrolls() => KeyOutcome::Scroll(step),
         Some(_) | None => KeyOutcome::Nothing,
+    }
+}
+
+/// Read on in `look`, by Ctrl-R or a click on what says it.
+pub(super) fn read_on(look: &Look) -> KeyOutcome {
+    match offers(look).read_on {
+        Some(_) => KeyOutcome::ReadOn,
+        None => KeyOutcome::Nothing,
+    }
+}
+
+/// Download the file of `look`, by `d` or a click on what says it.
+pub(super) fn look_download(look: &Look) -> KeyOutcome {
+    if offers(look).download {
+        KeyOutcome::OpenSheetForLook
+    } else {
+        KeyOutcome::Nothing
     }
 }
 
@@ -654,6 +681,7 @@ key_classes!(
     CtrlC,
     CtrlO,
     CtrlL,
+    CtrlR,
     Tab,
     BackTab,
     Right,
@@ -705,6 +733,7 @@ impl KeyClass {
             KeyClass::CtrlC => ctrl(KeyCode::Char('c')),
             KeyClass::CtrlO => ctrl(KeyCode::Char('o')),
             KeyClass::CtrlL => ctrl(KeyCode::Char('l')),
+            KeyClass::CtrlR => ctrl(KeyCode::Char('r')),
             KeyClass::ShiftChar => Key::new(KeyCode::Char('X'), Modifiers::SHIFT),
             KeyClass::CtrlChar => ctrl(KeyCode::Char('x')),
             KeyClass::AltChar => Key::new(KeyCode::Char('x'), Modifiers::ALT),

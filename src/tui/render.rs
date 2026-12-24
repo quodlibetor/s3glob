@@ -391,7 +391,7 @@ pub(crate) fn draw(
     draw_download(frame, app, download);
     if let Some(open) = app.look() {
         let block = results_block(app, true);
-        look::draw(frame, open, scrolled, block, lists);
+        look::draw(frame, open, scrolled, block, marks_columns(app), lists);
     } else {
         match app.sheet() {
             Some(sheet) => draw_sheet(frame, app, sheet, results),
@@ -401,7 +401,15 @@ pub(crate) fn draw(
     }
     // Esc closes the sheet or the preview first.
     let back = app.takes_mouse().then_some(back);
-    draw_status(frame, app, text, now, bottom, back.unwrap_or_default());
+    draw_status(
+        frame,
+        app,
+        text,
+        now,
+        lists,
+        bottom,
+        back.unwrap_or_default(),
+    );
 }
 
 /// A control's frame in the results' place, with the marks counted on its
@@ -417,6 +425,11 @@ fn results_block(app: &App, focused: bool) -> Block<'static> {
 fn marks_title(app: &App) -> Option<String> {
     let words = status::marks_words(app.view().marks().total())?;
     Some(format!(" {words} "))
+}
+
+/// How much of a bottom border the marks' count takes.
+pub(super) fn marks_columns(app: &App) -> usize {
+    marks_title(app).map_or(0, |marks| columns(&marks))
 }
 
 /// The rows, as `ls` shows them, after their marks; dim while they are an
@@ -755,12 +768,13 @@ pub(super) fn wrapped(text: &str, width: usize) -> Vec<String> {
 }
 
 /// The status block, with [`BACK`] in the part `back` of its border, which has
-/// its room before the bucket's words have theirs.
+/// its room before the bucket's words have theirs. A preview is in `lists`.
 fn draw_status(
     frame: &mut Frame,
     app: &App,
     text: TextSelection,
     now: ListedAt,
+    lists: Rect,
     area: Rect,
     back: Rect,
 ) {
@@ -796,6 +810,12 @@ fn draw_status(
         .iter()
         .map(|hint| hint.words)
         .collect::<Vec<_>>()
-        .join(" · ");
-    frame.render_widget(Paragraph::new(hint.dark_gray()), hints);
+        .join(status::SEPARATOR);
+    let mut words = app.look().map_or_else(Vec::new, |open| {
+        let (beside, room) = (marks_columns(app), usize::from(hints.width));
+        look::hints(app, open, lists, beside, columns(&hint), room)
+    });
+    words.extend((!hint.is_empty()).then_some(hint));
+    let words = words.join(status::SEPARATOR);
+    frame.render_widget(Paragraph::new(words.dark_gray()), hints);
 }

@@ -28,7 +28,7 @@ pub enum SetOf {
     Incomplete,
     /// The matches of a listing cancelled or replaced before it ended.
     ListingStopped,
-    /// The one selected row.
+    /// One file: the selected row, or the one that was previewed.
     Row,
     /// The marked files, whatever searches they are from.
     Marked,

@@ -10,6 +10,7 @@
 //! [`refusal_words`] words every refusal, [`set_words`] what the matches are,
 //! and [`destination`] reads the To box.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use super::downloads::{DownloadOf, SetOf};
@@ -17,7 +18,7 @@ use super::driver::{Matched, Outcome, PhaseView, QueryView, Rows, RowsState};
 use super::input::{Hint, KeyClass, ResultsShow, leaves_box};
 use super::key::{Key, KeyCode};
 use super::line_edit::{Applied, Edit, Keymap, LineBox, TextAct, request};
-use super::marks::Marks;
+use super::marks::{Mark, Marks};
 use super::status::parse_error_words;
 use crate::download::{CommonDir, KeyRefusal, local_path, prefix_to_strip};
 use crate::glob_matcher::PrefixResult;
@@ -103,14 +104,18 @@ pub enum What {
     Row,
     /// The marked files.
     Marked,
+    /// The one file that the sheet is about.
+    File,
 }
 
 /// What an open sheet is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum About {
     /// The current query, whose glob is in the pattern box.
     Search,
     Marked,
+    /// The file that was previewed, whatever the rows are by now.
+    File(Mark),
 }
 
 /// How a sheet was asked for.
@@ -133,7 +138,7 @@ pub(crate) enum BoxHolds {
 }
 
 /// What a sheet opens as.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Offer {
     pub(crate) about: About,
     /// What What opens on.
@@ -174,9 +179,10 @@ pub(crate) fn offer(
 }
 
 /// What What can be, in order.
-pub(crate) fn choices(about: About, listing: Listing, marks: &Marks) -> &'static [What] {
-    use What::{Marked, Matched, Row, WithLater};
+pub(crate) fn choices(about: &About, listing: Listing, marks: &Marks) -> &'static [What] {
+    use What::{File, Marked, Matched, Row, WithLater};
     match (about, listing, marks.is_empty()) {
+        (About::File(_), _, _) => &[File],
         (About::Marked, _, _) => &[Marked],
         (About::Search, Listing::Yes, false) => &[Matched, WithLater, Row, Marked],
         (About::Search, Listing::Yes, true) => &[Matched, WithLater, Row],
@@ -247,7 +253,7 @@ impl Sheet {
 
     /// What What can be now.
     pub(crate) fn choices(&self, view: &QueryView) -> &'static [What] {
-        choices(self.about, Listing::of(view), view.marks())
+        choices(&self.about, Listing::of(view), view.marks())
     }
 
     /// What is chosen of `choices`. Later matches stop being one when the
@@ -405,7 +411,7 @@ impl PlannedSet {
         let listing = Listing::of(view);
         match sheet.what(sheet.choices(view)) {
             What::Marked => PlannedSet::Fixed(SetOf::Marked),
-            What::Row => PlannedSet::Fixed(SetOf::Row),
+            What::Row | What::File => PlannedSet::Fixed(SetOf::Row),
             What::WithLater => PlannedSet::Growing,
             What::Matched => PlannedSet::Fixed(match (current_rows(view), listing) {
                 (Some(rows), _) => SetOf::of_rows(rows.state()),
@@ -437,11 +443,11 @@ pub(crate) fn set_words(set: PlannedSet) -> (Option<&'static str>, Option<&'stat
 }
 
 /// The objects a plan takes.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum Objects<'a> {
     /// The objects among these.
     All(&'a [PrefixResult]),
-    One(&'a S3Object),
+    One(Cow<'a, S3Object>),
     /// In the order of their keys.
     Marked(&'a Marks),
 }
@@ -539,9 +545,9 @@ impl Plan<'_> {
     /// Where the first `n` objects go, or why one can't be downloaded.
     fn first_paths(&self, n: usize) -> Vec<Result<PathBuf, KeyRefusal>> {
         let path = |object: &S3Object| local_path(&self.to, &object.key, &self.strip, self.flatten);
-        match self.objects {
+        match &self.objects {
             Objects::All(items) => objects(items).take(n).map(path).collect(),
-            Objects::One(object) => [object].into_iter().take(n).map(path).collect(),
+            Objects::One(object) => [&**object].into_iter().take(n).map(path).collect(),
             Objects::Marked(marks) => marks.objects().take(n).map(path).collect(),
         }
     }
@@ -564,7 +570,7 @@ impl Plan<'_> {
             of,
             objects: match from {
                 Objects::All(items) => objects(items).cloned().collect(),
-                Objects::One(object) => vec![object.clone()],
+                Objects::One(object) => vec![object.into_owned()],
                 Objects::Marked(marks) => marks.objects().cloned().collect(),
             },
             strip,
@@ -675,18 +681,32 @@ pub fn plan<'a>(sheet: &Sheet, view: &'a QueryView) -> Result<Plan<'a>, StartRef
             },
         })
     };
-    // The marks need no query, so nothing that is wrong with it matters.
+    let of_one = |object: &S3Object| {
+        let (mut total, mut common) = (Matched::default(), CommonDir::default());
+        total.add_object(object);
+        common.add(&object.key);
+        (total, common)
+    };
+    // This and the marks need no query, so nothing that is wrong with it matters.
+    if let About::File(Mark { object, source }) = &sheet.about {
+        let (total, common) = of_one(object);
+        let strip = prefix_to_strip(&source.lead, sheet.paths, &common);
+        let of = DownloadOf::Glob(source.glob.clone());
+        // A key may change the sheet while the plan is there.
+        let object = Cow::Owned(object.clone());
+        return finish(of, Objects::One(object), strip, total, 0);
+    }
     if set == PlannedSet::Fixed(SetOf::Marked) {
         let marks = view.marks();
         let lead = marks.lead().ok_or(StartRefusal::NoMarks)?;
         let strip = prefix_to_strip(&lead, sheet.paths, &marks.common());
         let total = marks.total();
-        let elsewhere = match sheet.about {
+        let elsewhere = match &sheet.about {
             About::Search => {
                 let glob = view.phase().pattern().unwrap_or_default();
                 total.objects - marks.made_for(glob)
             }
-            About::Marked => 0,
+            About::Marked | About::File(_) => 0,
         };
         return finish(
             DownloadOf::Marked,
@@ -728,11 +748,8 @@ pub fn plan<'a>(sheet: &Sheet, view: &'a QueryView) -> Result<Plan<'a>, StartRef
             return Err(StartRefusal::RowIsPrefix);
         }
         (PlannedSet::Fixed(SetOf::Row), PrefixResult::Object(object)) => {
-            let mut total = Matched::default();
-            total.add(std::slice::from_ref(selected));
-            let mut common = CommonDir::default();
-            common.add(&object.key);
-            (Objects::One(object), total, strip(&common))
+            let (total, common) = of_one(object);
+            (Objects::One(Cow::Borrowed(object)), total, strip(&common))
         }
         (
             PlannedSet::Growing
@@ -766,6 +783,10 @@ pub fn what_words(sheet: &Sheet, view: &QueryView) -> String {
     let (_, name) = set_words(PlannedSet::of(sheet, view));
     let name = match sheet.what(sheet.choices(view)) {
         What::Row => row_key(view).map(str::to_owned),
+        What::File => match &sheet.about {
+            About::File(file) => Some(file.object.key.clone()),
+            About::Search | About::Marked => None,
+        },
         What::Marked => Some(format!("{} marked", view.marks().total().objects)),
         What::Matched | What::WithLater => name.map(str::to_owned),
     };

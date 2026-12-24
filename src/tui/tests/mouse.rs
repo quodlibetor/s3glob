@@ -13,6 +13,8 @@ use crate::tui::render;
 use crate::tui::select::{Notice, Run, Selection, runs};
 use assert_fs::TempDir;
 use s3glob::app::driver::{DOUBLE_CLICK, Question, QuitBy, Target};
+use s3glob::app::look::fake::{Then, cut_tar};
+use s3glob::app::look::{Look, offers};
 use s3glob::app::scroll::Wheel;
 
 pub(super) const LEFT_DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
@@ -964,6 +966,56 @@ async fn a_click_previews_and_a_click_closes() {
     assert!(h.app().look().is_none());
     h.click(preview).await;
     assert!(h.app().look().is_some());
+}
+
+/// The columns of what a preview of [`cut_tar`] offers, on [`PREVIEW_ROW`].
+const DOWNLOAD: std::ops::Range<u16> = WIDTH - 3 - 13..WIDTH - 3;
+const READ_ON: std::ops::Range<u16> = DOWNLOAD.start - 1 - 30..DOWNLOAD.start - 1;
+
+/// M27: each cell of both, and none beside them; and Stop, in Close's place.
+#[tokio::test(start_paused = true)]
+async fn a_click_on_an_offer_takes_it() {
+    let (mut h, _fake) = everything().await;
+    h.focus_on(Focus::Results).await;
+    h.press(KeyCode::Home).await;
+    let open = async |h: &mut Harness<_>| {
+        h.fixture
+            .s3
+            .objects
+            .put("k/00", cut_tar(100_000, Then::Breaks));
+        h.class(KeyClass::CtrlL).await;
+        h.step_until(|h| offers(h.app().look().unwrap()).read_on.is_some())
+            .await;
+        h.fixture
+            .s3
+            .objects
+            .put("k/00", cut_tar(100_000, Then::Waits));
+        tokio::time::advance(DOUBLE_CLICK).await;
+    };
+    open(&mut h).await;
+    let bottom = row(&h.drawn(), PREVIEW_ROW);
+    let words = "━ List all (308.22 kB): Ctrl-R ━ Download: d ━━┛";
+    assert!(bottom.ends_with(words), "{bottom}");
+    for at in (0..WIDTH).flat_map(|x| [PREVIEW_ROW - 1, PREVIEW_ROW].map(|y| (x, y))) {
+        let (x, is_there) = (at.0, at.1 == PREVIEW_ROW);
+        h.click(at).await;
+        let reads_on = h.app().look().is_some_and(Look::is_asked);
+        assert_eq!(reads_on, is_there && READ_ON.contains(&x), "{at:?}");
+        let has_sheet = h.app().sheet().is_some();
+        assert_eq!(has_sheet, is_there && DOWNLOAD.contains(&x), "{at:?}");
+        assert_eq!(h.app().focus(), Focus::Results, "{at:?}");
+        if reads_on {
+            let title = row(&h.drawn(), RESULTS_TOP - 1);
+            assert!(title.ends_with("━ Stop: Esc ┓"), "{title}");
+            h.click((WIDTH - 12, RESULTS_TOP - 1)).await;
+            assert!(!h.app().look().unwrap().is_asked());
+            tokio::time::advance(DOUBLE_CLICK).await;
+        }
+        if has_sheet {
+            h.press(KeyCode::Esc).await;
+            open(&mut h).await;
+        }
+    }
 }
 
 /// M25 and M26.

@@ -8,6 +8,9 @@
 //! [`Decode`] makes. What is in an archive is [`Entries`], which `zip` and `tar` list.
 //! [`refusal`] turns S3's answer into a
 //! [`LookRefusal`], and [`refusal_words`] words it; [`heading`] and [`hints`] word the rest.
+//!
+//! [`offers`] says what can be done where a limit cut something off. Reading on is
+//! [`Look::read_on`], and only of the version that shows.
 
 mod entries;
 #[cfg(any(test, feature = "test-support"))]
@@ -24,16 +27,20 @@ use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use aws_sdk_s3::error::ProvideErrorMetadata as _;
 use aws_sdk_s3::primitives::DateTime;
 use humansize::{DECIMAL, SizeFormatter};
 use num_format::{Locale, ToFormattedString as _};
 use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::time::Instant;
 
-use self::fetch::{Source, Teller, fetch};
+use self::fetch::{Source, Teller, Wanted, fetch, read_on};
 use self::tar::TarKind;
+use super::driver::DOUBLE_CLICK;
 use super::input::{Hint, KeyClass};
+use super::marks::Mark;
 use super::status::SEPARATOR;
 use crate::bucket::{Bucket, StartError};
 use crate::object::S3Object;
@@ -55,6 +62,23 @@ pub(crate) const PICTURE_BYTES: usize = 16_000_000;
 /// The most bytes that are read of a tar, or of a zip's index.
 pub(crate) const LIST_BYTES: u64 = 16_000_000;
 
+/// The most bytes that are read of a zip's index when more of it was asked for.
+const INDEX_BYTES: u64 = 250_000_000;
+
+/// The most pixels of an image that are decoded, and the most bytes that they take then.
+const PICTURE_PIXELS: u64 = 50_000_000;
+const PICTURE_DECODED: u64 = 256_000_000;
+
+/// The same three of an image that was asked for past those: the largest photograph that
+/// a phone takes has 16,320 x 12,240 pixels.
+const ASKED_BYTES: u64 = 256_000_000;
+const ASKED_PIXELS: u64 = 200_000_000;
+const ASKED_DECODED: u64 = 1_000_000_000;
+
+/// For how long after the end of what was asked for nothing closes the preview: what is
+/// pressed then may be meant to stop it, or be the first repeat of the Esc that did.
+const STOPPED_GAP: Duration = Duration::from_millis(800);
+
 /// The most entries that a list has.
 const ENTRIES: usize = 1_000_000;
 
@@ -64,10 +88,13 @@ const NAMES_BYTES: usize = 100_000_000;
 /// What a preview may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// The bytes read of a tar, or of a zip's index.
+    /// The bytes read of a zip's index, and of a tar that nobody asked for.
     list: u64,
     entries: usize,
     names: usize,
+    /// The pixels of an image that is decoded, and the bytes they take.
+    pub pixels: u64,
+    pub decoded: u64,
 }
 
 impl Limits {
@@ -77,6 +104,19 @@ impl Limits {
             list: LIST_BYTES,
             entries: ENTRIES,
             names: NAMES_BYTES,
+            pixels: PICTURE_PIXELS,
+            decoded: PICTURE_DECODED,
+        }
+    }
+
+    /// Those of what somebody did ask for.
+    pub const fn asked() -> Self {
+        Limits {
+            list: INDEX_BYTES,
+            entries: ENTRIES,
+            names: NAMES_BYTES,
+            pixels: ASKED_PIXELS,
+            decoded: ASKED_DECODED,
         }
     }
 }
@@ -111,24 +151,33 @@ impl PartialEq for Growing {
     }
 }
 
-/// What is said while a list is read.
+/// What is said while a list is read, or what was asked for.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum More {
-    /// `entries` come after those that were said, `read` bytes from the start.
+    /// `entries` come after those that show, and `read` bytes were read.
     Part {
         entries: Entries,
         read: u64,
     },
     Ended(Ended),
+    /// What came of an image that was asked for.
+    Picture(Result<Arc<Picture>, NotShown>),
     Refused(LookRefusal),
 }
 
 /// An open preview, of the file that it was opened on whatever the lists do.
 pub struct Look {
     key: String,
-    /// As the listing had it. A common prefix has none.
-    listed: Option<S3Object>,
+    /// As the listing had it, and how it was found. A common prefix has none.
+    listed: Option<Mark>,
     state: LookState,
+    /// When it last came to its state: what is offered changes only then.
+    since: Instant,
+    /// Whether the last press on what reads on came [`DOUBLE_CLICK`] or more after that.
+    /// One before may be the rest of another click.
+    pressed_late: bool,
+    /// When what was asked for last came to its end, whatever ended it.
+    asked_ended: Option<Instant>,
 }
 
 enum LookState {
@@ -142,13 +191,26 @@ enum LookState {
     Refused(LookRefusal),
 }
 
-/// A list that grows.
+/// A list that grows, or what was asked for on its way.
 struct Reading {
     /// Only so that it ends with this.
     _run: Run,
-    /// Its sender says how the list ended before it is dropped, as that of a `First`.
+    /// Its sender says how it ended before it is dropped, as that of a `First`.
     more: mpsc::Receiver<More>,
+    by: By,
     shown: Found,
+    /// How many bytes were read. Of a list that was asked for the first are those that
+    /// it shows already.
+    read: u64,
+}
+
+/// Who began to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// The preview, as it opened.
+    Itself,
+    /// Somebody, past a limit.
+    Asked,
 }
 
 /// The work of a preview that goes on. Dropping it cancels the run.
@@ -165,20 +227,29 @@ impl Look {
     /// called inside a tokio runtime.
     pub(crate) fn start(
         bucket: &Bucket,
-        listed: &S3Object,
+        listed: Mark,
         images: Option<&Images>,
+    ) -> (Self, RunControl) {
+        Self::start_in(bucket, listed, images, Limits::unasked())
+    }
+
+    fn start_in(
+        bucket: &Bucket,
+        listed: Mark,
+        images: Option<&Images>,
+        limits: Limits,
     ) -> (Self, RunControl) {
         let run = RunControl::new(ErrorPolicy::KeepGoing);
         let (tell, first) = oneshot::channel();
         let work = {
-            let (bucket, listed) = (bucket.clone(), listed.clone());
+            let (bucket, listed) = (bucket.clone(), listed.object.clone());
             let (images, token) = (images.cloned(), run.root_token().clone());
             async move {
                 let source = Source {
                     bucket: &bucket,
                     listed: &listed,
                     token: &token,
-                    limits: Limits::unasked(),
+                    limits,
                 };
                 fetch(&source, images.as_ref(), Teller::new(tell)).await;
             }
@@ -186,24 +257,152 @@ impl Look {
         // The preview says what is lost: nobody reads this run's end.
         let _task = spawn_until_cancelled(run.root_token(), Lost::Query, work);
         run.seal();
-        let look = Look {
-            key: listed.key.clone(),
-            listed: Some(listed.clone()),
-            state: LookState::Fetching {
-                run: Run(run.clone()),
-                first,
-            },
+        let state = LookState::Fetching {
+            run: Run(run.clone()),
+            first,
         };
-        (look, run)
+        (
+            Look::new(listed.object.key.clone(), Some(listed), state),
+            run,
+        )
+    }
+
+    fn new(key: String, listed: Option<Mark>, state: LookState) -> Self {
+        Look {
+            key,
+            listed,
+            state,
+            since: Instant::now(),
+            pressed_late: false,
+            asked_ended: None,
+        }
     }
 
     /// One of a common prefix, which only says so.
     pub(crate) fn of_prefix(prefix: &str) -> Self {
-        Look {
-            key: prefix.to_owned(),
-            listed: None,
-            state: LookState::Refused(LookRefusal::Prefix),
+        let state = LookState::Refused(LookRefusal::Prefix);
+        Look::new(prefix.to_owned(), None, state)
+    }
+
+    /// Row V22: read what is offered, whose work begins now, and give that work's run.
+    /// `None` if nothing is offered. Must be called inside a tokio runtime.
+    pub(crate) fn read_on(
+        &mut self,
+        bucket: &Bucket,
+        images: Option<&Images>,
+    ) -> Option<RunControl> {
+        self.read_on_in(bucket, images, Limits::asked())
+    }
+
+    fn read_on_in(
+        &mut self,
+        bucket: &Bucket,
+        images: Option<&Images>,
+        limits: Limits,
+    ) -> Option<RunControl> {
+        offers(self).read_on?;
+        let listed = self.listed.as_ref()?.object.clone();
+        let LookState::Found(found) = &self.state else {
+            return None;
+        };
+        let wanted = match &found.got {
+            Got::Archive { of, entries, .. } => Wanted::List {
+                of: *of,
+                shown: entries.len(),
+            },
+            Got::PictureNotShown(format, _) => Wanted::Picture(*format, images?.clone()),
+            Got::Empty
+            | Got::Text { .. }
+            | Got::Picture(..)
+            | Got::NotListed(_)
+            | Got::NotText(_) => return None,
+        };
+        let run = RunControl::new(ErrorPolicy::KeepGoing);
+        let (tell, more) = mpsc::channel(1);
+        let work = {
+            let (bucket, token) = (bucket.clone(), run.root_token().clone());
+            let version = found.version.clone();
+            async move {
+                let source = Source {
+                    bucket: &bucket,
+                    listed: &listed,
+                    token: &token,
+                    limits,
+                };
+                read_on(&source, &version, wanted, Teller::asked(tell)).await;
+            }
+        };
+        // As in `start`.
+        let _task = spawn_until_cancelled(run.root_token(), Lost::Query, work);
+        run.seal();
+        let LookState::Found(mut shown) = self.take() else {
+            return None;
+        };
+        shown.stuck = None;
+        self.state = LookState::Reading(Reading {
+            _run: Run(run.clone()),
+            more,
+            by: By::Asked,
+            shown,
+            read: 0,
+        });
+        self.changed(false);
+        Some(run)
+    }
+
+    /// The state, for another to be put in its place.
+    fn take(&mut self) -> LookState {
+        std::mem::replace(&mut self.state, LookState::Refused(LookRefusal::Lost))
+    }
+
+    /// The state is another now, and what is offered with it. `was_asked` is what
+    /// [`Self::is_asked`] said of the one before.
+    fn changed(&mut self, was_asked: bool) {
+        self.since = Instant::now();
+        self.pressed_late = false;
+        if was_asked {
+            self.asked_ended = Some(self.since);
         }
+    }
+
+    /// Rows V8, V21 and V24: what Esc and a click on Close do. Whether they close the
+    /// preview.
+    pub(crate) fn close(&mut self) -> bool {
+        if !self.is_asked() {
+            return self.may_close();
+        }
+        self.state = match self.take() {
+            LookState::Reading(reading) => LookState::Found(reading.shown.left(Ended::Stopped)),
+            state => state,
+        };
+        self.changed(true);
+        false
+    }
+
+    /// Whether Esc and a click on Close may be meant for the preview: not just after what
+    /// was asked for has ended.
+    fn may_close(&self) -> bool {
+        (self.asked_ended).is_none_or(|ended| ended.elapsed() >= STOPPED_GAP)
+    }
+
+    /// What was asked for is being read: Esc stops it.
+    pub fn is_asked(&self) -> bool {
+        matches!(&self.state, LookState::Reading(reading) if reading.by == By::Asked)
+    }
+
+    /// The left button went down on what reads on.
+    pub(crate) fn press(&mut self) {
+        self.pressed_late = self.since.elapsed() >= DOUBLE_CLICK;
+    }
+
+    /// Whether a click on what reads on does so.
+    pub(crate) fn pressed_late(&self) -> bool {
+        self.pressed_late
+    }
+
+    /// The file, as it was listed when the preview opened.
+    pub(crate) fn listed(&self) -> Option<&Mark> {
+        self.listed.as_ref()
     }
 
     pub fn key(&self) -> &str {
@@ -273,7 +472,14 @@ impl Look {
         let Some(why) = self.refusal().or_else(stuck) else {
             return Trouble::default();
         };
-        let is_said = self.entries().is_some() && matches!(why, LookRefusal::Failed(_));
+        let broke_off = matches!(
+            self.found().map(|found| &found.got),
+            Some(Got::Archive {
+                ended: Some(Ended::BrokeOff),
+                ..
+            })
+        );
+        let is_said = broke_off && matches!(why, LookRefusal::Failed(_));
         Trouble {
             // The heading of a list says as much.
             words: (!is_said).then(|| refusal_words(why)),
@@ -297,13 +503,15 @@ impl Look {
 
     /// Rows V6 to V7 and V18 to V20. Nothing, if no such answer is waited for.
     pub(crate) fn arrive(&mut self, looked: Looked) {
-        let state = std::mem::replace(&mut self.state, LookState::Refused(LookRefusal::Lost));
-        self.state = match (state, looked) {
+        let was_asked = self.is_asked();
+        self.state = match (self.take(), looked) {
             (LookState::Fetching { run, first: _ }, Looked::First(first)) => match first {
                 First::Found(found) => LookState::Found(found),
                 First::GoesOn(shown, Growing(more)) => LookState::Reading(Reading {
                     _run: run,
                     more,
+                    by: By::Itself,
+                    read: shown.read(),
                     shown,
                 }),
                 First::Refused(refusal) => LookState::Refused(refusal),
@@ -311,10 +519,31 @@ impl Look {
             (LookState::Reading(mut reading), Looked::More(more)) => match more {
                 More::Part { entries, read } => {
                     reading.shown.grow(entries, read);
-                    LookState::Reading(reading)
+                    reading.read = read;
+                    self.state = LookState::Reading(reading);
+                    return;
                 }
-                More::Ended(ended) => LookState::Found(reading.shown.ended(ended)),
-                More::Refused(refusal) => LookState::Found(reading.shown.stuck(refusal)),
+                More::Ended(how) => {
+                    let mut shown = reading.shown;
+                    if let Got::Archive { ended, .. } = &mut shown.got {
+                        *ended = Some(how);
+                    }
+                    shown.asked = was_asked;
+                    LookState::Found(shown)
+                }
+                More::Picture(made) => {
+                    let mut shown = reading.shown;
+                    if let Got::PictureNotShown(format, _) = shown.got {
+                        shown.got = Got::of_picture(format, made);
+                    }
+                    shown.asked = was_asked;
+                    LookState::Found(shown)
+                }
+                More::Refused(refusal) => {
+                    let mut shown = reading.shown.left(Ended::BrokeOff);
+                    shown.stuck = Some(refusal);
+                    LookState::Found(shown)
+                }
             },
             (
                 state @ (LookState::Fetching { .. }
@@ -322,8 +551,90 @@ impl Look {
                 | LookState::Found(_)
                 | LookState::Refused(_)),
                 Looked::First(_) | Looked::More(_),
-            ) => state,
+            ) => {
+                self.state = state;
+                return;
+            }
         };
+        self.changed(was_asked);
+    }
+}
+
+/// What a preview can do beside showing what it does.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Offers {
+    pub read_on: Option<ReadOn>,
+    /// To open the sheet for the file.
+    pub download: bool,
+}
+
+/// What reading on would show, and how many bytes it would read for that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadOn {
+    ListAll(u64),
+    /// Of a list that would still not be whole.
+    ListMore(u64),
+    ViewAnyway(u64),
+}
+
+impl fmt::Display for ReadOn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (what, size) = match self {
+            ReadOn::ListAll(size) => ("List all", size),
+            ReadOn::ListMore(size) => ("List more", size),
+            ReadOn::ViewAnyway(size) => ("View anyway", size),
+        };
+        write!(f, "{what} ({})", SizeFormatter::new(*size, DECIMAL))
+    }
+}
+
+/// What `look` offers now: the one decider, for the keys, the clicks and what is drawn.
+pub fn offers(look: &Look) -> Offers {
+    let LookState::Found(found) = &look.state else {
+        return Offers::default();
+    };
+    let Found {
+        version,
+        changed: _,
+        asked,
+        got,
+        stuck,
+    } = found;
+    let read_on = match got {
+        Got::Archive {
+            of,
+            ended: Some(ended @ (Ended::AtBytes | Ended::Stopped | Ended::BrokeOff)),
+            ..
+        } => match of {
+            // No limit of bytes stops it then.
+            ArchiveOf::Tar | ArchiveOf::TarGz => Some(ReadOn::ListAll(version.size)),
+            ArchiveOf::Zip { .. } if *asked && *ended == Ended::AtBytes => None,
+            ArchiveOf::Zip { index, says: _ } if *index > INDEX_BYTES => {
+                Some(ReadOn::ListMore(INDEX_BYTES))
+            }
+            ArchiveOf::Zip { index, says: _ } => Some(ReadOn::ListAll(*index)),
+        },
+        Got::PictureNotShown(_, why) if !asked && version.size <= ASKED_BYTES => {
+            let is_within = match why {
+                NotShown::TooLarge => true,
+                NotShown::TooManyPixels {
+                    width,
+                    height,
+                    decoded,
+                } => {
+                    u64::from(*width) * u64::from(*height) <= ASKED_PIXELS
+                        && *decoded <= ASKED_DECODED
+                }
+                NotShown::NoImagesHere | NotShown::Broken => false,
+            };
+            is_within.then_some(ReadOn::ViewAnyway(version.size))
+        }
+        _ => None,
+    };
+    Offers {
+        // Another object has taken its place: what was offered isn't there.
+        read_on: read_on.filter(|_| *stuck != Some(LookRefusal::Replaced)),
+        download: true,
     }
 }
 
@@ -338,7 +649,7 @@ pub struct Trouble<'a> {
 /// What an open preview says of the file above what it holds. Of a common prefix,
 /// nothing.
 pub fn heading(look: &Look) -> Option<String> {
-    let listed = look.listed.as_ref();
+    let listed = look.listed.as_ref().map(Mark::object);
     let as_listed = listed.map(|listed| size_and_date(listed_size(listed), listed.last_modified));
     match &look.state {
         LookState::Fetching { .. } => as_listed.map(|words| format!("{words}{SEPARATOR}reading")),
@@ -356,12 +667,12 @@ pub(crate) fn hints(look: &Look) -> &'static [Hint] {
         "↑↓ PgUp PgDn: scroll",
     );
     const BACK: Hint = Hint::acts(&[K::Esc], "Esc: back");
-    if look.is_fetching() {
-        const { &[Hint::acts(&[K::Esc], "Esc: stop")] }
-    } else if look.scrolls() {
-        const { &[SCROLL, BACK] }
-    } else {
-        const { &[BACK] }
+    const STOP: Hint = Hint::acts(&[K::Esc], "Esc: stop");
+    match (look.scrolls(), look.is_fetching() || look.is_asked()) {
+        (true, true) => const { &[SCROLL, STOP] },
+        (true, false) => const { &[SCROLL, BACK] },
+        (false, true) => const { &[STOP] },
+        (false, false) => const { &[BACK] },
     }
 }
 
@@ -381,30 +692,48 @@ pub struct Found {
     pub(crate) version: Version,
     /// It is another version than was listed.
     pub(crate) changed: bool,
+    /// What was asked for has come to its own end.
+    pub(crate) asked: bool,
     pub(crate) got: Got,
     /// Why what shows could not go on.
     pub(crate) stuck: Option<LookRefusal>,
 }
 
 impl Found {
+    /// Put `more` behind the entries, the last of which are from the first `bytes`.
     fn grow(&mut self, more: Entries, bytes: u64) {
-        if let Got::Archive { entries, read, .. } = &mut self.got {
-            entries.append(more);
-            *read = bytes;
+        if let Got::Archive {
+            of: _,
+            entries,
+            read,
+            ended,
+        } = &mut self.got
+        {
+            if !more.is_empty() {
+                *ended = None;
+            }
+            // Else what was said of where the list ended is still so.
+            if ended.is_none() {
+                entries.append(more);
+                *read = bytes;
+            }
         }
     }
 
-    fn ended(mut self, how: Ended) -> Self {
+    /// It, as it is left in the middle: a list that has grown ends there, as `how`.
+    fn left(mut self, how: Ended) -> Self {
         if let Got::Archive { ended, .. } = &mut self.got {
-            *ended = Some(how);
+            ended.get_or_insert(how);
         }
         self
     }
 
-    fn stuck(self, why: LookRefusal) -> Self {
-        let mut found = self.ended(Ended::BrokeOff);
-        found.stuck = Some(why);
-        found
+    /// The bytes that a list is from.
+    fn read(&self) -> u64 {
+        match self.got {
+            Got::Archive { read, .. } => read,
+            _ => 0,
+        }
     }
 }
 
@@ -431,6 +760,15 @@ pub enum Got {
     /// An archive that can't be listed.
     NotListed(ArchiveKind),
     NotText(NotText),
+}
+
+impl Got {
+    fn of_picture(format: Format, made: Result<Arc<Picture>, NotShown>) -> Self {
+        match made {
+            Ok(picture) => Got::Picture(format, picture),
+            Err(why) => Got::PictureNotShown(format, why),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -491,6 +829,8 @@ pub enum Ended {
     AtBytes,
     /// At the most entries, or names, that a list has.
     AtEntries,
+    /// Somebody stopped it.
+    Stopped,
     /// No more could be read.
     BrokeOff,
     /// The file ended before the archive did.
@@ -521,8 +861,12 @@ pub enum NotShown {
     NoImagesHere,
     /// Its file is: more than [`PICTURE_BYTES`].
     TooLarge,
-    /// It says that it has this many.
-    TooManyPixels { width: u32, height: u32 },
+    /// It says that it has this many, or takes this many bytes once it is decoded.
+    TooManyPixels {
+        width: u32,
+        height: u32,
+        decoded: u64,
+    },
     /// Not all of it is there, or it is no image that can be decoded.
     Broken,
 }
@@ -549,8 +893,8 @@ impl fmt::Debug for Picture {
 
 /// Makes a picture of an image's bytes, or says why it doesn't. The bytes are
 /// whatever somebody put in the bucket: it must bound the time and the memory
-/// that they cost. It may block, and may panic.
-pub type Decode = Arc<dyn Fn(Format, &[u8]) -> Result<Picture, NotShown> + Send + Sync>;
+/// that they cost, by the limits. It may block, and may panic.
+pub type Decode = Arc<dyn Fn(Format, &[u8], &Limits) -> Result<Picture, NotShown> + Send + Sync>;
 
 /// What an app that shows images has for them. Its clones share the permit.
 #[derive(Clone)]
@@ -569,19 +913,22 @@ impl Images {
     }
 
     /// Decode `bytes`, once no other decode runs.
-    async fn picture(&self, format: Format, bytes: Vec<u8>, token: &RunToken) -> Got {
+    async fn picture(
+        &self,
+        format: Format,
+        bytes: Vec<u8>,
+        limits: Limits,
+        token: &RunToken,
+    ) -> Result<Arc<Picture>, NotShown> {
         // It is never closed, so there always is one.
         let permit = Arc::clone(&self.permit).acquire_owned().await.ok();
         let decode = Arc::clone(&self.decode);
         let work = move || {
             // For as long as it runs, though its preview be closed.
             let _permit = permit;
-            decode(format, &bytes)
+            decode(format, &bytes, &limits)
         };
-        match run_blocking(token, Lost::Query, work).await {
-            Ok(picture) => Got::Picture(format, Arc::new(picture)),
-            Err(why) => Got::PictureNotShown(format, why),
-        }
+        run_blocking(token, Lost::Query, work).await.map(Arc::new)
     }
 }
 
@@ -724,6 +1071,7 @@ fn found_words(found: &Found) -> String {
     let Found {
         version,
         changed,
+        asked: _,
         got,
         stuck: _,
     } = found;
@@ -755,7 +1103,11 @@ fn found_words(found: &Found) -> String {
                 NotShown::TooLarge => {
                     format!("larger than {}", SizeFormatter::new(PICTURE_BYTES, DECIMAL))
                 }
-                NotShown::TooManyPixels { width, height } => {
+                NotShown::TooManyPixels {
+                    width,
+                    height,
+                    decoded: _,
+                } => {
                     format!("too large to decode: {width} × {height} pixels")
                 }
                 NotShown::Broken => "it can't be decoded".to_owned(),
@@ -814,6 +1166,7 @@ fn list_words(of: ArchiveOf, entries: &Entries, read: u64, ended: Ended) -> Stri
         Ended::All => all,
         Ended::AtBytes => first_of(),
         Ended::AtEntries => format!("{first}: s3glob lists no more"),
+        Ended::Stopped => format!("{}: stopped", first_of()),
         Ended::BrokeOff => format!("{}: couldn't read on", first_of()),
         Ended::CutShort => format!("{all}{SEPARATOR}it has no end mark: it may be cut short"),
         Ended::Damaged if entries.is_empty() => "damaged: nothing in it can be read".to_owned(),
@@ -837,25 +1190,41 @@ fn files_words(files: usize) -> String {
     }
 }
 
-/// What is said of an archive while its list grows.
+/// What is said while a list grows, or what was asked for is read.
 fn reading_words(reading: &Reading) -> String {
     let Reading {
         _run: _,
         more: _,
+        by,
         shown,
+        read,
     } = reading;
-    let mut words = found_words(shown);
-    if let Got::Archive { entries, read, .. } = &shown.got {
-        let size = |bytes| SizeFormatter::new(bytes, DECIMAL);
-        let all = shown.version.size.min(LIST_BYTES).max(*read);
-        words.push_str(&format!(
-            "{SEPARATOR}reading: {} of {}{SEPARATOR}{}",
-            size(*read),
-            size(all),
-            files_words(entries.files())
-        ));
+    let all = match (&shown.got, by) {
+        (
+            Got::Archive {
+                of: ArchiveOf::Zip { index, says: _ },
+                ..
+            },
+            _,
+        ) => (*index).min(INDEX_BYTES),
+        (_, By::Itself) => shown.version.size.min(LIST_BYTES),
+        (_, By::Asked) => shown.version.size,
+    };
+    let size = |bytes| SizeFormatter::new(bytes, DECIMAL);
+    let mut parts = vec![
+        found_words(shown),
+        format!("reading: {} of {}", size(*read), size(all.max(*read))),
+    ];
+    // Until there are more of them, what is said of the list has their number.
+    if let Got::Archive {
+        entries,
+        ended: None,
+        ..
+    } = &shown.got
+    {
+        parts.push(files_words(entries.files()));
     }
-    words
+    parts.join(SEPARATOR)
 }
 
 fn size_and_date(size: u64, modified: DateTime) -> String {

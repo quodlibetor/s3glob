@@ -17,17 +17,17 @@ use crate::object::S3Object;
 
 /// A search, as far as its matches need it: its rows and every mark made on
 /// them share one.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Source {
     pub(crate) glob: String,
     pub(crate) lead: LiteralLead,
 }
 
-/// A marked file, as it was listed when it was marked.
-#[derive(Debug, Clone)]
+/// A file that was marked, or previewed, as it was listed then.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Mark {
     pub(crate) object: S3Object,
-    /// The search it was marked in.
+    /// The search that it was found by.
     pub(crate) source: Arc<Source>,
 }
 
