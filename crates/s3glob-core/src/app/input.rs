@@ -248,7 +248,7 @@ pub struct Panes {
 
 impl Panes {
     /// Whether the wheel has left `pane`'s selected row off screen.
-    fn off_screen(self, pane: Pane) -> bool {
+    pub(super) fn off_screen(self, pane: Pane) -> bool {
         match pane {
             Pane::Results => self.results_at == ResultsAt::OffScreen,
             Pane::History => self.history == HistoryAt::OffScreen,

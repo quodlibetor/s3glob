@@ -599,7 +599,10 @@ fn download(app: &App, look: &Look) -> impl gpui::IntoElement {
         .w(DOWNLOAD_WIDTH)
         .h(BOX_HEIGHT)
         .child(Text::new_inaccessible("Download".into()));
-    if focused {
+    if !app.takes_mouse() {
+        // Under a cover, like Back.
+        button.opacity(start::OUT_OF_USE)
+    } else if focused {
         button.font_weight(FontWeight::SEMIBOLD)
     } else {
         button
@@ -1247,6 +1250,11 @@ fn status_lines(app: &App, now: ListedAt, look: &Look) -> impl gpui::IntoElement
                 .iter()
                 .filter(|hint| !hint.is_ctrl_c())
                 .map(|hint| hint.words);
+            let mut hints: Vec<&str> = hints.collect();
+            if let Some(preview) = status::look_hint(app) {
+                // Before how to quit.
+                hints.insert(hints.len().saturating_sub(1), preview);
+            }
             let words: Vec<&str> = keys.chain(hints).collect();
             look.paint.aside("hints", words.join(status::SEPARATOR))
         }

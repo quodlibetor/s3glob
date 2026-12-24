@@ -45,7 +45,7 @@ const LINE_HEIGHT: Pixels = px(18.);
 /// Those that the foot has room for, empty or not.
 const MESSAGE_LINES: usize = 2;
 /// Of the box and the control while they take nothing.
-const OUT_OF_USE: f32 = 0.55;
+pub(super) const OUT_OF_USE: f32 = 0.55;
 
 /// A part whose size the words and the core go by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

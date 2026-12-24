@@ -10112,7 +10112,7 @@ box has Ctrl-L. A terminal's multiplexer may keep it; the click works there all 
 | | To click | When |
 | --- | --- | --- |
 | TUI | "Preview: Ctrl-L", at the right end of the results' bottom border | the results have the keys and a row, and the border has room beside the marks' count |
-| Window | a gpui-component `Button`, "Preview", at the right end of the results' title. Its tooltip is "Look inside the selected file (Ctrl-L)" | always there; it is off unless the results have the keys and a row |
+| Window | a gpui-component `Button`, "Preview", at the right end of the results' title. Its tooltip is "Look inside the selected file (Ctrl-L)", and the key hints have "Ctrl-L: preview" (`status::look_hint`) while the key does that | always there; it is off unless the results have the keys and a row |
 
 A click does what the key does. A click on a row selects it and gives the results the keys, so by
 mouse alone it is two clicks. The button takes no keys and is no stop for Tab.
@@ -10345,7 +10345,7 @@ of the text.
 | The download sheet | can't be open too (`Over`). `d` does nothing: Esc, then `d` or Space, with the row still selected |
 | Marks | stay. Their count is on the preview's bottom border in the TUI and at the right of its title in the window, as on the sheet's |
 | The status block | goes on: the query, the progress of a download, a question. Its hints are the preview's |
-| Back | does nothing, and nor does Ctrl-O, as with the sheet. The TUI doesn't draw it, and the window dims it, under the cover |
+| Back | does nothing, and nor does Ctrl-O, as with the sheet. The TUI doesn't draw it, and the window dims it, and Download, under the cover |
 | The TUI's text selection | dropped by the press or key that opens it, and none begins inside it. Shift+drag selects by the terminal, as everywhere |
 | Copy, in the window | copies what is selected of the text, else nothing (*The clipboard*). Of several selections, which the text area makes with Alt, each that isn't empty, on lines of its own and in the text's order |
 | The mouse | reaches Close, the wheel, the scrollbar and a question's answers, and in the window selects text. Nothing else: `App::takes_mouse` is false |

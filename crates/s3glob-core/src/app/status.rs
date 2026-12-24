@@ -1039,6 +1039,16 @@ pub fn current_hints(app: &App) -> &'static [input::Hint] {
     }
 }
 
+/// The hint for Ctrl-L while it previews the selected row. Apart from
+/// [`current_hints`], which have no room for it at 80 columns: the terminal has the
+/// key on the results' border. Of a row off screen the key only shows the row.
+pub fn look_hint(app: &App) -> Option<&'static str> {
+    let previews = app.offers_look()
+        && app.view.asked().is_none()
+        && !app.view.panes().off_screen(input::Pane::Results);
+    previews.then_some("Ctrl-L: preview")
+}
+
 /// How a query of an earlier app ended, and when.
 fn past_words(ended: Ended, ran_at: RanAt, now: ListedAt) -> String {
     let ran = ago(ran_at.ago(now));

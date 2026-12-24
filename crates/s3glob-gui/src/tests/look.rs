@@ -113,6 +113,8 @@ async fn a_preview_takes_the_place_of_the_lists() {
         h.focus_on(focus).await;
         assert_eq!(h.at("look"), at);
         assert_eq!(h.see().acts("look"), focus == Focus::Results);
+        let hints = h.lines().pop().unwrap();
+        assert_eq!(hints.contains("Ctrl-L: preview"), focus == Focus::Results);
         h.click("look");
         assert_eq!(h.app().look().is_some(), focus == Focus::Results);
         h.strike("escape");
