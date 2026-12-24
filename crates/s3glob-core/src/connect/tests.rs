@@ -24,6 +24,7 @@ use crate::run_control::ErrorPolicy;
 use crate::session::WallClock;
 use crate::settings::{RegionSaid, TypedUrl, named};
 
+mod buckets;
 mod options;
 mod region;
 mod silence;
@@ -84,6 +85,10 @@ fn an_app_starts_with_what_was_asked_for() {
         Access::Unsigned
     );
 }
+
+/// Stands for the account's buckets where a case names one: no text that names a
+/// bucket is this.
+const THE_BUCKETS: &str = "/";
 
 /// What a case asks of the child, as one word each: the argument, the access
 /// (`usual`, `none` or `=` and a profile), where a picked row was (`-` for a
@@ -185,31 +190,51 @@ async fn attempt_of_a_child() {
             endpoint: endpoint.map(str::to_owned),
         })
     };
-    let wanted = Wanted {
-        arg: split_pattern(&arg).unwrap(),
-        access,
-        settings: Settings {
-            endpoint: endpoint(setting()),
-            region: RegionSaid::of(setting()),
-            path_style: setting() == "path",
-            delimiter: '/',
-            cross_delim: true,
-        },
-        was_at: match was_at.as_str() {
-            "-" => None,
-            "aws" => place(None),
-            endpoint => Some(place(Some(endpoint)).unwrap()),
-        },
-        ran_in: named(setting()).map(str::to_owned),
+    let settings = Settings {
+        endpoint: endpoint(setting()),
+        region: RegionSaid::of(setting()),
+        path_style: setting() == "path",
+        delimiter: '/',
+        cross_delim: true,
     };
+    let ran_in = named(setting()).map(|name| Asked {
+        name: name.to_owned(),
+        from: RegionFrom::Row,
+    });
     let opts = options(&["--max-retries", &retries, "--max-backoff=0.01"]);
     let retrier = new_retrier(&opts).unwrap();
     let mut helper = "";
     let before_helper = async { helper = "helper, " };
-    let said = match checked(opts, wanted, None, retrier, before_helper).await {
-        Ok(_) => "opened".to_owned(),
-        Err(refused) => format!("{:?}\n{}", refused.why, refusal_line(&refused, true)),
+    let came = if arg == THE_BUCKETS {
+        let wanted = WantedBuckets {
+            access,
+            settings,
+            ran_in,
+        };
+        let came = buckets(wanted, retrier, before_helper).await;
+        came.map(|buckets| self::buckets::words(&buckets))
+    } else {
+        let wanted = Wanted {
+            arg: split_pattern(&arg).unwrap(),
+            access,
+            settings,
+            was_at: match was_at.split_once(' ') {
+                None => None,
+                Some((of, endpoint)) => {
+                    let at = place(Some(endpoint).filter(|it| *it != "aws")).unwrap();
+                    Some(match of {
+                        "listed" => WasAt::Buckets(at.endpoint().map(str::to_owned)),
+                        _ => WasAt::Search(at),
+                    })
+                }
+            },
+            ran_in,
+        };
+        let came = checked(opts, wanted, None, retrier, before_helper).await;
+        came.map(|_| "opened".to_owned())
     };
+    let said = came
+        .unwrap_or_else(|refused| format!("{:?}\n{}", refused.why, refusal_line(&refused, true)));
     std::fs::write(
         std::env::var_os("TEST_SAID").unwrap(),
         format!("{helper}{said}"),
@@ -622,7 +647,7 @@ async fn a_profile_that_has_gone_is_named_first() {
     for access in ["=nobody", "="] {
         let case = Case {
             access,
-            was_at: "http://127.0.0.1:1",
+            was_at: "searched http://127.0.0.1:1",
             ..Case::of("b/*")
         };
         let said = home.attempt(&case, "0").await;
@@ -630,8 +655,8 @@ async fn a_profile_that_has_gone_is_named_first() {
     }
 }
 
-/// The row's host hears nothing, and the present one only when they are the
-/// same.
+/// The host of a picked row, a search or a bucket, hears nothing, and the present
+/// one only when they are the same.
 #[tokio::test]
 async fn a_saved_endpoint_is_only_compared() {
     let (store, theirs) = (Store::new(opens).await, Store::new(opens).await);
@@ -660,19 +685,24 @@ async fn a_saved_endpoint_is_only_compared() {
             if same.is_empty() && was_at == "aws" {
                 continue;
             }
-            let case = Case {
-                was_at,
-                ..Case::of("b/a/*")
-            };
-            let ask = home.attempt(&case, "0");
-            let said = theirs.while_it(store.while_it(ask)).await;
-            let asked = store.heard().len();
-            let what = format!("{config:?} {env:?} {was_at}: {said}");
-            if was_at == same {
-                check!((said.as_str(), asked) == ("opened", 1), "{what}");
-            } else {
-                check!(said.starts_with("OtherEndpoint {"), "{what}");
-                check!(asked == 0, "{what}");
+            for (of, refusal) in [
+                ("searched", "OtherEndpoint {"),
+                ("listed", "ListedElsewhere {"),
+            ] {
+                let case = Case {
+                    was_at: &format!("{of} {was_at}"),
+                    ..Case::of("b/a/*")
+                };
+                let ask = home.attempt(&case, "0");
+                let said = theirs.while_it(store.while_it(ask)).await;
+                let asked = store.heard().len();
+                let what = format!("{config:?} {env:?} {of} {was_at}: {said}");
+                if was_at == same {
+                    check!((said.as_str(), asked) == ("opened", 1), "{what}");
+                } else {
+                    check!(said.starts_with(refusal), "{what}");
+                    check!(asked == 0, "{what}");
+                }
             }
         }
     }

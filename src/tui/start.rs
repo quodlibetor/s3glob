@@ -22,7 +22,7 @@ use options::Options;
 use s3glob::app::driver::Held;
 use s3glob::app::scroll::Wheel;
 use s3glob::app::start::{
-    self, Action, Flow, SavedRef, Start, StartFocus, StartViewport, Target, Turn,
+    self, Action, Flow, PaneAct, Start, StartFocus, StartViewport, Target, Turn,
 };
 use s3glob::app::status;
 
@@ -140,6 +140,40 @@ fn layout(start: &Start, area: Rect, message: u16) -> Areas {
     }
 }
 
+/// What the list's top border has at its right end.
+struct Label {
+    words: String,
+    act: PaneAct,
+    area: Rect,
+}
+
+/// The title on the top border of the list at `area`, and the label if there is
+/// room for both: the one decider, for drawing and the mouse.
+fn list_border(start: &Start, area: Rect) -> (String, Option<Label>) {
+    let title = |width: usize| {
+        let words = status::pane_title(start, &Columns, width.saturating_sub(2));
+        format!(" {words} ")
+    };
+    let border = inside(area).width;
+    let label = start
+        .pane_act()
+        .filter(|_| !area.is_empty())
+        .and_then(|act| {
+            let words = format!(" {}: Ctrl-L ", status::pane_act_words(act));
+            let width = u16::try_from(columns(&words)).ok()?;
+            // Some of the border is seen between them.
+            let left = border.checked_sub(width + 1)?;
+            let title = title(left.into());
+            let area = Rect::new(area.right() - 1 - width, area.y, width, 1);
+            let label = Label { words, act, area };
+            (columns(&title) <= left.into()).then_some((title, label))
+        });
+    match label {
+        Some((title, label)) => (title, Some(label)),
+        None => (title(border.into()), None),
+    }
+}
+
 /// The button's width, which is one for both words.
 fn button_width() -> u16 {
     let words = [Action::Open, Action::Stop].map(|action| columns(status::action_words(action)));
@@ -151,8 +185,8 @@ fn button_width() -> u16 {
 pub(super) struct StartScreen {
     start: Start,
     size: Size,
-    /// The row that the left button went down on.
-    pressed: Option<SavedRef>,
+    /// What a click on the row would be on that the left button went down on.
+    pressed: Option<Target>,
 }
 
 impl StartScreen {
@@ -237,7 +271,7 @@ impl StartScreen {
     }
 
     pub(super) fn lent_words(&self) -> String {
-        status::lent_words(&self.start)
+        status::lent_words(&self.start, &Columns)
     }
 
     fn on_event(&mut self, event: &Event) -> Flow {
@@ -280,8 +314,8 @@ impl StartScreen {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 let released = self.row_at(at);
-                let clicked = self.pressed.take().filter(|row| Some(*row) == released);
-                click(clicked.map(Target::Row))
+                let clicked = self.pressed.take();
+                click(clicked.filter(|row| Some(row) == released.as_ref()))
             }
             MouseEventKind::ScrollUp if self.areas().list.contains(at) => {
                 start::Input::Wheel(Wheel::Up(WHEEL_ROWS))
@@ -300,15 +334,15 @@ impl StartScreen {
         }
     }
 
-    /// The box, the button, the control or one of its arrows, the options, or
-    /// what the foot says of a control that helps.
+    /// The box, the button, the control or one of its arrows, the options, the
+    /// label of the list, or what the foot says of a control that helps.
     fn control_at(&self, at: Position) -> Option<Target> {
         let Areas {
             text,
             button,
             sign_in,
             options,
-            list: _,
+            list,
             foot,
         } = self.areas();
         if text.contains(at) {
@@ -322,6 +356,11 @@ impl StartScreen {
             let helps = status::remedy_line(&self.start) == Some(line);
             let remedy = self.start.remedy().filter(|_| helps);
             return remedy.map(Target::Remedy);
+        }
+        if let (_, Some(label)) = list_border(&self.start, list)
+            && label.area.contains(at)
+        {
+            return Some(Target::Pane(label.act));
         }
         if !sign_in.contains(at) {
             return options.target(at);
@@ -338,7 +377,7 @@ impl StartScreen {
         })
     }
 
-    fn row_at(&self, at: Position) -> Option<SavedRef> {
+    fn row_at(&self, at: Position) -> Option<Target> {
         let inner = inside(self.areas().list);
         if !inner.contains(at) {
             return None;
@@ -349,7 +388,7 @@ impl StartScreen {
             .window(self.start.rows(), inner.height.into());
         let line = usize::from(at.y - inner.y);
         let index = window.items().nth(line)?;
-        self.start.row_ref(index)
+        self.start.row_target(index)
     }
 
     pub(super) fn draw(&self, frame: &mut Frame, now: ListedAt) {
@@ -395,15 +434,20 @@ impl StartScreen {
         }
     }
 
-    /// The searches, each on a line with what is said of it at the right; the
-    /// rows below the window are counted on the last line.
+    /// The searches or the account's buckets, each on a line with what is said of
+    /// it at the right; the rows below the window are counted on the last line.
     fn draw_list(&self, frame: &mut Frame, focused: bool, now: ListedAt, area: Rect) {
-        let title = status::searches_title(&self.start).unwrap_or_default();
-        let block = control_block(focused).title(format!(" {title} "));
+        let (title, label) = list_border(&self.start, area);
+        let label = label.map(|label| Line::from(label.words).right_aligned());
+        let block = control_block(focused).title(title);
+        let block = match label {
+            Some(label) => block.title(label),
+            None => block,
+        };
         let inner = block.inner(area);
         let width = usize::from(inner.width);
-        if let Some(words) = status::no_searches(&self.start) {
-            let lines: Vec<Line> = wrapped(words, width)
+        if let Some(words) = status::no_rows(&self.start) {
+            let lines: Vec<Line> = wrapped(&words, width)
                 .into_iter()
                 .map(|line| Line::from(line).dark_gray())
                 .collect();
@@ -418,7 +462,7 @@ impl StartScreen {
             .items()
             .filter_map(|index| {
                 let (search, words) =
-                    status::search_words(&self.start, index, now, &Columns, &Columns, room)?;
+                    status::row_words(&self.start, index, now, &Columns, &Columns, room)?;
                 let gap = room.saturating_sub(columns(&search) + columns(&words));
                 let selected = marked && index == scroll.selected();
                 let mark = if selected { SELECTED } else { "  " };
@@ -432,7 +476,8 @@ impl StartScreen {
             })
             .collect();
         if window.more > 0 {
-            lines.push(Line::from(format!("… and {} older", window.more)).dark_gray());
+            let below = status::rows_below(&self.start, window.more);
+            lines.push(Line::from(below).dark_gray());
         }
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }

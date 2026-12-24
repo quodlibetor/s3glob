@@ -8,7 +8,7 @@ use aws_sdk_s3::presigning::PresigningConfig;
 use super::super::prepared::{At, is_in_path};
 use super::super::resolve::Flags;
 use super::*;
-use crate::app::driver::{self, Driver, Held, Phase, Selected, Viewport};
+use crate::app::driver::{self, DOUBLE_CLICK, Driver, Held, Phase, Selected, Viewport};
 use crate::app::input::KeyClass;
 use crate::app::key::{Key, KeyCode, Modifiers};
 use crate::app::line_edit::TextAct;
@@ -104,17 +104,19 @@ async fn a_region_is_one_label() {
     let url = store.url();
     let home = Home::new("", &KEYS);
     for region in ["a.b", "us east", "evil.example/", "-a", "é"] {
-        for (endpoint, bucket_in) in [
-            ("-", "host"),
-            ("-", "path"),
-            (url.as_str(), "path"),
-            (&url, "host"),
+        for (arg, endpoint, bucket_in) in [
+            ("b", "-", "host"),
+            ("b", "-", "path"),
+            ("b", url.as_str(), "path"),
+            ("b", &url, "host"),
+            (THE_BUCKETS, "-", "host"),
+            (THE_BUCKETS, &url, "path"),
         ] {
             let case = Case {
                 endpoint,
                 region,
                 bucket_in,
-                ..Case::of("b")
+                ..Case::of(arg)
             };
             let said = store.while_it(home.attempt(&case, "0")).await;
             check!(
@@ -192,8 +194,8 @@ const FLAGS: &str = "TEST_FLAGS";
 
 /// A whole start screen, over the log and the `~/.aws` of its home, that does
 /// each step and waits for what it began. `profiles` puts the file `then` in place
-/// of `~/.aws`'s. It says the last message, or that a
-/// bucket opened and what the glob matched there.
+/// of `~/.aws`'s. It says the last message, or the list's title without one, or
+/// that a bucket opened and what the glob matched there.
 #[tokio::test]
 async fn screen_of_a_child() {
     let (Ok(steps), Ok(flags)) = (std::env::var(STEPS), std::env::var(FLAGS)) else {
@@ -223,8 +225,8 @@ async fn screen_of_a_child() {
         let (act, of) = step.split_once(' ').unwrap_or((step, ""));
         match act {
             "click" => {
-                let row = start.row_ref(of.parse().unwrap()).unwrap();
-                start.apply(Input::Click(Target::Row(row)));
+                let row = start.row_target(of.parse().unwrap()).unwrap();
+                start.apply(Input::Click(row));
             }
             "edit" => {
                 press(&mut start, KeyClass::Esc);
@@ -256,6 +258,9 @@ async fn screen_of_a_child() {
                 };
                 start.apply(Input::Text(start.box_with_keys().unwrap(), act));
             }
+            // Until a click on the list may count.
+            "wait" => tokio::time::sleep(DOUBLE_CLICK).await,
+            "list" => drop(press(&mut start, KeyClass::CtrlL)),
             "enter" => drop(press(&mut start, KeyClass::Enter)),
             "tab" => drop(press(&mut start, KeyClass::Tab)),
             "home" => drop(press(&mut start, KeyClass::Home)),
@@ -296,6 +301,7 @@ async fn screen_of_a_child() {
     let lines: Vec<String> = lines.into_iter().map(|said| said.words).collect();
     let text = match opened {
         Some(opened) => format!("opened{}", in_bucket(opened.connected).await.0),
+        None if lines.is_empty() => status::pane_title(&start, &Chars(1), 200),
         None => lines.join("\n"),
     };
     std::fs::write(said, text).unwrap();
@@ -403,6 +409,13 @@ async fn a_rows_endpoint_waits_for_the_person() {
             "click 0, tab, click 2, tab, clear, type THEIRS, click 1",
             vec![],
         ),
+        // To list the buckets there agrees as opening one does, and what is refused
+        // before anything is sent agrees to nothing.
+        ("click 1, tab, list", vec![work]),
+        ("click 1, tab, list, click 1", vec![work, work]),
+        ("click 1, tab, list, click 0", vec![work]),
+        ("click 0, tab, list", vec![]),
+        ("click 0, tab, list, click 0", vec![]),
         (
             "click 0, tab, enter, endpoint, type 1, backspace, click 1",
             vec![none],
@@ -415,7 +428,7 @@ async fn a_rows_endpoint_waits_for_the_person() {
         let steps = &steps.replace("THEIRS", &their_url);
         let said = theirs.while_it(ours.while_it(home.screen("", steps))).await;
         check!(ours.heard().is_empty(), "{steps}: {said}");
-        // Each attempt is a `HEAD` and a listing.
+        // Each attempt is a `HEAD` and a listing, and the buckets are one request.
         let heard = signed_with(&theirs);
         let heard: Vec<_> = heard.iter().step_by(2).map(Option::as_deref).collect();
         check!(heard == signed, "{steps}: {said}");
@@ -703,7 +716,7 @@ async fn nothing_on_the_screen_signs() {
     // Each attempt is a `HEAD` and a listing. The typed endpoint has one, and the
     // set one has the other five.
     let steps = format!(
-        "type b, enter, sign-in, enter, click 1, click 2, options, bucket-in, enter, \
+        "type b, enter, sign-in, enter, click 1, click 2, options, bucket-in, enter, list, \
          click 0, endpoint, clear, type {typed_url}, enter"
     );
     let said = typed

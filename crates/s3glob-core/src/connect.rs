@@ -23,16 +23,18 @@ use crate::retry::RetryError;
 use crate::session::Clock;
 use crate::settings::{Endpoint, Settings};
 use crate::{bucket, credential_process, open_files, retry};
+pub(crate) use buckets::{Buckets, WantedBuckets, buckets};
 use load::{load, platform_tls_enabled};
 use prepared::prepared;
-use refusal::Request;
-pub(crate) use refusal::{BadEndpoint, Refusal, Refused, Remedy};
+pub(crate) use refusal::{BadEndpoint, Refusal, Refused, Remedy, Tried};
+use refusal::{Request, What};
 pub use region::Profiles;
 pub(crate) use region::{
     AWS_DEFAULT_REGION, AWS_REGION, Asked, BadRegion, RegionFrom, Variables, found_region,
 };
 pub(crate) use sso::SsoLogin;
 
+mod buckets;
 mod load;
 mod prepared;
 mod refusal;
@@ -278,11 +280,30 @@ pub(crate) struct Wanted {
     pub(crate) access: Access,
     /// What the fields say, which counts over the options.
     pub(crate) settings: Settings,
-    /// Where the log says that a picked search was. It is only compared.
-    pub(crate) was_at: Option<Place>,
-    /// The region that the same search ran in, while it counts: it is asked if
-    /// the settings say none.
-    pub(crate) ran_in: Option<String>,
+    pub(crate) was_at: Option<WasAt>,
+    /// The region that the same row ran in or was listed in, while it counts: it
+    /// is asked if the settings say none.
+    pub(crate) ran_in: Option<Asked>,
+}
+
+/// Where the row that was picked was. It is only compared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WasAt {
+    /// A search, by the log.
+    Search(Place),
+    /// One of the account's buckets: the endpoint that listed them, as a
+    /// [`Place`] has it. `None` is AWS.
+    Buckets(Option<String>),
+}
+
+impl WasAt {
+    /// As a [`Place`] has it; `None` is AWS.
+    pub(crate) fn endpoint(&self) -> Option<&str> {
+        match self {
+            WasAt::Search(place) => place.endpoint(),
+            WasAt::Buckets(endpoint) => endpoint.as_deref(),
+        }
+    }
 }
 
 /// The most that the start screen retries a request: a person is there to try
@@ -316,13 +337,17 @@ pub(crate) async fn checked(
         ran_in,
     } = wanted;
     let opts = opts.with(&settings);
-    let prepared = prepared(&settings, ran_in.as_deref(), &access).await?;
-    let may_open = prepared.may_open(&arg.bucket, was_at.as_ref())?;
+    let tried = Tried::Bucket(arg.bucket.clone());
+    let may_open = prepared(&settings, ran_in.as_ref(), &access)
+        .await
+        .and_then(|prepared| prepared.may_open(&arg.bucket, was_at.as_ref()))
+        .map_err(|why| Refused::before(tried.clone(), why))?;
     let passed = may_open.pass(before_helper).await;
     let (client, endpoint) = passed.client();
     let refused_for = |why| Refused {
         why,
-        asked: Some(passed.asked().clone()),
+        tried: tried.clone(),
+        asked: Some(Box::new(passed.asked().clone())),
     };
 
     let few = retrier.with_retries_at_most(START_RETRIES, START_PATIENCE);
@@ -345,12 +370,14 @@ pub(crate) async fn checked(
         Some(Err(_)) | None => "",
     };
     let request = Request {
-        bucket: &arg.bucket,
-        uri: format!("s3://{}/{lead}", arg.bucket),
+        what: What::Bucket {
+            name: &arg.bucket,
+            uri: format!("s3://{}/{lead}", arg.bucket),
+            in_host: passed.bucket_in_host(),
+        },
         access: &access,
         sso: passed.sso(),
         endpoint: passed.origin(),
-        bucket_in_host: passed.bucket_in_host(),
     };
     if !refused.was_refused() {
         return Err(refused_for(Refusal::of(&refused, &request)));
@@ -372,7 +399,6 @@ pub(crate) async fn checked(
             PageError::List(err) => Refusal::of(err, &request),
             PageError::Head(err) => Refusal::of(err, &request),
             PageError::Fake(detail) => Refusal::Other {
-                bucket: arg.bucket.clone(),
                 detail: detail.clone(),
             },
         };

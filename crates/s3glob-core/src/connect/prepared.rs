@@ -1,17 +1,18 @@
 //! What stands between the start screen and a request: the settings are loaded
-//! and judged, then the bucket, and only then is there a client
+//! and judged, then the bucket, and only then is there a client. A list of the
+//! account's buckets has a way of its own, [`Prepared::pass_to_list`]
 //! (ARCHITECTURE.md § What a picked row connects with).
 
 use aws_sdk_s3::Client;
+use aws_sdk_s3::operation::list_buckets::builders::ListBucketsFluentBuilder;
 use url::Url;
 
 use super::load::{Loaded, NotLoaded, load};
 use super::region::Asked;
 use super::resolve::{self, Flags, PLAIN_BUCKET};
 use super::sso::SsoLogin;
-use super::{Access, BadEndpoint, Refusal};
+use super::{Access, BadEndpoint, Refusal, WasAt};
 use crate::credential_process::Helper;
-use crate::query_log::Place;
 use crate::settings::{Endpoint, PLAIN_REGION, Settings, TypedUrl};
 
 /// Settings that a request can be made with, whatever the bucket. Nothing was
@@ -21,17 +22,17 @@ pub(super) struct Prepared {
     client: Client,
     /// As the client has it.
     endpoint: Option<String>,
-    /// The same as a [`Place`] has it.
+    /// The same as a `Place` has it.
     origin: Option<String>,
     said: Endpoint,
     path_style: bool,
 }
 
 /// Load the settings, and judge the region and the endpoint. `ran_in` is where a
-/// picked search ran, while that counts.
+/// picked row ran or was listed, while that counts.
 pub(super) async fn prepared(
     settings: &Settings,
-    ran_in: Option<&str>,
+    ran_in: Option<&Asked>,
     access: &Access,
 ) -> Result<Prepared, Refusal> {
     let Settings {
@@ -61,9 +62,24 @@ pub(super) async fn prepared(
 }
 
 impl Prepared {
+    /// The way on for a list of the account's buckets, for which nothing more is
+    /// judged. `before_helper` is awaited as in [`MayOpen::pass`].
+    pub(super) async fn pass_to_list(self, before_helper: impl Future<Output = ()>) -> Lists {
+        self.announce(before_helper).await;
+        Lists(self)
+    }
+
+    /// Await `before_helper` if a `credential_process` may run with the first
+    /// request.
+    async fn announce(&self, before_helper: impl Future<Output = ()>) {
+        if self.loaded.helper() == Helper::Yes {
+            before_helper.await;
+        }
+    }
+
     /// Judge what needs the bucket's name: whether the SDK can ask for it where
-    /// it is to be asked for, and whether a picked search, `was_at`, was there.
-    pub(super) fn may_open(self, bucket: &str, was_at: Option<&Place>) -> Result<MayOpen, Refusal> {
+    /// it is to be asked for, and whether the picked row, `was_at`, was there.
+    pub(super) fn may_open(self, bucket: &str, was_at: Option<&WasAt>) -> Result<MayOpen, Refusal> {
         let at = At {
             endpoint: self.endpoint.as_deref(),
             path_style: self.path_style,
@@ -74,9 +90,10 @@ impl Prepared {
         if let Some(was) = was_at
             && was.endpoint() != self.origin.as_deref()
         {
-            return Err(Refusal::OtherEndpoint {
-                was: was.clone(),
-                now: self.origin,
+            let now = self.origin;
+            return Err(match was.clone() {
+                WasAt::Search(was) => Refusal::OtherEndpoint { was, now },
+                WasAt::Buckets(was) => Refusal::ListedElsewhere { was, now },
             });
         }
         Ok(MayOpen {
@@ -96,10 +113,33 @@ impl MayOpen {
     /// The one way to the client. `before_helper` is awaited before a
     /// `credential_process` may run, and not without one.
     pub(super) async fn pass(self, before_helper: impl Future<Output = ()>) -> Passed {
-        if self.prepared.loaded.helper() == Helper::Yes {
-            before_helper.await;
-        }
+        self.prepared.announce(before_helper).await;
         Passed(self)
+    }
+}
+
+/// What the account's buckets are listed with. It gives no client: one would
+/// open a bucket that [`Prepared::may_open`] never judged.
+pub(super) struct Lists(Prepared);
+
+impl Lists {
+    pub(super) fn request(&self) -> ListBucketsFluentBuilder {
+        self.0.client.list_buckets()
+    }
+
+    /// The region that [`Self::request`] asks in.
+    pub(super) fn asked(&self) -> &Asked {
+        self.0.loaded.asked()
+    }
+
+    /// As [`Passed::sso`].
+    pub(super) fn sso(&self) -> &SsoLogin {
+        self.0.loaded.sso()
+    }
+
+    /// As [`Passed::origin`].
+    pub(super) fn origin(&self) -> Option<&str> {
+        self.0.origin.as_deref()
     }
 }
 
@@ -136,7 +176,7 @@ impl Passed {
         self.0.prepared.loaded.sso()
     }
 
-    /// The endpoint, as a [`Place`] has it; `None` is AWS.
+    /// The endpoint, as a `Place` has it; `None` is AWS.
     pub(super) fn origin(&self) -> Option<&str> {
         self.0.prepared.origin.as_deref()
     }
@@ -147,7 +187,7 @@ impl Passed {
     }
 }
 
-/// `endpoint`, which came of what is `said`, as a [`Place`] has it, once the
+/// `endpoint`, which came of what is `said`, as a `Place` has it, once the
 /// SDK's own resolver has taken it with a name and a region that can't be at
 /// fault.
 fn usable_origin(

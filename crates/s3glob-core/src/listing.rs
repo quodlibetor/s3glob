@@ -257,10 +257,18 @@ impl<S: PageSource> Pages<S> {
 /// How a page ended, from its truncation and token: the one rule, used by
 /// [`Pages`] and, for single pages, by the cache.
 pub(crate) fn page_end(page: &RawPage, sent_token: Option<&str>) -> PageEnd {
-    match page.next_token.as_deref().filter(|t| !t.is_empty()) {
-        None if page.is_truncated => PageEnd::Stuck,
+    match token_end(page.next_token.as_deref(), sent_token) {
+        PageEnd::Done if page.is_truncated => PageEnd::Stuck,
+        end => end,
+    }
+}
+
+/// The part of [`page_end`] that every paged answer of S3's shares: where the
+/// token `given` with a page leads, which was asked for with `sent`.
+pub(crate) fn token_end(given: Option<&str>, sent: Option<&str>) -> PageEnd {
+    match given.filter(|token| !token.is_empty()) {
         None => PageEnd::Done,
-        Some(next) if Some(next) == sent_token => PageEnd::Stuck,
+        Some(next) if Some(next) == sent => PageEnd::Stuck,
         Some(next) => PageEnd::More(next.to_owned()),
     }
 }

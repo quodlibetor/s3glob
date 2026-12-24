@@ -34,8 +34,9 @@ pub(crate) use start::refusal_line;
 pub(crate) use start::words_of;
 pub use start::{
     OPTIONS, SIGN_IN, START_BOX, action_words, bucket_words, choice_words, field_choices,
-    field_empty, field_label, field_name, field_words, lent_words, no_searches, options_words,
-    remedy_line, search_words, searches_title, sign_in_words, start_hints, start_message,
+    field_empty, field_label, field_name, field_words, lent_words, no_rows, options_words,
+    pane_act_words, pane_title, remedy_line, row_words, rows_below, sign_in_words, start_hints,
+    start_message,
 };
 
 /// How an app measures and draws text.

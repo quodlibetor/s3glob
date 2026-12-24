@@ -1,4 +1,5 @@
-//! Why a bucket doesn't open from the start screen. [`Refusal::of`] is the one
+//! Why a bucket doesn't open from the start screen, or the account's buckets
+//! aren't listed there. [`Refusal::of`] is the one
 //! decider from the SDK's error to a reason, and `app::status::refusal_words`
 //! has the words. ARCHITECTURE.md § The start screen § Connecting, and why it
 //! fails.
@@ -14,6 +15,15 @@ use super::sso::SsoLogin;
 use crate::credential_process::HelperFailed;
 use crate::query_log::Place;
 use crate::retry::RetryError;
+
+/// What an attempt of the start screen's is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Tried {
+    /// To open the one of this name.
+    Bucket(String),
+    /// To list those of the account.
+    Buckets,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Refusal {
@@ -78,24 +88,40 @@ pub(crate) enum Refusal {
         was: Place,
         now: Option<String>,
     },
+    /// The account's buckets were listed at another store than the one that is
+    /// asked now for one of them. Both are as a `Place` has them; `None` is AWS.
+    ListedElsewhere {
+        was: Option<String>,
+        now: Option<String>,
+    },
+    /// The account's buckets are asked for with no credentials. Nothing was sent.
+    UnsignedList,
+    /// The credentials may not list the account's buckets. Many that may open one
+    /// may not.
+    MayNotList,
     Other {
-        bucket: String,
         detail: String,
     },
 }
 
-/// A [`Refusal`], and the region that was asked first, if a request was made:
-/// another one could be what helps.
+/// A [`Refusal`], what was tried, and the region that was asked first, if a
+/// request was made: another one could be what helps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Refused {
     pub(crate) why: Refusal,
-    pub(crate) asked: Option<Asked>,
+    pub(crate) tried: Tried,
+    /// In a box, for an error that is small to return.
+    pub(crate) asked: Option<Box<Asked>>,
 }
 
-/// Before anything was sent.
-impl From<Refusal> for Refused {
-    fn from(why: Refusal) -> Self {
-        Refused { why, asked: None }
+impl Refused {
+    /// Before anything was sent.
+    pub(crate) fn before(tried: Tried, why: Refusal) -> Self {
+        Refused {
+            why,
+            tried,
+            asked: None,
+        }
     }
 }
 
@@ -124,15 +150,23 @@ pub(crate) enum Remedy {
 
 /// What was asked for, for the words.
 pub(super) struct Request<'a> {
-    pub(super) bucket: &'a str,
-    /// The bucket and what was listed in it.
-    pub(super) uri: String,
+    pub(super) what: What<'a>,
     pub(super) access: &'a Access,
     pub(super) sso: &'a SsoLogin,
     /// As a `Place` has it.
     pub(super) endpoint: Option<&'a str>,
-    /// As [`Refusal::Unreachable`] has it.
-    pub(super) bucket_in_host: bool,
+}
+
+/// [`Tried`], with what is said of it.
+pub(super) enum What<'a> {
+    Bucket {
+        name: &'a str,
+        /// The bucket and what was listed in it.
+        uri: String,
+        /// As [`Refusal::Unreachable`] has it.
+        in_host: bool,
+    },
+    Buckets,
 }
 
 impl Refusal {
@@ -142,22 +176,27 @@ impl Refusal {
         E: ProvideErrorMetadata + Error + 'static,
     {
         let Request {
-            bucket,
-            uri,
+            what,
             access,
             sso,
             endpoint,
-            bucket_in_host,
         } = request;
-        let bucket = (*bucket).to_owned();
         let detail = err.brief();
         let sdk = err.sdk_error();
         if let SdkError::ServiceError(_) = sdk {
             return match sdk.code() {
-                Some("NoSuchBucket" | "InvalidBucketName") => Refusal::NoSuchBucket { bucket },
-                Some("AccessDenied" | "AllAccessDisabled") => Refusal::NotAllowed {
-                    uri: uri.clone(),
-                    signed: **access != Access::Unsigned,
+                Some("NoSuchBucket" | "InvalidBucketName") => match what {
+                    What::Bucket { name, .. } => Refusal::NoSuchBucket {
+                        bucket: (*name).to_owned(),
+                    },
+                    What::Buckets => Refusal::Other { detail },
+                },
+                Some("AccessDenied" | "AllAccessDisabled") => match what {
+                    What::Bucket { uri, .. } => Refusal::NotAllowed {
+                        uri: uri.clone(),
+                        signed: **access != Access::Unsigned,
+                    },
+                    What::Buckets => Refusal::MayNotList,
                 },
                 Some("ExpiredToken" | "TokenRefreshRequired") => Refusal::Expired,
                 Some("InvalidAccessKeyId" | "SignatureDoesNotMatch" | "InvalidToken") => {
@@ -168,7 +207,7 @@ impl Refusal {
                     | "AuthorizationHeaderMalformed"
                     | "IllegalLocationConstraintException",
                 ) => Refusal::WrongRegion,
-                Some(_) | None => Refusal::Other { bucket, detail },
+                Some(_) | None => Refusal::Other { detail },
             };
         }
         if let Some(failed) = in_chain::<HelperFailed>(sdk) {
@@ -194,11 +233,14 @@ impl Refusal {
         if no_answer {
             Refusal::Unreachable {
                 endpoint: endpoint.map(str::to_owned),
-                bucket_in_host: *bucket_in_host,
+                bucket_in_host: match what {
+                    What::Bucket { in_host, .. } => *in_host,
+                    What::Buckets => false,
+                },
                 detail,
             }
         } else {
-            Refusal::Other { bucket, detail }
+            Refusal::Other { detail }
         }
     }
 
@@ -211,7 +253,8 @@ impl Refusal {
             | Refusal::NoCredentials { profile: _ }
             | Refusal::CredentialsFailed { detail: _, sso: _ }
             | Refusal::Expired
-            | Refusal::Rejected { detail: _ } => sign_in,
+            | Refusal::Rejected { detail: _ }
+            | Refusal::UnsignedList => sign_in,
             Refusal::Unreachable {
                 endpoint: _,
                 bucket_in_host,
@@ -219,7 +262,9 @@ impl Refusal {
             } => bucket_in_host.then_some(Remedy::BucketIn),
             Refusal::NotInPath { bucket: _ } => Some(Remedy::BucketIn),
             Refusal::WrongRegion | Refusal::BadRegion { asked: _, why: _ } => Some(Remedy::Region),
-            Refusal::BadEndpoint(_) => Some(Remedy::Endpoint),
+            Refusal::BadEndpoint(_) | Refusal::ListedElsewhere { was: _, now: _ } => {
+                Some(Remedy::Endpoint)
+            }
             Refusal::BadDelimiter => Some(Remedy::Delimiter),
             Refusal::OtherEndpoint { was, now: _ } => Some(Remedy::UsePlace(was.clone())),
             Refusal::NothingNamed
@@ -229,10 +274,8 @@ impl Refusal {
                 bucket: _,
                 detail: _,
             }
-            | Refusal::Other {
-                bucket: _,
-                detail: _,
-            } => None,
+            | Refusal::MayNotList
+            | Refusal::Other { detail: _ } => None,
         }
     }
 

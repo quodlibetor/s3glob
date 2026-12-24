@@ -1,6 +1,7 @@
 //! A start screen under test: the log and the profiles are given as they would
 //! be read, and each attempt to connect ends as the test says.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use clap::Parser as _;
@@ -11,14 +12,15 @@ use super::super::start::{HelperGate, Input, Kept, Sources, Start, StartConfig, 
 #[cfg(test)]
 use crate::connect::Access;
 use crate::connect::{
-    Asked, BadEndpoint, BadRegion, Connected, Profiles, Refusal, Refused, RegionFrom, SsoLogin,
-    Variables, Wanted, new_retrier,
+    Asked, BadEndpoint, BadRegion, Buckets, Connected, Profiles, Refusal, Refused, RegionFrom,
+    SsoLogin, Tried, Variables, Wanted, WantedBuckets, new_retrier,
 };
 use crate::credential_process::HelperFailed;
 use crate::download::fake::FakeS3;
 use crate::listing::BucketIdentity;
 use crate::options::{GlobalOpts, GuiOpts};
 use crate::query_log::{self, Place};
+use crate::settings::Endpoint;
 
 /// An hour after the last search of [`LOG`].
 pub const START_NOW: u64 = 1_798_131_732;
@@ -35,11 +37,19 @@ pub const LOG: &str = r#"
 /// What holds the other end of a [`Start`].
 pub struct StartProbe {
     attempts: mpsc::UnboundedReceiver<Attempted>,
+    lists: mpsc::UnboundedReceiver<AskedForBuckets>,
     saved: Option<oneshot::Sender<Vec<query_log::Saved>>>,
     profiles: Option<oneshot::Sender<Profiles>>,
 }
 
-/// An attempt that the screen has begun.
+/// An attempt for the account's buckets that the screen has begun.
+pub struct AskedForBuckets {
+    pub(crate) wanted: WantedBuckets,
+    gate: HelperGate,
+    answer: oneshot::Sender<Result<Buckets, Refused>>,
+}
+
+/// An attempt to open a bucket that the screen has begun.
 pub struct Attempted {
     pub(crate) wanted: Wanted,
     gate: HelperGate,
@@ -115,6 +125,7 @@ fn over_these(
     let (log, saved) = oneshot::channel();
     let (names, profiles) = oneshot::channel();
     let (begun, attempts) = mpsc::unbounded_channel();
+    let (listing, lists) = mpsc::unbounded_channel();
     let sources = Sources {
         saved: history.then_some(saved),
         profiles,
@@ -130,9 +141,19 @@ fn over_these(
             // A test that drops the answer has the attempt panic.
             Box::pin(async move { answered.await.unwrap() })
         }),
+        buckets: Box::new(move |wanted, gate| {
+            let (answer, answered) = oneshot::channel();
+            let _ = listing.send(AskedForBuckets {
+                wanted,
+                gate,
+                answer,
+            });
+            Box::pin(async move { answered.await.unwrap() })
+        }),
     };
     let probe = StartProbe {
         attempts,
+        lists,
         saved: history.then_some(log),
         profiles: Some(names),
     };
@@ -183,6 +204,63 @@ impl StartProbe {
     pub fn attempted(&mut self) -> Option<Attempted> {
         self.attempts.try_recv().ok()
     }
+
+    /// The same for the account's buckets.
+    pub fn asked_for_buckets(&mut self) -> Option<AskedForBuckets> {
+        self.lists.try_recv().ok()
+    }
+}
+
+impl AskedForBuckets {
+    /// The store has these buckets.
+    pub fn answer(self, names: &[&str]) {
+        let names = names.iter().map(|name| (*name).to_owned()).collect();
+        self.answer_with(names, false);
+    }
+
+    /// As [`Self::answer`], of a store that may have `more`.
+    pub fn answer_with(self, names: BTreeSet<String>, more: bool) {
+        let WantedBuckets {
+            access: _,
+            settings,
+            ran_in,
+        } = &self.wanted;
+        let asked = Asked::of(&settings.region, ran_in.as_ref(), super::plain_region());
+        let origin = match &settings.endpoint {
+            Endpoint::Typed(url) => url.origin(),
+            Endpoint::AsSet | Endpoint::Aws => None,
+        };
+        let buckets = Buckets::of(self.wanted, asked, origin, names, more);
+        let _ = self.answer.send(Ok(buckets));
+    }
+
+    /// It ends with the refusal at `index` of [`refusals_to_list`].
+    pub fn refuse(self, index: usize) {
+        let refusal = refusals_to_list().into_iter().nth(index).unwrap();
+        let _ = self
+            .answer
+            .send(Err(Refused::before(Tried::Buckets, refusal)));
+    }
+
+    /// It panics.
+    #[cfg(test)]
+    pub(crate) fn fail(self) {
+        drop(self.answer);
+    }
+
+    /// Whether nobody waits for it any more.
+    #[cfg(test)]
+    pub(crate) fn is_over(&self) -> bool {
+        self.answer.is_closed()
+    }
+
+    /// As [`Attempted::at_helper`].
+    pub fn at_helper(self) -> WithHelper {
+        let answer = self.answer;
+        WithHelper::of(self.gate, Tried::Buckets, move |refused| {
+            let _ = answer.send(Err(refused));
+        })
+    }
 }
 
 impl Attempted {
@@ -220,7 +298,7 @@ impl Attempted {
         let opts = opts.with(&settings);
         let bucket = FakeS3::default().bucket();
         let found = super::plain_region();
-        let asked = Asked::of(&settings.region, ran_in.as_deref(), found);
+        let asked = Asked::of(&settings.region, ran_in.as_ref(), found);
         let endpoint = settings.endpoint;
         let connected = Connected::new(bucket, arg, access, endpoint, asked, opts, log);
         let _ = answer.send(Ok(connected));
@@ -229,7 +307,8 @@ impl Attempted {
     /// It ends with the refusal at `index` of [`refusals_to_open`].
     pub fn refuse(self, index: usize) {
         let refusal = refusals_to_open().into_iter().nth(index).unwrap();
-        let _ = self.answer.send(Err(refusal.into()));
+        let tried = Tried::Bucket(self.wanted.arg.bucket);
+        let _ = self.answer.send(Err(Refused::before(tried, refusal)));
     }
 
     /// It panics.
@@ -247,22 +326,32 @@ impl Attempted {
     /// It comes to a `credential_process`, and this is the answer of the app
     /// once it may run.
     pub fn at_helper(self) -> WithHelper {
-        let HelperGate { reached, open } = self.gate;
-        reached.send(()).unwrap();
-        WithHelper {
-            open,
-            answer: self.answer,
-        }
+        let answer = self.answer;
+        let tried = Tried::Bucket(self.wanted.arg.bucket);
+        WithHelper::of(self.gate, tried, move |refused| {
+            let _ = answer.send(Err(refused));
+        })
     }
 }
 
 /// An attempt that has a `credential_process` to run.
 pub struct WithHelper {
     open: oneshot::Receiver<()>,
-    answer: oneshot::Sender<Result<Connected, Refused>>,
+    tried: Tried,
+    refuse: Box<dyn FnOnce(Refused) + Send>,
 }
 
 impl WithHelper {
+    fn of(gate: HelperGate, tried: Tried, refuse: impl FnOnce(Refused) + Send + 'static) -> Self {
+        let HelperGate { reached, open } = gate;
+        reached.send(()).unwrap();
+        WithHelper {
+            open,
+            tried,
+            refuse: Box::new(refuse),
+        }
+    }
+
     /// Whether it may run now, which is asked until it may.
     pub fn runs(&mut self) -> bool {
         self.open.try_recv().is_ok()
@@ -271,13 +360,13 @@ impl WithHelper {
     /// As [`Attempted::refuse`].
     pub fn refuse(self, index: usize) {
         let refusal = refusals_to_open().into_iter().nth(index).unwrap();
-        let _ = self.answer.send(Err(refusal.into()));
+        (self.refuse)(Refused::before(self.tried, refusal));
     }
 
     /// The program is given up, and goes on.
     pub fn give_up(self) {
         let refusal = Refusal::HelperFailed(HelperFailed::sample("it gave no credentials", true));
-        let _ = self.answer.send(Err(refusal.into()));
+        (self.refuse)(Refused::before(self.tried, refusal));
     }
 }
 
@@ -398,13 +487,55 @@ pub(crate) fn refusals_to_open() -> Vec<Refusal> {
             was: place(None),
             now: minio(),
         },
-        Refusal::Other {
-            bucket: bucket(),
-            detail: detail(),
+        Refusal::ListedElsewhere {
+            was: minio(),
+            now: Some("http://minio.elsewhere.example:9000".to_owned()),
         },
+        Refusal::ListedElsewhere {
+            was: None,
+            now: minio(),
+        },
+        Refusal::Other { detail: detail() },
     ];
     let kinds: std::collections::BTreeSet<usize> = all.iter().map(index_of).collect();
-    assert!(kinds.into_iter().eq(0..17));
+    assert!(kinds.into_iter().eq(0..18));
+    all
+}
+
+/// One of every refusal to list the account's buckets, for
+/// [`AskedForBuckets::refuse`].
+pub(crate) fn refusals_to_list() -> Vec<Refusal> {
+    let can_be = |refusal: &Refusal| match refusal {
+        Refusal::NoCredentials { .. }
+        | Refusal::CredentialsFailed { .. }
+        | Refusal::HelperFailed(_)
+        | Refusal::Expired
+        | Refusal::Rejected { .. }
+        | Refusal::Unreachable {
+            bucket_in_host: false,
+            ..
+        }
+        | Refusal::WrongRegion
+        | Refusal::BadEndpoint(_)
+        | Refusal::BadRegion { .. }
+        | Refusal::BadDelimiter
+        | Refusal::UnsignedList
+        | Refusal::MayNotList
+        | Refusal::Other { .. } => true,
+        Refusal::NothingNamed
+        | Refusal::NoSuchBucket { .. }
+        | Refusal::NotAllowed { .. }
+        | Refusal::Unreachable {
+            bucket_in_host: true,
+            ..
+        }
+        | Refusal::BadName { .. }
+        | Refusal::ListedElsewhere { .. }
+        | Refusal::NotInPath { .. }
+        | Refusal::OtherEndpoint { .. } => false,
+    };
+    let mut all = vec![Refusal::MayNotList, Refusal::UnsignedList];
+    all.extend(refusals_to_open().into_iter().filter(can_be));
     all
 }
 
@@ -414,7 +545,7 @@ pub fn count_of_refusals() -> usize {
 }
 
 /// Fails to compile when `Refusal` gains a variant; add it to
-/// [`refusals_to_open`] too.
+/// [`refusals_to_open`] or [`refusals_to_list`] too.
 fn index_of(refusal: &Refusal) -> usize {
     match refusal {
         Refusal::NothingNamed => 0,
@@ -443,10 +574,11 @@ fn index_of(refusal: &Refusal) -> usize {
             detail: _,
         } => 11,
         Refusal::OtherEndpoint { was: _, now: _ } => 12,
-        Refusal::Other {
-            bucket: _,
-            detail: _,
-        } => 13,
+        Refusal::Other { detail: _ } => 13,
+        Refusal::ListedElsewhere { was: _, now: _ } => 17,
+        // Of `refusals_to_list` alone.
+        Refusal::UnsignedList => 18,
+        Refusal::MayNotList => 19,
     }
 }
 

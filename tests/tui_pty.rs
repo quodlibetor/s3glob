@@ -124,14 +124,23 @@ fn read_request(stream: &mut TcpStream) -> String {
     String::from_utf8(request).unwrap().to_ascii_lowercase()
 }
 
-/// Answer a request: a listing with the bucket's one key, and anything else
-/// with an empty 200.
+/// The other bucket beside `bucket`: it would name the terminal's window.
+const HOSTILE: &str = "&#27;]0;owned&#7;";
+
+/// Answer a request: a listing with the bucket's one key, the two buckets, and
+/// anything else with an empty 200.
 fn answer(mut stream: TcpStream) {
     let request = read_request(&mut stream);
     let listing = "<ListBucketResult><Name>bucket</Name><KeyCount>1</KeyCount>\
         <IsTruncated>false</IsTruncated><Contents><Key>a-key</Key><Size>1</Size>\
         <LastModified>2026-01-02T03:04:05.000Z</LastModified></Contents></ListBucketResult>";
-    let body = if request.starts_with("get") {
+    let buckets = format!(
+        "<ListAllMyBucketsResult><Buckets><Bucket><Name>{HOSTILE}</Name></Bucket>\
+        <Bucket><Name>bucket</Name></Bucket></Buckets></ListAllMyBucketsResult>"
+    );
+    let body = if request.starts_with("get /?") {
+        &buckets
+    } else if request.starts_with("get") {
         listing
     } else {
         ""
@@ -785,6 +794,33 @@ fn no_argument_opens_what_is_picked() {
         assert_eq!(status.code(), Some(0), "{:?}", tui.output);
         let entered = tui.output.matches(TAKEN).count();
         assert_eq!(entered, 1, "{:?}", tui.output);
+    });
+}
+
+/// Ctrl-L lists the account's buckets and one opens. A name that the server chose
+/// never reaches the terminal as it is, nor a log line.
+#[test]
+fn a_buckets_name_is_drawn_as_a_key_is() {
+    let home = TempDir::new().unwrap();
+    with_bucket(|endpoint| {
+        let mut terminal = Pty::open();
+        let stdin = terminal.stdio();
+        let trace = [("S3GLOB_LOG", "s3glob=trace")];
+        let mut tui = Tui::spawn_with(&terminal, stdin, home.path(), endpoint, &[], &trace);
+        tui.read_until(&mut terminal, KEYBOARD_QUERY);
+        terminal.master.write_all(KEYBOARD_REPLY).unwrap();
+        tui.read_until(&mut terminal, "Ctrl-L");
+        terminal.master.write_all(b"\x0c").unwrap();
+        tui.read_until(&mut terminal, "\u{fffd}]0;owned\u{fffd}");
+        // The second, below it.
+        terminal.master.write_all(b"\x1b[B\x1b[B\r").unwrap();
+        tui.read_until(&mut terminal, "Pattern");
+        terminal.master.write_all(b"\x03").unwrap();
+        let status = tui.end(Some(&mut terminal), DEADLINE);
+        assert_eq!(status.code(), Some(0), "{:?}", tui.output);
+        assert!(!tui.output.contains("\x1b]0;"), "{:?}", tui.output);
+        let (_, log) = tui.output.rsplit_once("\x1b[?1049l").unwrap();
+        assert!(log.contains("DEBUG") && !log.contains("owned"), "{log:?}");
     });
 }
 

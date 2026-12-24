@@ -300,7 +300,7 @@ async fn the_start_screen_is_drawn() {
 ┃…adC/2026/001/*/OR_ABI-L1b-RadC-M6C01_G16*.nc ┃│ Open ││◂   no credentials   ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▸ Options  endpoint, region, delimiter                                        
-┌ Recent searches · 5 ─────────────────────────────────────────────────────────┐
+┌ Recent searches · 5 ─────────────────────────────────── List buckets: Ctrl-L ┐
 │  logs/2026-*/*.gz                                     42 matches · ran 1h ago│
 │  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
 │  logs/2025-12-*/api/**/error-*.json.gz              1204 matches · ran 5h ago│
@@ -312,6 +312,88 @@ async fn the_start_screen_is_drawn() {
 │Enter: try again · ↓: recent · Tab: sign in · Ctrl-C quit                     │
 └──────────────────────────────────────────────────────────────────────────────┘";
     assert_eq!(drawn(&screen, size).join("\n"), expected);
+}
+
+/// The label of the list is a click on what it says, and the border beside it is
+/// none. A bucket opens as a search does, let go where it was pressed. In a narrow
+/// terminal the title has the border.
+#[tokio::test(start_paused = true)]
+async fn a_click_on_the_lists_label_is_on_what_it_says() {
+    const LIST: &str = "List buckets: Ctrl-L";
+    const BACK: &str = "Recent searches: Ctrl-L";
+    let size = Size::new(80, 24);
+    let (mut screen, mut probe) = screen(80, 24).await;
+    let at = place(&drawn(&screen, size), LIST);
+    let width = u16::try_from(LIST.len()).unwrap();
+    for (x, asks) in [(at.0 - 3, false), (at.0 + width - 1, true)] {
+        mouse(&mut screen, LEFT_DOWN, x, at.1);
+        assert_eq!(screen.state().is_connecting(), asks, "{x}");
+        mouse(&mut screen, LEFT_UP, x, at.1);
+    }
+    let hostile = "a\u{1b}]0;b\u{7}";
+    probe.asked_for_buckets().unwrap().answer(&["zz", hostile]);
+    hear(&mut screen).await;
+    let lines = drawn(&screen, size);
+    assert!(lines[4].starts_with("┌ Buckets · 2 ─"), "{lines:?}");
+    assert!(lines[4].ends_with(&format!(" {BACK} ┐")), "{lines:?}");
+    assert!(lines[5].starts_with("│  a�]0;b� "), "{lines:?}");
+    tokio::time::advance(DOUBLE_CLICK).await;
+    for (press, release, opens) in [(5, 6, false), (6, 6, true)] {
+        mouse(&mut screen, LEFT_DOWN, 10, press);
+        mouse(&mut screen, LEFT_UP, 10, release);
+        assert_eq!(probe.attempted().is_some(), opens);
+    }
+    assert_eq!(screen.state().text().value(), "zz/");
+    press(&mut screen, KeyCode::Esc);
+    tokio::time::advance(DOUBLE_CLICK).await;
+    let (x, y) = place(&drawn(&screen, size), BACK);
+    mouse(&mut screen, LEFT_DOWN, x, y);
+    assert!(drawn(&screen, size)[4].starts_with("┌ Recent searches · 5 ─"));
+    // Where there is room for a part, there is none.
+    let (narrow, _probe) = self::screen(46, 24).await;
+    let size = Size::new(46, 24);
+    let lines = drawn(&narrow, size).join("\n");
+    assert!(lines.contains("List buckets: Ctrl-L"), "{lines}");
+    let (narrow, _probe) = self::screen(43, 24).await;
+    let lines = drawn(&narrow, Size::new(43, 24)).join("\n");
+    assert!(lines.contains("Recent searches · 5 ─"), "{lines}");
+    assert!(!lines.contains("List buckets"), "{lines}");
+}
+
+/// On the normal screen too a bucket's name is marked as in its row, where a
+/// character that turns the text around would be read otherwise.
+#[tokio::test(start_paused = true)]
+async fn the_words_beside_a_helper_mark_a_name() {
+    let (mut screen, mut probe) = screen(80, 24).await;
+    let ctrl_l = KeyEvent {
+        modifiers: KeyModifiers::CONTROL,
+        ..press_key(KeyCode::Char('l'))
+    };
+    screen.apply(Input::Terminal(Event::Key(ctrl_l))).unwrap();
+    let asked = probe.asked_for_buckets().unwrap();
+    asked.answer(&["\u{202e}evil"]);
+    hear(&mut screen).await;
+    press(&mut screen, KeyCode::Down);
+    press(&mut screen, KeyCode::Enter);
+    let _attempt = probe.attempted().unwrap();
+    let words = screen.lent_words();
+    assert!(
+        words.starts_with("Connecting to s3://\u{fffd}evil: "),
+        "{words:?}"
+    );
+}
+
+/// Until the attempt has answered.
+async fn hear(screen: &mut StartScreen) {
+    while screen.state().is_connecting() {
+        let input = screen
+            .next_input(
+                &mut futures::stream::pending(),
+                &mut futures::stream::pending(),
+            )
+            .await;
+        screen.apply(input).unwrap();
+    }
 }
 
 /// On a low terminal the foot's empty lines go first, and then the list's rows;

@@ -61,6 +61,11 @@ bucket. "Options" has the rest: the endpoint of an S3-compatible store, the regi
 delimiter. A search you pick brings back the sign-in and the options it was run with, but
 s3glob asks before it sends anything to an endpoint that you haven't chosen yourself.
 
+If you don't know the bucket's name, Ctrl-L lists the buckets of the account you sign in to, in
+place of the earlier searches; so does a click on "List buckets". Type part of a name to narrow the
+list, then pick a bucket to open it. Ctrl-L again brings the searches back. Some credentials may open
+a bucket but not list them: then type its name.
+
 In an open bucket, Ctrl-O or a click on "Back" at the bottom right returns to that screen,
 filled in with what was open, so that you can change an option or open another bucket. It asks
 first if that would stop a download or clear marked files. Opening the bucket again lists it
@@ -213,8 +218,8 @@ cargo install --git https://github.com/quodlibetor/s3glob s3glob --locked
 `s3glob-gui my-bucket`, or `s3glob gui my-bucket` if you have the command line too, shows what
 `s3glob tui` shows, in a window, and takes
 the same keys, clicks and wheel. Without a bucket, as when you open the app by a
-click, it lets you type one, choose the credentials to use, and open a recent search
-with one click.
+click, it lets you type one, choose the credentials to use, list your buckets, and open a
+bucket or a recent search with one click.
 
 - **macOS 12 and newer:** Homebrew's cask also puts `s3glob-gui` on your PATH. From the `.dmg`,
   drag the app to Applications.

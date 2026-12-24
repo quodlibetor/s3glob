@@ -1,16 +1,18 @@
 //! The start screen's words, and those of its options once a bucket is open.
-//! [`refusal_words`] has those for each reason that a bucket didn't open.
+//! [`refusal_words`] has those for each reason that a bucket didn't open, or that
+//! the account's buckets weren't listed.
 
 use super::{Fit, HIDDEN, Said, TOO_LONG, count, first_line, middle_cut, past_words};
 use crate::app::input::{Hint, KeyClass as K};
 use crate::app::start::{
-    Action, Addressing, Choice, Chosen, Field, ListAt, Message, Searches, Start, StartFocus,
+    Action, Addressing, Choice, Chosen, Field, ListAt, Message, Pane, PaneAct, Start, StartFocus,
 };
 use crate::app::state::App;
 use crate::connect::{
     AWS_DEFAULT_REGION, AWS_REGION, Access, Asked, BadEndpoint, BadRegion, Refusal, Refused,
-    RegionFrom, Remedy, SsoLogin,
+    RegionFrom, Remedy, SsoLogin, Tried,
 };
+use crate::query_log::Saved;
 use crate::session::ListedAt;
 use crate::settings::{Endpoint, PLAIN_DELIMITER, PLAIN_DELIMITER_TEXT, Settings};
 
@@ -116,7 +118,7 @@ pub fn bucket_words(app: &App, fit: &dyn Fit, width: usize) -> String {
     let left = left.max(width / 2);
     // One that was found changes no match, nor within a partition the store.
     let region = match app.asked.from {
-        RegionFrom::Said | RegionFrom::Row => Some(&*app.asked.name),
+        RegionFrom::Said | RegionFrom::Row | RegionFrom::Listed => Some(&*app.asked.name),
         RegionFrom::AwsRegion
         | RegionFrom::AwsDefaultRegion
         | RegionFrom::Profile(_)
@@ -269,37 +271,107 @@ fn addressing_words(start: &Start, addressing: Addressing) -> &'static str {
     }
 }
 
-/// The list's title; `None` while there is no list.
-pub fn searches_title(start: &Start) -> Option<String> {
-    match start.searches() {
-        Searches::None => None,
-        Searches::Reading => Some("Recent searches".to_owned()),
-        Searches::Read(rows) => Some(format!("Recent searches · {}", rows.len())),
+/// What Ctrl-L does with the list's pane, which a click on these words does too.
+pub const fn pane_act_words(act: PaneAct) -> &'static str {
+    match act {
+        PaneAct::ListBuckets => "List buckets",
+        PaneAct::ShowSearches => "Recent searches",
     }
 }
 
-/// What a list that was read and has no row says.
-pub fn no_searches(start: &Start) -> Option<&'static str> {
-    match start.searches() {
-        Searches::Read([]) => {
-            Some("No searches yet: they show here once one has matched something")
+/// The title of the list's pane, in `width`: how many names can't be opened goes
+/// first where there is no room.
+pub fn pane_title(start: &Start, fit: &dyn Fit, width: usize) -> String {
+    const SEARCHES: &str = "Recent searches";
+    const BUCKETS: &str = "Buckets";
+    match start.pane() {
+        Pane::None => String::new(),
+        Pane::Reading => SEARCHES.to_owned(),
+        Pane::Searches(rows) => format!("{SEARCHES} · {}", rows.len()),
+        Pane::NotListed => BUCKETS.to_owned(),
+        Pane::Buckets(listed) => {
+            let buckets = listed.buckets();
+            let first = if buckets.has_more() { "the first " } else { "" };
+            let all = format!("{first}{}", buckets.names().len());
+            let title = match listed.narrowed_by() {
+                "" => format!("{BUCKETS} · {all}"),
+                _ => format!("{BUCKETS} · {} of {all}", listed.rows()),
+            };
+            match buckets.unshown() {
+                0 => title,
+                unshown => {
+                    let whole = format!("{title} · {unshown} can't be opened");
+                    if fit.width(&whole) <= width {
+                        whole
+                    } else {
+                        title
+                    }
+                }
+            }
         }
-        Searches::None | Searches::Reading | Searches::Read(_) => None,
     }
 }
 
-/// The search of the row at `index`, and what is said of it, which together and
-/// with a gap are at most `width`. The search is cut first. An app whose two are
-/// in different fonts measures them by `searches` and `fit`.
-pub fn search_words(
+/// What the list's pane says while it has no row; `None` while it is being read
+/// too.
+pub fn no_rows(start: &Start) -> Option<String> {
+    match start.pane() {
+        Pane::Searches([]) => {
+            Some("No searches yet: they show here once one has matched something".to_owned())
+        }
+        Pane::NotListed => Some("Ctrl-L lists the buckets of this account".to_owned()),
+        Pane::Buckets(listed) if listed.rows() == 0 => Some(match listed.narrowed_by() {
+            "" => match listed.buckets().unshown() {
+                0 => "This account has no buckets. One of another account opens by its name",
+                _ => "None of this account's buckets can be opened here",
+            }
+            .to_owned(),
+            by => format!("None of these has “{by}” in its name. Enter opens what you type"),
+        }),
+        Pane::None | Pane::Reading | Pane::Searches(_) | Pane::Buckets(_) => None,
+    }
+}
+
+/// How the last line of a list counts the rows below it.
+pub fn rows_below(start: &Start, more: usize) -> String {
+    match start.pane() {
+        Pane::Buckets(_) => format!("… and {more} more"),
+        Pane::None | Pane::Reading | Pane::Searches(_) | Pane::NotListed => {
+            format!("… and {more} older")
+        }
+    }
+}
+
+/// The row at `index`, and what is said of it, which together and with a gap are
+/// at most `width`: a search is cut first. An app whose two are in different fonts
+/// measures them by `rows` and `fit`.
+pub fn row_words(
     start: &Start,
     index: usize,
+    now: ListedAt,
+    rows: &dyn Fit,
+    fit: &dyn Fit,
+    width: usize,
+) -> Option<(String, String)> {
+    match start.pane() {
+        Pane::Searches(saved) => Some(search_words(saved.get(index)?, now, rows, fit, width)),
+        Pane::Buckets(listed) => {
+            // As it is drawn, whether it is cut or not.
+            let name = rows.symbols(listed.row(index)?).concat();
+            Some((middle_cut(&name, rows, width), String::new()))
+        }
+        Pane::None | Pane::Reading | Pane::NotListed => None,
+    }
+}
+
+/// [`row_words`] of a search.
+fn search_words(
+    row: &Saved,
     now: ListedAt,
     searches: &dyn Fit,
     fit: &dyn Fit,
     width: usize,
-) -> Option<(String, String)> {
-    let row = start.row(index)?;
+) -> (String, String) {
     let mut before = format!(
         "{} · {}",
         count(row.past.matches),
@@ -331,7 +403,7 @@ pub fn search_words(
     );
     let words = first_line(&format!("{before}{profile}{after}"), fit, room);
     let left = width.saturating_sub(fit.width(&words) + gap);
-    Some((first_line(&row.text(), searches, left), words))
+    (first_line(&row.text(), searches, left), words)
 }
 
 /// What the message lines say, at most two.
@@ -341,7 +413,7 @@ pub fn start_message(start: &Start, fit: &dyn Fit, width: usize) -> Vec<Said> {
         Message::Nothing => Vec::new(),
         Message::TooLong => vec![Said::alert(cut(TOO_LONG))],
         Message::Connecting {
-            bucket,
+            tried,
             elapsed,
             helper,
         } => {
@@ -353,7 +425,7 @@ pub fn start_message(start: &Start, fit: &dyn Fit, width: usize) -> Vec<Said> {
                 String::new()
             };
             let left = width.saturating_sub(fit.width(&format!("{HIDDEN}{time}")));
-            let to = first_line(&format!("Connecting to s3://{bucket}"), fit, left);
+            let to = first_line(&tries(tried), fit, left);
             let mut said = vec![Said::plain(format!("{to}{HIDDEN}{time}"))];
             if waits && helper {
                 let words = if start.has_terminal() {
@@ -367,14 +439,27 @@ pub fn start_message(start: &Start, fit: &dyn Fit, width: usize) -> Vec<Said> {
         }
         Message::Refused(refused) => {
             let (first, second) = refusal_words(refused, start.sign_in_changes(), fit, width);
+            // What credentials can't do is nothing that the person did wrong.
+            let say = match refused.why {
+                Refusal::UnsignedList | Refusal::MayNotList => Said::plain,
+                _ => Said::alert,
+            };
             match second {
-                Some(second) => vec![Said::alert(cut(&first)), Said::alert(cut(&second))],
+                Some(second) => vec![say(cut(&first)), say(cut(&second))],
                 None => in_two_lines(&first, fit, width)
                     .into_iter()
-                    .map(Said::alert)
+                    .map(say)
                     .collect(),
             }
         }
+    }
+}
+
+/// What an attempt does.
+fn tries(tried: &Tried) -> String {
+    match tried {
+        Tried::Bucket(bucket) => format!("Connecting to s3://{bucket}"),
+        Tried::Buckets => "Listing the buckets".to_owned(),
     }
 }
 
@@ -406,23 +491,24 @@ pub fn remedy_line(start: &Start) -> Option<usize> {
             }
             | Refusal::NotInPath { bucket: _ }
             | Refusal::OtherEndpoint { was: _, now: _ }
-            | Refusal::Other {
-                bucket: _,
-                detail: _,
-            } => 1,
+            | Refusal::ListedElsewhere { was: _, now: _ }
+            | Refusal::UnsignedList
+            | Refusal::MayNotList
+            | Refusal::Other { detail: _ } => 1,
         }),
         Message::Nothing | Message::TooLong | Message::Connecting { .. } => None,
     }
 }
 
-/// What to tell the person as the terminal is given back to them.
-pub fn lent_words(start: &Start) -> String {
-    let bucket = match start.message() {
-        Message::Connecting { bucket, .. } => bucket,
-        Message::Nothing | Message::TooLong | Message::Refused(_) => "",
+/// What to tell the person as the terminal is given back to them, with a bucket's
+/// name as `fit` draws it.
+pub fn lent_words(start: &Start, fit: &dyn Fit) -> String {
+    let doing = match start.message() {
+        Message::Connecting { tried, .. } => fit.symbols(&tries(tried)).concat(),
+        Message::Nothing | Message::TooLong | Message::Refused(_) => "Connecting".to_owned(),
     };
     format!(
-        "Connecting to s3://{bucket}: running the profile's credential_process, \
+        "{doing}: running the profile's credential_process, \
          which may ask you for something. Ctrl-C quits."
     )
 }
@@ -466,7 +552,7 @@ pub(crate) fn refusal_line(refused: &Refused, may_choose: bool) -> String {
     }
 }
 
-/// Why a bucket didn't open, and what helps, which is no other sign-in unless
+/// Why a bucket didn't open or none were listed, and what helps, which is no other sign-in unless
 /// the person `may_choose`. A first line without a second may take both. What
 /// must not be cut at a line's end is cut here to `width`.
 fn refusal_words(
@@ -480,10 +566,12 @@ fn refusal_words(
         Some(endpoint) => endpoint.clone(),
         None => aws.to_owned(),
     };
-    // A public bucket opens without credentials, whatever is wrong with these.
-    let or_unsigned = |words: &str| match may_choose {
-        true => format!("{words} · try “no credentials” {HOW_TO_CHOOSE}"),
-        false => words.to_owned(),
+    // A public bucket opens without credentials, whatever is wrong with these. A
+    // list needs some.
+    let or_others = |words: &str| match (may_choose, &refused.tried) {
+        (true, Tried::Bucket(_)) => format!("{words} · try “no credentials” {HOW_TO_CHOOSE}"),
+        (true, Tried::Buckets) => format!("{words} · choose others {HOW_TO_CHOOSE}"),
+        (false, _) => words.to_owned(),
     };
     // A region that nobody typed, where another could be what helps.
     let found = asked_in(refused);
@@ -532,23 +620,32 @@ fn refusal_words(
                     format!("~/.aws has no profile “{name}”, or no credentials in it")
                 }
             },
-            format!("Choose a profile, or “no credentials” for a public bucket {HOW_TO_CHOOSE}"),
+            match &refused.tried {
+                Tried::Bucket(_) => format!(
+                    "Choose a profile, or “no credentials” for a public bucket {HOW_TO_CHOOSE}"
+                ),
+                Tried::Buckets => format!("Choose others {HOW_TO_CHOOSE}, or type a bucket's name"),
+            },
         ),
         Refusal::CredentialsFailed { detail, sso } => two(
-            or_unsigned("Your AWS credentials could not be loaded"),
+            or_others("Your AWS credentials could not be loaded"),
             credentials_words(detail, sso, found, fit, width),
         ),
         Refusal::HelperFailed(failed) => (format!("Could not sign in: {failed}"), None),
         Refusal::Expired => two(
             "Your AWS credentials have expired".to_owned(),
-            if may_choose {
-                format!("Renew them, then press Enter, or choose “no credentials” {HOW_TO_CHOOSE}")
-            } else {
-                "Renew them, then press Enter".to_owned()
+            match (&refused.tried, may_choose) {
+                (Tried::Bucket(_), true) => format!(
+                    "Renew them, then press Enter, or choose “no credentials” {HOW_TO_CHOOSE}"
+                ),
+                (Tried::Bucket(_), false) => "Renew them, then press Enter".to_owned(),
+                (Tried::Buckets, _) => {
+                    format!("Renew them, then press Ctrl-L, or choose others {HOW_TO_CHOOSE}")
+                }
             },
         ),
         Refusal::Rejected { detail } => two(
-            or_unsigned("S3 did not accept your credentials"),
+            or_others("S3 did not accept your credentials"),
             with_region(detail),
         ),
         Refusal::Unreachable {
@@ -565,25 +662,31 @@ fn refusal_words(
                 with_region(detail)
             },
         ),
-        Refusal::WrongRegion => two(
-            "The bucket is in another region".to_owned(),
-            match found {
-                Some(asked) => {
-                    let words = asked.asked_in().unwrap_or_default();
-                    let whole = format!("s3glob {words}. Type the bucket's in Options (Tab)");
-                    if fit.width(&whole) <= width {
-                        whole
-                    } else {
-                        // What said it tells more than where the field is, which
-                        // Tab leads to.
-                        const DO: &str = " · type the bucket's (Tab)";
-                        let left = width.saturating_sub(fit.width(DO));
-                        format!("{}{DO}", capital(&region_words(asked, fit, left)))
+        Refusal::WrongRegion => {
+            let (what, whose, again) = match &refused.tried {
+                Tried::Bucket(_) => ("bucket", "bucket's", "Enter"),
+                Tried::Buckets => ("store", "store's", "Ctrl-L"),
+            };
+            two(
+                format!("The {what} is in another region"),
+                match found {
+                    Some(asked) => {
+                        let words = asked.asked_in().unwrap_or_default();
+                        let whole = format!("s3glob {words}. Type the {whose} in Options (Tab)");
+                        if fit.width(&whole) <= width {
+                            whole
+                        } else {
+                            // What said it tells more than where the field is, which
+                            // Tab leads to.
+                            let to_do = format!(" · type the {whose} (Tab)");
+                            let left = width.saturating_sub(fit.width(&to_do));
+                            format!("{}{to_do}", capital(&region_words(asked, fit, left)))
+                        }
                     }
-                }
-                None => "Type its region in Options (Tab), then press Enter".to_owned(),
-            },
-        ),
+                    None => format!("Type its region in Options (Tab), then press {again}"),
+                },
+            )
+        }
         Refusal::BadEndpoint(BadEndpoint::Typed) => two(
             "The endpoint can't be used".to_owned(),
             "Type one like http://minio:9000, with no user name, password or query (Tab)"
@@ -647,6 +750,7 @@ fn refusal_words(
             let was = was.endpoint();
             two(
                 other_endpoint(
+                    "That search was at",
                     was.unwrap_or("AWS"),
                     now.as_deref().unwrap_or("AWS"),
                     fit,
@@ -659,9 +763,31 @@ fn refusal_words(
                 .to_owned(),
             )
         }
-        Refusal::Other { bucket, detail } => {
-            two(format!("Could not open s3://{bucket}"), with_region(detail))
-        }
+        Refusal::ListedElsewhere { was, now } => two(
+            other_endpoint(
+                "These buckets were listed at",
+                was.as_deref().unwrap_or("AWS"),
+                now.as_deref().unwrap_or("AWS"),
+                fit,
+                width,
+            ),
+            "To list again, press Ctrl-L. Or type the endpoint to use in Options (Tab)".to_owned(),
+        ),
+        Refusal::UnsignedList => two(
+            "Listing buckets needs credentials".to_owned(),
+            format!("Choose them {HOW_TO_CHOOSE}, or type a bucket's name"),
+        ),
+        Refusal::MayNotList => two(
+            "These credentials may not list the buckets".to_owned(),
+            "You may still open one: type its name, then press Enter".to_owned(),
+        ),
+        Refusal::Other { detail } => two(
+            match &refused.tried {
+                Tried::Bucket(bucket) => format!("Could not open s3://{bucket}"),
+                Tried::Buckets => "Could not list the buckets".to_owned(),
+            },
+            with_region(detail),
+        ),
     }
 }
 
@@ -689,10 +815,7 @@ fn asked_in(refused: &Refused) -> Option<&Asked> {
         | Refusal::CredentialsFailed { detail: _, sso: _ }
         | Refusal::Rejected { detail: _ }
         // A store's own code for a region that it doesn't take.
-        | Refusal::Other {
-            bucket: _,
-            detail: _,
-        }
+        | Refusal::Other { detail: _ }
         | Refusal::Unreachable {
             endpoint: None,
             bucket_in_host: _,
@@ -717,9 +840,12 @@ fn asked_in(refused: &Refused) -> Option<&Asked> {
             detail: _,
         }
         | Refusal::NotInPath { bucket: _ }
-        | Refusal::OtherEndpoint { was: _, now: _ } => false,
+        | Refusal::OtherEndpoint { was: _, now: _ }
+        | Refusal::ListedElsewhere { was: _, now: _ }
+        | Refusal::UnsignedList
+        | Refusal::MayNotList => false,
     };
-    let asked = refused.asked.as_ref()?;
+    let asked = refused.asked.as_deref()?;
     (could_help && asked.asked_in().is_some()).then_some(asked)
 }
 
@@ -740,6 +866,7 @@ fn region_words(asked: &Asked, fit: &dyn Fit, width: usize) -> String {
         }
         RegionFrom::Said
         | RegionFrom::Row
+        | RegionFrom::Listed
         | RegionFrom::AwsRegion
         | RegionFrom::AwsDefaultRegion
         | RegionFrom::Plain => with(from.clone()),
@@ -849,6 +976,7 @@ fn bad_region_remedy(from: &RegionFrom, fit: &dyn Fit, width: usize) -> String {
         RegionFrom::Row => {
             "The search that was picked says it: type one in Options (Tab)".to_owned()
         }
+        RegionFrom::Listed => "The buckets were listed in it: type one in Options (Tab)".to_owned(),
         RegionFrom::AwsRegion => format!("{AWS_REGION} says it: {OR_TYPE}"),
         RegionFrom::AwsDefaultRegion => format!("{AWS_DEFAULT_REGION} says it: {OR_TYPE}"),
         RegionFrom::Profile(profile) => {
@@ -859,11 +987,11 @@ fn bad_region_remedy(from: &RegionFrom, fit: &dyn Fit, width: usize) -> String {
     }
 }
 
-/// Where a picked search was, and what is used now. Each is cut in its middle,
-/// so that a host that only begins like another one shows its end.
-fn other_endpoint(was: &str, now: &str, fit: &dyn Fit, width: usize) -> String {
-    let words =
-        |was: &str, now: &str| format!("That search was at {was}, and s3glob now uses {now}");
+/// Where a picked row was, after what it `was_at` begins with, and what is used
+/// now. Each is cut in its middle, so that a host that only begins like another one
+/// shows its end.
+fn other_endpoint(was_at: &str, was: &str, now: &str, fit: &dyn Fit, width: usize) -> String {
+    let words = |was: &str, now: &str| format!("{was_at} {was}, and s3glob now uses {now}");
     let room = width.saturating_sub(fit.width(&words("", "")));
     // A short one leaves the other what it doesn't need.
     let half = room / 2;
@@ -873,10 +1001,15 @@ fn other_endpoint(was: &str, now: &str, fit: &dyn Fit, width: usize) -> String {
     words(&was, &now)
 }
 
-/// Whether the same text can open once something outside s3glob has changed. Else
-/// it is the text, or how s3glob was started, that is wrong.
-fn again_can_help(refusal: &Refusal) -> bool {
-    match refusal {
+/// Whether Enter can open the same text once something outside s3glob has changed.
+/// Else it is the text, or how s3glob was started, that is wrong, or the text isn't
+/// what was tried.
+fn again_can_help(refused: &Refused) -> bool {
+    match &refused.tried {
+        Tried::Bucket(_) => {}
+        Tried::Buckets => return false,
+    }
+    match &refused.why {
         Refusal::NothingNamed
         | Refusal::NoSuchBucket { .. }
         | Refusal::BadName { .. }
@@ -885,7 +1018,10 @@ fn again_can_help(refusal: &Refusal) -> bool {
         | Refusal::BadRegion { .. }
         | Refusal::BadDelimiter
         | Refusal::NotInPath { .. }
-        | Refusal::OtherEndpoint { .. } => false,
+        | Refusal::OtherEndpoint { .. }
+        | Refusal::ListedElsewhere { .. }
+        | Refusal::UnsignedList
+        | Refusal::MayNotList => false,
         Refusal::NotAllowed { .. }
         | Refusal::NoCredentials { .. }
         | Refusal::CredentialsFailed { .. }
@@ -921,9 +1057,21 @@ pub fn start_hints(start: &Start) -> Vec<Hint> {
             return vec![Hint::acts(&[K::Esc], "Esc: stop"), quits];
         }
         Message::Nothing | Message::TooLong => false,
-        Message::Refused(refused) => again_can_help(&refused.why),
+        Message::Refused(refused) => again_can_help(refused),
     };
-    let recent = (list != ListAt::NoRows).then_some(Hint::acts(&[K::Down], "↓: recent"));
+    let (down, down_or_click, row_opens) = match start.pane() {
+        Pane::Buckets(_) => (
+            "↓: buckets",
+            "↓: buckets · click: open one",
+            "Enter or click: open this bucket",
+        ),
+        Pane::None | Pane::Reading | Pane::Searches(_) | Pane::NotListed => (
+            "↓: recent",
+            "↓: recent · click: open one",
+            "Enter or click: open this search",
+        ),
+    };
+    let recent = (list != ListAt::NoRows).then_some(Hint::acts(&[K::Down], down));
     let hints = match focus {
         StartFocus::Box => {
             let remedy = start.remedy_kind();
@@ -936,7 +1084,7 @@ pub fn start_hints(start: &Start) -> Vec<Hint> {
             // beside a remedy's.
             let clicks = !start.has_terminal() && remedy.is_none();
             let recent = recent.map(|recent| match clicks {
-                true => Hint::acts(&[K::Down], "↓: recent · click: open one"),
+                true => Hint::acts(&[K::Down], down_or_click),
                 false => recent,
             });
             let tab = match remedy {
@@ -992,7 +1140,7 @@ pub fn start_hints(start: &Start) -> Vec<Hint> {
                     vec![Hint::acts(&[K::Enter, K::E], "Enter e: show selected row")]
                 }
                 ListAt::NoRows | ListAt::FirstRow | ListAt::Below => vec![
-                    Hint::acts(&[K::Enter], "Enter or click: open this search"),
+                    Hint::acts(&[K::Enter], row_opens),
                     Hint::acts(&[K::E], "e: edit"),
                 ],
             };

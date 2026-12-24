@@ -27,6 +27,8 @@ pub(crate) enum RegionFrom {
     Said,
     /// The picked search, which ran in it.
     Row,
+    /// The picked bucket, which was listed in it.
+    Listed,
     AwsRegion,
     AwsDefaultRegion,
     /// The profile whose section has the line: the one in use, or one that its
@@ -37,18 +39,15 @@ pub(crate) enum RegionFrom {
 }
 
 impl Asked {
-    /// The one decider: what was `said`, or else where the picked search ran, or
-    /// else what is `found`.
-    pub(crate) fn of(said: &RegionSaid, ran_in: Option<&str>, found: Asked) -> Self {
+    /// The one decider: what was `said`, or else where the picked row ran or was
+    /// listed, or else what is `found`.
+    pub(crate) fn of(said: &RegionSaid, ran_in: Option<&Asked>, found: Asked) -> Self {
         match (said, ran_in) {
             (RegionSaid::Said(name), _) => Asked {
                 name: name.clone(),
                 from: RegionFrom::Said,
             },
-            (RegionSaid::AsFound, Some(ran_in)) if ran_in != found.name => Asked {
-                name: ran_in.to_owned(),
-                from: RegionFrom::Row,
-            },
+            (RegionSaid::AsFound, Some(ran_in)) if ran_in.name != found.name => ran_in.clone(),
             (RegionSaid::AsFound, _) => found,
         }
     }
@@ -68,6 +67,7 @@ impl Asked {
         let from = match from {
             RegionFrom::Said | RegionFrom::Plain => return None,
             RegionFrom::Row => "where this search ran".to_owned(),
+            RegionFrom::Listed => "where it was listed".to_owned(),
             RegionFrom::AwsRegion => format!("from {AWS_REGION}"),
             RegionFrom::AwsDefaultRegion => format!("from {AWS_DEFAULT_REGION}"),
             RegionFrom::Profile(profile) => format!("from the profile “{profile}”"),
@@ -219,7 +219,10 @@ pub(super) fn bad_region_words(
 ) -> fmt::Result {
     let Asked { name, from } = asked;
     match (why, from) {
-        (BadRegion::NotOne, RegionFrom::Said | RegionFrom::Plain | RegionFrom::Row) => {
+        (
+            BadRegion::NotOne,
+            RegionFrom::Said | RegionFrom::Plain | RegionFrom::Row | RegionFrom::Listed,
+        ) => {
             write!(f, "“{name}” is not a region")
         }
         (BadRegion::NotOne, RegionFrom::AwsRegion) => {

@@ -1,5 +1,6 @@
 //! The start screen (ARCHITECTURE.md § The start screen): its keys, and S1 to
-//! S23 of § States. Its options are in `options`.
+//! S23 of § States. Its options are in `options`, and the account's buckets, S24
+//! to S30, in `buckets`.
 
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ use crate::options::{GuiOpts, split_pattern};
 use crate::session::ListedAt;
 use crate::settings::{Endpoint, RegionSaid, Settings};
 
+mod buckets;
 mod options;
 
 const VIEWPORT: StartViewport = StartViewport {
@@ -101,6 +103,7 @@ fn key_row(
     };
     match (focus, class) {
         (_, K::CtrlC) => (focus, O::Quit),
+        (_, K::CtrlL) => (focus, O::Pane),
         (F::Options, class) => match class {
             K::Tab if shown => (F::Field(Field::Endpoint), O::Nothing),
             K::Tab => (F::Button, O::Nothing),
@@ -207,7 +210,6 @@ fn key_row(
             | K::End
             | K::Esc
             | K::CtrlO
-            | K::CtrlL
             | K::CtrlChar
             | K::AltChar
             | K::SuperChar
@@ -225,7 +227,6 @@ fn key_row(
             | K::Home
             | K::End
             | K::CtrlO
-            | K::CtrlL
             | K::CtrlChar
             | K::AltChar
             | K::Backspace
@@ -240,7 +241,6 @@ fn key_row(
             | K::RightNotAtEnd
             | K::CtrlRight
             | K::CtrlO
-            | K::CtrlL
             | K::CtrlChar
             | K::AltChar
             | K::Backspace
@@ -352,6 +352,7 @@ struct Seen {
     access: Access,
     focus: StartFocus,
     connecting: bool,
+    pane: String,
     says: Vec<String>,
     shown: bool,
     settings: Settings,
@@ -365,6 +366,7 @@ fn seen(start: &Start) -> Seen {
         access: access(start),
         focus: start.focus(),
         connecting: start.is_connecting(),
+        pane: status::pane_title(start, &Chars(1), 99),
         says: says(start),
         shown: start.shows_fields(),
         settings: start.fields().said().0,
@@ -435,14 +437,14 @@ async fn nothing_else_acts_while_it_connects() {
         }
         let (mut start, mut probe, attempt) = connecting().await;
         let before = seen(&start);
-        let row = start.row_ref(1).unwrap();
+        let row = start.row_target(1).unwrap();
         for input in [
             Input::Click(Target::Box),
             Input::Click(Target::Button(Action::Open)),
             Input::Click(Target::Button(Action::Stop)),
             Input::Click(Target::SignIn),
             Input::Click(Target::Change(Turn::Next)),
-            Input::Click(Target::Row(row)),
+            Input::Click(row),
             Input::Click(Target::Options),
             Input::Click(Target::Field(Field::Region)),
             Input::Click(Target::Turn(Field::BucketIn, Turn::Next)),
@@ -767,8 +769,8 @@ async fn what_is_picked_is_what_opens() {
                 start.apply(Input::Key { key, held });
             }
             if by_click {
-                let row = start.row_ref(index).unwrap();
-                start.apply(Input::Click(Target::Row(row)));
+                let row = start.row_target(index).unwrap();
+                start.apply(Input::Click(row));
             } else {
                 press(&mut start, KeyClass::Down);
                 for _ in 0..index {
@@ -803,8 +805,8 @@ async fn what_is_picked_is_what_opens() {
 #[tokio::test(start_paused = true)]
 async fn a_row_never_signs_against_a_choice() {
     let picks = async |start: &mut Start, probe: &mut StartProbe, index: usize| {
-        let row = start.row_ref(index).unwrap();
-        start.apply(Input::Click(Target::Row(row)));
+        let row = start.row_target(index).unwrap();
+        start.apply(Input::Click(row));
         let attempt = probe.attempted().unwrap();
         let signs = attempt.wanted.access.clone();
         attempt.refuse(0);
@@ -863,8 +865,8 @@ async fn the_control_goes_through_the_profiles() {
     let back = ["no credentials", "home", "default", "AWS default"];
     check!(round(&mut start, KeyClass::Left, 4) == back);
     // One that a row brought is there until it is left.
-    let row = start.row_ref(3).unwrap();
-    start.apply(Input::Click(Target::Row(row)));
+    let row = start.row_target(3).unwrap();
+    start.apply(Input::Click(row));
     press(&mut start, KeyClass::Esc);
     check!(status::sign_in_words(&start, &Chars(1), 40) == "work");
     start.apply(Input::Click(Target::Change(Turn::Next)));
@@ -880,8 +882,8 @@ async fn the_control_goes_through_the_profiles() {
     press(&mut start, KeyClass::Tab);
     let there = ["home", "no credentials", "work", "home"];
     check!(round(&mut start, KeyClass::Right, 4) == there);
-    let row = start.row_ref(3).unwrap();
-    start.apply(Input::Click(Target::Row(row)));
+    let row = start.row_target(3).unwrap();
+    start.apply(Input::Click(row));
     press(&mut start, KeyClass::Esc);
     check!(access(&start) == Access::Profile("work".into()));
     start.apply(Input::Click(Target::Change(Turn::Next)));
@@ -911,7 +913,7 @@ async fn a_profiles_name_is_cut_in_its_middle() {
     check!(status::sign_in_words(&start, &Chars(1), 21) == names[1]);
     let row = |index, width| {
         let now: ListedAt = at(START_NOW);
-        status::search_words(&start, index, now, &Chars(1), &Chars(1), width)
+        status::row_words(&start, index, now, &Chars(1), &Chars(1), width)
             .unwrap()
             .1
     };
@@ -947,7 +949,7 @@ async fn a_helper_waits_for_the_terminal() {
         let next = start.next_input().await;
         check!(name(&start.apply(next)) == "LendTerminal");
         check!(!helper.runs());
-        check!(status::lent_words(&start).starts_with("Connecting to s3://b: running"));
+        check!(status::lent_words(&start, &Chars(1)).starts_with("Connecting to s3://b: running"));
         check!(name(&start.apply(Input::TerminalLent)) == "Continue" && helper.runs());
         if refused {
             helper.refuse(0);
@@ -1097,6 +1099,7 @@ async fn the_words_fit_80_columns_and_name_keys_that_act() {
                 | Refusal::BadDelimiter
                 | Refusal::NotInPath { .. }
                 | Refusal::OtherEndpoint { .. }
+                | Refusal::ListedElsewhere { .. }
         );
         check!((hint == "Enter: open what you type") == anew, "{refusal:?}");
         let lines = says(&start);
@@ -1188,9 +1191,8 @@ async fn a_window_says_what_a_terminal_cannot() {
 async fn a_row_is_cut_in_its_search_first() {
     let (start, _probe) = screen(Keymap::Terminal).await;
     let now: ListedAt = at(START_NOW);
-    let row = |index, width| {
-        status::search_words(&start, index, now, &Chars(1), &Chars(1), width).unwrap()
-    };
+    let row =
+        |index, width| status::row_words(&start, index, now, &Chars(1), &Chars(1), width).unwrap();
     check!(row(0, 76) == ("logs/2026-*/*.gz".into(), "42 matches · ran 1h ago".into()));
     let (search, words) = row(1, 76);
     check!(search == "noaa-goes16/ABI-L1b-RadC/2026/001…");
@@ -1202,32 +1204,36 @@ async fn a_row_is_cut_in_its_search_first() {
     check!((search.chars().count(), words.chars().count()) == (20, 18));
     // As much of each in an app whose characters are wider, by either measure.
     let wide = |searches, fit, width| {
-        status::search_words(&start, 3, now, &Chars(searches), &Chars(fit), width).unwrap()
+        status::row_words(&start, 3, now, &Chars(searches), &Chars(fit), width).unwrap()
     };
     check!(wide(8, 8, 320) == (search.clone(), words.clone()));
     check!(wide(8, 6, 22 * 8 + 18 * 6) == (search, words));
-    check!(status::search_words(&start, 5, now, &Chars(1), &Chars(1), 76) == None);
+    check!(status::row_words(&start, 5, now, &Chars(1), &Chars(1), 76) == None);
 }
 
-/// The list says nothing until it was read, and with no history there is none.
+/// The list says nothing until it was read.
 #[tokio::test(start_paused = true)]
 async fn the_list_says_what_it_is() {
-    let title = |start: &Start| status::searches_title(start);
+    let title = |start: &Start| status::pane_title(start, &Chars(1), 99);
     let (mut start, mut probe) = crate::app::testing::start(true, false, Keymap::Mac, VIEWPORT);
-    check!(title(&start).as_deref() == Some("Recent searches"));
-    check!(status::no_searches(&start) == None);
+    check!(title(&start) == "Recent searches");
+    check!(status::no_rows(&start) == None);
     probe.read(&mut start, "", &[]).await;
-    check!(title(&start).as_deref() == Some("Recent searches · 0"));
+    check!(title(&start) == "Recent searches · 0");
     check!(
-        status::no_searches(&start)
+        status::no_rows(&start)
             .unwrap()
             .starts_with("No searches yet")
     );
     let (start, _probe) = screen(Keymap::Mac).await;
-    check!(title(&start).as_deref() == Some("Recent searches · 5"));
-    check!(status::no_searches(&start) == None);
+    check!(title(&start) == "Recent searches · 5");
+    check!(status::no_rows(&start) == None);
+    // With no history the pane is the buckets', and without credentials none.
     let (start, _probe) = crate::app::testing::start(false, false, Keymap::Mac, VIEWPORT);
-    check!(title(&start) == None && !start.has_list());
+    check!(title(&start) == "Buckets" && start.has_list());
+    check!(status::no_rows(&start).unwrap().starts_with("Ctrl-L lists"));
+    let (start, _probe) = crate::app::testing::start(false, true, Keymap::Mac, VIEWPORT);
+    check!(title(&start) == "" && !start.has_list());
 }
 
 /// The box has the keys, types and copies only while it takes them.

@@ -66,10 +66,10 @@ impl std::error::Error for NotLoaded {}
 
 /// The SDK's settings, from the environment and `~/.aws`, with the credentials
 /// that `access` chooses, and the region that [`Asked::of`] says. It sends
-/// nothing. `ran_in` is where a picked search ran.
+/// nothing. `ran_in` is where a picked row ran or was listed.
 pub(super) async fn load(
     said: &RegionSaid,
-    ran_in: Option<&str>,
+    ran_in: Option<&Asked>,
     access: &Access,
 ) -> Result<Loaded, NotLoaded> {
     // `None` when the files of `~/.aws` can't be read, which is the SDK's to

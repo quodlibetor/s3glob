@@ -5,7 +5,8 @@
 //! polls [`Start::poll_input`], gives [`Start::apply`] what that and the person
 //! say, and draws. [`handle_key`] is the one decider for what a key does, and
 //! [`Start::apply`] for what everything does to the state. Whether a bucket
-//! opens is `connect::checked`'s, and the words are `status`'s.
+//! opens is `connect::checked`'s, which buckets there are `connect::buckets`',
+//! and the words are `status`'s.
 
 use std::future::Future as _;
 use std::path::PathBuf;
@@ -23,9 +24,10 @@ use super::key::{Key, KeyCode, Modifiers};
 use super::line_edit::{Applied, Edit, Keymap, LineBox, TextAct, request};
 use super::scroll::{Height, Move, Scroll, Wheel};
 use crate::connect::{
-    self, Access, Asked, Connected, Profiles, Refusal, Refused, RegionFrom, Wanted,
+    self, Access, Asked, Buckets, Connected, Profiles, Refusal, Refused, RegionFrom, Tried, Wanted,
+    WantedBuckets,
 };
-use crate::options::{GlobalOpts, split_pattern};
+use crate::options::{GlobalOpts, pattern_text, split_pattern};
 use crate::query_log::{self, Saved};
 use crate::retry::Retrier;
 use crate::run_control::{ErrorPolicy, Lost, RunControl};
@@ -33,10 +35,12 @@ use crate::spawn::spawn_until_cancelled;
 
 mod fields;
 mod flow;
+mod listed;
 
 pub(crate) use fields::{Addressing, Fields};
 pub use fields::{Field, StartBox};
 pub use flow::{flow, least_endpoint};
+pub(crate) use listed::Listed;
 
 /// How often the seconds and the rows' ages are drawn anew.
 const TICK: Duration = Duration::from_secs(1);
@@ -138,9 +142,29 @@ pub enum StartFocus {
     List,
 }
 
-/// A row of the list, whose rows are fixed once read.
+/// A row of the searches, whose rows are fixed once read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SavedRef(usize);
+
+/// A row of the account's buckets, by its name, since typing changes which rows
+/// there are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BucketRef(String);
+
+impl BucketRef {
+    /// The server's text, for what only compares it. `status::row_words` is what
+    /// is drawn.
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+}
+
+/// What the list's pane offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneAct {
+    ListBuckets,
+    ShowSearches,
+}
 
 /// To the choice before or after the present one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,7 +220,11 @@ pub enum Target {
     SignIn,
     /// One of the control's arrows.
     Change(Turn),
+    /// A row of the list is one of these two.
     Row(SavedRef),
+    Bucket(BucketRef),
+    /// The pane's label or button, and what it said it does.
+    Pane(PaneAct),
     /// The line of the options.
     Options,
     Field(Field),
@@ -245,8 +273,14 @@ pub enum Input {
     Tick,
 }
 
-/// How an attempt to connect ended.
-pub struct Answer(Result<Connected, Refused>);
+/// How an attempt ended.
+pub struct Answer(Result<Came, Refused>);
+
+/// What an attempt was for.
+enum Came {
+    Bucket(Box<Connected>),
+    Buckets(Box<Buckets>),
+}
 
 /// The searches of earlier runs, as they were read.
 pub struct SavedRows(Vec<Saved>);
@@ -292,6 +326,8 @@ pub(crate) enum KeyOutcome {
     Turn(Field, Turn),
     /// S22: to the control that the refusal names.
     Remedy,
+    /// S24 and S25: what the list's pane offers, if it offers something.
+    Pane,
     Quit,
 }
 
@@ -389,6 +425,9 @@ pub(crate) fn handle_key(
     } = board;
     if key.is_ctrl_c() {
         return KeyOutcome::Quit;
+    }
+    if key.is_ctrl_l() {
+        return KeyOutcome::Pane;
     }
     let code = match (*focus, focus.text_box()) {
         (_, None) => key.code,
@@ -535,7 +574,7 @@ impl HelperGate {
     }
 }
 
-type Attempt = BoxFuture<'static, Result<Connected, Refused>>;
+type Attempt<T> = BoxFuture<'static, Result<T, Refused>>;
 
 /// What the screen waits for. A program's are real ones, and a test's say what
 /// the test does.
@@ -547,17 +586,18 @@ pub(crate) struct Sources {
     pub(crate) variables: connect::Variables,
     /// The profile that the usual credentials are, `AWS_PROFILE`'s.
     pub(crate) usual_profile: Option<String>,
-    pub(crate) connect: Box<dyn Fn(Wanted, HelperGate) -> Attempt + Send>,
+    pub(crate) connect: Box<dyn Fn(Wanted, HelperGate) -> Attempt<Connected> + Send>,
+    pub(crate) buckets: Box<dyn Fn(WantedBuckets, HelperGate) -> Attempt<Buckets> + Send>,
 }
 
-/// An attempt to connect.
+/// An attempt to connect, or to list the buckets.
 struct Connecting {
-    bucket: String,
+    tried: Tried,
     since: Instant,
     /// Dropped with this, so that no late answer has a place to go.
     _tasks: Tasks,
     /// `None` once it has been taken.
-    answer: Option<oneshot::Receiver<Result<Connected, Refused>>>,
+    answer: Option<oneshot::Receiver<Result<Came, Refused>>>,
     helper: HelperStage,
 }
 
@@ -596,19 +636,29 @@ pub(crate) enum Message<'a> {
     Refused(&'a Refused),
     TooLong,
     Connecting {
-        bucket: &'a str,
+        tried: &'a Tried,
         elapsed: Duration,
         /// Whether a `credential_process` may be waiting for the person.
         helper: bool,
     },
 }
 
-/// The list of earlier searches.
-pub(crate) enum Searches<'a> {
-    /// No history is kept.
+/// What the list's pane has.
+pub(crate) enum Pane<'a> {
+    /// There is no pane: no history is kept, and nothing is signed.
     None,
+    /// The searches, which are being read.
     Reading,
-    Read(&'a [Saved]),
+    Searches(&'a [Saved]),
+    /// No history is kept, and no buckets were listed.
+    NotListed,
+    Buckets(&'a Listed),
+}
+
+/// Whether what began then has been so for as long as the two clicks of a double
+/// click can be apart, so that a click now was meant for it.
+fn has_stood(since: Option<Instant>) -> bool {
+    since.is_none_or(|since| since.elapsed() >= DOUBLE_CLICK)
 }
 
 /// The start screen.
@@ -626,11 +676,19 @@ pub struct Start {
     shown: bool,
     focus: StartFocus,
     saved: Option<Vec<Saved>>,
+    /// The account's buckets, while the pane has them in place of the searches.
+    listed: Option<Listed>,
+    /// Of what the pane has.
     scroll: Scroll,
     viewport: StartViewport,
     state: State,
     /// When an input last changed [`Self::action`].
     acts_since: Option<Instant>,
+    /// When an input last gave the pane something else to show: S25, S26 and S30.
+    pane_since: Option<Instant>,
+    /// When Ctrl-L was last pressed, whatever it did, or could last have been
+    /// without the app hearing of it.
+    pane_key: Option<Instant>,
     sources: Sources,
     keeps_history: bool,
     /// `sources.profiles` has answered.
@@ -683,9 +741,13 @@ impl Start {
             let _ = read.send(connect::profiles().await);
         };
         let _task = spawn_until_cancelled(tasks.0.root_token(), Lost::Query, reads);
-        let connect = move |wanted, gate: HelperGate| -> Attempt {
+        let lists = retrier.clone();
+        let connect = move |wanted, gate: HelperGate| -> Attempt<Connected> {
             let (opts, log, retrier) = (opts.clone(), log.clone(), retrier.clone());
             Box::pin(connect::checked(opts, wanted, log, retrier, gate.pass()))
+        };
+        let buckets = move |wanted, gate: HelperGate| -> Attempt<Buckets> {
+            Box::pin(connect::buckets(wanted, lists.clone(), gate.pass()))
         };
         let sources = Sources {
             saved,
@@ -693,6 +755,7 @@ impl Start {
             variables: connect::variables(),
             usual_profile: connect::usual_profile(),
             connect: Box::new(connect),
+            buckets: Box::new(buckets),
         };
         Start {
             _readings: Some(tasks),
@@ -726,10 +789,13 @@ impl Start {
             shown: false,
             focus: StartFocus::Box,
             saved: None,
+            listed: None,
             scroll: Scroll::TOP,
             viewport,
             state: State::Choosing(Line::Nothing),
             acts_since: None,
+            pane_since: None,
+            pane_key: None,
             keeps_history: sources.saved.is_some(),
             sources,
             profiles_read: false,
@@ -807,8 +873,8 @@ impl Start {
         &self.access
     }
 
-    /// Whether a bucket is being opened. The box and the control take nothing
-    /// then.
+    /// Whether a bucket is being opened, or the account's are being listed. The
+    /// box and the control take nothing then.
     pub fn is_connecting(&self) -> bool {
         matches!(self.state, State::Connecting(_))
     }
@@ -827,34 +893,55 @@ impl Start {
         self.given.keymap == Keymap::Terminal
     }
 
-    /// Whether earlier searches are kept, and so whether there is a list.
+    /// What Ctrl-L and the pane's label do now, and what the label says: the one
+    /// decider. `None` is that there is no label.
+    pub fn pane_act(&self) -> Option<PaneAct> {
+        if self.listed.is_some() && self.keeps_history {
+            Some(PaneAct::ShowSearches)
+        } else if self.unsigned_only() {
+            None
+        } else {
+            Some(PaneAct::ListBuckets)
+        }
+    }
+
+    /// Whether there is a pane for the list.
     pub fn has_list(&self) -> bool {
-        self.keeps_history
+        self.keeps_history || self.pane_act().is_some()
     }
 
     /// How many rows the list has.
     pub fn rows(&self) -> usize {
-        self.saved.as_ref().map_or(0, Vec::len)
+        match self.pane() {
+            Pane::Searches(saved) => saved.len(),
+            Pane::Buckets(listed) => listed.rows(),
+            Pane::None | Pane::Reading | Pane::NotListed => 0,
+        }
     }
 
     pub fn scroll(&self) -> Scroll {
         self.scroll
     }
 
-    /// A name for the row at `index`, if there is one.
-    pub fn row_ref(&self, index: usize) -> Option<SavedRef> {
-        (index < self.rows()).then_some(SavedRef(index))
+    /// What a click on the row at `index` is on, if there is one.
+    pub fn row_target(&self, index: usize) -> Option<Target> {
+        match self.pane() {
+            Pane::Searches(saved) => (index < saved.len()).then_some(Target::Row(SavedRef(index))),
+            Pane::Buckets(listed) => {
+                let name = listed.row(index)?.to_owned();
+                Some(Target::Bucket(BucketRef(name)))
+            }
+            Pane::None | Pane::Reading | Pane::NotListed => None,
+        }
     }
 
-    pub(crate) fn row(&self, index: usize) -> Option<&Saved> {
-        self.saved.as_ref()?.get(index)
-    }
-
-    pub(crate) fn searches(&self) -> Searches<'_> {
-        match &self.saved {
-            Some(rows) => Searches::Read(rows),
-            None if self.keeps_history => Searches::Reading,
-            None => Searches::None,
+    pub(crate) fn pane(&self) -> Pane<'_> {
+        match (&self.listed, &self.saved) {
+            (Some(listed), _) => Pane::Buckets(listed),
+            (None, Some(saved)) => Pane::Searches(saved),
+            (None, None) if self.keeps_history => Pane::Reading,
+            (None, None) if self.unsigned_only() => Pane::None,
+            (None, None) => Pane::NotListed,
         }
     }
 
@@ -864,7 +951,7 @@ impl Start {
             State::Choosing(Line::Refused(refusal)) => Message::Refused(refusal),
             State::Choosing(Line::TooLong) => Message::TooLong,
             State::Connecting(connecting) => Message::Connecting {
-                bucket: &connecting.bucket,
+                tried: &connecting.tried,
                 elapsed: connecting.since.elapsed(),
                 helper: !matches!(connecting.helper, HelperStage::None { .. }),
             },
@@ -978,10 +1065,9 @@ impl Start {
             {
                 connecting.answer = None;
                 let answered = answered.unwrap_or_else(|_panicked| {
-                    Err(Refused::from(Refusal::Other {
-                        bucket: connecting.bucket.clone(),
-                        detail: "s3glob failed while it connected".to_owned(),
-                    }))
+                    let detail = "s3glob failed while it connected".to_owned();
+                    let tried = connecting.tried.clone();
+                    Err(Refused::before(tried, Refusal::Other { detail }))
                 });
                 return Poll::Ready(Input::Answered(Box::new(Answer(answered))));
             }
@@ -1001,7 +1087,7 @@ impl Start {
         self.tick.poll_tick(cx).map(|_| Input::Tick)
     }
 
-    /// Apply `input`: S1 to S23 of ARCHITECTURE.md § The start screen §
+    /// Apply `input`: S1 to S30 of ARCHITECTURE.md § The start screen §
     /// States. Must be called inside a tokio runtime.
     pub fn apply(&mut self, input: Input) -> Flow {
         let (before, focus) = (self.action(), self.focus);
@@ -1014,6 +1100,7 @@ impl Start {
         if self.action() != before {
             self.acts_since = Some(Instant::now());
         }
+        self.drop_if_not_of_what_is_set();
         // There may be an attempt to wait for that the pending poll knew
         // nothing of.
         if let Some(waker) = self.waker.take() {
@@ -1063,13 +1150,50 @@ impl Start {
             return Flow::Continue;
         }
         self.focus = text_box.focus();
+        let before = self.text.value().to_owned();
         let applied = match text_box {
             StartBox::Bucket => self.text.act(act),
             StartBox::Endpoint => self.fields.act(Field::Endpoint, act),
             StartBox::Region => self.fields.act(Field::Region, act),
             StartBox::Delimiter => self.fields.act(Field::Delimiter, act),
         };
+        self.narrow_after(&before);
         self.on_outcome(edited(applied))
+    }
+
+    /// S27: the bucket's box had the text `before` an edit. One that changed it
+    /// narrows the account's buckets to what it names now.
+    fn narrow_after(&mut self, before: &str) {
+        let text = self.text.value();
+        if text != before
+            && let Some(listed) = &mut self.listed
+        {
+            let bucket = split_pattern(text).map(|arg| arg.bucket);
+            listed.narrow(bucket.unwrap_or_default());
+            self.scroll = Scroll::TOP;
+        }
+    }
+
+    /// S30: the account's buckets go when what is set would ask for others.
+    fn drop_if_not_of_what_is_set(&mut self) {
+        let Some(listed) = &self.listed else {
+            return;
+        };
+        let is_of = self.fields.store().is_ok_and(|(endpoint, region)| {
+            let ran_in = self.fields.ran_in_last().map(|asked| &*asked.name);
+            let buckets = listed.buckets();
+            buckets.is_of(&self.access, &endpoint, &region, ran_in)
+        });
+        if !is_of {
+            self.show(None);
+        }
+    }
+
+    /// Give the pane the account's buckets, or the searches, from the top.
+    fn show(&mut self, listed: Option<Listed>) {
+        self.listed = listed;
+        self.scroll = Scroll::TOP;
+        self.pane_since = Some(Instant::now());
     }
 
     /// The person has done something else since an edit was refused.
@@ -1080,6 +1204,12 @@ impl Start {
     }
 
     fn on_key(&mut self, key: Key, held: Held) -> Flow {
+        // A terminal can't tell a held one, which would ask again and again.
+        let again = key.is_ctrl_l()
+            && self
+                .pane_key
+                .replace(Instant::now())
+                .is_some_and(|last| last.elapsed() < DOUBLE_CLICK);
         if self.is_connecting() {
             match key.code {
                 _ if key.is_ctrl_c() => return Flow::Quit,
@@ -1091,10 +1221,12 @@ impl Start {
             }
             return Flow::Continue;
         }
-        if key.code == KeyCode::Enter && held == Held::Yes {
+        let once = key.code == KeyCode::Enter || key.is_ctrl_l();
+        if again || once && held == Held::Yes {
             return Flow::Continue;
         }
         self.end_too_long();
+        let before = self.text.value().to_owned();
         let board = Board {
             list: self.list_at(),
             has_remedy: self.remedy().is_some(),
@@ -1103,6 +1235,7 @@ impl Start {
             shown: self.shown,
         };
         let outcome = handle_key(&mut self.focus, board, self.given.keymap, key);
+        self.narrow_after(&before);
         self.on_outcome(outcome)
     }
 
@@ -1144,6 +1277,11 @@ impl Start {
                     self.follow(remedy);
                 }
             }
+            KeyOutcome::Pane => {
+                if let Some(act) = self.pane_act() {
+                    self.on_pane(act);
+                }
+            }
             KeyOutcome::Quit => return Flow::Quit,
         }
         Flow::Continue
@@ -1157,13 +1295,13 @@ impl Start {
             Target::Box => self.focus = StartFocus::Box,
             Target::SignIn => self.focus = StartFocus::SignIn,
             Target::Change(turn) => self.turn(StartFocus::SignIn, turn),
-            Target::Row(SavedRef(index)) => {
-                self.focus = StartFocus::List;
-                self.scroll_list(|scroll, len, height| scroll.select(index, len, height));
-                if self.take_row() {
-                    self.open();
-                }
+            // It may be the second click of two, the first of which was on what
+            // the pane had then.
+            Target::Row(_) | Target::Bucket(_) | Target::Pane(_) if !has_stood(self.pane_since) => {
             }
+            Target::Row(_) | Target::Bucket(_) => self.on_row(&target),
+            Target::Pane(act) if Some(act) != self.pane_act() || !has_stood(self.acts_since) => {}
+            Target::Pane(act) => self.on_pane(act),
             Target::Options => {
                 self.focus = StartFocus::Options;
                 self.shown = !self.shown;
@@ -1179,6 +1317,31 @@ impl Start {
             // The words may have changed since they were drawn.
             Target::Remedy(remedy) if Some(&remedy) != self.remedy().as_ref() => {}
             Target::Remedy(remedy) => self.follow(remedy),
+        }
+    }
+
+    /// S2 and S28, if the row is there.
+    fn on_row(&mut self, target: &Target) {
+        let mut rows = 0..self.rows();
+        let Some(index) = rows.find(|index| self.row_target(*index).as_ref() == Some(target))
+        else {
+            return;
+        };
+        self.focus = StartFocus::List;
+        self.scroll_list(|scroll, len, height| scroll.select(index, len, height));
+        if self.take_row() {
+            self.open();
+        }
+    }
+
+    /// S24 and S25.
+    fn on_pane(&mut self, act: PaneAct) {
+        match act {
+            PaneAct::ShowSearches => {
+                self.focus = StartFocus::Box;
+                self.show(None);
+            }
+            PaneAct::ListBuckets => self.list_buckets(),
         }
     }
 
@@ -1239,8 +1402,7 @@ impl Start {
     /// action does nothing, nor one that may have been: the second of a double
     /// click, or one that a refusal came before.
     fn on_button(&mut self, action: Action) {
-        let stands = |since: Instant| since.elapsed() >= DOUBLE_CLICK;
-        if action != self.action() || !self.acts_since.is_none_or(stands) {
+        if action != self.action() || !has_stood(self.acts_since) {
             return;
         }
         match action {
@@ -1257,10 +1419,28 @@ impl Start {
         self.state = State::Choosing(Line::Nothing);
     }
 
-    /// Put the selected row's text, sign-in and settings in place, and expect
-    /// the store that it was at. Whether there is one.
+    /// Put the selected row in place: of a search its text, sign-in and settings,
+    /// and of one of the account's buckets its name. Either expects the store that
+    /// it was at.
+    /// Whether there is one.
     fn take_row(&mut self) -> bool {
-        let Some(row) = self.row(self.scroll.selected) else {
+        let index = self.scroll.selected;
+        let row = match self.pane() {
+            Pane::Searches(saved) => saved.get(index),
+            Pane::Buckets(listed) => {
+                let Some(name) = listed.row(index).map(str::to_owned) else {
+                    return false;
+                };
+                let buckets = listed.buckets();
+                let (was_at, asked) = (buckets.was_at(), buckets.asked().clone());
+                self.text.replace(pattern_text(&name, ""));
+                self.fields.take_bucket(name, was_at, &asked);
+                self.state = State::Choosing(Line::Nothing);
+                return true;
+            }
+            Pane::None | Pane::Reading | Pane::NotListed => None,
+        };
+        let Some(row) = row else {
             return false;
         };
         let (text, place, settings) = (row.text(), row.place.clone(), row.settings.clone());
@@ -1287,9 +1467,11 @@ impl Start {
         let known = profiles.is_some()
             || match found.from {
                 RegionFrom::AwsRegion | RegionFrom::AwsDefaultRegion => true,
-                RegionFrom::Said | RegionFrom::Row | RegionFrom::Profile(_) | RegionFrom::Plain => {
-                    false
-                }
+                RegionFrom::Said
+                | RegionFrom::Row
+                | RegionFrom::Listed
+                | RegionFrom::Profile(_)
+                | RegionFrom::Plain => false,
             };
         known.then_some(found)
     }
@@ -1299,7 +1481,7 @@ impl Start {
     pub(crate) fn region_when_empty(&self) -> Option<String> {
         let ran_in = split_pattern(self.text.value())
             .ok()
-            .and_then(|arg| Some(self.fields.ran_in(&arg.bucket)?.to_owned()));
+            .and_then(|arg| Some(self.fields.ran_in(&arg.bucket)?.name.clone()));
         ran_in.or_else(|| Some(self.region_found()?.name))
     }
 
@@ -1310,7 +1492,7 @@ impl Start {
             settings: self.fields.read()?,
             access: self.access.clone(),
             was_at: self.fields.expects(&arg.bucket).cloned(),
-            ran_in: self.fields.ran_in(&arg.bucket).map(str::to_owned),
+            ran_in: self.fields.ran_in(&arg.bucket).cloned(),
             arg,
         })
     }
@@ -1320,20 +1502,55 @@ impl Start {
         let wanted = match self.wanted() {
             Ok(wanted) => wanted,
             Err(refusal) => {
-                self.focus = StartFocus::Box;
-                self.state = State::Choosing(Line::Refused(refusal.into()));
-                return;
+                let named = Tried::Bucket(self.text.value().to_owned());
+                return self.refuse(Refused::before(named, refusal));
             }
         };
         self.fields.agree(&self.access);
-        let bucket = wanted.arg.bucket.clone();
+        let tried = Tried::Bucket(wanted.arg.bucket.clone());
+        self.begin(tried, |sources, gate| {
+            let attempt = (sources.connect)(wanted, gate);
+            Box::pin(async move { Ok(Came::Bucket(Box::new(attempt.await?))) })
+        });
+    }
+
+    /// S24: ask for the account's buckets, with what the control and the fields
+    /// show. What is refused here agrees to no endpoint.
+    fn list_buckets(&mut self) {
+        let settings = match (self.fields.read(), &self.access) {
+            (Ok(_), Access::Unsigned) => Err(Refusal::UnsignedList),
+            (read, _) => read,
+        };
+        let settings = match settings {
+            Ok(settings) => settings,
+            Err(refusal) => return self.refuse(Refused::before(Tried::Buckets, refusal)),
+        };
+        self.fields.agree(&self.access);
+        let wanted = WantedBuckets {
+            access: self.access.clone(),
+            settings,
+            ran_in: self.fields.ran_in_last().cloned(),
+        };
+        self.begin(Tried::Buckets, |sources, gate| {
+            let attempt = (sources.buckets)(wanted, gate);
+            Box::pin(async move { Ok(Came::Buckets(Box::new(attempt.await?))) })
+        });
+    }
+
+    /// Say why nothing came of it. The box has the keys.
+    fn refuse(&mut self, refused: Refused) {
+        self.focus = StartFocus::Box;
+        self.state = State::Choosing(Line::Refused(refused));
+    }
+
+    fn begin(&mut self, tried: Tried, attempt: impl FnOnce(&Sources, HelperGate) -> Attempt<Came>) {
         let (reached, at_helper) = oneshot::channel();
         let (open, may_run) = oneshot::channel();
         let gate = HelperGate {
             reached,
             open: may_run,
         };
-        let attempt = (self.sources.connect)(wanted, gate);
+        let attempt = attempt(&self.sources, gate);
         let (tell, answer) = oneshot::channel();
         let tasks = Tasks::new();
         let work = async move {
@@ -1342,7 +1559,7 @@ impl Start {
         };
         let _task = spawn_until_cancelled(tasks.0.root_token(), Lost::Query, work);
         self.state = State::Connecting(Connecting {
-            bucket,
+            tried,
             since: Instant::now(),
             _tasks: tasks,
             answer: Some(answer),
@@ -1382,12 +1599,29 @@ impl Start {
         }
     }
 
-    fn on_answer(&mut self, answered: Result<Connected, Refused>) -> Flow {
-        if !self.is_connecting() {
+    fn on_answer(&mut self, answered: Result<Came, Refused>) -> Flow {
+        let State::Connecting(Connecting { helper, .. }) = &self.state else {
             return Flow::Continue;
+        };
+        let lent = !matches!(helper, HelperStage::None { .. }) && self.has_terminal();
+        if lent {
+            // The app heard no key meanwhile, and one may still be down.
+            self.pane_key = Some(Instant::now());
         }
         match answered {
-            Ok(connected) => {
+            Ok(Came::Buckets(buckets)) => {
+                self.show(Some(Listed::new(*buckets)));
+                self.focus = StartFocus::Box;
+                let end = usize::MAX;
+                self.text.act(TextAct::Select {
+                    anchor: 0,
+                    head: end,
+                });
+                self.state = State::Choosing(Line::Nothing);
+                Flow::Continue
+            }
+            Ok(Came::Bucket(connected)) => {
+                let connected = *connected;
                 // This screen is done, and has no more use for its own.
                 let fields = std::mem::replace(&mut self.fields, Fields::of(&self.given.opts));
                 let kept = Kept {
@@ -1405,8 +1639,12 @@ impl Start {
                         self.sign_in_changes(),
                     ));
                 }
-                self.focus = StartFocus::Box;
-                self.state = State::Choosing(Line::Refused(refusal));
+                if let Refusal::ListedElsewhere { .. } = refusal.why {
+                    // None of them can be opened any more.
+                    self.fields.listed_elsewhere();
+                    self.show(None);
+                }
+                self.refuse(refusal);
                 Flow::Continue
             }
         }

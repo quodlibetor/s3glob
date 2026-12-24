@@ -9,7 +9,7 @@ use crate::app::driver::{Driver, Viewport};
 use crate::app::start::Remedy;
 use crate::app::state::App;
 use crate::bucket::Bucket;
-use crate::connect::{Asked, BadRegion, Profiles, Refused, RegionFrom, SsoLogin, Variables};
+use crate::connect::{Asked, BadRegion, Profiles, Refused, RegionFrom, SsoLogin, Tried, Variables};
 
 const ENDPOINT: StartFocus = StartFocus::Field(Field::Endpoint);
 const REGION: StartFocus = StartFocus::Field(Field::Region);
@@ -67,7 +67,9 @@ async fn each_remedy_is_where_tab_goes() {
                 (ENDPOINT, "Tab: use that endpoint")
             }
             Refusal::OtherEndpoint { .. } => (ENDPOINT, "Tab: use AWS"),
-            Refusal::BadEndpoint(_) => (ENDPOINT, "Tab: endpoint"),
+            Refusal::BadEndpoint(_) | Refusal::ListedElsewhere { .. } => {
+                (ENDPOINT, "Tab: endpoint")
+            }
             Refusal::WrongRegion | Refusal::BadRegion { .. } => (REGION, "Tab: region"),
             Refusal::BadDelimiter => (DELIMITER, "Tab: delimiter"),
             Refusal::Unreachable {
@@ -473,9 +475,10 @@ async fn a_changed_setting_shows() {
     let (mut start, mut probe) = screen(Keymap::Linux).await;
     let driver = opened(&mut start, &mut probe).await;
     check!(status::bucket_words(driver.app(), &Chars(1), 78) == "s3://bkt");
-    // One that was found isn't, but a picked search's is.
+    // One that was found isn't, but a picked row's is.
     for (from, words) in [
         (RegionFrom::Row, "s3://bkt · region eu-west-1"),
+        (RegionFrom::Listed, "s3://bkt · region eu-west-1"),
         (RegionFrom::AwsRegion, "s3://bkt"),
         (RegionFrom::Profile("work".to_owned()), "s3://bkt"),
     ] {
@@ -530,8 +533,8 @@ fn line_of(endpoint: Option<&str>, more: &str) -> String {
 /// The settings that a click on the row at `index` opens its search with, which
 /// the fields then show. The attempt is stopped.
 async fn picked(start: &mut Start, probe: &mut StartProbe, index: usize) -> Settings {
-    let row = start.row_ref(index).unwrap();
-    start.apply(Input::Click(Target::Row(row)));
+    let row = start.row_target(index).unwrap();
+    start.apply(Input::Click(row));
     let settings = probe.attempted().unwrap().wanted.settings;
     check!(Some(&settings) == start.fields().read().ok().as_ref());
     press(start, KeyClass::Esc);
@@ -624,11 +627,14 @@ async fn region_of_pick(
     probe: &mut StartProbe,
     index: usize,
 ) -> (String, Option<String>) {
-    let row = start.row_ref(index).unwrap();
-    start.apply(Input::Click(Target::Row(row)));
+    let row = start.row_target(index).unwrap();
+    start.apply(Input::Click(row));
     let ran_in = probe.attempted().unwrap().wanted.ran_in;
     press(start, KeyClass::Esc);
-    (text_in(start, StartBox::Region), ran_in)
+    (
+        text_in(start, StartBox::Region),
+        ran_in.map(|asked| asked.name),
+    )
 }
 
 fn text_in(start: &Start, text_box: StartBox) -> String {
@@ -707,10 +713,11 @@ async fn no_region_is_shown_that_is_then_another() {
     check!(shown(&start) == "of-it");
 }
 
-const FROM: [RegionFrom; 6] = [
+const FROM: [RegionFrom; 7] = [
     RegionFrom::Said,
     RegionFrom::Plain,
     RegionFrom::Row,
+    RegionFrom::Listed,
     RegionFrom::AwsRegion,
     RegionFrom::AwsDefaultRegion,
     RegionFrom::Profile(String::new()),
@@ -737,14 +744,15 @@ fn a_refusal_says_where_its_region_came_from() {
             match &mut why {
                 Refusal::CredentialsFailed { detail, .. }
                 | Refusal::Rejected { detail }
-                | Refusal::Other { detail, .. }
+                | Refusal::Other { detail }
                 | Refusal::Unreachable { detail, .. } => detail.clone_from(&long),
                 Refusal::BadRegion { asked: its, .. } => *its = asked.clone(),
                 _ => {}
             }
             let refused = Refused {
                 why,
-                asked: Some(asked),
+                tried: Tried::Bucket("b".to_owned()),
+                asked: Some(Box::new(asked)),
             };
             (status::words_of(&refused, 78), refused.why)
         };
@@ -776,6 +784,7 @@ fn a_refusal_says_where_its_region_came_from() {
             let source = match from {
                 RegionFrom::Said | RegionFrom::Plain => None,
                 RegionFrom::Row => Some("where this search ran"),
+                RegionFrom::Listed => Some("where it was listed"),
                 RegionFrom::AwsRegion => Some("from AWS_REGION"),
                 RegionFrom::AwsDefaultRegion => Some("from AWS_DEFAULT_REGION"),
                 RegionFrom::Profile(_) => Some("from the profile “comp"),
@@ -826,10 +835,11 @@ fn credentials_words(sso: SsoLogin, region: &str, from: RegionFrom, detail: &str
     let detail = detail.to_owned();
     let refused = Refused {
         why: Refusal::CredentialsFailed { detail, sso },
-        asked: Some(Asked {
+        tried: Tried::Bucket("b".to_owned()),
+        asked: Some(Box::new(Asked {
             name: region.to_owned(),
             from,
-        }),
+        })),
     };
     status::words_of(&refused, 78).swap_remove(1)
 }
@@ -915,6 +925,10 @@ fn a_bad_region_says_who_says_it() {
             "The search that was picked says it: type one in Options (Tab)",
         ),
         (
+            RegionFrom::Listed,
+            "The buckets were listed in it: type one in Options (Tab)",
+        ),
+        (
             RegionFrom::AwsRegion,
             "AWS_REGION says it: correct that, or type one in Options (Tab)",
         ),
@@ -932,7 +946,8 @@ fn a_bad_region_says_who_says_it() {
             from,
         };
         let why = BadRegion::NotOne;
-        let refused = Refused::from(Refusal::BadRegion { asked, why });
+        let tried = Tried::Bucket("b".to_owned());
+        let refused = Refused::before(tried, Refusal::BadRegion { asked, why });
         check!(status::words_of(&refused, 78) == ["“us east” is not a region", says]);
     }
 }
@@ -990,8 +1005,8 @@ async fn a_pick_keeps_only_the_persons_own_endpoint() {
     const AT_MINIO: usize = 4;
     const AT_AWS: usize = 2;
     let pick = |start: &mut Start, probe: &mut StartProbe, index| {
-        let row = start.row_ref(index).unwrap();
-        start.apply(Input::Click(Target::Row(row)));
+        let row = start.row_target(index).unwrap();
+        start.apply(Input::Click(row));
         probe.attempted().unwrap()
     };
     let field = |start: &Start| start.text_of(StartBox::Endpoint).value().to_owned();

@@ -359,7 +359,7 @@ async fn going_back_fills_the_screen_in() {
 
     probe.attempted().unwrap();
     start.apply(key_of(KeyClass::Esc));
-    start.apply(click(start::Target::Row(start.row_ref(0).unwrap())));
+    start.apply(click(start.row_target(0).unwrap()));
     let of_row = probe.attempted().unwrap().wanted;
     assert_eq!(of_row.settings.delimiter, ':');
     assert_eq!(of_row.settings.endpoint, Endpoint::AsSet);

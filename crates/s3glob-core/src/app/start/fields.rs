@@ -5,7 +5,7 @@
 
 use super::super::key::Key;
 use super::super::line_edit::{Applied, Keymap, LineBox, TextAct};
-use crate::connect::{Access, Asked, BadEndpoint, Refusal};
+use crate::connect::{Access, Asked, BadEndpoint, Refusal, RegionFrom, WasAt};
 use crate::options::GlobalOpts;
 use crate::query_log::{Place, SavedSettings};
 use crate::settings::{Endpoint, PLAIN_DELIMITER, RegionSaid, Settings, TypedUrl};
@@ -80,18 +80,20 @@ struct Offer {
 
 /// What is kept of the row that was picked last.
 struct Expected {
-    place: Place,
+    /// The row's.
+    bucket: String,
+    was_at: WasAt,
     /// Whether its bucket was in the path, until the person has set the field.
-    /// `None` when its line doesn't say.
+    /// `None` when its line doesn't say, and for one of the account's buckets.
     path_style: Option<bool>,
 }
 
-/// The region that the row which was picked last ran in, while the field says
-/// none.
+/// The region that the row which was picked last ran in, or was listed in, while
+/// the field says none.
 struct RanIn {
     /// The row's.
     bucket: String,
-    region: String,
+    region: Asked,
 }
 
 /// Which store the text in the endpoint's field names, to tell whether another
@@ -269,35 +271,56 @@ impl Fields {
     /// decider. What it takes the SDK to know is `connect::checked`'s.
     pub(crate) fn read(&self) -> Result<Settings, Refusal> {
         let (said, bad_delimiter) = self.said();
-        let endpoint = match said.endpoint {
+        let (endpoint, region) = self.store()?;
+        if bad_delimiter.is_some() {
+            return Err(Refusal::BadDelimiter);
+        }
+        Ok(Settings {
+            endpoint,
+            region,
+            ..said
+        })
+    }
+
+    /// The part of [`Self::read`] that says which store is asked.
+    pub(crate) fn store(&self) -> Result<(Endpoint, RegionSaid), Refusal> {
+        let endpoint = match self.said_endpoint() {
             Endpoint::Typed(url) => {
                 let usable = url.usable();
                 Endpoint::Typed(usable.ok_or(Refusal::BadEndpoint(BadEndpoint::Typed))?)
             }
             other @ (Endpoint::AsSet | Endpoint::Aws) => other,
         };
-        if bad_delimiter.is_some() {
-            return Err(Refusal::BadDelimiter);
-        }
-        Ok(Settings { endpoint, ..said })
+        Ok((endpoint, RegionSaid::of(self.region.value())))
     }
 
     /// Where the picked row was, if `bucket` is that row's. What the text was in
     /// between doesn't matter.
-    pub(crate) fn expects(&self, bucket: &str) -> Option<&Place> {
-        let place = &self.expects.as_ref()?.place;
-        (place.bucket() == bucket).then_some(place)
+    pub(crate) fn expects(&self, bucket: &str) -> Option<&WasAt> {
+        let expected = self.expects.as_ref()?;
+        (expected.bucket == bucket).then_some(&expected.was_at)
     }
 
-    /// The region that the picked row ran in, if it counts for `bucket`: it is
-    /// asked, and not what is found by then.
-    pub(crate) fn ran_in(&self, bucket: &str) -> Option<&str> {
+    /// The region that the picked row ran in or was listed in, if it counts for
+    /// `bucket`: it is asked, and not what is found by then.
+    pub(crate) fn ran_in(&self, bucket: &str) -> Option<&Asked> {
         let ran_in = self.ran_in.as_ref()?;
-        (ran_in.bucket == bucket).then_some(&*ran_in.region)
+        (ran_in.bucket == bucket).then_some(&ran_in.region)
+    }
+
+    /// The same for the account's buckets, which have no name to compare.
+    pub(crate) fn ran_in_last(&self) -> Option<&Asked> {
+        self.ran_in.as_ref().map(|ran_in| &ran_in.region)
     }
 
     /// The person signs in otherwise, and so finds another region.
     pub(crate) fn sign_in_changed(&mut self) {
+        self.ran_in = None;
+    }
+
+    /// Another store than the one that listed the account's buckets is in force,
+    /// for which their region says nothing. A picked one still expects its own.
+    pub(crate) fn listed_elsewhere(&mut self) {
         self.ran_in = None;
     }
 
@@ -333,6 +356,10 @@ impl Fields {
             // Nothing is pinned for another sign-in.
             Some(region) if found.is_some_and(|found| found.name == region) => {
                 let bucket = place.bucket().to_owned();
+                let region = Asked {
+                    name: region,
+                    from: RegionFrom::Row,
+                };
                 self.ran_in = Some(RanIn { bucket, region });
                 String::new()
             }
@@ -344,8 +371,33 @@ impl Fields {
         put(&mut self.delimiter, &delimiter.to_string());
         self.cross_delim = cross_delim.unwrap_or(self.first_cross_delim);
         self.addressing = self.own_addressing;
-        self.expects = Some(Expected { place, path_style });
+        self.expects = Some(Expected {
+            bucket: place.bucket().to_owned(),
+            was_at: WasAt::Search(place),
+            path_style,
+        });
         self.follow_path_style();
+    }
+
+    /// One of the account's buckets was picked, which were listed at `was_at` in
+    /// the region `asked`. It is expected there, whatever a search of that name was
+    /// at.
+    pub(crate) fn take_bucket(&mut self, bucket: String, was_at: WasAt, asked: &Asked) {
+        self.ran_in = match RegionSaid::of(self.region.value()) {
+            RegionSaid::AsFound => Some(RanIn {
+                bucket: bucket.clone(),
+                region: Asked {
+                    name: asked.name.clone(),
+                    from: RegionFrom::Listed,
+                },
+            }),
+            RegionSaid::Said(_) => None,
+        };
+        self.expects = Some(Expected {
+            bucket,
+            was_at,
+            path_style: None,
+        });
     }
 
     /// Put the bucket in the path if the expected row's was, unless the person's

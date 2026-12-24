@@ -11,7 +11,7 @@ use gpui::{
 };
 use gpui_component::select::Select;
 use s3glob::app::scroll::Scroll;
-use s3glob::app::start::{Action, SavedRef, Start, StartBox, StartFocus, Target};
+use s3glob::app::start::{Action, Start, StartBox, StartFocus, Target};
 use s3glob::app::status::{self, Said, Tone};
 use s3glob::session::ListedAt;
 
@@ -318,13 +318,13 @@ fn choices(
 
 fn searches(start: &Start, now: ListedAt, look: &Rc<Look>) -> Stateful<Div> {
     let focused = start.has_keys(StartFocus::List);
-    let title = status::searches_title(start).unwrap_or_default();
+    let title = status::pane_title(start, &look.paint.small(), look.width(Part::Searches));
     let (frame, body) = pane("searches", &title, None, focused, &look.paint);
     let frame = has_keys(frame, focused).flex_1().min_h_0();
     let body = body.child(look.measured(Part::Searches));
-    if let Some(words) = status::no_searches(start) {
+    if let Some(words) = status::no_rows(start) {
         let said = Said {
-            words: words.to_owned(),
+            words,
             tone: Tone::Plain,
         };
         return frame.child(body.child(empty(&[said], &look.paint)));
@@ -346,8 +346,8 @@ fn searches(start: &Start, now: ListedAt, look: &Rc<Look>) -> Stateful<Div> {
 /// A search, and at its right what is said of it.
 fn search(start: &Start, index: usize, now: ListedAt, look: &Look) -> Option<Stateful<Div>> {
     let paint = &look.paint;
-    let named: SavedRef = start.row_ref(index)?;
-    let (search, words) = status::search_words(
+    let target = start.row_target(index)?;
+    let (search, words) = status::row_words(
         start,
         index,
         now,
@@ -383,7 +383,7 @@ fn search(start: &Start, index: usize, now: ListedAt, look: &Look) -> Option<Sta
                 .text_size(KEY_SIZE),
         )
         .child(paint.aside("state", words).flex_none().text_color(beside));
-    let row = look.clicked(row, Target::Row(named));
+    let row = look.clicked(row, target);
     let row = if selected {
         row.bg(paint.colors.selected)
     } else {

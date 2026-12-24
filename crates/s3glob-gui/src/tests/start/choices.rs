@@ -282,7 +282,7 @@ async fn a_pick_is_no_agreement_to_a_rows_store() {
     let (_attempt, wanted) = row(&mut window);
     assert!(wanted.contains(r#"Profile("work")"#), "{wanted}");
     assert!(wanted.contains("endpoint: AsSet"), "{wanted}");
-    assert!(wanted.contains("Some(Place"), "{wanted}");
+    assert!(wanted.contains("Some(Search(Place"), "{wanted}");
 }
 
 /// The refusal that leads to the sign-in puts the keys on its list.
