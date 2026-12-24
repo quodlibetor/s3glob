@@ -1,11 +1,12 @@
-//! The start screen's words. [`refusal_words`] has those for each reason that a
-//! bucket didn't open.
+//! The start screen's words, and those of its options once a bucket is open.
+//! [`refusal_words`] has those for each reason that a bucket didn't open.
 
 use super::{Fit, HIDDEN, Said, count, first_line, middle_cut, past_words};
 use crate::app::input::{Hint, KeyClass as K};
 use crate::app::start::{
     Action, Addressing, Choice, Chosen, Field, ListAt, Message, Searches, Start, StartFocus,
 };
+use crate::app::state::App;
 use crate::connect::{Access, BadEndpoint, Refusal, Remedy};
 use crate::session::ListedAt;
 use crate::settings::{Endpoint, PLAIN_DELIMITER, PLAIN_DELIMITER_TEXT, PLAIN_REGION, Settings};
@@ -81,16 +82,47 @@ pub fn options_words(start: &Start, fit: &dyn Fit, width: usize) -> (String, boo
         return (String::new(), false);
     }
     let (said, bad_delimiter) = start.fields().said();
-    match settings_words(&said, bad_delimiter, fit, width) {
+    let endpoint = typed_endpoint(&said).map(|it| ("endpoint", it));
+    match settings_words(endpoint, &said, bad_delimiter, fit, width) {
         Some(words) => (words, true),
         None => (first_line(OPTIONS_ARE, fit, width), false),
     }
 }
 
-/// Each setting that isn't what it is by itself, in `width`, or `None`. An
-/// endpoint is as a `Place` has it, and is cut first; what still has no room is
-/// counted. A `bad_delimiter` is one that is typed and can't be used.
+/// The open bucket and what it was opened with, in `width`: its name, where it
+/// is if that isn't AWS or was said to be, and each setting that isn't what it is
+/// by itself. A long name leaves them half of it, and is cut in its middle.
+pub fn bucket_words(app: &App, fit: &dyn Fit, width: usize) -> String {
+    let name = format!("s3://{}", app.bucket);
+    let left = width.saturating_sub(fit.width(&format!("{name} · ")));
+    // The environment's or a profile's too, or a row that names it would open as
+    // if it were AWS's.
+    let endpoint = typed_endpoint(&app.settings).or_else(|| app.endpoint.clone());
+    let endpoint = endpoint.map(|it| ("at", it));
+    let left = left.max(width / 2);
+    let Some(words) = settings_words(endpoint, &app.settings, None, fit, left) else {
+        return name;
+    };
+    let after = format!(" · {words}");
+    let left = width.saturating_sub(fit.width(&after));
+    format!("{}{after}", middle_cut(&name, fit, left))
+}
+
+/// The endpoint that the person typed, as a `Place` has it.
+fn typed_endpoint(settings: &Settings) -> Option<String> {
+    match &settings.endpoint {
+        Endpoint::AsSet => None,
+        Endpoint::Aws => Some("AWS".to_owned()),
+        Endpoint::Typed(url) => Some(url.origin().unwrap_or_else(|| "(no address)".to_owned())),
+    }
+}
+
+/// The `said_endpoint`, a word and its place, and each other setting that isn't
+/// what it is by itself, in `width`, or `None`. The endpoint is cut first; what
+/// still has no room is counted. A `bad_delimiter` is one that is typed and
+/// can't be used.
 fn settings_words(
+    said_endpoint: Option<(&str, String)>,
     settings: &Settings,
     bad_delimiter: Option<&str>,
     fit: &dyn Fit,
@@ -103,11 +135,6 @@ fn settings_words(
         delimiter,
         cross_delim,
     } = settings;
-    let endpoint_words = match endpoint {
-        Endpoint::AsSet => None,
-        Endpoint::Aws => Some("AWS".to_owned()),
-        Endpoint::Typed(url) => Some(url.origin().unwrap_or_else(|| "(no address)".to_owned())),
-    };
     let delimiter = match bad_delimiter {
         Some(text) => Some(text.to_owned()),
         None => (*delimiter != PLAIN_DELIMITER).then(|| delimiter.to_string()),
@@ -122,7 +149,7 @@ fn settings_words(
         (!cross_delim).then(|| "? and [!a] don't match the delimiter".to_owned()),
     ];
     let others: Vec<String> = others.into_iter().flatten().collect();
-    if endpoint_words.is_none() && others.is_empty() {
+    if said_endpoint.is_none() && others.is_empty() {
         return None;
     }
     let least = fit.width(&"0".repeat(LEAST_FOR_ENDPOINT));
@@ -131,15 +158,15 @@ fn settings_words(
         let after = others[..kept].iter().cloned();
         let after = after.chain((more > 0).then(|| format!("and {more} more")));
         let with = |endpoint: Option<String>| {
-            let endpoint = endpoint.map(|it| format!("endpoint {it}"));
             let all: Vec<String> = endpoint.into_iter().chain(after.clone()).collect();
             all.join(" · ")
         };
-        let Some(endpoint) = &endpoint_words else {
+        let Some((at, endpoint)) = &said_endpoint else {
             return with(None);
         };
-        let room = width.saturating_sub(fit.width(&with(Some(String::new()))));
-        with(Some(middle_cut(endpoint, fit, room.max(least))))
+        let room = width.saturating_sub(fit.width(&with(Some(format!("{at} ")))));
+        let endpoint = middle_cut(endpoint, fit, room.max(least));
+        with(Some(format!("{at} {endpoint}")))
     };
     let fits = |words: &String| fit.width(words) <= width;
     let mut lines = (0..=others.len()).rev().map(line);

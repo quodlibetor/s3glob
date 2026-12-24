@@ -8,6 +8,7 @@ use super::key::Key;
 use super::limit::LimitBox;
 use super::line_edit::{Edit, Keymap, LineBox, request};
 use super::sheet::{Field, Sheet};
+use crate::settings::Settings;
 
 /// The control that keys go to. Keys and clicks move it (`app::input`, its
 /// only writer); the focused control draws a thick border.
@@ -100,6 +101,11 @@ pub struct App {
     pub(super) keymap: Keymap,
     /// The bucket every pattern is matched in.
     pub(super) bucket: String,
+    /// The endpoint it is at, as a `Place` has it, whoever named it; `None` is
+    /// AWS's own.
+    pub(super) endpoint: Option<String>,
+    /// What it was opened with.
+    pub(super) settings: Settings,
     /// Read it through [`App::focus`].
     pub(super) focus: StoredFocus,
     /// The glob, relative to the bucket.
@@ -115,10 +121,17 @@ pub struct App {
 }
 
 impl App {
-    pub(crate) fn new(bucket: String, keymap: Keymap) -> Self {
+    pub(crate) fn new(
+        bucket: String,
+        endpoint: Option<String>,
+        settings: Settings,
+        keymap: Keymap,
+    ) -> Self {
         App {
             keymap,
             bucket,
+            endpoint,
+            settings,
             focus: StoredFocus::new(Focus::Pattern),
             pattern: LineBox::default(),
             cache_bytes: 0,

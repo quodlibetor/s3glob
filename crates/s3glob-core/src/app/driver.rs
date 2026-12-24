@@ -46,6 +46,7 @@ use crate::session::{
     Failure, HistoryEntry, ListedAt, QueryEvent, QueryHandle, Session, SessionOptions,
     Supersession, TerminalStatus,
 };
+use crate::settings::Settings;
 
 /// How long typing must pause before the pattern is issued. About the pause
 /// between words for a quick typist; the choice would be the same at 150 or
@@ -1003,6 +1004,9 @@ pub struct Config<S> {
     pub(crate) error_policy: ErrorPolicy,
     /// How `objects` signs its requests, for the query log.
     pub(crate) access: Access,
+    /// What the bucket was opened with, for the words: `objects` and
+    /// `glob_options` are made of it.
+    pub(crate) settings: Settings,
     /// The query log, `query_log::path`; `None` keeps no history across runs.
     pub(crate) log: Option<PathBuf>,
     /// Whose keys edit the texts.
@@ -1185,6 +1189,7 @@ impl<S: PageSource> Driver<S> {
             glob_options,
             error_policy,
             access,
+            settings,
             log,
             keymap,
             sheet_settings,
@@ -1199,6 +1204,7 @@ impl<S: PageSource> Driver<S> {
         // Before any query is issued. An endpoint that names no host has no
         // log, since its lines could not be told from another's.
         let place = Place::of(cache.identity());
+        let endpoint = place.as_ref().and_then(Place::endpoint).map(str::to_owned);
         let (past, log) = match log.zip(place) {
             Some((path, place)) => {
                 let (log, task) = query_log::start(path, place, access, cache.clock());
@@ -1208,7 +1214,7 @@ impl<S: PageSource> Driver<S> {
             }
             None => (None, None),
         };
-        let mut app = App::new(bucket, keymap);
+        let mut app = App::new(bucket, endpoint, settings, keymap);
         app.cache_bytes = cache.stats().stored_bytes;
         app.view.set_viewport(viewport);
         let every = |period| {
@@ -1401,6 +1407,8 @@ impl<S: PageSource> Driver<S> {
                 let App {
                     keymap,
                     bucket: _,
+                    endpoint: _,
+                    settings: _,
                     focus,
                     pattern,
                     cache_bytes: _,
@@ -1604,6 +1612,8 @@ impl<S: PageSource> Driver<S> {
         let App {
             keymap: _,
             bucket: _,
+            endpoint: _,
+            settings: _,
             focus: _,
             pattern,
             cache_bytes: _,
@@ -1724,6 +1734,8 @@ impl<S: PageSource> Driver<S> {
         let App {
             keymap: _,
             bucket: _,
+            endpoint: _,
+            settings: _,
             focus,
             pattern,
             cache_bytes: _,

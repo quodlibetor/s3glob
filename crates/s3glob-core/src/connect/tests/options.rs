@@ -286,7 +286,7 @@ async fn screen_of_a_child() {
     std::fs::write(said, text).unwrap();
 }
 
-/// The results of the search that the bucket opens with.
+/// The results of the search that the bucket opens with, and the bucket's words.
 async fn matches(connected: Connected) -> String {
     let config = connected.into_config(Arc::new(WallClock), Keymap::Linux);
     let mut driver = Driver::new(config, Viewport::default());
@@ -296,7 +296,9 @@ async fn matches(connected: Connected) -> String {
     }
     let view = driver.app().view();
     let rows = (0..view.results_len()).filter_map(|index| view.results_row(index));
-    rows.map(|row| format!(" {}", row.key())).collect()
+    let rows: String = rows.map(|row| format!(" {}", row.key())).collect();
+    let words = status::bucket_words(driver.app(), &Chars(1), 200);
+    format!("{rows}\n{words}")
 }
 
 impl Home {
@@ -432,7 +434,8 @@ fn lists_two(request: &str) -> (u16, &'static str, String) {
     (200, "", answer)
 }
 
-/// The one that was typed decides what a glob matches in the bucket.
+/// The one that was typed decides what a glob matches in the bucket, which says
+/// so.
 #[tokio::test]
 async fn a_typed_delimiter_decides_what_a_glob_matches() {
     let store = Store::new(lists_two).await;
@@ -441,10 +444,14 @@ async fn a_typed_delimiter_decides_what_a_glob_matches() {
     env.push(("AWS_ENDPOINT_URL", &url));
     let home = Home::new("", &env);
     for (steps, matched) in [
-        ("type bkt/a*x, enter", "opened a|x"),
+        // The environment's endpoint is said too.
         (
-            "type bkt/a*x, options, tab, tab, tab, tab, key |, enter",
-            "opened a/x",
+            "type bkt/a*x, enter",
+            format!("opened a|x\ns3://bkt · at {url}"),
+        ),
+        (
+            &format!("type bkt/a*x, options, tab, type {url}, tab, tab, tab, key |, enter"),
+            format!("opened a/x\ns3://bkt · at {url} · delimiter “|”"),
         ),
     ] {
         let said = store.while_it(home.screen("", steps)).await;

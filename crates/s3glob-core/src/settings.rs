@@ -30,6 +30,20 @@ pub(crate) struct Settings {
     pub(crate) cross_delim: bool,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl Settings {
+    /// What they are when nobody has said anything.
+    pub(crate) fn plain() -> Self {
+        Settings {
+            endpoint: Endpoint::AsSet,
+            path_style: false,
+            region: PLAIN_REGION.to_owned(),
+            delimiter: PLAIN_DELIMITER,
+            cross_delim: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Endpoint {
     /// What the profile or the environment says, or else AWS.

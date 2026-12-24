@@ -48,6 +48,7 @@ use crate::listing::{PageRequest, PageSource};
 use crate::object::S3Object;
 use crate::run_control::{ErrorPolicy, Lost};
 use crate::session::{Clock as _, CoverageReport, Failure, QueryEvent, RunState, TerminalStatus};
+use crate::settings::Settings;
 
 /// What the core says, in its words, each whole.
 impl<S: PageSource> Harness<S> {
@@ -168,7 +169,7 @@ fn press_event(app: &mut App, key: Key) -> KeyOutcome {
 
 #[test]
 fn q_is_text_in_the_pattern_and_quits_elsewhere_and_ctrl_c_always_quits() {
-    let mut app = App::new("bkt".to_owned(), Keymap::Terminal);
+    let mut app = App::new("bkt".to_owned(), None, Settings::plain(), Keymap::Terminal);
     assert_eq!(press(&mut app, KeyCode::Char('q')), KeyOutcome::Edited);
     assert_eq!(app.pattern().value(), "q");
     let ctrl_c = KeyClass::CtrlC.example();

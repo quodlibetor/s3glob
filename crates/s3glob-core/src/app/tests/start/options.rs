@@ -5,7 +5,10 @@
 use assert2::check;
 
 use super::*;
+use crate::app::driver::{Driver, Viewport};
 use crate::app::start::Remedy;
+use crate::app::state::App;
+use crate::bucket::Bucket;
 
 const ENDPOINT: StartFocus = StartFocus::Field(Field::Endpoint);
 const REGION: StartFocus = StartFocus::Field(Field::Region);
@@ -397,8 +400,22 @@ fn every_option_has_a_control_or_a_reason() {
     }
 }
 
+/// The bucket that the box opens, with what the fields say.
+async fn opened(start: &mut Start, probe: &mut StartProbe) -> Driver<Bucket> {
+    enter("bkt", start);
+    probe.attempted().unwrap().answer(opts(&[]));
+    let answered = answer(start).await;
+    let Flow::Open(connected) = start.apply(answered) else {
+        panic!("it opens");
+    };
+    let clock = std::sync::Arc::new(crate::session::WallClock);
+    let config = connected.into_config(clock, Keymap::Linux);
+    Driver::new(config, Viewport::default())
+}
+
 /// Each setting that isn't plain is said, alone and with the others, and what
-/// has no room is counted.
+/// has no room is counted: closed, and after the name of a bucket that was opened
+/// so.
 #[tokio::test(start_paused = true)]
 async fn a_changed_setting_shows() {
     let line = |start: &Start, width| status::options_words(start, &Chars(1), width);
@@ -423,6 +440,12 @@ async fn a_changed_setting_shows() {
             "",
             "endpoint http://minio:9000",
         ),
+        (
+            &[],
+            "http://minio:9000/hunter2",
+            "",
+            "endpoint http://minio:9000",
+        ),
         (&[], "me:hunter2@minio", "", "endpoint (no address)"),
         (
             &["--delimiter=|", "--no-cross-delim"],
@@ -431,12 +454,22 @@ async fn a_changed_setting_shows() {
             "endpoint http://minio:9000 · region garage · delimiter “|” · and 1 more",
         ),
     ] {
-        let (mut start, _probe) = with_flags(flags).await;
+        let (mut start, mut probe) = with_flags(flags).await;
         fill(&mut start, StartBox::Endpoint, endpoint);
         fill(&mut start, StartBox::Region, region);
         start.apply(Input::Click(Target::Options));
         check!(line(&start, 78) == (says.to_owned(), true), "{flags:?}");
+        if start.fields().read().is_err() {
+            continue;
+        }
+        let driver = opened(&mut start, &mut probe).await;
+        let after = says.replacen("endpoint ", "at ", 1);
+        let words = status::bucket_words(driver.app(), &Chars(1), 78);
+        check!(words == format!("s3://bkt · {after}"), "{flags:?}");
     }
+    let (mut start, mut probe) = screen(Keymap::Linux).await;
+    let driver = opened(&mut start, &mut probe).await;
+    check!(status::bucket_words(driver.app(), &Chars(1), 78) == "s3://bkt");
     // The bucket in the host name is what isn't plain at a typed endpoint.
     let (mut start, _probe) = screen(Keymap::Linux).await;
     let long = "https://s3.us-east-1.amazonaws.com.a-long-name-in-between.evil.example";
@@ -450,6 +483,16 @@ async fn a_changed_setting_shows() {
             line(&start, width).0.chars().count() <= width.max(1),
             "{width}"
         );
+    }
+    // Neither a long name nor a long endpoint hides the other in an open bucket.
+    let settings = start.fields().read().unwrap();
+    let name = format!("company{}logs", "-".repeat(52));
+    let app = App::new(name, None, settings, Keymap::Linux);
+    let words = status::bucket_words(&app, &Chars(1), 76);
+    check!(words == "s3://company-----…-------------logs · at https://s3…vil.example · and 1 more");
+    for width in 10..160 {
+        let words = status::bucket_words(&app, &Chars(1), width);
+        check!(words.chars().count() <= width, "{width}: {words}");
     }
 }
 

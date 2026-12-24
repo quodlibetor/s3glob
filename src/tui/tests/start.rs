@@ -1,6 +1,9 @@
 //! The start screen in cells: what is drawn where, and what a click on a cell
 //! is. What the screen then does is tested in the core.
 
+use std::sync::Arc;
+
+use clap::Parser as _;
 use ratatui::crossterm::event::MouseButton;
 use ratatui::layout::{Position, Rect, Size};
 
@@ -11,8 +14,10 @@ use crate::tui::render;
 use crate::tui::start::{Input, StartScreen};
 use s3glob::app::driver::DOUBLE_CLICK;
 use s3glob::app::line_edit::Keymap;
-use s3glob::app::start::{Action, Field, Flow, StartBox, StartFocus, StartViewport};
-use s3glob::app::testing::{start as begin, wrong_region};
+use s3glob::app::start::{self, Action, Field, Flow, StartBox, StartFocus, StartViewport};
+use s3glob::app::testing::{start as begin, start_with_flags, wrong_region};
+use s3glob::options::GuiOpts;
+use s3glob::session::WallClock;
 
 /// A screen that has read [`LOG`], and has two profiles.
 async fn screen(width: u16, height: u16) -> (StartScreen, StartProbe) {
@@ -539,5 +544,41 @@ async fn what_has_the_keys_is_drawn_on_a_low_terminal() {
             let list = lines.iter().any(|line| line.contains("Recent"));
             assert!(!(hidden && list), "{lines:#?}");
         }
+    }
+}
+
+/// An open bucket's name has what it was opened with after it, inside its frame.
+#[tokio::test(start_paused = true)]
+async fn an_open_bucket_says_its_settings() {
+    let size = Size::new(80, 24);
+    let flags = ["--region=garage", "--force-path-style", "--delimiter=\t"];
+    for (flags, frame) in [
+        (&[][..], "┌ s3://bkt ───"),
+        (
+            &flags,
+            "┌ s3://bkt · region garage · bucket in the path · delimiter “\u{FFFD}” ───",
+        ),
+    ] {
+        let viewport = StartViewport::default();
+        let (mut start, mut probe) = start_with_flags(flags, false, Keymap::Terminal, viewport);
+        for code in "bkt".chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
+            let (key, held) = (Key::new(code, Modifiers::NONE), driver::Held::No);
+            start.apply(start::Input::Key { key, held });
+        }
+        let opts = GuiOpts::parse_from(["s3glob-gui"]).global;
+        probe.attempted().unwrap().answer(opts);
+        let answered = start.next_input().await;
+        let Flow::Open(connected) = start.apply(answered) else {
+            panic!("it opens");
+        };
+        let config = connected.into_config(Arc::new(WallClock), Keymap::Terminal);
+        let driver = Driver::new(config, driver::Viewport::default());
+        let mut terminal = Terminal::new(TestBackend::new(size.width, size.height)).unwrap();
+        let (app, text) = (driver.app(), TextSelection::default());
+        terminal
+            .draw(|frame| draw(frame, app, text, at(0)))
+            .unwrap();
+        let line = row(terminal.backend().buffer(), size.height - 4);
+        assert!(line.starts_with(frame) && line.ends_with("─┐"), "{line}");
     }
 }

@@ -1052,8 +1052,9 @@ fn sheet_field(app: &App, sheet: &Sheet, field: Field, look: &Look) -> Stateful<
 fn status_lines(app: &App, now: ListedAt, look: &Look) -> impl gpui::IntoElement {
     let view = app.view();
     let line = status::line(app, now);
-    let StatusWords { left, right } =
-        status::words(&line, &look.paint.small(), look.width(Part::Status));
+    let (small, width) = (look.paint.small(), look.width(Part::Status));
+    let StatusWords { left, right } = status::words(&line, &small, width);
+    let bucket = status::bucket_words(app, &small, width);
     let color = look.paint.colors.of(left.tone, look.paint.colors.text);
     let weight = match left.tone {
         Tone::Question => FontWeight::SEMIBOLD,
@@ -1091,10 +1092,7 @@ fn status_lines(app: &App, now: ListedAt, look: &Look) -> impl gpui::IntoElement
         .flex_col()
         .flex_none()
         .gap(px(2.))
-        .child(
-            look.paint
-                .aside("bucket-name", format!("s3://{}", app.bucket())),
-        )
+        .child(look.paint.aside("bucket-name", bucket))
         .child(
             div()
                 .relative()

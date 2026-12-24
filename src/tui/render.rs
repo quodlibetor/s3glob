@@ -7,7 +7,7 @@
 //! ┌ Results ─────────────────────────┐┌ History ─────────────┐
 //! │                                  ││ No queries yet       │
 //! └──────────────────────────────────┘└──────────────────────┘
-//! ┌ s3://bucket ───────────────────────────────────────────────┐
+//! ┌ s3://bucket · settings ────────────────────────────────────┐
 //! │ type a glob                    cache 0 B · not listed yet  │
 //! │ key hints                                                  │
 //! └────────────────────────────────────────────────────────────┘
@@ -637,7 +637,11 @@ pub(super) fn wrapped(text: &str, width: usize) -> Vec<String> {
 }
 
 fn draw_status(frame: &mut Frame, app: &App, text: TextSelection, now: ListedAt, area: Rect) {
-    let block = Block::bordered().title(format!(" s3://{} ", app.bucket()));
+    // Inside the corners, with a space on either side.
+    let room = usize::from(area.width).saturating_sub(4);
+    let name = status::bucket_words(app, &Columns, room);
+    let name: String = graphemes(&name).into_iter().map(|g| g.symbol).collect();
+    let block = Block::bordered().title(format!(" {name} "));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let [status, hints] =

@@ -36,7 +36,8 @@ fn an_app_starts_with_what_was_asked_for() {
         let opts = options(&["--max-parallelism=7", "--delimiter=:", "--fail-fast"]);
         let arg = split_pattern("s3://bkt/a/*").unwrap();
         let log = Some(PathBuf::from("a-log"));
-        Connected::new(FakeS3::default().bucket(), arg, access, opts, log)
+        let bucket = FakeS3::default().bucket();
+        Connected::new(bucket, arg, access, Endpoint::Aws, opts, log)
             .into_config(Arc::new(WallClock), Keymap::Mac)
     };
     let Config {
@@ -48,6 +49,7 @@ fn an_app_starts_with_what_was_asked_for() {
         glob_options,
         error_policy,
         access,
+        settings,
         log,
         keymap,
         sheet_settings,
@@ -57,6 +59,12 @@ fn an_app_starts_with_what_was_asked_for() {
     assert_eq!((max_parallelism, glob_options.delimiter), (7, ':'));
     assert_eq!(error_policy, ErrorPolicy::FailFast);
     assert_eq!(access, Access::Profile("work".to_owned()));
+    let asked = Settings {
+        endpoint: Endpoint::Aws,
+        delimiter: ':',
+        ..Settings::plain()
+    };
+    assert_eq!(settings, asked);
     assert_eq!(log, Some(PathBuf::from("a-log")));
     assert_eq!(keymap, Keymap::Mac);
     assert_eq!(sheet_settings, SheetSettings::default());

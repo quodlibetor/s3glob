@@ -4824,9 +4824,13 @@ list, as the sign-in control is:
   open two. Open, on 24 rows, it shows 12 searches. It keeps five down to 15 rows, once the
   foot's empty lines have gone, and one at 11. Below that it goes; then the rows of fields that
   don't fit, but never the one with the keys; the line goes last.
-- An open bucket has the same words after its name, in the TUI's frame and in the window's
+- **An open bucket has the same words after its name** (`status::bucket_words`), at the foot:
+  in the TUI's frame, and in a window's line over the state
   ("s3://logs · at http://minio:9000 · delimiter “|”"), since they say what a typed glob will
-  match.
+  match. The endpoint is after "at", as in a row, and one that the environment or a profile says is
+  named too, which the closed line doesn't do: a row "at http://minio:9000" would else open as
+  what looks like a bucket of AWS's. A long bucket's name leaves the words half the width,
+  and is cut in its middle.
 
 **The fields.**
 
@@ -5057,7 +5061,7 @@ bucket*).
 | Invariant | Test |
 | --- | --- |
 | Every option has a control or a reason | `every_option_has_a_control_or_a_reason`: `GuiOpts`' own list of arguments against the table's |
-| A setting that isn't plain is always said, and no password is | `settings_words` takes `Settings` apart with no `..`; `a_changed_setting_shows`, each alone and all at once, closed, and in an open bucket once it shows them; an endpoint with a user name, a path and a query |
+| A setting that isn't plain is always said, and no password is | `settings_words` takes `Settings` apart with no `..`; `a_changed_setting_shows`, each alone and all at once, on the closed line and after an open bucket's name; an endpoint with a user name, a path and a query. `a_typed_delimiter_decides_what_a_glob_matches`: the environment's endpoint, after an open bucket's name |
 | No request, and no credential, goes to a host that only the log named, until the person agrees to it with that sign-in | `a_rows_endpoint_waits_for_the_person`, against a server that counts what reaches it: each way to pick a row, then Enter twice; a double click; `e` and Enter; the bucket's name changed and put back. Then an unsigned row agreed to and opened, and a second row there whose line names a profile: nothing more arrives until it is agreed to. The same with a path added to the endpoint before it is agreed to, and with a slip in it corrected, undone or typed over. `what_was_offered_is_never_the_persons_own`: each way that the text comes to name the store again. A profile changed by hand asks nothing |
 | `with(s)` lists with exactly `s` | `with_puts_every_setting_over_the_flags`: the region, path style, delimiter and `cross_delim` that come out, for each of `--cross-delim`, `--no-cross-delim`, its variable, `--force-path-style`, `--region` and `--delimiter`, given or not, in every combination |
 | A row pins no default | `an_ordinary_row_leaves_the_bucket_automatic`: a row of AWS's, then a typed endpoint; a row of a store's, with its endpoint typed, offered and set in a profile |
@@ -5531,14 +5535,11 @@ options*:
    with its `Kept`. It adds a column to *In the GUI § Ending*.
 
 **To come: the rest of *The options***. The line and its five fields are in, with what
-*Connecting, and why it fails* has for them. Until the parts below, an open bucket doesn't show what
-was set, and a row says nothing of it: it brings back its text, its sign-in and, once agreed to,
-its endpoint, and the other fields stay as the person last set them. Two parts, each of which
-can land alone, and run the tests that their invariants name:
+*Connecting, and why it fails* has for them, and an open bucket shows what was set. Until the part
+below, a row says nothing of it: it brings back its text, its sign-in and, once agreed to,
+its endpoint, and the other fields stay as the person last set them.
 
-1. **The open bucket's words**, after its name. *If nothing follows*: a setting is shown wherever
-   it is in force. A row is run with what the fields say.
-2. **The row.** The four fields of a log line, and what a picked row brings back. It comes last,
+1. **The row.** The four fields of a log line, and what a picked row brings back. It comes last,
    since what a row sets needs a control that undoes it and words that show it.
 
 Left out: filtering the list by what is typed, which can come later; typing a key; a configuration file, and so an endpoint that is trusted from one
@@ -6504,6 +6505,8 @@ through the code `dl` runs on (*Downloading*).
   row can't be marked (*Marking files*). A download's
   progress and result, and the questions `q` and Esc ask, are on the status
   line, so they show beside either; on the second line the copy notice wins.
+- The status block's title is the bucket, and what was changed of how it is asked and
+  what a glob matches there: "s3://bucket · region garage" (*The options*).
 - A key or glob too long for its pane ends in `…` (*The mouse § What is
   selectable*).
 

@@ -47,6 +47,8 @@ pub struct Connected {
     arg: PatternArg,
     /// How the bucket was asked.
     access: Access,
+    /// Where it was, as it was said.
+    endpoint: Endpoint,
     opts: GlobalOpts,
     /// The query log, if the app keeps one.
     log: Option<PathBuf>,
@@ -58,6 +60,7 @@ impl Connected {
         bucket: bucket::Bucket,
         arg: PatternArg,
         access: Access,
+        endpoint: Endpoint,
         opts: GlobalOpts,
         log: Option<PathBuf>,
     ) -> Self {
@@ -65,6 +68,7 @@ impl Connected {
             bucket,
             arg,
             access,
+            endpoint,
             opts,
             log,
         }
@@ -77,10 +81,12 @@ impl Connected {
             bucket: objects,
             arg: PatternArg { bucket, glob },
             access,
+            endpoint,
             opts,
             log,
         } = self;
         Config {
+            settings: opts.settings(endpoint),
             cache: Arc::new(Cache::new(objects.clone(), clock)),
             bucket,
             objects,
@@ -106,7 +112,10 @@ pub async fn connect(
     retrier: &retry::Retrier,
 ) -> Result<Connected> {
     let bucket = connect_bucket(&opts, &arg.bucket, retrier).await?;
-    Ok(Connected::new(bucket, arg, Access::of(&opts), opts, log))
+    let access = Access::of(&opts);
+    // The command line has no other way to say it.
+    let endpoint = Endpoint::AsSet;
+    Ok(Connected::new(bucket, arg, access, endpoint, opts, log))
 }
 
 /// Which credentials requests are signed with.
@@ -400,7 +409,8 @@ pub(crate) async fn checked(
     };
     let Err(refused) = head(&client, &arg.bucket, &few).await else {
         let bucket = bucket_of(client, endpoint, &retrier);
-        return Ok(Connected::new(bucket, arg, access, opts, log));
+        let endpoint = settings.endpoint;
+        return Ok(Connected::new(bucket, arg, access, endpoint, opts, log));
     };
     debug!("the bucket was refused: {refused}");
     // An answer to a `HEAD` has no code, so what it says can't be told.
@@ -453,7 +463,8 @@ pub(crate) async fn checked(
         }
     }
     let bucket = bucket_of(client, endpoint, &retrier);
-    Ok(Connected::new(bucket, arg, access, opts, log))
+    let endpoint = settings.endpoint;
+    Ok(Connected::new(bucket, arg, access, endpoint, opts, log))
 }
 
 /// Where a request for a bucket goes.

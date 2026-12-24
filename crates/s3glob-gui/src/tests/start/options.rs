@@ -76,6 +76,21 @@ async fn the_options_are_drawn() {
                 · delimiter “|” · ? and [!a] don't match the delimiter)";
     assert_eq!(window.lines()[4], line);
     assert_eq!(window.text(), "");
+    // The bucket that opens has the same after its name.
+    window.click("bucket");
+    window.strike("b k t enter");
+    window
+        .begun()
+        .answer(GuiOpts::parse_from(["s3glob-gui"]).global);
+    wait_for(&mut window.cx, "Type a glob to list s3://bkt/").await;
+    let name = "s3://bkt · at http://minio:9000 · region garage · bucket in the host name \
+                · delimiter “|” · ? and [!a] don't match the delimiter";
+    let seen = Seen::of(&mut window.cx);
+    assert_eq!(seen.lines_in("status")[0], name);
+    assert_eq!(
+        window.cx.window_title().as_deref(),
+        Some("s3://bkt · s3glob")
+    );
 }
 
 /// Each is what a click on it says it is, at each number of rows, and the fields

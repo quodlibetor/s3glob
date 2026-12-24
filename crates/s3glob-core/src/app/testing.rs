@@ -36,6 +36,7 @@ use crate::listing::{PageRequest, PageSource};
 use crate::object::S3Object;
 use crate::run_control::ErrorPolicy;
 use crate::session::{Clock, ListedAt, QueryEvent, RunState};
+use crate::settings::Settings;
 
 pub fn at(secs: u64) -> ListedAt {
     ListedAt::from_clock(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
@@ -62,6 +63,8 @@ pub fn config<S>(
         error_policy,
         // The fake asks for no credentials.
         access: Access::Unsigned,
+        // Nothing for the words, whatever `glob_options` has.
+        settings: Settings::plain(),
         log,
         keymap: Keymap::Terminal,
         sheet_settings: SheetSettings::default(),

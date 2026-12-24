@@ -153,7 +153,9 @@ impl Attempted {
         } = wanted;
         let opts = opts.with(&settings);
         let bucket = FakeS3::default().bucket();
-        let _ = answer.send(Ok(Connected::new(bucket, arg, access, opts, log)));
+        let endpoint = settings.endpoint;
+        let connected = Connected::new(bucket, arg, access, endpoint, opts, log);
+        let _ = answer.send(Ok(connected));
     }
 
     /// It ends with the refusal at `index` of [`refusals_to_open`].

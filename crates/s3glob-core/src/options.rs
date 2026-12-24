@@ -11,7 +11,7 @@ use crate::bucket;
 use crate::glob_matcher::GlobOptions;
 use crate::messaging::MessageLevel;
 use crate::run_control::ErrorPolicy;
-use crate::settings::{PLAIN_DELIMITER, PLAIN_REGION, Settings};
+use crate::settings::{Endpoint, PLAIN_DELIMITER, PLAIN_REGION, Settings};
 
 #[derive(Debug, Clone, Args)]
 pub struct GlobalOpts {
@@ -322,6 +322,18 @@ impl GlobalOpts {
         }
     }
 
+    /// What a run with these options lists with, at `endpoint`: what
+    /// [`Self::with`] was given, or else the flags and variables.
+    pub(crate) fn settings(&self, endpoint: Endpoint) -> Settings {
+        Settings {
+            endpoint,
+            path_style: self.force_path_style,
+            region: self.region.clone(),
+            delimiter: self.delimiter,
+            cross_delim: self.cross_delim(),
+        }
+    }
+
     /// The matcher settings the flags give, for every glob this run
     /// parses: the one place flags become matcher settings.
     pub fn glob_options(&self) -> GlobOptions {
@@ -535,8 +547,6 @@ mod tests {
     /// In every combination of the flags. The variable is an option of its own.
     #[test]
     fn with_puts_every_setting_over_the_flags() {
-        use crate::settings::Endpoint;
-
         let crosses = [
             &[][..],
             &["--cross-delim"],
@@ -560,13 +570,15 @@ mod tests {
                 for (path_style, cross_delim) in
                     [(true, true), (true, false), (false, true), (false, false)]
                 {
-                    let with = flags.clone().with(&Settings {
-                        endpoint: Endpoint::AsSet,
+                    let settings = Settings {
+                        endpoint: Endpoint::Aws,
                         path_style,
                         region: "typed".to_owned(),
                         delimiter: '|',
                         cross_delim,
-                    });
+                    };
+                    let with = flags.clone().with(&settings);
+                    assert_eq!(with.settings(Endpoint::Aws), settings, "{args:?}");
                     let lists = with.glob_options();
                     assert_eq!(lists.delimiter, '|', "{args:?}");
                     assert_eq!(lists.cross_delim, cross_delim, "{args:?}");
