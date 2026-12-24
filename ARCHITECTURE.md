@@ -3915,8 +3915,8 @@ among its arguments.
   file that has taken the row's place. `apply` ignores a `RowRef` that names
   nothing now. Each showing of the marked list gets a new id, since its files are
   fixed while it is shown and differ the next time. These ids count from 0 in each
-  `Driver`, and an app makes one `Driver` (*The start screen*). One that made a second
-  would need the driver's own id in the ref too. The TUI
+  `Driver`, and no click reaches a later `Driver` than the one that was drawn (*Back from an
+  open bucket*). The TUI
   turns a line into a `RowRef` when the button is released, after
   `Selection::check` has dropped a click whose line changed, so M12 stays its own
   rule.
@@ -4126,14 +4126,12 @@ after a failure as well.
   client or the listings of another.
 - `Config`'s fields and its constructor are private to the core. Beside `Connected`, only
   a builder in `app::testing` makes one, which the programs aren't built with.
-- **An app has one `Driver`, ever.** The screen ends when it hands over, and nothing
-  leads back to it. So `RowRef` needs no driver's id. A row of the start screen is a
+- **An app has one `Driver` at a time.** The screen ends when it hands over, and the way back
+  makes another (*Back from an open bucket*). A row of the start screen is a
   `SavedRef`, another type, so neither screen takes the other's.
 - An app holds one or the other: the GUI by its `shell::State`, and the TUI
   runs a loop over `Start` and then the `Driver`'s, inside one `TerminalGuard`, with one
   `Stops`. The terminal is entered once, but for a helper program that it is lent to.
-- Changing the bucket later would need the way back: what becomes of marks, downloads
-  and the query log's writer. This doesn't give it.
 
 #### States
 
@@ -5039,9 +5037,8 @@ brought back by itself:
 
 **Only here can they be changed.** An open bucket's client, cache and history are for one
 store, and its history has one entry for each glob, so a second delimiter would put two answers
-in one. **There is no way back from an open bucket to this screen** (*Who owns it*): a person
-quits and starts the app again. A search that matched something is then the first row, and `e`
-puts it back to be changed.
+in one. So a person goes back to this screen, which has them as they were (*Back from an open
+bucket*).
 
 | Rule | Decider |
 | --- | --- |
@@ -5096,7 +5093,7 @@ misleads:
 
 `connect_bucket` takes any answer with a region for a connection. So on AWS a bucket that
 may not be listed and a rejected key both "connect", and the first listing fails in the
-open app. With no way back from there that isn't good enough here.
+open app, where nothing can be done about it but to go back. That isn't good enough here.
 
 **So the start screen asks once more, only when the `HEAD` was refused**: a listing of
 at most one key, under the glob's literal lead and with the delimiter, in the region that
@@ -5287,7 +5284,269 @@ dialog, and has a minute. So the attempt stops before the first request that cou
 The cases that turn on the environment or `~/.aws` run `checked` in a process of their
 own, which has a home and an environment of the test's and nothing of the person's.
 
+#### Back from an open bucket
+
+A person goes back from an open bucket to this screen, to change a setting or to open another
+bucket, without starting the app again. **The bucket is closed as quitting closes it, and a new
+start screen is made, filled in with what was open.** Nothing of the bucket is kept behind it, so
+there is one bucket at a time, and no state in which two are half open.
+
+**How one goes back.**
+
+| | Key | To click | Where that is |
+| --- | --- | --- | --- |
+| TUI | Ctrl-O, from every control | "◂ Back: Ctrl-O" | at the right end of the status frame's top border, whose left end names the bucket |
+| Window, Linux and Windows | Ctrl-O, from every control | a gpui-component `Button`, "‹ Back" | left of the pattern box. Its tooltip is "Open another bucket, or change the options (Ctrl-O)" |
+| Window, macOS | Cmd-O | the same, and "Open Another Bucket…" in a File menu | the same |
+
+- It is always on the screen, and names its key, so nobody has to read the hints to find it.
+  They don't name it, since none has the room at 80 columns.
+- **Ctrl-O is what programs open another thing with.** No text box has it (*The keys*).
+  A multiplexer may keep it, as [Zellij does by default](https://zellij.dev/documentation/faq.html)
+  for its sessions; the click works there all the same. A letter would be one more that no glob can begin with outside the
+  pattern box, and couldn't work inside it.
+- **Esc doesn't go back.** It takes away one thing at a time and asks before it clears marks. With
+  one more step at its end, one Esc too many would close the bucket.
+- The button is no stop for Tab, as no key needs it. A click on it gives it no keys.
+- The Mac's menu item first ends what is being composed, as Close does (`page::settle`), so that
+  the box gets its text.
+- In the TUI it takes no row, and no width from the pattern box. In the border the name comes
+  first, then Back, and the settings' words take what is left, cut as on the start screen.
+- While the sheet is open neither the key, the button nor the menu does anything: Esc closes the
+  sheet first.
+
+```text
+┏ Pattern ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌──────────┐
+┃ s3://scratch/tmp/*▏                                              ┃│ Download │
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────┘
+┌ Results: tmp/* · 3 ──────────────────┐┌ History ─────────────────────────────┐
+│  2026-01-02T03:04:05Z   1.2MB tmp/a… ││tmp/*                                 │
+│  2026-01-02T03:04:06Z  11.2MB tmp/b… ││  3 matches · just now                │
+└──────────────────────────────────────┘└──────────────────────────────────────┘
+┌ s3://scratch · at http://minio:9000 ───────────────────────── ◂ Back: Ctrl-O ┐
+│3 matches · 13.38 MB                         cache 1.20 MB · listed just now  │
+│type a glob · Enter: list now · ↓: matches · Tab: Download · Ctrl-C quit      │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+With something to lose, the status line asks:
+
+```text
+┌ s3://scratch · at http://minio:9000 ───────────────────────── ◂ Back: Ctrl-O ┐
+│go back? stops 1 download, clears 3 marks · y: go back · Esc or n: stay       │
+```
+
+Then the start screen, with the search that has just run as the first row:
+
+```text
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┃scratch/tmp/*▏                                ┃│ Open ││◂       minio        ▸│
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
+  ▸ Options  endpoint http://minio:9000
+┌ Recent searches · 3 ─────────────────────────────────────────────────────────┐
+│  scratch/tmp/*    3 matches · ran just now · profile minio · at http://minio…│
+│  logs/2026-*/*.gz                                     42 matches · ran 3m ago│
+│  noaa-goes16/ABI-L1b-RadC/2026/001…  24 matches · ran 2h ago · no credentials│
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+In a window:
+
+```text
+╭──────────────────────────── s3://scratch · s3glob ───────────────────── – □ ✕ ─╮
+│ ╭────────╮ ╔══════════════════════════════════════════════════╗ ╭────────────╮ │
+│ │ ‹ Back │ ║ s3://scratch/ tmp/*                              ║ │  Download  │ │
+│ ╰────────╯ ╚══════════════════════════════════════════════════╝ ╰────────────╯ │
+│ Results: tmp/* · 3                         History                             │
+│ ╭────────────────────────────────────────╮ ╭─────────────────────────────────╮ │
+│ │ 2026-01-02 03:04   1.2 MB  tmp/a.gz    │ │ tmp/*                           │ │
+│ ╰────────────────────────────────────────╯ ╰─────────────────────────────────╯ │
+│ s3://scratch · at http://minio:9000                                            │
+│ 3 matches · 13.38 MB                          cache 1.20 MB · listed just now  │
+╰────────────────────────────────────────────────────────────────────────────────╯
+```
+
+**What the start screen has then.**
+
+| Part | What it has |
+| --- | --- |
+| the box | the bucket and the pattern box's text as it is now, issued or not: `scratch/tmp/*`; with an empty pattern `scratch/`. The cursor is at its end, and the box has the keys |
+| Sign in with, the options | what the bucket was opened with. After an argument to the TUI, what the flags and variables say |
+| whether the fields are shown | closed, as ever: the line says what is changed |
+| what the person last chose in the control, and where each field started | unchanged, so a row that doesn't say gets what it would have got before |
+| the list | read again, with the search just run first, if it matched something and a history is kept |
+| the profiles | read again |
+| the line | nothing |
+
+**Enter opens the same bucket again**, and that is the only way to undo it: there is no key that
+returns to the bucket as it was. What that costs:
+
+- The rows and the cache. The search lists again, and so sends its requests again.
+- The marks, and the files of a download that was not finished.
+- A limit that was raised, and the sheet's To, Paths and Flatten, which start afresh.
+- The history pane's order, its entries without a match and what it says of earlier downloads.
+  Its searches come back from the query log; with `--no-history` they don't.
+- The sign-in: a `credential_process` runs again, and may ask again.
+
+**What becomes of the rest.**
+
+| What | On going back |
+| --- | --- |
+| a search that runs, and one it replaced that hasn't ended yet | stopped without a question, as by a new glob. Its line in the query log says cancelled, if it had a match (H14). Its requests are dropped at their next await, which is waited for |
+| a download that runs | the app asks first. Then it is stopped as by `q`: whole files stay, unfinished ones are removed |
+| marks | the app asks first, as Esc does |
+| the debounce deadline, while it is set | cleared: no search begins, and the text is in the box |
+| the query log | closed before the list is read. After `LOG_WAIT` the list is read without the lines still queued |
+| the `Retrier` | the app's own, and stays: what S3 has throttled still counts, as does its summary at the end |
+| an endpoint that was agreed to | still agreed to, for that host, that sign-in and this run of the app: `Fields` goes back whole, its offers with it. A row there with another sign-in asks |
+| a row's expected store | still expected |
+| a held `y`, the question's answer | its repeats are typed in the start screen's box in a terminal and under X11. Elsewhere the window drops them (`Wires`) |
+| a held Ctrl-O | does nothing more: it is no key on the start screen, and a question isn't answered by it |
+| a double click on Back | does nothing more. In a window the second press is dropped (`Wires`), and in a terminal it lands on the start screen's empty message line. With a question up it asks the same again |
+
+**The question is answered by `y`, and not by the act that asked it.** `Question` gains `Leave`,
+whose words name what is lost, and only that. A terminal can't tell a held Ctrl-O, which would
+else answer itself, and the press of a second click withdraws a question before it is a click. Esc
+and `n` stay, and do nothing else. Any other key, or a press, withdraws it and does its own work;
+so does the end of the last thing at stake. `q` and closing under it ask their own.
+
+**A download can't go on behind the start screen.** The closed `Driver`'s view owns it, the start
+screen has nowhere to show it, and that screen quits without asking because no download can run
+there.
+
+These rows continue *States*. *Open* has a `Driver`; *Leaving* waits for it to stop.
+
+| # | State | Event | Guard | Does | To |
+| --- | --- | --- | --- | --- | --- |
+| B1 | Open | Ctrl-O, a click on Back, the menu | no sheet; no download runs and nothing is marked | `Flow::Back(text)` | Leaving |
+| B2 | Open | the same | no sheet; a download runs or something is marked | asks `Leave` | Open |
+| B3 | Open | the same | the sheet is open | nothing | Open |
+| B4 | Open, `Leave` asked | `y` | — | `Flow::Back(text)` | Leaving |
+| B5 | Open, `Leave` asked | Esc, `n` | — | withdraws it, and nothing else | Open |
+| B6 | Open, `Leave` asked | Progress, once no download runs | nothing is marked | withdraws it | Open |
+| B7 | on entering Leaving | — | — | `Driver::close`, below | Leaving |
+| B8 | Leaving | its future is ready, within `STOP_WAIT` | — | drops the `Driver`, then `Start::again` | Choosing |
+| B9 | Leaving | a stop signal, the terminal's input ending, the window's close, Ctrl-C in the TUI, the platform ending the app | — | the app ends in place of going back, with the status it has in Open. The wait goes on. Only the platform's end begins one of its own: the quit hook blocks, and waits for the rest for up to another `STOP_WAIT` | ended |
+| B10 | Leaving | any other key, a click, the wheel, a text | — | dropped | Leaving |
+| B11 | Choosing, Connecting | Ctrl-O, Cmd-O | — | nothing | the same |
+| B12 | Leaving | the driver's own inputs: deadline, query, finished, past, progress, tick | — | not polled | Leaving |
+
+While Leaving the last frame stays, without the question. It takes some milliseconds, and up to
+`STOP_WAIT` when a disk doesn't answer.
+
+**`Driver::close` is the one function that closes a bucket, for going back and for quitting.** It
+takes the place of `stop_downloads`. At once, in this order, it clears the debounce, closes the
+query log, so that H14 writes the search that still lists, and cancels every download and every
+query of the session, those that were replaced too. Its future waits until all of them have
+drained and the log is written, within the same `STOP_WAIT` and `LOG_WAIT`. A second call cancels
+nothing more, and waits for what is left.
+
+- **For quitting this changes** when the search stops: at once, and not when the `Driver` is
+  dropped after the wait. The end also waits for the search's tasks, within the bound it has.
+  And a glob typed just before the end is no longer issued while a window waits for a download:
+  `Screen::poll_own` polls nothing once `ending` is set, whatever it is for.
+- **What outlives `STOP_WAIT` goes on in a process that lives**, where a quit would end it. The
+  closed bucket's last line can then come after a line of the bucket that was opened next, and so
+  count as the newer. A download whose rename had begun still puts its whole file in place. Both
+  take a disk that didn't answer, and nothing guards against them.
+- **A `credential_process` that a listing had started goes on too**, to its own end or its limit:
+  its run is the connection's (`OneRun`), which no query's end cancels, and nothing stops its
+  process. `Driver::close` doesn't wait for it. In a terminal it can still read keys, those of the
+  start screen, or those meant for the helper of the next sign-in, if it asks for something then.
+  It takes keys from the open bucket in the same way, before anybody goes back.
+
+**Who owns what.**
+
+- **`start::Kept` is what a start screen is made again from**: the flags' `GlobalOpts`, the
+  `Retrier`, the log's path, the keymap, the access shown and the one last chosen, and the
+  `Fields`. Its own fields are private to `app::start`.
+
+  ```text
+  start::Flow   = … | Open(Opened { connected, kept })
+  Kept::of(StartConfig) -> Kept                     for the TUI's argument, which had no start screen
+  Start::again(Kept, text, StartViewport) -> Start
+  driver::Flow  = … | Back(String)                  the text for the box
+  driver::Target += Back                            the button, the border, a Mac's menu
+  ```
+
+- **`Kept` has the options as the program was given them**, not a `Connected`'s, which have the
+  screen's settings over them. From those, a row that doesn't say its delimiter would get the one
+  last typed and not where the field started. And an endpoint read back out of `Settings` would
+  look like the person's own, so that a row could use it with any sign-in, unasked.
+- `Start::again` is `Start::new` and then `Kept`'s parts. So there is no attempt, refusal or
+  reading of an earlier screen to clear, and the readings begin after the log is closed.
+- **The app holds one `Start` or one `Driver`, and beside a `Driver` its `Kept`**: the window in
+  `shell::State::Open`, the TUI in its loop. The window drops the `StartScreen` page when a bucket
+  opens, and the `Screen` page when it is left: each has the window's keys while it lives.
+- **`RowRef` needs no driver's id.** A click goes to the page that drew it, by a weak handle, which
+  is dead once the page is dropped; the TUI makes its refs from the present `Screen`. A start
+  screen lies between any two drivers.
+- **In the window**, `Screen::ending` holds what the wait is for, `Then::Exit(Exit)` or
+  `Then::Back(text)`. In B9 `Screen::end` puts an exit in the place of a `Back`, and nothing
+  replaces an exit. `StartScreen::new` sets the window's title back to "s3glob".
+- **In the TUI**, `run` goes round: choose, open, leave, inside one `TerminalGuard`, with one
+  `Stops`. Leaving ends as lending begins, by the same function: `stop_reading` stops the reader,
+  waits for it, and only then has `Stops::drop_unread` drop what nobody read, so that no caller has
+  the order to remember. Then a new reader starts. A resize may be among what is dropped, so the
+  start screen asks the terminal for its size.
+- **A Ctrl-C typed while the reader is being stopped still ends the app.** `stop_reading` returns
+  what was read and not taken, and `leave` looks for `Key::is_ctrl_c` in it. Only one typed between
+  the reader's last look and the drop, which follow one another, is lost.
+- **`Reader` is the one type that reads the terminal, for both screens**, and at most one runs. It
+  is stopped, and waited for, while the terminal is lent and between an open bucket and the start
+  screen. From the start screen to the open bucket the same one goes on, so no key is lost or
+  changes its place.
+  - `drop_unread` needs that no reader runs: on Windows it asks whether there is an event and then
+    reads it, and if a reader took it in between, the TUI's own thread would block.
+  - An open bucket can't have an `EventStream` any more. Its thread can't be waited for, and after
+    a way back it could take keys that are meant for a helper of the next sign-in. So crossterm's
+    `event-stream` feature goes.
+  - `LOOK_FOR` becomes 100 ms, since a reader now looks for as long as the TUI runs. A key still
+    wakes it at once; going back and lending wait for it at most that long, but for half a key
+    (*Connecting, and why it fails*).
+
+| Rule | Decider |
+| --- | --- |
+| Which key goes back, from where | `input::handle_key` and `handle_sheet_key`, before the focus counts. With a Mac's keymap none does: its menu has Cmd-O |
+| What is lost by going back, whether that asks, and when the question goes | `QueryView::at_stake() -> AtStake { downloads, marks }`, for `Driver::back_or_ask`, B6 and the words |
+| What answers the question | `input::answers` |
+| What closing a bucket stops, and what is waited for | `Driver::close` |
+| The text for the box | `options::pattern_text`, the inverse of `split_pattern`; `query_log`'s rows use it too |
+| What the screen is filled in with | `Start::again` |
+| What a second end does to the first | `Screen::end` in the window, the loop's `leave` in the TUI |
+
+| Invariant | Test | The fault it catches |
+| --- | --- | --- |
+| Nothing of a closed bucket runs once the start screen is there, but for a `credential_process` that a listing had started, and on a disk that doesn't answer | `going_back_leaves_nothing_running`: an S3 that counts, with a listing and a download held; back, change the delimiter, open, five times over: each held request is dropped, no part file is left, each closed `Driver`'s runs, queries and downloads, have drained. Then a glob typed, and back within `DEBOUNCE` while a download's clean-up is held: no request arrives after B7. The same with a quit | a `close` that leaves the query or the deadline; a page that polls its driver while it leaves |
+| What is lost is asked about, and only then | `going_back_asks_about_what_it_loses`: downloads and marks, none, each and both; every `KeyClass` as the answer; Ctrl-O again, held or not; the last download ending with and without marks | marks cleared without a word; a question that stays when nothing is at stake |
+| The box, opened as it is, is the search that was open | `prop_a_pattern_text_splits_back`: buckets and globs, empty and beginning with `/`; `going_back_fills_the_screen_in`: text, sign-in, each setting, the first row | the last issued glob in place of the box's |
+| Going back agrees to no store and forgets no agreement | `an_agreement_outlives_the_way_back`, against a server that counts: agreed, opened, back; Enter opens; a row there with another sign-in sends nothing | an endpoint rebuilt from `Settings` |
+| A row that doesn't say a setting gets it from where the flags put it, and not from the last bucket | `going_back_fills_the_screen_in`: a delimiter typed, opened, back, then a row that doesn't say one | `Kept` made from `Connected`'s options |
+| The list has the search just run | `the_search_just_run_is_the_first_row`, on a real file | a list read before the log is closed |
+| An end during Leaving ends the app, once | `an_end_while_leaving_ends_the_app`, in each app: every way out of B9, over a download that is held | a signal that is lost, and a start screen after it |
+| At most one thing reads the terminal | clippy's `disallowed-methods` on crossterm's `event::read` and `event::poll`, with two `expect`s: `Reader`, and `drop_unread` on Windows, which is called only while no reader runs. `a_program_that_asks_has_the_terminal`, run after a way back too | an `EventStream` whose thread takes the helper's keys; a drop beside a live reader |
+| Back is where it is drawn, and lies over nothing that starts | `a_click_is_on_what_is_drawn_there`; `nothing_that_starts_lies_under_the_button`, for Back under Open and the reverse | a double click on Open that goes back |
+| It is on the screen in every state but under the sheet, at every width that has the bucket's name | `back_is_always_shown`, in each app | settings' words that push it out |
+
 #### Its changes
+
+**To come: *Back from an open bucket***, in this order. Each lands alone, with its own tests, and
+rewrites what the rest of this document says of its part. The first needs nothing else; the other
+two come after the rest of *The options*:
+
+1. **One reader of the terminal.** `Reader` for both screens, and no `EventStream`. Nothing changes
+   for the person. It rewrites every mention of `EventStream`: *A helper that may ask something*, and
+   in *TUI* where the keyboard protocol is asked for (*Line editing*), *Copying*, *The event loop*,
+   *Ending without a key*, *Modules* and the diagram.
+2. **The core, and the TUI over it.** In the core `Driver::close` in place of
+   `stop_downloads`, for quitting too; `Kept`, `Opened` and `Start::again`; `pattern_text`;
+   `at_stake`, `Question::Leave`, `Target::Back`, `Flow::Back` and Ctrl-O. In the TUI the border's
+   Back, the loop that goes round, and Leaving. It adds to the key, query, mouse and question tables of
+   *TUI*, and rewrites every mention of `stop_downloads`: *The driver's loop*, *In the GUI*,
+   *History across runs*, *A download's lifecycle* with its D11, *Ending without a key*, and row 27
+   of the query's table. In the window `page::route` has Ctrl-O do nothing until the next part.
+3. **The window**: the button, the Mac's menu, `Then`, no polling while it ends, and `State::Open`
+   with its `Kept`. It adds a column to *In the GUI § Ending*.
 
 **To come: the rest of *The options***. The line and its five fields are in, with what
 *Connecting, and why it fails* has for them. Until the parts below, an open bucket doesn't show what
@@ -5300,8 +5559,7 @@ can land alone, and run the tests that their invariants name:
 2. **The row.** The four fields of a log line, and what a picked row brings back. It comes last,
    since what a row sets needs a control that undoes it and words that show it.
 
-Left out: filtering the list by what is typed, which can come later; a way back to the
-start screen; typing a key; a configuration file, and so an endpoint that is trusted from one
+Left out: filtering the list by what is typed, which can come later; typing a key; a configuration file, and so an endpoint that is trusted from one
 run to the next, or a history that stays off; `--endpoint-url` and `--profile` for the command line;
 removing a row; `aws login`'s sessions, whose feature adds crates.
 
@@ -5898,7 +6156,7 @@ Linux:
   Shift-Backspace apart from Backspace, so without its row a Backspace with Shift
   still held would be lost. The rest of the terminal's rows, its words, its `C-k` and
   its yank are its own.
-- Left out: `C-t` and `C-o`; `C-l` and `C-v`, which scroll; PageUp and PageDown;
+- Left out: `C-t`; `C-o`, which goes back to the start screen; `C-l` and `C-v`, which scroll; PageUp and PageDown;
   Insert, which overwrites in GTK; Ctrl-Shift-A and `C-\`, with which GTK
   deselects. In one line they have no use, or nobody looks for them.
 - **Left out for now**: on Linux, selecting text for the middle button to paste.
