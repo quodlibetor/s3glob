@@ -884,14 +884,17 @@ enum RunOutcome {
 /// a defect, and `Cancelled` would hide it. Otherwise the first stop wins,
 /// so a cancel after a fail-fast stop leaves the query incomplete, and a
 /// fail-fast report after a cancel leaves it cancelled.
-fn terminal_status(end: RunEnd, messages: Vec<String>) -> RunOutcome {
+fn terminal_status(end: RunEnd, mut messages: Vec<String>) -> RunOutcome {
+    if end.cause() == StopCause::NoAnswer {
+        messages.push(end.unfinished().to_string());
+    }
     let (cause, lost) = end.into_parts();
     if !lost.is_empty() {
         return RunOutcome::Incomplete { messages, lost };
     }
     match cause {
         StopCause::Cancelled => RunOutcome::Cancelled,
-        StopCause::FailFast(_) => RunOutcome::Incomplete { messages, lost },
+        StopCause::FailFast(_) | StopCause::NoAnswer => RunOutcome::Incomplete { messages, lost },
         StopCause::None if messages.is_empty() => RunOutcome::Completed,
         StopCause::None => RunOutcome::Incomplete { messages, lost },
     }

@@ -19,6 +19,7 @@ use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use crate::retry;
 use crate::run_control::{ErrorPolicy, Lost, RunControl, RunToken};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -41,7 +42,7 @@ where
 {
     let watched = token.clone();
     let caught = CatchPanic {
-        fut: Some(Box::pin(fut)),
+        fut: Some(Box::pin(retry::waiting_since(token.waiting_since(), fut))),
         token: token.clone(),
         lost: Some(lost),
     };
@@ -244,6 +245,9 @@ impl<F: Future> Drop for CatchPanic<F> {
     /// The cancel path: the future is dropped here, and a panic in its
     /// destructors is contained as after a caught panic.
     fn drop(&mut self) {
+        if let (Some(_), Some(lost)) = (&self.fut, self.lost.take()) {
+            self.token.left(&lost);
+        }
         drop_quietly(self.fut.take());
     }
 }

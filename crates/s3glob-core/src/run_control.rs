@@ -17,9 +17,12 @@
 //! the run's readers get it, with the stop cause, from
 //! [`RunControl::end`].
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
+use crate::retry::NO_ANSWER;
 use parking_lot::Mutex;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -53,6 +56,9 @@ pub enum ReportOutcome {
 pub enum StopCause {
     None,
     FailFast(FailureKind),
+    /// The server gave no sign of life for too long (`retry::Retrier`). It may
+    /// have ended only a [`Stage`]: then the run went on, and lacks what that lost.
+    NoAnswer,
     Cancelled,
 }
 
@@ -93,6 +99,56 @@ impl std::fmt::Display for Lost {
 pub struct RunEnd {
     cause: StopCause,
     lost: Vec<Lost>,
+    unfinished: Unfinished,
+}
+
+/// In words, [`NO_ANSWER`] and one of them, for a line of an app.
+impl std::fmt::Display for Unfinished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(NO_ANSWER)?;
+        match (self.names.first(), self.count) {
+            (None, _) => Ok(()),
+            (Some(uri), 1) => write!(f, ", listing {uri}"),
+            (Some(uri), n) => write!(f, ", listing {uri} and {} more", n - 1),
+        }
+    }
+}
+
+/// What a run that got no answer ([`StopCause::NoAnswer`]) had still to do; else
+/// empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unfinished {
+    /// The first [`Self::NAMED`], as `s3://` URIs.
+    names: BTreeSet<String>,
+    count: usize,
+}
+
+impl Unfinished {
+    const NAMED: usize = 10;
+
+    fn add(&mut self, what: &Lost) {
+        let uri = match what {
+            Lost::Subtree(uri) | Lost::Candidate(uri) | Lost::Download(uri) => uri,
+            // Its own downloads or prefixes are named.
+            Lost::PendingDownloads | Lost::Query => return,
+        };
+        if self.names.contains(uri) {
+            return;
+        }
+        self.count += 1;
+        if self.names.len() < Self::NAMED {
+            self.names.insert(uri.clone());
+        } else if self.names.last().is_some_and(|last| uri < last) && self.names.insert(uri.clone())
+        {
+            self.names.pop_last();
+        }
+    }
+
+    /// The first few, in order, and how many more there are.
+    pub fn named(&self) -> (impl Iterator<Item = &str>, usize) {
+        let names = self.names.iter().map(String::as_str);
+        (names, self.count - self.names.len())
+    }
 }
 
 impl RunEnd {
@@ -104,8 +160,16 @@ impl RunEnd {
         &self.lost
     }
 
+    pub fn unfinished(&self) -> &Unfinished {
+        &self.unfinished
+    }
+
     pub fn into_parts(self) -> (StopCause, Vec<Lost>) {
-        let Self { cause, lost } = self;
+        let Self {
+            cause,
+            lost,
+            unfinished: _,
+        } = self;
         (cause, lost)
     }
 }
@@ -125,6 +189,7 @@ enum StopState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
     Report(FailureKind),
+    NoAnswer,
     Cancel(Liveness),
     /// A task panicked; its `Lost` travels beside the event.
     Panicked,
@@ -207,6 +272,9 @@ fn transition(state: StopState, event: Event, policy: ErrorPolicy) -> Transition
         (Running, Event::Report(Download), FailFast) => {
             stop(Fire::Root, AllStopped, Some(StopCause::FailFast(Download)))
         }
+        (Running, Event::NoAnswer, KeepGoing | FailFast) => {
+            stop(Fire::Root, AllStopped, Some(StopCause::NoAnswer))
+        }
         (Running, Event::Cancel(Live), KeepGoing | FailFast) => {
             stop(Fire::Root, AllStopped, Some(StopCause::Cancelled))
         }
@@ -216,7 +284,9 @@ fn transition(state: StopState, event: Event, policy: ErrorPolicy) -> Transition
         (Running, Event::Panicked, KeepGoing | FailFast) => lose(Running),
         (ListingStopped, Event::Report(Listing), FailFast) => already(ListingStopped),
         // Downloads still stop at the first failed download.
-        (ListingStopped, Event::Report(Download), FailFast) => stop(Fire::Root, AllStopped, None),
+        (ListingStopped, Event::Report(Download) | Event::NoAnswer, FailFast) => {
+            stop(Fire::Root, AllStopped, None)
+        }
         (ListingStopped, Event::Cancel(Live), KeepGoing | FailFast) => {
             stop(Fire::Root, AllStopped, None)
         }
@@ -224,14 +294,16 @@ fn transition(state: StopState, event: Event, policy: ErrorPolicy) -> Transition
         (ListingStopped, Event::Panicked, FailFast) => lose(ListingStopped),
         // Unreachable: KeepGoing leaves Running only by a cancel, which goes
         // to AllStopped. The listing has stopped, so AlreadyStopped is true.
-        (ListingStopped, Event::Report(Listing | Download), KeepGoing) => already(ListingStopped),
+        (ListingStopped, Event::Report(Listing | Download) | Event::NoAnswer, KeepGoing) => {
+            already(ListingStopped)
+        }
         (ListingStopped, Event::Panicked, KeepGoing) => Transition {
             records_loss: true,
             ..already(ListingStopped)
         },
         (
             AllStopped,
-            Event::Report(Listing | Download) | Event::Cancel(Live | Over),
+            Event::Report(Listing | Download) | Event::NoAnswer | Event::Cancel(Live | Over),
             KeepGoing | FailFast,
         ) => already(AllStopped),
         // A task whose poll began before the cancel.
@@ -240,7 +312,7 @@ fn transition(state: StopState, event: Event, policy: ErrorPolicy) -> Transition
         // have sent a failure that a cancel overtook.
         (
             Ended,
-            Event::Report(Listing | Download) | Event::Cancel(Live | Over),
+            Event::Report(Listing | Download) | Event::NoAnswer | Event::Cancel(Live | Over),
             KeepGoing | FailFast,
         ) => already(Ended),
         // Unreachable: a panic is recorded by a live tracked task, and an
@@ -257,6 +329,10 @@ struct Inner {
     cause: StopCause,
     /// What panicked tasks lost, in the order recorded.
     lost: Vec<Lost>,
+    unfinished: Unfinished,
+    /// Since when S3 gave no sign, of the last stage that was given up and didn't
+    /// end the run.
+    waiting_since: Option<Instant>,
 }
 
 struct Shared {
@@ -273,6 +349,8 @@ struct Shared {
 #[derive(Clone)]
 pub struct RunToken {
     token: CancellationToken,
+    /// See [`Stage`]; `None` of a run's own tokens.
+    waiting_since: Option<Instant>,
     /// The run's task count, shared by its listing and root tokens.
     tasks: TaskTracker,
     /// The run this token belongs to. Weak: the run's shared state holds
@@ -305,12 +383,93 @@ impl RunToken {
         self.tasks.token()
     }
 
+    /// A request for `what` got no answer for too long: the run ends, and names it.
+    pub(crate) fn unanswered(&self, what: &Lost) {
+        if let Some(shared) = self.run.upgrade() {
+            let run = RunControl { shared };
+            let _ = run.no_answer();
+            run.shared.inner.lock().unfinished.add(what);
+        }
+    }
+
+    /// Requests of a listing that are begun together, with nothing given up yet.
+    pub(crate) fn stage(&self) -> Stage {
+        let waiting_since = (self.run.upgrade()).and_then(|run| run.inner.lock().waiting_since);
+        Stage(RunToken {
+            token: self.token.child_token(),
+            waiting_since,
+            tasks: self.tasks.clone(),
+            run: self.run.clone(),
+        })
+    }
+
+    pub(crate) fn waiting_since(&self) -> Option<Instant> {
+        self.waiting_since
+    }
+
+    /// Name what a task leaves undone, if its run or its stage ended for want of
+    /// an answer.
+    pub(crate) fn left(&self, what: &Lost) {
+        if let Some(run) = self.run.upgrade() {
+            // Nothing else ends a stage alone.
+            let is_stage_over = self.is_cancelled() && !run.listing.is_cancelled();
+            let mut inner = run.inner.lock();
+            if is_stage_over || inner.cause == StopCause::NoAnswer {
+                inner.unfinished.add(what);
+            }
+        }
+    }
+
+    pub(crate) fn got_no_answer(&self) -> bool {
+        (self.run.upgrade()).is_some_and(|run| run.inner.lock().cause == StopCause::NoAnswer)
+    }
+
     /// Record on the run that a task panicked and lost `lost`. Disallowed
     /// outside the spawn helper, the one place that catches a task's
     /// panic. Does nothing once no `RunControl` is left to read it.
     pub fn record_panic(&self, lost: Lost) {
         if let Some(shared) = self.run.upgrade() {
             let _ = RunControl { shared }.apply(Event::Panicked, Some(lost), || {});
+        }
+    }
+}
+
+/// The token of a part of a run's listing whose requests are all begun before what
+/// follows them. One that is given up ends the stage, and the run goes on with what
+/// was found. The next stage takes over the time since which there was no sign
+/// ([`crate::retry::waiting_since`]): if there still is none, the first of its
+/// requests that fails ends the run.
+#[derive(Clone)]
+pub struct Stage(RunToken);
+
+impl Stage {
+    /// To spawn on.
+    pub(crate) fn token(&self) -> &RunToken {
+        &self.0
+    }
+
+    /// A request for `what` got no answer for too long, `since` then.
+    pub(crate) fn unanswered(&self, since: Instant, what: &Lost) {
+        let Self(token) = self;
+        let Some(shared) = token.run.upgrade() else {
+            return;
+        };
+        let was_waiting = token.waiting_since.is_some_and(|before| since <= before);
+        if was_waiting || shared.policy == ErrorPolicy::FailFast {
+            token.unanswered(what);
+        } else {
+            let mut inner = shared.inner.lock();
+            inner.waiting_since = Some(since);
+            inner.unfinished.add(what);
+        }
+        token.token.cancel();
+    }
+
+    /// For what is begun after this: a new stage, if this one was given up.
+    pub(crate) fn or_next(self, run: &RunToken) -> Stage {
+        match self.0.is_cancelled() && !run.is_cancelled() {
+            true => run.stage(),
+            false => self,
         }
     }
 }
@@ -333,11 +492,13 @@ impl RunControl {
                 policy,
                 root: RunToken {
                     token: root,
+                    waiting_since: None,
                     tasks: tasks.clone(),
                     run: run.clone(),
                 },
                 listing: RunToken {
                     token: listing,
+                    waiting_since: None,
                     tasks: tasks.clone(),
                     run: run.clone(),
                 },
@@ -346,6 +507,8 @@ impl RunControl {
                     state: StopState::Running,
                     cause: StopCause::None,
                     lost: Vec::new(),
+                    unfinished: Unfinished::default(),
+                    waiting_since: None,
                 }),
             }),
         }
@@ -367,12 +530,30 @@ impl RunControl {
         self.apply(Event::Report(kind), None, forward)
     }
 
+    /// Report that the server gave no sign for too long, which ends the run under
+    /// either policy.
+    pub(crate) fn no_answer(&self) -> ReportOutcome {
+        self.apply(Event::NoAnswer, None, || {})
+    }
+
+    /// The run isn't complete: a part of its listing had no sign `since` then. A
+    /// [`Stage`] says so with a name.
+    pub(crate) fn lacks_an_answer(&self, since: Instant) {
+        (self.shared.inner.lock().waiting_since).get_or_insert(since);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn no_answer_for_test(&self) {
+        let _ = self.no_answer();
+    }
+
     /// Call `forward` only while the listing has not stopped, so nothing
-    /// is forwarded after the error that stopped it. `forward` runs under
-    /// the lock, so it must not block, await or panic.
+    /// is forwarded after the error that stopped it. No error is forwarded of a
+    /// run that got no answer, and what it had found still is. `forward` runs
+    /// under the lock, so it must not block, await or panic.
     pub(crate) fn forward_while_listing(&self, forward: impl FnOnce()) -> bool {
         let inner = self.shared.inner.lock();
-        let running = inner.state == StopState::Running;
+        let running = inner.state == StopState::Running || inner.cause == StopCause::NoAnswer;
         if running {
             forward();
         }
@@ -434,9 +615,19 @@ impl RunControl {
     /// its loss before it leaves the run's count.
     pub fn end(&self) -> RunEnd {
         let inner = self.shared.inner.lock();
+        let cause = match inner.cause {
+            StopCause::None if inner.waiting_since.is_some() => StopCause::NoAnswer,
+            cause => cause,
+        };
         RunEnd {
-            cause: inner.cause,
+            cause,
             lost: inner.lost.clone(),
+            unfinished: match cause {
+                StopCause::NoAnswer => inner.unfinished.clone(),
+                StopCause::None | StopCause::FailFast(_) | StopCause::Cancelled => {
+                    Unfinished::default()
+                }
+            },
         }
     }
 
@@ -457,7 +648,7 @@ impl RunControl {
             // are one step.
             let event = match event {
                 Event::Cancel(_) => Event::Cancel(self.liveness()),
-                Event::Report(_) | Event::Panicked => event,
+                Event::Report(_) | Event::NoAnswer | Event::Panicked => event,
             };
             let Transition {
                 fire,
@@ -509,6 +700,22 @@ mod tests {
     use FailureKind::{Download, Listing};
     use StopState::{AllStopped, Ended, ListingStopped, Running};
     use tokio_util::task::task_tracker::TaskTrackerToken;
+
+    /// With `--fail-fast` a listing goes on after no failure.
+    #[rstest]
+    #[case(KeepGoing, false)]
+    #[case(FailFast, true)]
+    fn a_stage_given_up_ends_a_run_that_fails_fast(
+        #[case] policy: ErrorPolicy,
+        #[case] is_stopped: bool,
+    ) {
+        let run = RunControl::new(policy);
+        let stage = run.listing_token().stage();
+        stage.unanswered(Instant::now(), &Lost::Subtree("s3://b/x/".to_owned()));
+        check!(stage.token().is_cancelled());
+        check!(run.root_token().is_cancelled() == is_stopped);
+        check!(run.end().cause() == StopCause::NoAnswer);
+    }
 
     #[derive(Debug, PartialEq, Eq)]
     struct Fired {
@@ -569,6 +776,7 @@ mod tests {
     fn fire(control: &RunControl, event: Event) -> Option<ReportOutcome> {
         match event {
             Event::Report(kind) => Some(control.report(kind)),
+            Event::NoAnswer => Some(control.no_answer()),
             Event::Cancel(_) => {
                 control.cancel();
                 None
@@ -625,6 +833,11 @@ mod tests {
     #[case::running_download_keep_going((Running, Event::Report(Download), KeepGoing, SealedLive), want(false, false, Running, Some(ReportOutcome::Continue), StopCause::None))]
     #[case::running_listing_fail_fast((Running, Event::Report(Listing), FailFast, SealedLive), want(true, false, ListingStopped, Some(ReportOutcome::Stopped), StopCause::FailFast(Listing)))]
     #[case::running_download_fail_fast((Running, Event::Report(Download), FailFast, SealedLive), want(true, true, AllStopped, Some(ReportOutcome::Stopped), StopCause::FailFast(Download)))]
+    #[case::running_no_answer_keep_going((Running, Event::NoAnswer, KeepGoing, SealedLive), want(true, true, AllStopped, Some(ReportOutcome::Stopped), StopCause::NoAnswer))]
+    #[case::running_no_answer_fail_fast((Running, Event::NoAnswer, FailFast, SealedLive), want(true, true, AllStopped, Some(ReportOutcome::Stopped), StopCause::NoAnswer))]
+    #[case::listing_stopped_no_answer((ListingStopped, Event::NoAnswer, FailFast, SealedLive), want(false, true, AllStopped, Some(ReportOutcome::Stopped), StopCause::FailFast(Listing)))]
+    #[case::all_stopped_no_answer((AllStopped, Event::NoAnswer, KeepGoing, SealedLive), want(false, false, AllStopped, Some(ReportOutcome::AlreadyStopped), StopCause::Cancelled))]
+    #[case::ended_no_answer((Ended, Event::NoAnswer, KeepGoing, SealedOver), want(false, false, Ended, Some(ReportOutcome::AlreadyStopped), StopCause::None))]
     #[case::running_cancel_live_keep_going((Running, CANCEL, KeepGoing, SealedLive), want(true, true, AllStopped, None, StopCause::Cancelled))]
     #[case::running_cancel_live_fail_fast((Running, CANCEL, FailFast, SealedLive), want(true, true, AllStopped, None, StopCause::Cancelled))]
     #[case::running_cancel_unsealed_empty((Running, CANCEL, KeepGoing, Unsealed), want(true, true, AllStopped, None, StopCause::Cancelled))]
@@ -671,7 +884,7 @@ mod tests {
         // Only a panic records a loss, and it records exactly its own.
         let want_lost = match event {
             Event::Panicked => vec![Lost::Query],
-            Event::Report(_) | Event::Cancel(_) => Vec::new(),
+            Event::Report(_) | Event::NoAnswer | Event::Cancel(_) => Vec::new(),
         };
         check!(lost(&control) == want_lost);
     }
@@ -684,6 +897,7 @@ mod tests {
         for (state, event, policy) in [
             (ListingStopped, Event::Report(Listing), KeepGoing),
             (ListingStopped, Event::Report(Download), KeepGoing),
+            (ListingStopped, Event::NoAnswer, KeepGoing),
             // A sealed run with no task live never spawns again, so no
             // cancel finds an `Ended` run live.
             (Ended, Event::Cancel(Liveness::Live), KeepGoing),

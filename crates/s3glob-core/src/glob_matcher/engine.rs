@@ -12,10 +12,10 @@ use std::sync::Mutex;
 #[cfg(test)]
 use tracing::info;
 
-use crate::listing::{FirstPage, ListingSource, Page, PageStream as _};
+use crate::listing::{self, FirstPage, ListingSource, Page, PageStream as _};
 use crate::object::S3Object;
 use crate::progressln;
-use crate::run_control::{Lost, RunToken};
+use crate::run_control::{Lost, Stage};
 use crate::spawn::spawn_until_cancelled;
 
 #[cfg(test)]
@@ -58,12 +58,12 @@ pub trait Engine: Send + Sync + 'static {
     ///
     /// A prefix whose check fails is left out of `found` and its error is
     /// returned in `errors`, so one failure doesn't discard the rest. The
-    /// checks run on `token`; once it fires, unfinished checks are dropped.
+    /// checks run on `stage`; once it is over, unfinished checks are dropped.
     async fn check_prefixes<P>(
         &mut self,
         prefixes: P,
         max_parallelism: usize,
-        token: &RunToken,
+        stage: &Stage,
     ) -> CheckedPrefixes
     where
         P: IntoIterator<Item = String> + Send + Sync + 'static,
@@ -206,9 +206,10 @@ impl<L: ListingSource> Engine for S3Engine<L> {
                 // prefix-discovery spinner is suspended while we print, and
                 // the line doesn't get clobbered by the next bar redraw.
                 progressln!(
-                    "found {} objects and {} prefixes in {prefix} and still discovering more",
+                    "found {} objects and {} prefixes in {} and still discovering more",
                     result.objects.len().to_formatted_string(&Locale::en),
                     result.prefixes.len().to_formatted_string(&Locale::en),
+                    crate::stderr_capture::one_line(prefix),
                 );
                 warning_count += warning_inc;
                 if warning_count >= 100_000 {
@@ -264,7 +265,7 @@ impl<L: ListingSource> Engine for S3Engine<L> {
         &mut self,
         prefixes: P,
         max_parallelism: usize,
-        token: &RunToken,
+        stage: &Stage,
     ) -> CheckedPrefixes
     where
         P: IntoIterator<Item = String> + Send + Sync + 'static,
@@ -283,8 +284,12 @@ impl<L: ListingSource> Engine for S3Engine<L> {
             let permit = permit.clone().acquire_owned().await;
             let lost = Lost::Subtree(engine.uri(&prefix));
 
-            spawn_until_cancelled(token, lost, async move {
+            let asked_in = stage.clone();
+            spawn_until_cancelled(stage.token(), lost, async move {
                 let result = engine.source.any_key_under(&prefix).await;
+                listing::end_if_no_answer(&asked_in, &result, || {
+                    Lost::Subtree(engine.uri(&prefix))
+                });
                 drop(permit);
 
                 match result {
@@ -331,17 +336,19 @@ impl<L: ListingSource> Engine for S3Engine<L> {
         tx: &MatchSender,
         permit: Arc<Semaphore>,
     ) -> Result<()> {
+        let mut stage = tx.token().stage();
         for prefix in &presult.prefixes {
             // just get the object info for each prefix
             let permit = permit.clone().acquire_owned().await;
+            stage = stage.or_next(tx.token());
             let engine = self.clone();
             let prefix = prefix.clone();
-            let token = tx.token();
+            let asked_in = stage.clone();
             let tx = tx.clone();
 
             status.total_objects.fetch_add(1, Ordering::Relaxed);
             let lost = Lost::Candidate(engine.uri(&prefix));
-            spawn_until_cancelled(token, lost, async move {
+            spawn_until_cancelled(stage.token(), lost, async move {
                 // Prefixes that already end with the delimiter came from
                 // Engine::scan_prefixes and are verified directories.
                 if prefix.ends_with(delimiter) {
@@ -360,8 +367,15 @@ impl<L: ListingSource> Engine for S3Engine<L> {
                 } else {
                     engine.source.head_object(&prefix).await
                 };
+                listing::end_if_no_answer(&asked_in, &head, || {
+                    Lost::Candidate(engine.uri(&prefix))
+                });
                 let directory_form = format!("{prefix}{delimiter}");
                 let dir_check = engine.source.any_key_under(&directory_form).await;
+                // Not the key, which may have been found.
+                listing::end_if_no_answer(&asked_in, &dir_check, || {
+                    Lost::Subtree(engine.uri(&directory_form))
+                });
                 drop(permit);
                 let identity = engine.source.identity();
 
@@ -422,27 +436,32 @@ impl<L: ListingSource> Engine for S3Engine<L> {
     ) -> Result<()> {
         // A key covered by a level discovery listed was already sent by that listing.
         let listed = Arc::new(presult.listed.clone());
+        let mut stage = tx.token().stage();
         for prefix in presult.prefixes {
             let engine = self.clone();
             let listed = Arc::clone(&listed);
             let total_objects = Arc::clone(&status.total_objects);
             let seen_prefixes = Arc::clone(&status.seen_prefixes);
             let matcher = matcher.clone();
-            let token = tx.token();
-            let tx = tx.clone();
             let permit = permit.clone().acquire_owned().await;
+            stage = stage.or_next(tx.token());
+            let asked_in = stage.clone();
+            let tx = tx.clone();
             let lost = Lost::Subtree(engine.uri(&prefix));
 
-            spawn_until_cancelled(token, lost, async move {
+            spawn_until_cancelled(stage.token(), lost, async move {
                 let result = list_matching_objects(
-                    engine,
-                    prefix,
+                    engine.clone(),
+                    prefix.clone(),
                     matcher,
                     listed,
                     total_objects,
                     tx.clone(),
                 )
                 .await;
+                listing::end_if_no_answer(&asked_in, &result, || {
+                    Lost::Subtree(engine.uri(&prefix))
+                });
                 drop(permit);
                 add_atomic(&seen_prefixes, 1);
                 if let Err(e) = result {
@@ -563,7 +582,7 @@ impl Engine for MockS3Engine {
         &mut self,
         prefixes: P,
         _max_parallelism: usize,
-        _token: &RunToken,
+        _stage: &Stage,
     ) -> CheckedPrefixes
     where
         P: IntoIterator<Item = String> + Send + Sync + 'static,

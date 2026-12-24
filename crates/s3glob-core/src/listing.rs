@@ -15,9 +15,11 @@ use std::sync::Arc;
 use anyhow::Result;
 use aws_sdk_s3::operation::head_object::HeadObjectError;
 use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error;
+use tokio::time::Instant;
 
 use crate::object::S3Object;
 use crate::retry::RetryError;
+use crate::run_control::{Lost, Stage};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
@@ -102,6 +104,36 @@ impl fmt::Display for PageError {
 }
 
 impl std::error::Error for PageError {}
+
+impl PageError {
+    /// See [`RetryError::no_answer`].
+    fn no_answer(&self) -> Option<Instant> {
+        match self {
+            Self::List(e) => e.no_answer(),
+            Self::Head(e) => e.no_answer(),
+            Self::Fake(_) => None,
+        }
+    }
+}
+
+/// End `stage`, naming what `result` was for, if it got no answer for too long.
+/// Every task that lists must ask this before it lets go of its permit: what
+/// waits for that would else be sent into the same silence.
+pub(crate) fn end_if_no_answer<T>(
+    stage: &Stage,
+    result: &anyhow::Result<T>,
+    what: impl FnOnce() -> Lost,
+) {
+    if let Some(since) = result.as_ref().err().and_then(no_answer) {
+        stage.unanswered(since, &what());
+    }
+}
+
+/// Since when S3 gave a listing no sign, if it failed because that was too long.
+pub(crate) fn no_answer(err: &anyhow::Error) -> Option<Instant> {
+    err.chain()
+        .find_map(|e| e.downcast_ref::<PageError>()?.no_answer())
+}
 
 /// One ListObjectsV2 call and one HeadObject call against one bucket.
 pub trait PageSource: Send + Sync + 'static {

@@ -136,13 +136,21 @@ pub enum Queued {
 fn start_pool(
     downloader: Arc<Downloader>,
     permits: Arc<tokio::sync::Semaphore>,
-    mut rx: UnboundedReceiver<S3Object>,
+    rx: UnboundedReceiver<S3Object>,
     token: &RunToken,
 ) {
     let inner = token.clone();
+    let mut pending = Pending {
+        rx,
+        downloader: Arc::clone(&downloader),
+    };
     spawn_until_cancelled(token, Lost::PendingDownloads, async move {
-        while let Some(object) = rx.recv().await {
+        loop {
+            // First the permit, so that what waits for one is still pending.
             let permit = permits.clone().acquire_owned().await;
+            let Some(object) = pending.rx.recv().await else {
+                break;
+            };
             let lost = Lost::Download(downloader.bucket.uri(&object.key));
             let downloader = Arc::clone(&downloader);
             spawn_until_cancelled(&inner, lost, async move {
@@ -151,6 +159,25 @@ fn start_pool(
             });
         }
     });
+}
+
+/// The objects of a pool that are not yet being downloaded. A run that ends for
+/// want of an answer names them.
+struct Pending {
+    rx: UnboundedReceiver<S3Object>,
+    downloader: Arc<Downloader>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let Downloader { bucket, token, .. } = &*self.downloader;
+        if token.got_no_answer() {
+            self.rx.close();
+            while let Ok(object) = self.rx.try_recv() {
+                token.left(&Lost::Download(bucket.uri(&object.key)));
+            }
+        }
+    }
 }
 
 /// What a run's downloads report, as it happens.
@@ -213,9 +240,10 @@ pub struct Tally {
     pub bytes: u64,
     /// Bytes written, those of unfinished and failed files included.
     pub received: usize,
-    /// Downloads that failed.
+    /// Downloads that failed, but for those that got no answer for too long.
     pub failed: usize,
-    /// Why the first failure failed, as [`cause_first`] words it.
+    /// Why the first failure failed, as [`cause_first`] words it, or what one was
+    /// doing that got no answer for too long.
     pub first_error: Option<String>,
 }
 
@@ -238,6 +266,11 @@ impl Tally {
                 self.received += bytes;
                 ReportOutcome::Continue
             }
+            // The run's end says it once for all, and what is missing.
+            Notification::Failed(error) if no_answer(error) => {
+                self.first_error = Some(error.to_string());
+                run.no_answer()
+            }
             Notification::Failed(error) => {
                 self.failed += 1;
                 self.first_error.get_or_insert_with(|| cause_first(error));
@@ -245,6 +278,11 @@ impl Tally {
             }
         }
     }
+}
+
+/// Whether a download failed because S3 gave no sign for too long.
+pub fn no_answer(error: &anyhow::Error) -> bool {
+    (error.downcast_ref::<RetryError<GetObjectError>>()).is_some_and(|it| it.no_answer().is_some())
 }
 
 /// Why a file failed, in one line for a place that cuts its end: the root
@@ -316,9 +354,14 @@ impl Downloader {
     async fn download_object(&self, object: S3Object) {
         let notification = match self.try_download_object(&object.key).await {
             Ok(local_path) => Notification::ObjectDownloaded { object, local_path },
-            Err(e) => Notification::Failed(
-                e.context(format!("downloading {}", self.bucket.uri(&object.key))),
-            ),
+            Err(e) => {
+                let uri = self.bucket.uri(&object.key);
+                let e = e.context(format!("downloading {uri}"));
+                if no_answer(&e) {
+                    self.token.unanswered(&Lost::Download(uri));
+                }
+                Notification::Failed(e)
+            }
         };
         // The receiver is gone only when the run already stopped (e.g.
         // --fail-fast), so there is nobody left to tell.
@@ -340,10 +383,11 @@ impl Downloader {
         // Only the request is retried: a failure while streaming the body
         // fails this download. The slot is held until the body is read, so
         // downloads count against the throttling-adjusted limit.
-        let (mut response, _slot) = self.bucket.get_object(key).await?;
+        let (mut response, slot) = self.bucket.get_object(key).await?;
         let mut temporary = self.temporary_file(key, dir).await?;
         let (file, temp_path) = &mut *temporary;
         while let Some(bytes) = response.body.try_next().await.map_err(body_error)? {
+            slot.heard();
             file.write_all(&bytes)
                 .await
                 .with_context(|| format!("writing to file {}", temp_path.display()))?;
@@ -598,6 +642,80 @@ mod tests {
         check!(Tally::default().record(&failed, &run) == ReportOutcome::Stopped);
         run.drained().await;
         check!(names(dir.path()) == Vec::<String>::new());
+    }
+
+    /// Files that S3 never answers for end the run, which names the first of
+    /// them, those not begun included.
+    #[tokio::test(start_paused = true)]
+    async fn a_download_with_no_answer_names_what_is_missing() {
+        crate::stderr_capture::sink_to_buffer();
+        let s3 = FakeS3 {
+            max_retries: 10,
+            ..FakeS3::default()
+        };
+        let dir = assert_fs::TempDir::new().unwrap();
+        let run = RunControl::new(ErrorPolicy::KeepGoing);
+        let (queue, mut downloads) = s3.begin(&run, dir.path());
+        check!(queue.push(object("whole-1")) == Queued::Yes);
+        // Many more than run at once, the last in order first.
+        for i in (0..40).rev() {
+            check!(queue.push(object(&format!("silent-{i:02}"))) == Queued::Yes);
+        }
+        drop(queue);
+        let mut tally = Tally::default();
+        while let Some(notification) = downloads.recv().await {
+            let _ = tally.record(&notification, &run);
+        }
+        run.drained().await;
+        check!(tally.files == 1);
+        let end = run.end();
+        check!(end.cause() == StopCause::NoAnswer);
+        let (named, more) = end.unfinished().named();
+        let first: Vec<String> = (0..10)
+            .map(|i| format!("s3://bucket/silent-{i:02}"))
+            .collect();
+        check!(named.collect::<Vec<_>>() == first);
+        check!(more == 30);
+    }
+
+    /// A search that gave up a part of what it asked leaves the downloads of the
+    /// rest be, and the run still isn't complete.
+    #[tokio::test]
+    async fn a_stage_that_was_given_up_stops_no_download() {
+        let s3 = FakeS3::default();
+        let dir = assert_fs::TempDir::new().unwrap();
+        let run = RunControl::new(ErrorPolicy::KeepGoing);
+        let stage = run.listing_token().stage();
+        stage.unanswered(
+            tokio::time::Instant::now(),
+            &Lost::Subtree("s3://bucket/c/".to_owned()),
+        );
+        check!(stage.token().is_cancelled() && !run.listing_token().is_cancelled());
+        let (queue, mut downloads) = s3.begin(&run, dir.path());
+        check!(queue.push(object("whole-1")) == Queued::Yes);
+        drop(queue);
+        let mut tally = Tally::default();
+        while let Some(notification) = downloads.recv().await {
+            let _ = tally.record(&notification, &run);
+        }
+        run.drained().await;
+        check!(tally.files == 1);
+        let end = run.end();
+        check!(end.cause() == StopCause::NoAnswer);
+        check!(end.unfinished().named().0.collect::<Vec<_>>() == ["s3://bucket/c/"]);
+    }
+
+    /// No answer ends a run that would go on after any other failure, and is no
+    /// failure of the one file that met it.
+    #[test]
+    fn no_answer_ends_a_run_that_keeps_going() {
+        let run = RunControl::new(ErrorPolicy::KeepGoing);
+        let stopped = RetryError::<GetObjectError>::unanswered();
+        let failed = Notification::Failed(anyhow::Error::new(stopped).context("s3://bkt/a"));
+        let mut tally = Tally::default();
+        check!(tally.record(&failed, &run) == ReportOutcome::Stopped);
+        check!(tally.failed == 0);
+        check!(run.end().cause() == StopCause::NoAnswer);
     }
 
     /// A download into a process that has as many files open as it may. It is

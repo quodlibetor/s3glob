@@ -33,9 +33,11 @@ use crate::run_control::RunControl;
 /// - `panics`: one chunk, then a panic while the body is read, once
 ///   `release` is notified. Until then the download is in flight, with a
 ///   chunk written;
+/// - `silent`, and any name that starts with `silent-`: no answer;
 /// - any other: `404 NoSuchKey`.
 #[derive(Clone, Debug, Default)]
 pub struct FakeS3 {
+    pub max_retries: u32,
     pub release: Arc<tokio::sync::Notify>,
     pub objects: Objects,
 }
@@ -47,6 +49,12 @@ impl HttpConnector for FakeS3 {
         }
         let path = request.uri().split('?').next().unwrap();
         let name = path.rsplit('/').next().unwrap();
+        if name.starts_with("silent") {
+            return HttpConnectorFuture::new(async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Err(crate::retry::silent_connection())
+            });
+        }
         let (status, body) = match name.split('-').next().unwrap() {
             "whole" => (200, SdkBody::from("whole")),
             "held" => (200, self.held_body(|| Bytes::from_static(b"done"))),
@@ -100,7 +108,7 @@ impl FakeS3 {
                 .build();
         Bucket::new(
             aws_sdk_s3::Client::from_conf(config),
-            crate::retry::Retrier::new(8, 0, std::time::Duration::from_millis(1)),
+            crate::retry::Retrier::new(8, self.max_retries, std::time::Duration::from_millis(1)),
             "bucket".to_owned(),
             None,
         )

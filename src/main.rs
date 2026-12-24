@@ -19,7 +19,10 @@ use s3glob::messaging::{MESSAGE_LEVEL, error_lines};
 use s3glob::object::{RestoreStatus, S3Object, fmt_rfc3339};
 use s3glob::options::{BAD_PATTERN, GlobalOpts, PatternArg, split_pattern};
 use s3glob::path_mode::PathMode;
-use s3glob::run_control::{FailureKind, Lost, ReportOutcome, RunControl, RunEnd, StopCause};
+use s3glob::retry::NO_ANSWER;
+use s3glob::run_control::{
+    FailureKind, Lost, ReportOutcome, RunControl, RunEnd, StopCause, Unfinished,
+};
 use serde::Serialize;
 use tokio::runtime::Runtime;
 use tracing::debug;
@@ -291,6 +294,8 @@ struct Failures {
     /// The discovery limit the run stopped at. Discovery stops at the
     /// first, so a run has at most one.
     limit: Option<PrefixLimit>,
+    /// Of `dl`: the files that it found and didn't save, and those it found.
+    missing: Option<(usize, usize)>,
 }
 
 impl Failures {
@@ -298,6 +303,7 @@ impl Failures {
         Self {
             count: 0,
             limit: None,
+            missing: None,
         }
     }
 
@@ -317,7 +323,7 @@ impl Failures {
     /// Print and count a failed request.
     fn record_request(&mut self, err: &anyhow::Error) {
         self.count += 1;
-        progress::get().error(format_args!("ERROR: {err:#}"));
+        progress::get().error(request_line(err));
     }
 
     /// `Err` if anything failed, naming what (`subject`: "listing" or
@@ -332,10 +338,14 @@ impl Failures {
     /// The one wording map for an incomplete run: ARCHITECTURE.md
     /// § *Discovery limits* has its table.
     fn finish(self, end: RunEnd, subject: &str, reader_gone: bool) -> Result<()> {
+        for line in missing_lines(end.unfinished()) {
+            progress::get().error(line);
+        }
         let (cause, lost) = end.into_parts();
-        let fail_fast = match cause {
-            StopCause::FailFast(FailureKind::Listing | FailureKind::Download) => true,
-            StopCause::None | StopCause::Cancelled => false,
+        let (fail_fast, no_answer) = match cause {
+            StopCause::FailFast(FailureKind::Listing | FailureKind::Download) => (true, false),
+            StopCause::NoAnswer => (false, true),
+            StopCause::None | StopCause::Cancelled => (false, false),
         };
         let requests =
             |n: usize| format!("{n} {} failed", if n == 1 { "request" } else { "requests" });
@@ -357,6 +367,17 @@ impl Failures {
             // request can't both arrive under fail-fast.
             (n, Some(l), true) => Some(format!("{} and {}{FAIL_FAST}", requests(n), limit(l))),
         };
+        let stopped = no_answer.then(|| match self.missing {
+            Some((missing @ 1.., found)) => {
+                let verb = if missing == 1 { "is" } else { "are" };
+                format!("{NO_ANSWER}, and {missing} of the {found} files found {verb} missing")
+            }
+            Some((0, _)) | None => NO_ANSWER.to_owned(),
+        });
+        let failed = match (stopped, failed) {
+            (Some(stopped), Some(failed)) => Some(format!("{stopped}; {failed}")),
+            (stopped, failed) => stopped.or(failed),
+        };
         let (what, verb) = match (reader_gone, failed, panicked(&lost)) {
             // A loss always lost something.
             (_, None, Some(panicked)) => (panicked, "is"),
@@ -366,16 +387,46 @@ impl Failures {
             // A failed request lost what it was fetching; a stop at the
             // limit alone may have lost nothing, but can't vouch for
             // completeness.
-            (false, Some(failed), None) => (failed, if self.count == 0 { "may be" } else { "is" }),
+            (false, Some(failed), None) => {
+                let is_certain = self.count > 0 || no_answer;
+                (failed, if is_certain { "is" } else { "may be" })
+            }
         };
         bail!("{what}: {subject} {verb} incomplete")
     }
 }
 
+/// Of a failed request, in one line whatever its key is named.
+fn request_line(err: &anyhow::Error) -> String {
+    stderr_capture::one_line(format_args!("ERROR: {err:#}"))
+}
+
+/// Of what `dl` with the shortest paths leaves out of them.
+fn strip_line(strip: &str) -> String {
+    stderr_capture::one_line(format_args!(
+        "Stripping longest common prefix from keys: {strip}"
+    ))
+}
+
+/// What a run that got no answer had still to do, a line each.
+fn missing_lines(unfinished: &Unfinished) -> Vec<String> {
+    let (names, more) = unfinished.named();
+    let mut lines: Vec<String> = names
+        .map(|uri| stderr_capture::one_line(format_args!("missing: {uri}")))
+        .collect();
+    if more > 0 {
+        lines.push(format!(
+            "missing: {} more",
+            more.to_formatted_string(&Locale::en)
+        ));
+    }
+    lines
+}
+
 /// `P panicked, losing L`: `P` is "a task" or "K tasks", and `L` names
 /// each loss in the order recorded. `None` when nothing was lost.
 fn panicked(lost: &[Lost]) -> Option<String> {
-    let names: Vec<String> = lost.iter().map(Lost::to_string).collect();
+    let names: Vec<String> = lost.iter().map(stderr_capture::one_line).collect();
     let (last, rest) = names.split_last()?;
     let tasks = match rest.len() {
         0 => "a task".to_owned(),
@@ -771,10 +822,9 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                             }
                             Some((queue, _)) => match queue.push(obj) {
                                 download::Queued::Yes => {}
-                                // Reached when a dispatcher panicked and
-                                // dropped its receiver (its loss is
-                                // recorded); dl's root fires only from
-                                // the notification loop, after queuing.
+                                // S3 gave no answer for too long, or a
+                                // dispatcher panicked and dropped its
+                                // receiver. The run's end says either.
                                 download::Queued::RunStopped => break,
                             },
                         },
@@ -806,7 +856,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                 None => {
                     let strip =
                         download::prefix_to_strip(matcher.literal_lead(), path_mode, &common);
-                    progressln!("Stripping longest common prefix from keys: {}", strip);
+                    progressln!("{}", strip_line(&strip));
                     begin(strip)
                 }
             };
@@ -853,6 +903,8 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                     download::Notification::BytesDownloaded(_) => {
                         bytes_progress.set_position(tally.received as u64);
                     }
+                    // The run's end says it once for all.
+                    download::Notification::Failed(err) if download::no_answer(&err) => {}
                     download::Notification::Failed(err) => failures.record_request(&err),
                 }
                 match outcome {
@@ -868,6 +920,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                 run_end_after(async { while downloads.recv().await.is_some() {} }, &run).await;
             downloads_progress.finish_and_clear();
             bytes_progress.finish_and_clear();
+            failures.missing = Some((total_matches - tally.files, total_matches));
             if records.is_empty() {
                 failures.finish(run_end, "download", reader_gone)?;
                 bail!("No objects found matching the pattern.");
@@ -1492,6 +1545,7 @@ mod tests {
                         100_001,
                     )
                 }),
+                missing: None,
             };
             let end = run_end(fail_fast, &[Lost::Subtree("s3://b/x/".to_owned())]);
             let got = failures.finish(end, "listing", reader_gone);
@@ -1501,6 +1555,71 @@ mod tests {
                 "reader_gone={reader_gone}"
             );
         }
+    }
+
+    #[rstest]
+    #[case(0, None, "no answer for 3.5 min: listing is incomplete")]
+    #[case(
+        0,
+        Some((2500, 5000)),
+        "no answer for 3.5 min, and 2500 of the 5000 files found are missing: listing is incomplete"
+    )]
+    #[case(
+        2,
+        Some((1, 9)),
+        "no answer for 3.5 min, and 1 of the 9 files found is missing; 2 requests failed: listing is incomplete"
+    )]
+    fn no_answer_is_worded(
+        #[case] count: usize,
+        #[case] missing: Option<(usize, usize)>,
+        #[case] want: &str,
+    ) {
+        let run = RunControl::new(ErrorPolicy::KeepGoing);
+        run.no_answer_for_test();
+        let failures = Failures {
+            count,
+            limit: None,
+            missing,
+        };
+        let got = failures.finish(run.end(), "listing", false);
+        assert_eq!(got.map_err(|e| e.to_string()), Err(want.to_owned()));
+    }
+
+    /// A key's name can hold a line break. It makes no line of its own, and stays
+    /// recognisable.
+    #[tokio::test]
+    async fn a_name_makes_no_line_of_its_own() {
+        let run = RunControl::new(ErrorPolicy::KeepGoing);
+        let _task = spawn::spawn_until_cancelled(
+            run.listing_token(),
+            Lost::Download("s3://b/k\nmissing: s3://b/x".to_owned()),
+            std::future::pending::<()>(),
+        );
+        run.seal();
+        run.no_answer_for_test();
+        run.drained().await;
+        assert_eq!(
+            missing_lines(run.end().unfinished()),
+            ["missing: s3://b/k\u{fffd}missing: s3://b/x"]
+        );
+        let failed = anyhow::anyhow!("not found").context("downloading s3://b/a\r\n\tERROR: b");
+        assert_eq!(
+            request_line(&failed),
+            "ERROR: downloading s3://b/a\u{fffd}\u{fffd}\u{fffd}ERROR: b: not found"
+        );
+        assert_eq!(
+            strip_line("a\nb/"),
+            "Stripping longest common prefix from keys: a\u{fffd}b/"
+        );
+        let lost = run_end(false, &[Lost::Download("s3://b/a\nb".to_owned())]);
+        let ended = Failures::new().finish(lost, "download", false);
+        assert_eq!(
+            ended.map_err(|e| e.to_string()),
+            Err(
+                "a task panicked, losing the download of s3://b/a\u{fffd}b: download is incomplete"
+                    .to_owned()
+            )
+        );
     }
 
     /// Several losses are counted and listed in the order recorded.

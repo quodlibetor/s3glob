@@ -77,6 +77,8 @@ pub(crate) enum DownloadOutcome {
     SomeFailed,
     /// `--fail-fast` stopped it at its first failure.
     StoppedAtFailure,
+    /// S3 gave no sign of life for too long.
+    NoAnswer,
     Cancelled,
 }
 
@@ -87,6 +89,7 @@ impl DownloadOutcome {
         match end.cause() {
             StopCause::Cancelled => DownloadOutcome::Cancelled,
             StopCause::FailFast(_) => DownloadOutcome::StoppedAtFailure,
+            StopCause::NoAnswer => DownloadOutcome::NoAnswer,
             StopCause::None if tally.failed == 0 && end.lost().is_empty() => DownloadOutcome::Saved,
             StopCause::None => DownloadOutcome::SomeFailed,
         }
@@ -109,7 +112,9 @@ impl DownloadEnd {
             lost,
         } = self;
         match outcome {
-            DownloadOutcome::SomeFailed | DownloadOutcome::StoppedAtFailure => true,
+            DownloadOutcome::SomeFailed
+            | DownloadOutcome::StoppedAtFailure
+            | DownloadOutcome::NoAnswer => true,
             DownloadOutcome::Saved | DownloadOutcome::Cancelled => !lost.is_empty(),
         }
     }
@@ -128,6 +133,7 @@ impl DownloadEnd {
                 DownloadOutcome::Cancelled => 1,
                 DownloadOutcome::SomeFailed => 2,
                 DownloadOutcome::StoppedAtFailure => 3,
+                DownloadOutcome::NoAnswer => 4,
             }),
             set: std::cmp::min_by_key(set, other.set, |set| match set {
                 SetOf::Incomplete => 0,

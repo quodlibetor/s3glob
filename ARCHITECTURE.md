@@ -82,10 +82,77 @@ once, and those that are then answered raise it again.
 
 **Such a retry is said** when the limit falls, and else once a minute
 (`SILENCE_NOTICE_INTERVAL`): "the server did not answer within 60s; trying again (1 of 3)",
-and "with at most 250 requests at once" when it fell. It is a line on stderr, as
-throttling's notices are, by the same `progress::get().error`. `-q` leaves it, and `-qq`
-doesn't. The TUI holds it until it ends (*The TUI*), and neither app has it on its screen.
-The error that comes in the end says how many retries there were.
+and "with at most 250 requests at once" when it fell. A retry that uses up none (below) has
+no count. It is a line on stderr, as throttling's notices are, by the same
+`progress::get().error`. `-q` leaves it, and `-qq` doesn't. The TUI holds it until it ends
+(*The TUI*), and neither app has it on its screen. The error that comes in the end says how
+many retries there were.
+
+**A silence that lasts is given up for all that wait in it.** A server can die in the middle of a
+download of a million files. If each request had only its own retries, each would find that
+out again, four minutes at a time. `Life::judge` decides it for all, at the end of an
+attempt that got no answer. There is one `Retrier` for the whole program, so an app's
+searches and downloads share what is known.
+
+- **A sign of life** is the beginning of any answer, a refusal too, and each piece of a body
+  that is being downloaded. Without the second, one long download would be no evidence that
+  the server lives. An opened connection is none: a server that hangs still takes them.
+- **The limit is 210 s** (`QUIET_LIMIT`) since the first attempt that got no answer after the
+  last sign (`Life::unanswered`), and since the request itself began to want one
+  (`Wait::wanted`). With less, two minutes without a network would lose files. With more than
+  240 s the four attempts of a silent request would be over first. From the last sign alone,
+  a wait that S3 asked for, which can be five minutes, would count as its silence. Without
+  the request's own beginning, a search that follows a long silence would end at its first
+  lost connection, though the network is back.
+- **A server that queues too much, as above, has 420 s** (`QUIET_LIMIT_IF_OVERLOADED`). It
+  first works through requests that were given up long ago, and can be silent for longer than
+  210 s while it does.
+- **A retry is free if no sign came since the request last paid for one** (`Wait::charged`),
+  unless `--max-retries` is 0. Failures to connect are quick: without it ten retries are over
+  in a minute, and an outage of two minutes loses every file. With it for any attempt that
+  heard nothing itself, a request that fails at once has retries without end beside a body
+  that comes in pieces.
+- **None is free when the last sign is older than the limit**: a person who searches with no
+  network is told after the request's own retries.
+
+The SDK's client has no second limit, so a silent server never ends its attempts, and is
+waited for.
+
+**The first download that is given up so (`RetryError::no_answer`) ends its run**, whatever
+the policy: `RunControl::no_answer` fires the run's root, and what the run had found is still
+shown. Another run ends when a request of its own is given up, within a minute, so nothing has
+to tell it.
+
+**A listing request that is given up ends its own stage, and no more** (`run_control::Stage`,
+`listing::end_if_no_answer`). A stage is what is asked together: the existence checks or the
+scans of one part of the pattern, a round of `**`'s expansion, or the listings that were begun
+when it was given up. The run goes on with what did answer, is incomplete, and exits with 1. If
+it ended there, `dl 's3://bkt/{a,c}/*'` would save nothing of `a/` on a healthy S3 that never
+answers for `c/`: once the other checks are answered nothing gives a sign.
+
+- Discovery's checks that weren't begun are named as missing, like those that got no answer.
+  The final listing's prefixes that weren't begun are found already, so they are still listed.
+- **The next stage's requests take over the time since which there was no sign**
+  (`retry::waiting_since`, a task-local that the spawn helper sets from the stage's token). The
+  first of them that gets no answer too has nothing left to wait for, and ends the run. Without
+  that a dead server is waited for 210 s in each part of a deep pattern.
+- **Such a request must have waited for 55 s itself** (`OWN_WAIT`), just under one silent
+  attempt. Else one connection that is lost at the beginning of a stage, on a healthy server,
+  ends the run with nothing.
+- **A sign makes the time that was taken over void, and the next silence counts from its own
+  beginning.** That silence can be another run's, and older than the request: then the request
+  is given up after 55 s of its own instead of 210 s. Only its stage ends.
+- With `--fail-fast` the first ends the run, its downloads too.
+
+The words are what is known, "no answer for 3.5 min" (`retry::NO_ANSWER`), since the server
+needn't be dead: if S3 is slow with two files of a thousand and has answered for the rest,
+nothing else gives a sign, and the run ends in the same way. **So a run that gave something up
+names what is missing** (`RunEnd::unfinished`): the first ten in order, a line each, and how
+many more. A task that got no answer names its object or prefix, the spawn helper names that
+of each task that the stop cut off, and a download pool those that it had not begun. `dl`
+then says "no answer for 3.5 min, and 2500 of the 5000 files found are missing: download is
+incomplete", and `ls` "no answer for 3.5 min: listing is incomplete". Both exit with 1. The
+apps say the same words with one of the names.
 
 **The credentials are loaded within an attempt.** Their servers' silence isn't S3's: it
 fails the request at once, in the SDK's words. So does a silent answer to `CreateSession`,
@@ -1175,8 +1242,11 @@ Its vocabulary is closed enums:
   are `Listing`.
 - `ReportOutcome { Continue, Stopped, AlreadyStopped }`, the answer to
   `report`. `Stopped` means this report fired a token.
-- `StopCause { None, FailFast(FailureKind), Cancelled }`, why the run
-  stopped. The first stop wins and is never overwritten.
+- `StopCause { None, FailFast(FailureKind), NoAnswer, Cancelled }`, why the run
+  stopped. `NoAnswer` is `RunControl::no_answer()`, for a failure
+  that ends the run under either policy (*How long a request may take*), and
+  the end of a run that gave up a stage of its listing and went on. The
+  first stop wins and is never overwritten.
 - `Lost`, what a panicked task took with it (*A panicked task*). A
   panic is not a `FailureKind` and records no `StopCause`: it stops
   nothing.
@@ -1207,16 +1277,18 @@ reports and a concurrent cancel are ordered.
 | `Running` | `cancel()`, unsealed or a task live | either | root | `AllStopped` | (none) | `Cancelled` |
 | `Running` | `cancel()`, sealed and no task live | either | none | `Ended` | (none) | unchanged (`None`) |
 | `Running` | `panicked(lost)` | either | none | `Running` | (none); `lost` is recorded | unchanged (`None`) |
+| `Running` | `no_answer()` | either | root | `AllStopped` | `Stopped` | `NoAnswer` |
+| `ListingStopped` | `no_answer()` | `FailFast` | root | `AllStopped` | `Stopped` | unchanged (`FailFast(Listing)`) |
 | `ListingStopped` | `report(Listing)` | `FailFast` | none | `ListingStopped` | `AlreadyStopped` | unchanged (`FailFast(Listing)`) |
 | `ListingStopped` | `report(Download)` | `FailFast` | root | `AllStopped` | `Stopped` | unchanged (`FailFast(Listing)`) |
 | `ListingStopped` | `cancel()`, unsealed or a task live | `FailFast` | root | `AllStopped` | (none) | unchanged (`FailFast(Listing)`) |
 | `ListingStopped` | `cancel()`, sealed and no task live | `FailFast` | none | `Ended` | (none) | unchanged (`FailFast(Listing)`) |
 | `ListingStopped` | `panicked(lost)` | `FailFast` | none | `ListingStopped` | (none); `lost` is recorded | unchanged (`FailFast(Listing)`) |
 | `ListingStopped` | any | `KeepGoing` | none (unreachable: `KeepGoing` never leaves `Running` except by `cancel()`; `transition` returns `already(ListingStopped)`, and a `panicked` there still records its loss) | `ListingStopped` | `AlreadyStopped` for a report, (none) for a cancel or a panic | unchanged |
-| `AllStopped` | `report(_)` | either | none | `AllStopped` | `AlreadyStopped` | unchanged |
+| `AllStopped` | `report(_)`, `no_answer()` | either | none | `AllStopped` | `AlreadyStopped` | unchanged |
 | `AllStopped` | `cancel()` | either | none | `AllStopped` | (none) | unchanged |
 | `AllStopped` | `panicked(lost)` | either | none | `AllStopped` | (none); `lost` is recorded (a task whose poll began before the cancel) | unchanged |
-| `Ended` | `report(_)` | either | none. No task is live to report, so this is a report from outside the run's tasks that reads a failure late: a TUI download's last file fails, `x` finds every task finished, and the driver then drains the failure (*TUI § A download's lifecycle*). `dl` never cancels, so its loop can't get here | `Ended` | `AlreadyStopped` | unchanged |
+| `Ended` | `report(_)`, `no_answer()` | either | none. No task is live to report, so this is a report from outside the run's tasks that reads a failure late: a TUI download's last file fails, `x` finds every task finished, and the driver then drains the failure (*TUI § A download's lifecycle*). `dl` never cancels, so its loop can't get here | `Ended` | `AlreadyStopped` | unchanged |
 | `Ended` | `cancel()` | either | none | `Ended` | (none) | unchanged |
 | `Ended` | `panicked(lost)` | either | none (unreachable: a panic is recorded by a live tracked task, and `Ended` has none) | `Ended` | (none); `lost` is still recorded: `transition` returns `already(Ended)` with the record set, as every `panicked` cell does | unchanged |
 
@@ -1278,6 +1350,10 @@ stops its downloads at the first failed download, as `dl --fail-fast`
 does. A fail-fast report that lands after a cancel answers
 `AlreadyStopped` and records nothing, so the CLI mentions `--fail-fast`
 only when fail-fast really stopped the run.
+
+A failure that says there was no answer isn't reported: `MatchSender` drops it, since the
+request's task has named it on its stage, and only sees to it that the run's end says so.
+`Tally::record` calls `no_answer()` and counts no failed file. The run's end says it once for all.
 
 Three places report:
 
@@ -2025,6 +2101,12 @@ every row with one exits 1:
 For example, one loss alone: `a task panicked, losing everything under
 s3://b/logs/x/: listing is incomplete`.
 
+With the stop cause `NoAnswer` each result begins with `no answer for 3.5 min`,
+for `dl` with `, and M of the N files found are missing`, then `; ` and the rest, and says
+`is incomplete`. It is no counted request. The lines before it name what is missing.
+A name in these lines and in the `ERROR:` ones has its control characters marked, line breaks
+too (`stderr_capture::one_line`): a key may hold one, and would else write a line of its own.
+
 The last row can't happen for `ls`. Under fail-fast the first listing
 error fires the listing token, and `MatchSender` forwards nothing after
 it, so a limit and a failed listing request never both arrive. It can
@@ -2588,7 +2670,7 @@ review:
 | At most one report answers `Stopped` per token | `concurrent_reports_stop_each_token_once`: many concurrent reports of both kinds under `FailFast` give exactly one `Stopped` per token fired |
 | A run has one `StopCause`, and the first stop wins | only transitions out of `Running` carry a cause. `fail_fast_then_cancel_keeps_fail_fast` and `cancel_then_fail_fast_keeps_cancelled` drive both orders deterministically, and `cancel_racing_fail_fast_records_one_cause` races them, checking that exactly one `StopCause` is recorded and that it agrees with the report's outcome |
 | A listing stop never drops an already-found download | the cell (`Running`, `report(Listing)`, `FailFast`) fires only the listing token, checked by its `RunControl` unit test asserting the root is not cancelled. The CLI characterization test `test_dl_listing_failure_exits_nonzero::fail_fast` also covers it, but can't reliably catch firing the root, because downloads usually finish first under `--max-parallelism=1`. |
-| `MatchSender` forwards nothing after its run's listing stops | one check: `RunControl` says the state is not `Running`, made under `RunControl`'s lock together with the send, so no match slips in after the stopping error. An error is forwarded only on `Continue` or `Stopped`. Checked by `match_sender_forwards_nothing_after_the_stopping_error` and `match_sender_keeps_going_until_cancelled`. `match_sender_no_match_after_the_stopping_error_under_contention` races sender threads against the stopping error; a race can't be forced, so it catches a send made after the lock is released only most of the time, and the guarantee is the send under the lock. |
+| `MatchSender` forwards nothing after its run's listing stops | one check: `RunControl` says the state is not `Running` (a run that got no answer still forwards what it had found, and no error), made under `RunControl`'s lock together with the send, so no match slips in after the stopping error. An error is forwarded only on `Continue` or `Stopped`. Checked by `match_sender_forwards_nothing_after_the_stopping_error` and `match_sender_keeps_going_until_cancelled`. `match_sender_no_match_after_the_stopping_error_under_contention` races sender threads against the stopping error; a race can't be forced, so it catches a send made after the lock is released only most of the time, and the guarantee is the send under the lock. |
 | A cancel stops a run without requesting more pages | `cancel_mid_listing_requests_no_further_page`: over `FakeKeyspace`, a listing parked on a page is cancelled and then released, and the fake records no page requested afterwards. `dropping_the_receiver_stops_the_listing`: dropping the match stream's receiver cancels the run, and the page in flight is the last one requested |
 | A request-spending step only consumes a checked frontier of at most `max_prefixes` prefixes, and discovery that would exceed it reports the limit and sends no match twice | type: the scanning `Any` (`scan_roots`), `check_prefixes` and the `**` expansion take a `Frontier` (`get_exact` heads only candidates, which `check_prefixes` found in a `Frontier`), a private field in its own module `crates/s3glob-core/src/glob_matcher/frontier.rs`. Its only growing operations are `Frontier::checked` and `checked_extend`, each returning `Err(PrefixLimit)` past the limit, which goes to `stop_discovery`. An unchecked set reaches them only through `Stage::into_frontier`, which checks it. Checked by `discovery_stopped_at_max_prefixes_reports_the_limit` (one fixture per stop site), and by `full_pipeline_equals_oracle` under an injected small limit: a run with the error gives a repeat-free sub-multiset of the oracle, a run without it equals the oracle. `prefix_limit_populations` guards both populations |
 | The `**` expansion cap loses nothing | `full_pipeline_equals_oracle` with `min_prefixes` above an injected limit: the cap sends no error, so the output must equal the oracle. `prefix_limit_populations` guards that cases reach the cap, and replacing the cap's frontier retention with `frontier.clear()` turns the oracle red |
@@ -9751,12 +9833,12 @@ state    = Live { run: RunControl, downloads: Downloads, feed: Feed }
          | Ended(DownloadEnd)
 Feed     = Growing(DownloadQueue) | Fixed(SetOf)
 DownloadEnd = { outcome: DownloadOutcome, set: SetOf, lost: Vec<Lost> }
-DownloadOutcome = Saved | SomeFailed | StoppedAtFailure | Cancelled
+DownloadOutcome = Saved | SomeFailed | StoppedAtFailure | NoAnswer | Cancelled
 ```
 
 `DownloadOutcome::of(&RunEnd, &Tally)` is the one decider for how it
-ended: a cause of `Cancelled` or `FailFast` gives `Cancelled` or
-`StoppedAtFailure`; with no cause it is `Saved` when nothing failed and
+ended: a cause of `Cancelled`, `NoAnswer` or `FailFast` gives `Cancelled`,
+`NoAnswer` or `StoppedAtFailure`; with no cause it is `Saved` when nothing failed and
 nothing was lost, and `SomeFailed` otherwise. The cause comes first because
 the person or `--fail-fast` ended the download, but it never hides a lost
 task: `lost` is kept beside the outcome, and every outcome's words show it
@@ -9878,13 +9960,13 @@ the entry. An entry keeps its two lines, so scrolling is unchanged:
 | none | as in *History § The pane* |
 | live | "↓ 12 of 42 files · 44.10 of 142.80 MB"; "42+" while the set is growing |
 | ended, `Saved`, and the set `Whole`, `Row` or `Marked` | "✓ " then the run's own words, "42 matches · 3m ago" |
-| ended, `Saved` with any other set, `SomeFailed`, `StoppedAtFailure`, or `Cancelled` with a loss | "! " then the run's own words |
+| ended, `Saved` with any other set, `SomeFailed`, `StoppedAtFailure`, `NoAnswer`, or `Cancelled` with a loss | "! " then the run's own words |
 | ended, `Cancelled`, with nothing lost | "✗ " then the run's own words |
 
 Ended ones summed are one in words and mark (`DownloadEnd::with`): the files,
 sizes and failures add up, the first failure's reason stands for all, and the
 directory is named when it is the same. How they ended is the worst of
-`StoppedAtFailure`, `SomeFailed`, `Cancelled` and `Saved`, in that order, and
+`NoAnswer`, `StoppedAtFailure`, `SomeFailed`, `Cancelled` and `Saved`, in that order, and
 their set is the one that promises least: `Incomplete`, `ListingStopped`, `SoFar`,
 `Row`, `Marked`, `Whole`.
 
@@ -9911,6 +9993,7 @@ the count, then the set, then the rest:
 | `Saved`, `Marked` | "saved 3 marked files · 12.40 MB · to out"; in the three states below too, "marked" goes before "files" |
 | `Saved`, any other set | "saved 42 files", the set's words, then as above |
 | `SomeFailed` | "saved 40 of 42 files", the set's words, "2 failed: <first failure>" when files failed, the loss, "to out" |
+| `NoAnswer` | "saved 12 of 42 files", the set's words, "no answer for 3.5 min: downloading <a file>", the loss, "to out" |
 | `StoppedAtFailure` | "saved 12 of 42 files", the set's words, "--fail-fast: <first failure>", the loss, "to out" |
 | `Cancelled` | "saved 12 of 42 files", the set's words, "cancelled", the loss, "to out" |
 

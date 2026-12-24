@@ -25,6 +25,7 @@ mod frontier;
 pub use frontier::PrefixLimit;
 use frontier::{Frontier, Stage};
 
+use crate::listing;
 use crate::object::S3Object;
 use crate::progress;
 use crate::progressln;
@@ -345,8 +346,10 @@ impl S3GlobMatcher {
         for (part_idx, part) in &mut part_iter {
             if tx.token().is_cancelled() {
                 debug!("run stopped, ending discovery");
+                for prefix in prefixes.as_set() {
+                    tx.token().left(&Lost::Subtree(engine.uri(prefix)));
+                }
                 prefixes.clear();
-                dir_matches.clear();
                 break;
             }
             max_candidate_prefixes = max_candidate_prefixes.max(prefixes.len());
@@ -475,6 +478,7 @@ impl S3GlobMatcher {
                         dir_matches.extend(self.scanned_dir_matches(scanned.as_set()));
                         let mut tasks = Vec::new();
                         let semaphore = Arc::new(Semaphore::new(self.max_parallelism));
+                        let stage = tx.token().stage();
                         for prefix in roots.iter().cloned() {
                             let client_prefix = prefix.clone();
                             let delimiter = delimiter.clone();
@@ -483,8 +487,14 @@ impl S3GlobMatcher {
                             let mut engine = engine.clone();
                             let lost = Lost::Subtree(engine.uri(&client_prefix));
 
-                            let task = spawn_until_cancelled(tx.token(), lost, async move {
-                                match engine.scan_prefixes(&client_prefix, &delimiter, None).await {
+                            let asked_in = stage.clone();
+                            let task = spawn_until_cancelled(stage.token(), lost, async move {
+                                let scanned =
+                                    engine.scan_prefixes(&client_prefix, &delimiter, None).await;
+                                listing::end_if_no_answer(&asked_in, &scanned, || {
+                                    Lost::Subtree(engine.uri(&client_prefix))
+                                });
+                                match scanned {
                                     Ok(results) => {
                                         let _ = scan_tx.send(Ok((prefix, results)));
                                     }
@@ -755,8 +765,9 @@ impl S3GlobMatcher {
                             };
 
                             if !objects_updated || objects.is_empty() {
-                                let debug_prefixes =
-                                    prefixes.as_set().iter().take(max_prefixes).join("\n  ");
+                                let debug_prefixes = (prefixes.as_set().iter().take(max_prefixes))
+                                    .map(crate::stderr_capture::one_line)
+                                    .join("\n  ");
                                 progressln!(
                                     "Could not continue search in prefixes:\n  {}{}\
                                 \n\n\
@@ -969,6 +980,21 @@ impl S3GlobMatcher {
         debug!(regex = %self.entity.debug_text(), "full regex");
         if tx.token().is_cancelled() {
             debug!("run stopped during discovery, listing nothing more");
+            // Of a run that got no answer; any other is past sending.
+            let found = presult.objects.into_iter();
+            let mut matches: Vec<PrefixResult> = found
+                .filter(|it| self.entity.is_match(&it.key))
+                .map(PrefixResult::Object)
+                .collect();
+            for prefix in presult.prefixes {
+                // As `get_exact`: a scan found it, so it is known to exist.
+                if self.is_complete() && prefix.ends_with(self.delimiter) {
+                    matches.push(PrefixResult::Prefix(prefix));
+                } else {
+                    tx.token().left(&Lost::Subtree(engine.uri(&prefix)));
+                }
+            }
+            tx.send_matches(matches);
         } else {
             let permit = Arc::new(Semaphore::new(self.max_parallelism));
             if self.is_complete() {
@@ -1082,6 +1108,8 @@ impl S3GlobMatcher {
             for (prefix, result) in probe_results {
                 let probe = match result {
                     Ok(probe) => probe,
+                    // It is named as missing.
+                    Err(e) if listing::no_answer(&e).is_some() => continue,
                     Err(e) => {
                         // Expansion only speeds up the listing: listing the
                         // whole prefix later loses nothing, and reports the
@@ -1134,6 +1162,7 @@ impl S3GlobMatcher {
             for (prefix, result) in scan_results {
                 let scan_result = match result {
                     Ok(scan_result) => scan_result,
+                    Err(e) if listing::no_answer(&e).is_some() => continue,
                     Err(e) => {
                         // See the probe phase above.
                         warn!("{:#}; will list it without expanding", e);
@@ -1249,13 +1278,16 @@ where
     }
     let (tx, mut rx) = tokio::sync::mpsc::channel(prefixes.len());
     let semaphore = Arc::new(Semaphore::new(max_parallelism));
+    let stage = token.stage();
     for prefix in prefixes {
         let prefix = prefix.clone();
         let tx = tx.clone();
         let permit = semaphore.clone().acquire_owned().await;
         let (lost, fut) = make(prefix.clone());
-        spawn_until_cancelled(token, lost, async move {
+        let (asked_in, name) = (stage.clone(), lost.clone());
+        spawn_until_cancelled(stage.token(), lost, async move {
             let result = fut.await;
+            listing::end_if_no_answer(&asked_in, &result, || name);
             drop(permit);
             let _ = tx.send((prefix, result)).await;
         });
@@ -1281,15 +1313,16 @@ async fn check_prefixes(
         debug!("check_prefixes called with no prefixes to build off of or none to check");
         return (BTreeSet::new(), Vec::new());
     }
+    let stage = token.stage();
     let checked = engine
-        .check_prefixes(new_prefixes.clone(), max_parallelism, token)
+        .check_prefixes(new_prefixes.clone(), max_parallelism, &stage)
         .await;
     if let Some(message) = missing_prefixes_message(
         prefixes,
         &new_prefixes,
         &checked.found,
         &checked.errors,
-        token,
+        stage.token(),
     ) {
         progressln!("{message}");
     }
@@ -1298,7 +1331,7 @@ async fn check_prefixes(
 
 /// The "do not exist" report, when every checked prefix came back absent.
 /// None when a check failed (we can't claim the prefixes don't exist) or
-/// the run has stopped (a cancelled check finds nothing, which says
+/// the run or its stage has stopped (a cancelled check finds nothing, which says
 /// nothing about the bucket).
 fn missing_prefixes_message(
     prefixes: &BTreeSet<String>,
@@ -1314,7 +1347,7 @@ fn missing_prefixes_message(
     let new_prefixes = new_prefixes.iter().collect::<Vec<_>>();
     let mut new_idx = 0;
     for prefix in prefixes {
-        message.push(format!("  {}", prefix));
+        message.push(format!("  {}", crate::stderr_capture::one_line(prefix)));
         let mut new_prefix = new_prefixes.get(new_idx);
         while new_prefix.is_some()
             && &prefix <= new_prefix.unwrap()
@@ -1322,7 +1355,7 @@ fn missing_prefixes_message(
         {
             message.push(format!(
                 "    INVALID: {}",
-                &new_prefixes[new_idx][prefix.len()..]
+                crate::stderr_capture::one_line(&new_prefixes[new_idx][prefix.len()..])
             ));
             new_idx += 1;
             new_prefix = new_prefixes.get(new_idx);
@@ -1748,6 +1781,12 @@ impl MatchSender {
     }
 
     pub(crate) fn send_error(&self, err: anyhow::Error) {
+        // The run's end says it, once for all requests, with what is missing
+        // (`listing::end_if_no_answer`).
+        if let Some(since) = listing::no_answer(&err) {
+            self.control.lacks_an_answer(since);
+            return;
+        }
         self.control.report_and_forward(FailureKind::Listing, || {
             // A closed receiver is handled below.
             let _ = self.tx.send(Err(ListingError::Request(err)));
@@ -3369,6 +3408,338 @@ mod tests {
         check!(tx.token().is_cancelled());
     }
 
+    /// The run's end says that there was no answer, so no error is forwarded. It
+    /// does even if no task said so.
+    #[test]
+    fn match_sender_forwards_no_want_of_an_answer() {
+        use crate::listing::PageError;
+        use crate::run_control::{ErrorPolicy, StopCause};
+        let control = RunControl::new(ErrorPolicy::KeepGoing);
+        let (tx, mut rx) = MatchSender::channel(&control);
+        for prefix in ["a/", "b/"] {
+            let err = crate::listing::ListingError::Failed {
+                uri: format!("s3://bkt/{prefix}"),
+                source: PageError::List(crate::retry::RetryError::unanswered()),
+            };
+            tx.send_error(anyhow::Error::new(err));
+        }
+        let (_, errors) = drain_now(&mut rx);
+        check!(errors == Vec::<String>::new());
+        check!(control.end().cause() == StopCause::NoAnswer);
+        check!(!control.root_token().is_cancelled());
+    }
+
+    /// An S3 that is silent about some prefixes and keys and answers the rest.
+    struct SilentAbout {
+        fake: FakeKeyspace,
+        about: Vec<String>,
+        /// Those whose first connection is lost.
+        resets: parking_lot::Mutex<BTreeSet<String>>,
+        retrier: crate::retry::Retrier,
+    }
+
+    impl SilentAbout {
+        /// It has answered something.
+        async fn new(about: &[&str]) -> Result<Self> {
+            Self::with_keys(&["a/d/k", "b/d/k", "c/d/k"], about).await
+        }
+
+        async fn with_keys(keys: &[&str], about: &[&str]) -> Result<Self> {
+            let keys: Vec<String> = keys.iter().map(|it| (*it).to_owned()).collect();
+            let source = SilentAbout {
+                fake: FakeKeyspace::new(keys, 1),
+                about: about.iter().map(|it| (*it).to_owned()).collect(),
+                resets: parking_lot::Mutex::default(),
+                retrier: crate::retry::Retrier::new(100, 10, std::time::Duration::from_secs(20)),
+            };
+            source
+                .answer::<_, aws_sdk_s3::operation::head_object::HeadObjectError>(
+                    "a first request",
+                    (),
+                )
+                .await?;
+            Ok(source)
+        }
+
+        async fn answer<T, E>(&self, what: &str, value: T) -> Result<T, crate::retry::RetryError<E>>
+        where
+            E: aws_sdk_s3::error::ProvideErrorMetadata + std::error::Error + 'static,
+            T: Clone,
+        {
+            let is_silent = self.about.iter().any(|it| it == what);
+            let attempt = || async {
+                let is_reset = self.resets.lock().remove(what);
+                if is_reset {
+                    return crate::retry::reset_attempt().await;
+                }
+                if is_silent {
+                    return crate::retry::silent_attempt().await;
+                }
+                Ok(value.clone())
+            };
+            self.retrier.send(attempt).await
+        }
+    }
+
+    impl crate::listing::PageSource for SilentAbout {
+        async fn list_page(
+            &self,
+            request: &crate::listing::PageRequest,
+        ) -> Result<crate::listing::RawPage, crate::listing::PageError> {
+            let answer = self.answer(&request.prefix, ()).await;
+            answer.map_err(crate::listing::PageError::List)?;
+            self.fake.list_page(request).await
+        }
+
+        async fn head_object(
+            &self,
+            key: &str,
+        ) -> Result<Option<S3Object>, crate::listing::PageError> {
+            let answer = self.answer(&format!("HEAD {key}"), ()).await;
+            answer.map_err(crate::listing::PageError::Head)?;
+            self.fake.head_object(key).await
+        }
+
+        fn page_size(&self) -> usize {
+            self.fake.page_size()
+        }
+
+        fn identity(&self) -> &crate::listing::BucketIdentity {
+            self.fake.identity()
+        }
+    }
+
+    /// What came of a search beside a silence.
+    struct Beside {
+        keys: Vec<String>,
+        /// As keys: without `HEAD ` and the bucket.
+        named: Vec<String>,
+        took: std::time::Duration,
+        cause: crate::run_control::StopCause,
+        /// The run's downloads would be stopped too.
+        is_stopped: bool,
+    }
+
+    async fn search_beside(
+        source: SilentAbout,
+        pattern: &str,
+        min_prefixes: usize,
+        max_parallelism: usize,
+    ) -> Result<Beside> {
+        let mut scanner = S3GlobMatcher::parse(pattern.to_owned(), "/", false)?;
+        scanner.set_min_prefixes(min_prefixes);
+        scanner.max_parallelism = max_parallelism;
+        search_until(source, scanner, None).await
+    }
+
+    /// `ended`: when a download of the same run ends it for want of an answer.
+    async fn search_until(
+        source: SilentAbout,
+        scanner: S3GlobMatcher,
+        ended: Option<std::time::Duration>,
+    ) -> Result<Beside> {
+        crate::stderr_capture::sink_to_buffer();
+        let bucket = crate::listing::PageSource::identity(&source).uri("");
+        let control = RunControl::new(crate::run_control::ErrorPolicy::KeepGoing);
+        let (tx, mut rx) = MatchSender::channel(&control);
+        let began = tokio::time::Instant::now();
+        let search = scanner.get_objects(S3Engine::new(Direct::new(source)), tx);
+        let end = async {
+            if let Some(ended) = ended {
+                tokio::time::sleep(ended).await;
+                control.no_answer_for_test();
+            }
+        };
+        let (searched, ()) = tokio::join!(search, end);
+        searched?;
+        control.seal();
+        control.drained().await;
+        let took = began.elapsed();
+        let (mut keys, errors) = drain_now(&mut rx);
+        keys.sort();
+        check!(errors == Vec::<String>::new());
+        let end = control.end();
+        let (named, more) = end.unfinished().named();
+        check!(more == 0);
+        Ok(Beside {
+            keys,
+            named: named
+                .map(|uri| uri.trim_start_matches(&bucket).to_owned())
+                .collect(),
+            took,
+            cause: end.cause(),
+            is_stopped: control.root_token().is_cancelled(),
+        })
+    }
+
+    /// Four attempts, and one of the next stage.
+    const SOON: std::time::Duration = std::time::Duration::from_secs(5 * 60 + 5);
+
+    /// Requests that go one after the other don't each wait for a silence to end.
+    #[rstest::rstest]
+    #[case::exists("{a,b,c}/*/k", &["a/", "b/", "c/"])]
+    #[case::scan("*/*/k", &["a/", "b/", "c/"])]
+    #[case::list("*/**", &["a/", "b/", "c/"])]
+    #[case::exact("{a,b,c}/d/k", &["HEAD a/d/k", "HEAD b/d/k", "HEAD c/d/k", "a/d/k/", "b/d/k/", "c/d/k/"])]
+    #[tokio::test(start_paused = true)]
+    async fn one_silence_is_enough_for_a_listing(
+        #[case] pattern: &str,
+        #[case] silent: &[&str],
+    ) -> Result<()> {
+        let source = SilentAbout::new(silent).await?;
+        let beside = search_beside(source, pattern, 0, 1).await?;
+        check!(beside.took < SOON);
+        check!(beside.named.len() == 3);
+        Ok(())
+    }
+
+    /// Whichever request it is that S3 is silent about: the search names what it
+    /// asked for, finds the rest, and leaves the downloads be.
+    #[rstest::rstest]
+    #[case::exists("{a,b,c}/*/k", 0, 100, &["a/", "b/"], &["c/d/k"])]
+    #[case::exists_one("{a,c}/*", 0, 100, &["c/"], &["a/d/"])]
+    #[case::scan("*/*/k", 0, 100, &["a/", "b/"], &["c/d/k"])]
+    #[case::expand("**", 100, 100, &["a/", "b/"], &["c/d/k"])]
+    #[case::list("*/**", 0, 100, &["a/"], &["b/d/k", "c/d/k"])]
+    #[case::exact("{a,b,c}/d/k", 0, 100, &["HEAD a/d/k"], &["b/d/k", "c/d/k"])]
+    // The keys answered, so they are no part of what is missing.
+    #[case::exact_directory("{a,c}/d/k", 0, 100, &["a/d/k/"], &["a/d/k", "c/d/k"])]
+    // Those that aren't begun when the silence is given up.
+    #[case::list_waits("*/**", 0, 1, &["a/"], &["b/d/k", "c/d/k"])]
+    #[case::list_waits_for_two("*/**", 0, 2, &["a/", "b/"], &["c/d/k"])]
+    #[case::exact_waits("{a,b,c}/d/k", 0, 1, &["HEAD a/d/k"], &["b/d/k", "c/d/k"])]
+    #[tokio::test(start_paused = true)]
+    async fn a_listing_with_no_answer_names_what_is_missing(
+        #[case] pattern: &str,
+        #[case] min_prefixes: usize,
+        #[case] max_parallelism: usize,
+        #[case] silent: &[&str],
+        #[case] found: &[&str],
+    ) -> Result<()> {
+        let source = SilentAbout::new(silent).await?;
+        let beside = search_beside(source, pattern, min_prefixes, max_parallelism).await?;
+        check!(beside.took < SOON);
+        check!(beside.keys == found);
+        let silent: Vec<&str> = (silent.iter().map(|it| it.trim_start_matches("HEAD "))).collect();
+        check!(beside.named == silent);
+        check!(beside.cause == crate::run_control::StopCause::NoAnswer);
+        check!(!beside.is_stopped);
+        Ok(())
+    }
+
+    /// Each step of a deep pattern asks after what the one before it found, so a
+    /// dead server would be waited for at each. One that answers in between is
+    /// alive: each of its silences has the whole time.
+    #[rstest::rstest]
+    #[case::dead(&["a/", "b/d/", "b/e/"], true, &[], &["a/", "b/d/", "b/e/"])]
+    #[case::alive(&["a/", "b/d/"], false, &["b/e/f/k"], &["a/", "b/d/"])]
+    #[tokio::test(start_paused = true)]
+    async fn a_deep_search_waits_once_for_a_dead_server(
+        #[case] silent: &[&str],
+        #[case] is_stopped: bool,
+        #[case] found: &[&str],
+        #[case] named: &[&str],
+    ) -> Result<()> {
+        let keys = ["a/d/f/k", "b/d/f/k", "b/e/f/k"];
+        let source = SilentAbout::with_keys(&keys, silent).await?;
+        let beside = search_beside(source, "*/*/*/k", 0, 100).await?;
+        check!(is_stopped == (beside.took < SOON));
+        check!(beside.is_stopped == is_stopped);
+        check!(beside.keys == found);
+        check!(beside.named == named);
+        Ok(())
+    }
+
+    /// A run that a download ends while discovery still asks: what discovery found
+    /// is listed if it needs no more requests, and else named.
+    #[rstest::rstest]
+    #[case::frontier("*/*/k", &["a/"], &[], &["a/", "b/p/", "b/q/"])]
+    #[case::directories("*/*", &["a/"], &["b/p/", "b/q/"], &["a/"])]
+    #[case::expanded("{a,b}/**", &["a/x/"], &[], &["a/x/", "b/"])]
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_ends_in_discovery_names_what_it_found(
+        #[case] pattern: &str,
+        #[case] silent: &[&str],
+        #[case] found: &[&str],
+        #[case] named: &[&str],
+    ) -> Result<()> {
+        let keys = ["a/x/1", "a/x/2", "b/p/1", "b/q/1"];
+        let source = SilentAbout::with_keys(&keys, silent).await?;
+        let mut scanner = S3GlobMatcher::parse(pattern.to_owned(), "/", false)?;
+        scanner.max_parallelism = 2;
+        // `b/` is then too wide to expand, and `a/` isn't.
+        scanner.set_min_prefixes(100);
+        scanner.set_probe_max_keys(1);
+        let ended = std::time::Duration::from_secs(100);
+        let beside = search_until(source, scanner, Some(ended)).await?;
+        check!(beside.is_stopped);
+        check!(beside.keys == found);
+        check!(beside.named == named);
+        Ok(())
+    }
+
+    /// A connection that is lost at the beginning of a step, after the one before
+    /// gave something up, loses nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_reset_after_a_silence_is_only_tried_again() -> Result<()> {
+        let source = SilentAbout::new(&["c/"]).await?;
+        (source.resets.lock()).extend(["a/d/k", "b/d/k"].map(str::to_owned));
+        let beside = search_beside(source, "*/*/k", 0, 100).await?;
+        check!(beside.keys == ["a/d/k", "b/d/k"]);
+        check!(beside.named == ["c/"]);
+        check!(!beside.is_stopped);
+        Ok(())
+    }
+
+    /// Whatever S3 is silent about, each match is listed, or lies under a name.
+    #[tokio::test(start_paused = true)]
+    async fn beside_a_silence_all_is_listed_or_named() -> Result<()> {
+        let keys = ["a/d/k", "a/e/k", "a/k", "b/d/k", "c/d/k", "c/e/f/k"];
+        let quiet = [
+            "",
+            "a/",
+            "b/",
+            "c/",
+            "a/d/",
+            "c/e/",
+            "HEAD a/k",
+            "HEAD b/d/k",
+        ];
+        let patterns = [
+            "**",
+            "*/**",
+            "*/*/k",
+            "{a,b,c}/*/k",
+            "{a,b}/{d,e}/k",
+            "{a,b,c}/*",
+            "a/k",
+        ];
+        for pattern in patterns {
+            let all = SilentAbout::with_keys(&keys, &[]).await?;
+            let all = search_beside(all, pattern, 0, 100).await?;
+            check!(!all.keys.is_empty() && all.named.is_empty(), "{pattern}");
+            for (at, one) in quiet.iter().enumerate() {
+                for other in &quiet[at..] {
+                    for (min_prefixes, max_parallelism) in [(0, 1), (100, 100)] {
+                        let source = SilentAbout::with_keys(&keys, &[one, other]).await?;
+                        let beside =
+                            search_beside(source, pattern, min_prefixes, max_parallelism).await?;
+                        let case =
+                            format!("{pattern} {min_prefixes} {max_parallelism} {one:?} {other:?}");
+                        let is_told = |key: &&String| {
+                            beside.keys.contains(key)
+                                || beside.named.iter().any(|it| key.starts_with(it))
+                        };
+                        let untold: Vec<_> = all.keys.iter().filter(|key| !is_told(key)).collect();
+                        check!(untold == Vec::<&String>::new(), "{case}");
+                        check!(beside.took < 2 * SOON, "{case}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Keep-going forwards every error, and a cancel stops forwarding.
     #[test]
     fn match_sender_keeps_going_until_cancelled() {
@@ -3384,6 +3755,29 @@ mod tests {
         let (keys, errors) = drain_now(&mut rx);
         check!(keys == vec!["between"]);
         check!(errors == vec!["first", "second"]);
+    }
+
+    /// A prefix that holds a line break makes no line of its own.
+    #[tokio::test]
+    async fn what_is_said_of_a_prefix_is_one_line() -> Result<()> {
+        crate::stderr_capture::sink_to_buffer();
+        let control = RunControl::new(crate::run_control::ErrorPolicy::KeepGoing);
+        let prefixes = BTreeSet::from(["a\nb/".to_owned()]);
+        let absent = BTreeSet::from(["a\nb/c\nd".to_owned()]);
+        let token = control.listing_token();
+        let message = missing_prefixes_message(&prefixes, &absent, &BTreeSet::new(), &[], token);
+        check!(
+            message.as_deref()
+                == Some(
+                    "Searched for prefixes do not exist in the bucket:\n  a\u{fffd}b/\n    \
+                     INVALID: c\u{fffd}d"
+                )
+        );
+        let scanner = S3GlobMatcher::parse("*x*/k".to_owned(), "/", false)?;
+        let engine = MockS3Engine::new(vec!["a\nb/k".to_owned()]);
+        scanner.get_objects_keep_going(engine).await?;
+        check!(crate::stderr_capture::sink_contents().contains("in prefixes:\n  a\u{fffd}b/\n"));
+        Ok(())
     }
 
     /// A stopped run's empty prefix check reports no missing prefixes; a

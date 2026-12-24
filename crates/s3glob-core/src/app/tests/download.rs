@@ -1159,10 +1159,11 @@ async fn d_in_the_history_downloads_that_entry() {
     assert_eq!(h.selected_glob().as_deref(), Some("a/*"));
 }
 
-const OUTCOMES: [DownloadOutcome; 4] = [
+const OUTCOMES: [DownloadOutcome; 5] = [
     DownloadOutcome::Saved,
     DownloadOutcome::SomeFailed,
     DownloadOutcome::StoppedAtFailure,
+    DownloadOutcome::NoAnswer,
     DownloadOutcome::Cancelled,
 ];
 
@@ -1195,9 +1196,12 @@ fn must_say(outcome: DownloadOutcome, set: SetOf, lost: bool) -> Vec<&'static st
         (_, SetOf::Marked) => "saved 40 of 42 marked files",
         (DownloadOutcome::Saved, _) => "saved 42 files",
         (DownloadOutcome::SomeFailed, _) => "saved 40 of 42 files",
-        (DownloadOutcome::StoppedAtFailure | DownloadOutcome::Cancelled, _) => {
-            "saved 40 of 42 files"
-        }
+        (
+            DownloadOutcome::StoppedAtFailure
+            | DownloadOutcome::NoAnswer
+            | DownloadOutcome::Cancelled,
+            _,
+        ) => "saved 40 of 42 files",
     }];
     must.extend(match set {
         SetOf::Whole | SetOf::Row | SetOf::Marked => None,
@@ -1209,6 +1213,7 @@ fn must_say(outcome: DownloadOutcome, set: SetOf, lost: bool) -> Vec<&'static st
         DownloadOutcome::Saved => None,
         DownloadOutcome::SomeFailed => Some("2 failed"),
         DownloadOutcome::StoppedAtFailure => Some("--fail-fast"),
+        DownloadOutcome::NoAnswer => Some("no answer for 3.5 min"),
         DownloadOutcome::Cancelled => Some("cancelled"),
     });
     must.extend(lost.then_some("1 lost"));
@@ -1285,7 +1290,9 @@ fn every_download_has_words() {
                     let line = status::marked_state(Some(&entry), &Chars(1), 38);
                     assert_eq!(line, format!("{sign}{saved}"), "{case}");
                     let short = match outcome {
-                        DownloadOutcome::SomeFailed | DownloadOutcome::StoppedAtFailure => true,
+                        DownloadOutcome::SomeFailed
+                        | DownloadOutcome::StoppedAtFailure
+                        | DownloadOutcome::NoAnswer => true,
                         DownloadOutcome::Saved | DownloadOutcome::Cancelled => lost,
                     };
                     let alert = status::entry_tone(Some(&entry)) == Tone::Alert;

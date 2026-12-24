@@ -21,6 +21,10 @@
 //! the limit as throttling does if the answers that do come are late too: then
 //! the server queues what it has no time for.
 //!
+//! The [`Retrier`] also judges when a server that gives no sign of life is given
+//! up. What a sign is, and what follows, is in ARCHITECTURE.md § *How long a
+//! request may take*.
+//!
 //! The SDK's own retries are disabled (see `build_s3_client`) so that
 //! throttling is visible here rather than absorbed inside the SDK.
 
@@ -56,6 +60,19 @@ const OVERLOADED_WAIT: Duration = Duration::from_secs(10);
 
 /// How much each answer counts in the running mean of their waits.
 const NEWEST_WAIT_COUNTS: f64 = 1.0 / 8.0;
+
+/// How long the server may give no sign of life to a request that wants an answer,
+/// before the request is given up and its run ends.
+const QUIET_LIMIT: Duration = Duration::from_secs(210);
+
+/// How long a request itself must have wanted an answer before it is given up for a
+/// silence that its run met before it ([`waiting_since`]): just under one silent
+/// attempt. A lost connection takes less.
+const OWN_WAIT: Duration = Duration::from_secs(55);
+
+/// [`QUIET_LIMIT`] of a server that has too much to do ([`OVERLOADED_WAIT`]). It
+/// can work for minutes on requests that were given up long ago.
+const QUIET_LIMIT_IF_OVERLOADED: Duration = Duration::from_secs(420);
 
 /// Minimum gap between notices that silent requests are sent again, but for
 /// one that says that fewer run at once. Those that fail together do so once a
@@ -176,12 +193,20 @@ fn request_silence<E: std::error::Error + 'static>(
     }
 }
 
+/// What a person is told when [`QUIET_LIMIT`] is over. It says what is known: the
+/// server can be dead, or slow with just these.
+pub const NO_ANSWER: &str = "no answer for 3.5 min";
+const _: () = assert!(QUIET_LIMIT.as_secs() == 210 && QUIET_LIMIT_IF_OVERLOADED.as_secs() >= 210);
+
 /// An S3 request that failed for good.
 #[derive(Debug)]
 pub struct RetryError<E> {
     retries: u32,
     /// Set when the error was retryable and retries ran out.
     exhausted: Option<Class>,
+    /// Since when the server gave no sign, if that was too long, whatever this
+    /// request met with.
+    no_answer: Option<Instant>,
     source: Box<SdkError<E, HttpResponse>>,
 }
 
@@ -190,6 +215,28 @@ impl<E> RetryError<E> {
     /// `Error::source` (see below), so inspect it here.
     pub(crate) fn sdk_error(&self) -> &SdkError<E, HttpResponse> {
         &self.source
+    }
+
+    /// Of a request that [`QUIET_LIMIT`] was over for.
+    #[cfg(test)]
+    pub(crate) fn unanswered() -> Self {
+        RetryError {
+            retries: 0,
+            exhausted: None,
+            no_answer: Some(Instant::now()),
+            source: Box::new(SdkError::dispatch_failure(
+                aws_smithy_runtime_api::client::result::ConnectorError::other(
+                    NO_ANSWER.into(),
+                    None,
+                ),
+            )),
+        }
+    }
+
+    /// Since when the server gave this request no sign, if that was longer than
+    /// [`QUIET_LIMIT`].
+    pub(crate) fn no_answer(&self) -> Option<Instant> {
+        self.no_answer
     }
 
     /// Whether S3 answered, and asking again wouldn't change what it said.
@@ -215,6 +262,9 @@ impl<E: ProvideErrorMetadata + std::error::Error + 'static> RetryError<E> {
     /// message, the status of an answer with no code, or the innermost error of
     /// a request that got no answer to read. [`silence`] has its own words in both.
     pub(crate) fn brief(&self) -> String {
+        if self.no_answer.is_some() {
+            return NO_ANSWER.to_owned();
+        }
         if let Some(silence) = request_silence(&self.source) {
             return format!("{silence}{}", self.after_retries());
         }
@@ -242,6 +292,9 @@ impl<E: ProvideErrorMetadata + std::error::Error + 'static> RetryError<E> {
 
 impl<E: std::error::Error + 'static> fmt::Display for RetryError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.no_answer.is_some() {
+            return f.write_str(NO_ANSWER);
+        }
         match request_silence(&self.source) {
             Some(silence) => write!(f, "{silence}")?,
             None => write!(f, "{}", DisplayErrorContext(&*self.source))?,
@@ -258,6 +311,14 @@ impl<E: std::error::Error + 'static> std::error::Error for RetryError<E> {}
 pub(crate) struct Slot {
     retrier: Retrier,
     permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Slot {
+    /// A piece of the body arrived.
+    pub(crate) fn heard(&self) {
+        let now = Instant::now();
+        self.retrier.inner.state.lock().unwrap().life.sign(now);
+    }
 }
 
 impl Drop for Slot {
@@ -307,6 +368,90 @@ struct State {
     throttled_requests: usize,
     throttled_responses: usize,
     lowest_limit: usize,
+    life: Life,
+}
+
+impl State {
+    /// Whether the answers have lately been late, as of a server that queues
+    /// more than it has time for.
+    fn is_overloaded(&self) -> bool {
+        self.wait > OVERLOADED_WAIT.as_secs_f64()
+    }
+}
+
+/// What is known of the server's life, for all requests together.
+struct Life {
+    /// Its last sign: the beginning of an answer, or a piece of a body.
+    heard: Option<Instant>,
+    /// When the first attempt was sent that has had no answer since that sign.
+    /// The time in which nothing was asked, or S3 said to wait, is not in it.
+    unanswered: Option<Instant>,
+}
+
+/// What one request keeps of the server's life.
+struct Wait {
+    /// When it began to want an answer, or its run did ([`waiting_since`]). It is
+    /// not given up for a silence that is older.
+    wanted: Instant,
+    /// When it began itself.
+    began: Instant,
+    /// The last sign that a retry was charged for, or when it was first sent.
+    charged: Option<Instant>,
+}
+
+/// What an attempt that got no answer costs its request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unanswered {
+    /// A retry.
+    Counts,
+    /// Nothing: the server was quiet for everyone since the last one it paid for.
+    IsFree,
+    /// All that it has: the server was quiet for too long, since then.
+    NoAnswer(Instant),
+}
+
+tokio::task_local! {
+    static WAITING_SINCE: Option<Instant>;
+}
+
+/// `task`, whose requests count as wanting an answer `since` then: its run was
+/// waiting already. Any sign of life makes that void, as for all requests.
+pub(crate) fn waiting_since<F: Future>(
+    since: Option<Instant>,
+    task: F,
+) -> impl Future<Output = F::Output> {
+    WAITING_SINCE.scope(since, task)
+}
+
+impl Life {
+    fn sign(&mut self, now: Instant) {
+        self.heard = Some(now);
+        self.unanswered = None;
+    }
+
+    /// The one judge of a silence, at the end of an attempt that was sent at
+    /// `sent` and got no answer.
+    fn judge(&mut self, wait: &mut Wait, sent: Instant, limit: Duration) -> Unanswered {
+        let Some(heard) = self.heard else {
+            return Unanswered::Counts;
+        };
+        let unanswered = *self.unanswered.get_or_insert(sent.max(heard));
+        let since = unanswered.max(wait.wanted);
+        if since.elapsed() >= limit && wait.began.elapsed() >= OWN_WAIT {
+            return Unanswered::NoAnswer(since);
+        }
+        if heard > wait.charged.unwrap_or(sent) {
+            wait.charged = Some(heard);
+            return Unanswered::Counts;
+        }
+        wait.charged.get_or_insert(sent);
+        // Of a silence that is older than the request nobody knows whether it
+        // will end.
+        match heard.elapsed() < limit {
+            true => Unanswered::IsFree,
+            false => Unanswered::Counts,
+        }
+    }
 }
 
 /// What a decrease of the limit found in flight, and the new limit.
@@ -368,6 +513,10 @@ impl Retrier {
                     throttled_requests: 0,
                     throttled_responses: 0,
                     lowest_limit: ceiling,
+                    life: Life {
+                        heard: None,
+                        unanswered: None,
+                    },
                 }),
             }),
         }
@@ -415,9 +564,17 @@ impl Retrier {
         E: ProvideErrorMetadata + std::error::Error + 'static,
     {
         let mut retries = 0;
+        // Those after an attempt that was the server's failure.
+        let mut free = 0;
         let mut silences = 0;
         let mut throttled = false;
         let mut began = None;
+        let now = Instant::now();
+        let mut wait = Wait {
+            wanted: (WAITING_SINCE.try_with(|since| *since).ok().flatten()).unwrap_or(now),
+            began: now,
+            charged: None,
+        };
         loop {
             // Read before waiting for a slot: a decrease that lands while
             // this request is queued must not count as "before" it.
@@ -430,7 +587,8 @@ impl Retrier {
             let began = *began.get_or_insert_with(Instant::now);
             let sent = Instant::now();
             let result = op().await;
-            if answered(&result) {
+            let is_answered = answered(&result);
+            if is_answered {
                 self.on_answer(sent.elapsed());
             }
             let err = match result {
@@ -447,6 +605,7 @@ impl Retrier {
                     return Err(RetryError {
                         retries,
                         exhausted: None,
+                        no_answer: None,
                         source: Box::new(err),
                     });
                 }
@@ -465,10 +624,36 @@ impl Retrier {
                 }
                 Class::Transient => backoff(TRANSIENT_BASE, retries, self.inner.max_backoff),
             };
-            let left = self.inner.max_retries.saturating_sub(retries);
+            let unanswered = match class {
+                Class::Transient if !is_answered => {
+                    let mut state = self.inner.state.lock().unwrap();
+                    let limit = match state.is_overloaded() {
+                        true => QUIET_LIMIT_IF_OVERLOADED,
+                        false => QUIET_LIMIT,
+                    };
+                    state.life.judge(&mut wait, sent, limit)
+                }
+                Class::Transient | Class::Throttling { retry_after: _ } | Class::Fatal => {
+                    Unanswered::Counts
+                }
+            };
+            let left = self.inner.max_retries.saturating_sub(retries - free);
+            let (is_free, left) = match unanswered {
+                Unanswered::Counts => (false, left),
+                Unanswered::IsFree => (self.inner.max_retries > 0, left),
+                Unanswered::NoAnswer(since) => {
+                    return Err(RetryError {
+                        retries,
+                        exhausted: Some(class),
+                        no_answer: Some(since),
+                        source: Box::new(err),
+                    });
+                }
+            };
             let silence = request_silence(&err).filter(|it| matches!(it, Silence::Whole { .. }));
             let lowered = silence.as_ref().and_then(|_| self.on_silence(sent_under));
             let left = match silence {
+                _ if is_free => left.max(1),
                 Some(_) => left.min(SILENT_RETRIES.saturating_sub(silences)),
                 None => left,
             };
@@ -478,26 +663,29 @@ impl Retrier {
                 return Err(RetryError {
                     retries,
                     exhausted: Some(class),
+                    no_answer: None,
                     source: Box::new(err),
                 });
             }
             if let Some(silence) = silence {
-                silences += 1;
+                silences += u32::from(!is_free);
                 if lowered.is_some() || self.silence_notice_is_due() {
-                    let of = silences + left - 1;
+                    let count = match is_free {
+                        true => String::new(),
+                        false => format!(" ({silences} of {})", silences + left - 1),
+                    };
                     let fewer = match lowered {
                         Some(Lowered { in_flight: _, to }) => {
                             format!(", with at most {to} requests at once")
                         }
                         None => String::new(),
                     };
-                    progress::get().error(format_args!(
-                        "{silence}; trying again ({silences} of {of}){fewer}"
-                    ));
+                    progress::get().error(format_args!("{silence}; trying again{count}{fewer}"));
                 }
             }
             retries += 1;
-            debug!(?class, retries, ?delay, code = ?err.code(), "retrying S3 request");
+            free += u32::from(is_free);
+            debug!(?class, retries, is_free, ?delay, code = ?err.code(), "retrying S3 request");
             tokio::time::sleep(delay).await;
         }
     }
@@ -594,7 +782,7 @@ impl Retrier {
     fn on_silence(&self, generation: u64) -> Option<Lowered> {
         let mut state = self.inner.state.lock().unwrap();
         // Its own slot is released, so none in flight is a lone request.
-        if state.in_flight == 0 || state.wait <= OVERLOADED_WAIT.as_secs_f64() {
+        if state.in_flight == 0 || !state.is_overloaded() {
             return None;
         }
         let lowered = self.lower(&mut state, generation)?;
@@ -605,6 +793,7 @@ impl Retrier {
     /// An answer began, `wait` after its request was sent.
     fn on_answer(&self, wait: Duration) {
         let mut state = self.inner.state.lock().unwrap();
+        state.life.sign(Instant::now());
         state.wait += (wait.as_secs_f64() - state.wait) * NEWEST_WAIT_COUNTS;
     }
 
@@ -643,6 +832,36 @@ impl Retrier {
             None
         }
     }
+}
+
+/// An attempt that a server takes and never answers.
+#[cfg(test)]
+#[expect(
+    clippy::result_large_err,
+    reason = "the SDK's own error, as `send` takes it"
+)]
+pub(crate) async fn silent_attempt<T, E>() -> Result<T, SdkError<E, HttpResponse>> {
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    Err(SdkError::dispatch_failure(silent_connection()))
+}
+
+/// An attempt whose connection is lost at once.
+#[cfg(test)]
+#[expect(
+    clippy::result_large_err,
+    reason = "the SDK's own error, as `send` takes it"
+)]
+pub(crate) async fn reset_attempt<T, E>() -> Result<T, SdkError<E, HttpResponse>> {
+    Err(SdkError::dispatch_failure(
+        aws_smithy_runtime_api::client::result::ConnectorError::io("reset".into()),
+    ))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn silent_connection() -> aws_smithy_runtime_api::client::result::ConnectorError {
+    aws_smithy_runtime_api::client::result::ConnectorError::timeout(
+        "HTTP read timeout occurred after 60s".into(),
+    )
 }
 
 #[cfg(test)]
@@ -712,6 +931,7 @@ mod tests {
             let error = RetryError {
                 retries: 3,
                 exhausted,
+                no_answer: None,
                 source: Box::new(source),
             };
             check!(error.to_string().contains(&error.after_retries()));
@@ -971,7 +1191,7 @@ mod tests {
     #[case::silent(10, &[Silent], 4, &["1 of 3", "2 of 3", "3 of 3"])]
     #[case::fewer_are_allowed(2, &[Silent], 3, &["1 of 2", "2 of 2"])]
     #[case::none_is_allowed(0, &[Silent], 1, &[])]
-    #[case::fewer_are_left(4, &[CutShort, CutShort, Silent], 5, &["1 of 2", "2 of 2"])]
+    #[case::fewer_are_left(4, &[NotConnected, NotConnected, Silent], 5, &["1 of 2", "2 of 2"])]
     #[case::cut_short(5, &[CutShort], 6, &[])]
     #[case::not_connected(5, &[NotConnected], 6, &[])]
     #[case::a_server_error(5, &[ServerError], 6, &[])]
@@ -1065,10 +1285,174 @@ mod tests {
         let all = futures::future::join_all((0..8).map(|_| one())).await;
         check!(all.iter().all(Result::is_ok));
         check!(most.get() == at_once);
-        let said = format!("the server did not answer within 60s; trying again (1 of 3){fewer}\n");
+        let said = format!("the server did not answer within 60s; trying again{fewer}\n");
         check!(crate::stderr_capture::sink_contents() == said);
         // S3 throttled nothing.
         check!(r.summary() == None);
+    }
+
+    /// What a download of `requests` files, 500 at once, meets with from a server
+    /// that answers in a second, but fails each attempt that ends within `down`,
+    /// in turn as `fails` says. The first that got no answer for too long ends it,
+    /// as it ends a run.
+    async fn while_down(
+        r: &Retrier,
+        requests: usize,
+        down: std::ops::Range<Duration>,
+        fails: &[Fails],
+    ) -> (usize, Vec<RetryError<ListObjectsV2Error>>) {
+        use futures::StreamExt as _;
+        let began = Instant::now();
+        let failed = Cell::new(0);
+        let attempt = || async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if !down.contains(&began.elapsed()) {
+                return Ok(());
+            }
+            let fails = fails[failed.replace(failed.get() + 1) % fails.len()];
+            let rest = match fails {
+                Silent => 59,
+                CutShort | NotConnected | ServerError => 2,
+            };
+            tokio::time::sleep(Duration::from_secs(rest)).await;
+            Err(fails.error())
+        };
+        let mut all = futures::stream::iter(0..requests)
+            .map(|_| r.send(attempt))
+            .buffer_unordered(500);
+        let (mut saved, mut errors) = (0, Vec::new());
+        while let Some(result) = all.next().await {
+            match result {
+                Ok(()) => saved += 1,
+                Err(e) => {
+                    let is_end = e.no_answer().is_some();
+                    errors.push(e);
+                    if is_end {
+                        break;
+                    }
+                }
+            }
+        }
+        (saved, errors)
+    }
+
+    #[rstest]
+    #[case::silent(&[Silent])]
+    #[case::unreachable(&[NotConnected])]
+    #[case::both(&[Silent, NotConnected])]
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_dies_halfway_ends_all_at_once(#[case] fails: &[Fails]) {
+        crate::stderr_capture::sink_to_buffer();
+        let r = Retrier::new(10_000, 10, Duration::from_secs(20));
+        let began = Instant::now();
+        let died = Duration::from_millis(5500);
+        let (saved, errors) = while_down(&r, 5000, died..Duration::MAX, fails).await;
+        check!(saved == 2500);
+        check!(errors.len() == 1);
+        check!(errors[0].no_answer().is_some());
+        let last_answer = Duration::from_secs(5);
+        let took = began.elapsed() - last_answer;
+        check!(took >= QUIET_LIMIT);
+        check!(took < Duration::from_secs(300));
+
+        // What is asked next has its own retries, and then its own error.
+        let next = r
+            .send(|| async { Err::<(), _>(NotConnected.error()) })
+            .await;
+        let next = next.unwrap_err();
+        check!(next.no_answer().is_none());
+        check!(next.retries == 10);
+        check!(r.send(|| async { Ok::<_, Failure>(()) }).await.is_ok());
+    }
+
+    #[rstest]
+    #[case::silent(&[Silent])]
+    #[case::unreachable(&[NotConnected])]
+    #[case::both(&[Silent, NotConnected])]
+    #[tokio::test(start_paused = true)]
+    async fn two_minutes_without_a_network_lose_nothing(#[case] fails: &[Fails]) {
+        crate::stderr_capture::sink_to_buffer();
+        let r = Retrier::new(10_000, 10, Duration::from_secs(20));
+        let down = Duration::from_millis(5500)..Duration::from_millis(125_500);
+        let (saved, errors) = while_down(&r, 5000, down, fails).await;
+        check!(saved == 5000);
+        check!(errors.is_empty());
+    }
+
+    /// While others are answered, or a body still comes, a request that isn't
+    /// answered has only its own retries, and nothing else ends with it.
+    #[rstest]
+    #[case::others_are_answered(true)]
+    #[case::a_body_still_comes(false)]
+    #[tokio::test(start_paused = true)]
+    async fn a_sign_of_life_keeps_a_server_alive(#[case] by_answers: bool) {
+        crate::stderr_capture::sink_to_buffer();
+        let r = Retrier::new(100, 10, Duration::from_secs(20));
+        let answer = || async { Ok::<_, Failure>(()) };
+        let (_, slot) = r.send_holding(answer).await.unwrap();
+        let signs = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(50)).await;
+                match by_answers {
+                    true => r.send(answer).await.unwrap(),
+                    false => slot.heard(),
+                }
+            }
+        };
+        let silent = r.send(|| async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Err::<(), _>(Silent.error())
+        });
+        let failed = tokio::select! {
+            failed = silent => failed.unwrap_err(),
+            () = signs => unreachable!(),
+        };
+        check!(failed.no_answer().is_none());
+        check!(failed.retries == SILENT_RETRIES);
+    }
+
+    /// A server that is late with everything can first work off what was given up:
+    /// here it says nothing for five minutes.
+    #[rstest]
+    #[case::overloaded(40, true)]
+    #[case::quick(1, false)]
+    #[tokio::test(start_paused = true)]
+    async fn an_overloaded_server_has_longer(#[case] answered_after: u64, #[case] is_saved: bool) {
+        crate::stderr_capture::sink_to_buffer();
+        let r = Retrier::new(100, 10, Duration::from_secs(20));
+        for _ in 0..8 {
+            let answer = r.send(|| async {
+                tokio::time::sleep(Duration::from_secs(answered_after)).await;
+                Ok::<_, Failure>(())
+            });
+            check!(answer.await.is_ok());
+        }
+        let quiet = Instant::now();
+        let one = || {
+            r.send(|| async {
+                if quiet.elapsed() > Duration::from_secs(300) {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Err(Silent.error())
+            })
+        };
+        let (a, b) = tokio::join!(one(), one());
+        check!([a.is_ok(), b.is_ok()] == [is_saved; 2]);
+    }
+
+    /// The time in which nobody asked says nothing of the server.
+    #[tokio::test(start_paused = true)]
+    async fn the_time_before_a_request_is_no_silence() {
+        let r = Retrier::new(100, 2, Duration::from_secs(20));
+        check!(r.send(|| async { Ok::<_, Failure>(()) }).await.is_ok());
+        tokio::time::sleep(QUIET_LIMIT * 2).await;
+        let failed = r
+            .send(|| async { Err::<(), _>(NotConnected.error()) })
+            .await;
+        let failed = failed.unwrap_err();
+        check!(failed.no_answer().is_none());
+        check!(failed.retries == 2);
     }
 
     /// Those that waited for a slot when the limit fell are sent under the new
@@ -1097,6 +1481,163 @@ mod tests {
                 .is_err()
         );
         check!(r.inner.state.lock().unwrap().lowest_limit == 2);
+    }
+
+    /// S3 said to wait for longer than a silence may last, and the first
+    /// connection after that is lost.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_as_s3_asked_is_no_silence() {
+        crate::stderr_capture::sink_to_buffer();
+        let r = Retrier::new(100, 10, Duration::from_secs(20));
+        let one = |_| {
+            let sent = Cell::new(0);
+            let r = &r;
+            async move {
+                r.send(|| {
+                    sent.set(sent.get() + 1);
+                    std::future::ready(match sent.get() {
+                        1 => Err(service_error(503, Some("SlowDown"), Some("240000"))),
+                        2 => Err(NotConnected.error()),
+                        _ => Ok(()),
+                    })
+                })
+                .await
+            }
+        };
+        let all = futures::future::join_all((0..50).map(one)).await;
+        check!(all.iter().filter(|it| it.is_err()).count() == 0);
+    }
+
+    /// A silence is not that of what begins after it, though it ends the rest:
+    /// neither once all that waited is cancelled, nor while it still waits.
+    #[rstest]
+    #[case::cancelled(215, 216)]
+    #[case::still_waiting(300, 230)]
+    #[tokio::test(start_paused = true)]
+    async fn what_begins_after_a_silence_starts_anew(#[case] cancelled: u64, #[case] begins: u64) {
+        crate::stderr_capture::sink_to_buffer();
+        let r = Retrier::new(100, 10, Duration::from_secs(20));
+        check!(r.send(|| async { Ok::<_, Failure>(()) }).await.is_ok());
+        let old = async {
+            let all = futures::future::join_all(
+                (0..2).map(|_| r.send(silent_attempt::<(), ListObjectsV2Error>)),
+            );
+            tokio::time::timeout(Duration::from_secs(cancelled), all).await
+        };
+        let new = async {
+            tokio::time::sleep(Duration::from_secs(begins)).await;
+            let sent = Cell::new(0);
+            r.send(|| {
+                sent.set(sent.get() + 1);
+                let first = sent.get() == 1;
+                async move {
+                    // Still on its way when the old ones are given up.
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    match first {
+                        true => Err(NotConnected.error()),
+                        false => Ok(()),
+                    }
+                }
+            })
+            .await
+        };
+        let (_, new) = tokio::join!(old, new);
+        check!(new.is_ok());
+    }
+
+    /// A request that takes over a time without a sign isn't given up for a lost
+    /// connection alone. Nor is one whose time an answer made void, when another
+    /// run then met silence.
+    #[rstest]
+    #[case::no_sign_since(false)]
+    #[case::another_silence_since(true)]
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_connection_is_no_silence_taken_over(#[case] is_answered: bool) {
+        crate::stderr_capture::sink_to_buffer();
+        let r = Retrier::new(100, 10, Duration::from_secs(20));
+        let answer = || r.send(|| async { Ok::<_, Failure>(()) });
+        check!(answer().await.is_ok());
+        let silent = || r.send(silent_attempt::<(), ListObjectsV2Error>);
+        let since = silent().await.unwrap_err().no_answer();
+        check!(since.is_some());
+        if is_answered {
+            check!(answer().await.is_ok());
+            let again = silent().await.unwrap_err().no_answer();
+            check!(again > since);
+        }
+        let sent = Cell::new(0);
+        let next = r.send(|| {
+            sent.set(sent.get() + 1);
+            let is_first = sent.get() == 1;
+            async move {
+                match is_first {
+                    true => reset_attempt::<(), ListObjectsV2Error>().await,
+                    false => Ok(()),
+                }
+            }
+        });
+        check!(waiting_since(since, next).await.is_ok());
+        check!(sent.get() == 2);
+    }
+
+    /// One request that can't be served gives up as it would alone, whatever
+    /// else the server does.
+    #[rstest]
+    #[case(100)]
+    #[case(5000)]
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_comes_gives_no_endless_retries(#[case] piece_every_ms: u64) {
+        crate::stderr_capture::sink_to_buffer();
+        let r = Retrier::new(100, 10, Duration::from_secs(20));
+        let (_, slot) = r
+            .send_holding(|| async { Ok::<_, Failure>(()) })
+            .await
+            .unwrap();
+        let body = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(piece_every_ms)).await;
+                slot.heard();
+            }
+        };
+        let sent = Cell::new(0);
+        let bad = r.send(|| {
+            sent.set(sent.get() + 1);
+            async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Err::<(), _>(NotConnected.error())
+            }
+        });
+        let failed = tokio::select! {
+            failed = bad => failed.unwrap_err(),
+            () = body => unreachable!(),
+        };
+        check!(failed.no_answer().is_none());
+        // Ten are charged, and some of the first fall between two pieces.
+        let sent = sent.get();
+        check!(sent < 40);
+    }
+
+    /// The server is dead before the first request of a download, and answered a
+    /// search before that.
+    #[rstest]
+    #[case::silent(5, Silent)]
+    #[case::unreachable(5, NotConnected)]
+    #[case::silent_long_after(3600, Silent)]
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_died_before_the_download_ends_it(
+        #[case] idle: u64,
+        #[case] fails: Fails,
+    ) {
+        crate::stderr_capture::sink_to_buffer();
+        let r = Retrier::new(100, 10, Duration::from_secs(20));
+        check!(r.send(|| async { Ok::<_, Failure>(()) }).await.is_ok());
+        tokio::time::sleep(Duration::from_secs(idle)).await;
+        let began = Instant::now();
+        let (saved, errors) = while_down(&r, 5000, Duration::ZERO..Duration::MAX, &[fails]).await;
+        check!(saved == 0);
+        check!(errors.len() == 1);
+        check!(errors[0].no_answer().is_some());
+        check!(began.elapsed() < Duration::from_secs(300));
     }
 
     #[tokio::test]

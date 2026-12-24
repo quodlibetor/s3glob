@@ -24,6 +24,7 @@ use super::look;
 use super::marks::MarkRefusal;
 use super::sheet::{self, PlannedSet, set_words};
 use super::state::{App, LimitShown, Over};
+use crate::retry::NO_ANSWER;
 use crate::session::history::RanAt;
 use crate::session::{Ended, HistoryEntry, ListedAt, Partial, RunState};
 
@@ -329,6 +330,7 @@ pub fn marked_state(download: Option<&EntryDownload>, fit: &dyn Fit, width: usiz
                 DownloadOutcome::Saved => plural(*files, "file"),
                 DownloadOutcome::SomeFailed
                 | DownloadOutcome::StoppedAtFailure
+                | DownloadOutcome::NoAnswer
                 | DownloadOutcome::Cancelled => files_of(*files, *total, false, ""),
             };
             format!("{}saved {saved}", end_mark(end))
@@ -403,6 +405,7 @@ fn end_mark(end: &DownloadEnd) -> &'static str {
         | (
             DownloadOutcome::SomeFailed
             | DownloadOutcome::StoppedAtFailure
+            | DownloadOutcome::NoAnswer
             | DownloadOutcome::Cancelled,
             _,
         ) => "! ",
@@ -549,6 +552,7 @@ fn download_words(download: &EntryDownload, fit: &dyn Fit, width: usize) -> Stri
                 (
                     DownloadOutcome::SomeFailed
                     | DownloadOutcome::StoppedAtFailure
+                    | DownloadOutcome::NoAnswer
                     | DownloadOutcome::Cancelled,
                     _,
                 ) => format!("saved {}", files_of(*files, *total, false, kind)),
@@ -568,6 +572,9 @@ fn download_words(download: &EntryDownload, fit: &dyn Fit, width: usize) -> Stri
                 DownloadOutcome::SomeFailed => {}
                 DownloadOutcome::StoppedAtFailure => {
                     parts.push(Part::Message("--fail-fast".to_owned(), error()));
+                }
+                DownloadOutcome::NoAnswer => {
+                    parts.push(Part::Message(NO_ANSWER.to_owned(), error()));
                 }
                 DownloadOutcome::Cancelled => parts.push(Part::Fixed("cancelled".to_owned())),
             }

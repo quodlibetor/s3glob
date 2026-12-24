@@ -51,15 +51,22 @@ pub(crate) fn write(text: &str) {
 /// as a bucket's name out of the query log, which must not command the terminal:
 /// a control character in it is marked, as a screen's drawing marks one.
 pub fn write_line(line: impl std::fmt::Display) {
-    let marked = |c: char| {
-        if c.is_control() && c != '\n' && c != '\t' {
-            char::REPLACEMENT_CHARACTER
-        } else {
-            c
-        }
+    write(&(marked(line, |c| c != '\n' && c != '\t') + "\n"));
+}
+
+/// `text` with each control character in it marked, line breaks too. For words
+/// that quote a key: S3 lets it hold any, and a line of its own could say
+/// anything.
+pub fn one_line(text: impl std::fmt::Display) -> String {
+    marked(text, |_| true)
+}
+
+fn marked(text: impl std::fmt::Display, is_refused: impl Fn(char) -> bool) -> String {
+    let mark = |c: char| match c.is_control() && is_refused(c) {
+        true => char::REPLACEMENT_CHARACTER,
+        false => c,
     };
-    let line: String = line.to_string().chars().map(marked).collect();
-    write(&(line + "\n"));
+    text.to_string().chars().map(mark).collect()
 }
 
 /// Hold a panic's message, already formatted, if a capture is active.
