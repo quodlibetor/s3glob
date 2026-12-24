@@ -28,7 +28,7 @@ serde_json = "1.0"
 tokio = { version = "1.55", features = ["full"] }
 tracing = "0.1"
 tokio-util = { version = "0.7", features = ["rt", "codec"] }
-parking_lot = "0.12"
+parking_lot = "0.13"
 bytes = "1"
 assert_fs = { version = "1.1.4", features = ["color"] }
 assert2 = "0.4"
