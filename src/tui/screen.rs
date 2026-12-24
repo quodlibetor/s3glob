@@ -99,8 +99,7 @@ impl<S: PageSource> Screen<S> {
     }
 
     /// Wait for the next input. A stop comes first: it must not wait behind
-    /// a stream of keys, and `stops` must see that the input has ended
-    /// before `events` reads it. The terminal comes next, so typing stays
+    /// a stream of keys. The terminal comes next, so typing stays
     /// responsive under a stream of matches. Every arm is cancel-safe.
     pub(crate) async fn next_input<E, T>(&mut self, events: &mut E, stops: &mut T) -> Input
     where

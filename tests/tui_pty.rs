@@ -450,7 +450,7 @@ fn input_that_ends_ends_the_tui_while_its_terminal_lives() {
     let mut terminal = Pty::open();
     let mut input = Pty::open();
     let mut tui = Tui::start(&mut terminal, Some(&mut input));
-    // Until crossterm waits for a key, and the loop for its clock.
+    // Until the reader waits for a key, and the loop for its clock.
     thread::sleep(Duration::from_millis(200));
     drop(input);
     let status = tui.end(Some(&mut terminal), Duration::from_secs(3));
@@ -474,12 +474,39 @@ fn a_terminal_that_closes_ends_the_tui_without_a_panic() {
     }
     drop(terminal);
     let status = tui.end(None, DEADLINE);
-    // Rarely, the terminal closes between the check for that and
-    // crossterm's read, which then never returns: the clock ends it.
-    assert!(
-        status.code() == Some(1) || status.signal() == Some(Signal::ALARM.as_raw()),
-        "{status:?}"
-    );
+    // Not by the clock, though crossterm's read never returns: the TUI's own
+    // thread reads nothing.
+    assert_eq!(status.code(), Some(1), "{status:?}");
+}
+
+/// From the restore on, what is typed is the shell's, however long the TUI
+/// still takes to end. Here it waits for a query log that never answers.
+#[test]
+fn a_tui_that_is_slow_to_end_leaves_the_keys_to_the_shell() {
+    let home = TempDir::new().unwrap();
+    let state = state_in(home.path());
+    std::fs::create_dir_all(&state).unwrap();
+    // Opening it waits for somebody who writes to it.
+    let log = std::process::Command::new("mkfifo")
+        .arg(state.join("queries.jsonl"))
+        .status();
+    assert!(log.unwrap().success());
+    with_bucket(|endpoint| {
+        let mut terminal = Pty::open();
+        let mut tui = Tui::at_home(&mut terminal, home.path(), endpoint, &["bucket"]);
+        terminal.master.write_all(b"\x03").unwrap();
+        tui.read_until(&mut terminal, "\x1b[?1049l");
+        // A line now and then: the first may still go to a look for keys that
+        // had begun.
+        let (mut typed, mut left) = (0, 0);
+        while tui.child.try_wait().unwrap().is_none() {
+            terminal.master.write_all(b"ls\n").unwrap();
+            typed += 1;
+            thread::sleep(Duration::from_millis(20));
+            left = left.max(rustix::io::ioctl_fionread(&terminal.slave).unwrap() / 3);
+        }
+        assert!(left >= 3, "{left} of {typed} lines are left");
+    });
 }
 
 /// crossterm reads the ended input for ever there too, on the TUI's own

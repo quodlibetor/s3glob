@@ -92,10 +92,6 @@ ratatui = { version = "0.30.2", default-features = false, features = ["crossterm
 # taken. No default features: its `TerminalGuard` installs a panic hook of
 # its own.
 tui-panel-select = { version = "=0.2.0", default-features = false }
-# Only to turn on `event-stream` for the crossterm ratatui uses: the code
-# uses `ratatui::crossterm`. A version that drifts from ratatui's leaves
-# `ratatui::crossterm::event::EventStream` undefined, a compile error.
-crossterm = { version = "0.29", default-features = false, features = ["event-stream"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]

@@ -10,7 +10,7 @@ terminal: "terminal\n(raw mode, alternate screen)" {shape: rectangle}
 loop: "tui::run\nthe event loop on main's block_on thread;\nTerminalGuard; panic hook (TUI thread only)" {
   select: "Screen::next_input: 1, 2, then\nDriver::poll_input: 3 to 7,\nthe first that is ready" {
     i1: "1. Stops: a stop signal, or the\nterminal's input ended"
-    i2: "2. EventStream (keys, mouse, resize)"
+    i2: "2. the terminal, through tui::reader::Reader\n(keys, mouse, resize)"
     i3: "3. debounce deadline"
     i4: "4. finishing: finish() of\nsuperseded and ended queries;\npast queries, once they are read"
     i5: "5. progress clock, 100 ms,\nwhile a download is live"

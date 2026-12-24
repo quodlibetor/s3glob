@@ -70,11 +70,10 @@ mod sources {
     impl Stops {
         /// Take over the stop signals, and watch the terminal's input.
         ///
-        /// The TUI's thread may never read a signal here: crossterm can read
-        /// the input of a closed terminal for ever, a stopped terminal blocks a
-        /// draw, and so does a clipboard program that never reads. Then the
-        /// clock and the second signal of [`StopSignals`] end the process, and
-        /// a closed terminal leaves nobody to send that second one.
+        /// The TUI's thread may never read a signal here: a stopped terminal
+        /// blocks a draw, and so does a clipboard program that never reads. Then
+        /// the clock and the second signal of [`StopSignals`] end the process,
+        /// and a closed terminal leaves nobody to send that second one.
         ///
         /// Until [`Self::entered`], and from [`Self::entering`] on, SIGHUP ends the process at once: when
         /// the terminal closes under crossterm's keyboard query, the query
@@ -99,8 +98,8 @@ mod sources {
             self.entering.store(true, Ordering::SeqCst);
         }
 
-        /// Drop what was typed and that nobody has read. An error is that the
-        /// terminal has closed, which this yields.
+        /// Drop what was typed and that nobody has read, while no `Reader` runs.
+        /// An error is that the terminal has closed, which this yields.
         pub(crate) fn drop_unread(&self) {
             let _ = tcflush(&self.input, QueueSelector::IFlush);
         }
@@ -118,9 +117,8 @@ mod sources {
             if let Poll::Ready(signal) = self.signals.poll_next(cx) {
                 return Poll::Ready(Some(Stop::Signal(signal)));
             }
-            // The clock only wakes this. The check is made on every poll,
-            // because crossterm's stream, polled after this one on the same
-            // thread, never returns if it reads an input that has ended.
+            // The clock only wakes this: the reader says nothing of an input
+            // that has ended, and reads it again and again.
             while self.check.poll_tick(cx).is_ready() {}
             if has_ended(&self.input) {
                 return Poll::Ready(Some(Stop::InputEnded));
@@ -181,7 +179,13 @@ mod sources {
 
         pub(crate) fn entering(&self) {}
 
-        /// An error is that there is no console, which reading it says.
+        /// Only while no `Reader` runs: one that took an event between the two
+        /// calls would leave the second to wait. An error is that there is no
+        /// console, which reading it says.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the console has no other way to drop its input, and no reader runs"
+        )]
         pub(crate) fn drop_unread(&self) {
             while event::poll(Duration::ZERO).unwrap_or(false) && event::read().is_ok() {}
         }

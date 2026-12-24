@@ -5210,20 +5210,16 @@ dialog, and has a minute. So the attempt stops before the first request that cou
   is over: the SDK runs the helper within the first request, and doesn't say when it has
   ended. Then the screen, or the bucket's own, takes the terminal again, and drops what
   was typed and not read.
-- **The start screen reads the terminal through a reader of its own (`tui::reader`), whose
-  thread has ended before the terminal is lent. No `EventStream` exists until a bucket is
-  open.** An `EventStream`'s thread can't be waited for: it is woken once, a wake that any
-  other `event::poll` can take, and then it reads what is meant for the helper. The reader
-  is blocking work in a run of its own (`spawn::StoppableWork`): it looks for a key for
-  `LOOK_FOR` at a time, and ends when told. What it had read by then is dropped, as keys
-  are while it connects; and so is what lay unread in the terminal. A key typed in the
-  moment after that is the helper's.
+- **The one reader of the terminal (`tui::reader`, *TUI § The event loop*) has ended before the
+  terminal is lent.** `stop_reading` stops it and waits, puts the terminal back, and then drops
+  what lay unread there. What it had read by then is dropped too, as keys are while it connects.
+  A key typed in the moment after that is the helper's.
 - **The wait for the reader is awaited**, so that a signal still ends the app. It is over
   within `LOOK_FOR`, but for one case: crossterm, given the first half of a key, as Alt-O
   is, blocks until there is another key. Then the wait lasts as long, with the screen as
   it was.
-- **The open TUI's `EventStream` starts once the reader has ended**, and gets first what
-  the reader read and the screen didn't take, so no key is lost or changes its place.
+- **The bucket's own screen goes on with the same reader**, so no key typed while it connected is
+  lost or changes its place.
 - An error of the reader's, a panic too, ends the app as a read error does.
 - **A helper that is given up still runs, and still reads.** Nothing stops its process, so
   the terminal can't be taken back: `Flow::Fail` ends the app with the reason, as with an
@@ -5270,7 +5266,7 @@ dialog, and has a minute. So the attempt stops before the first request that cou
 | It refuses nothing that the argument would have listed | `prop_a_denied_lead_is_the_end_of_it`: the engine over a store that denies the lead, for globs of every part; `what_the_argument_lists_opens` | a probe of the lead alone |
 | A refusal loses nothing typed | `a_refusal_keeps_the_text`, its undo and the sign-in included | a box made anew |
 | A helper runs only once it has the terminal, and has it alone | type: the attempt awaits `HelperGate`; `a_helper_waits_for_the_terminal`; `a_program_that_asks_has_the_terminal`, on a real one | what is typed after the program goes to the next screen |
-| The terminal has one reader, which has ended when `stop` returns; and it loses no key | type: `Reader::stop` gives back what wasn't taken; `a_reader_that_was_stopped_reads_no_more`, `a_reader_that_fails_says_so`, over a source of the test's | a stop that doesn't wait; a panic that leaves the screen deaf |
+| The terminal has one reader, which has ended when `stop` returns; and it loses no key | type: `Reader::stop` gives back what wasn't taken; `a_reader_that_was_stopped_reads_no_more`, `a_reader_that_fails_says_so`, over a source of the test's; clippy's `disallowed-methods` on crossterm's `event::read` and `event::poll`, with two `expect`s: `Reader`, and `drop_unread` on Windows | a stop that doesn't wait; a panic that leaves the screen deaf |
 | A click is on what is drawn in its cell, a list that the wheel turned too | `tui::start`'s `layout`, for drawing and the mouse; `a_click_is_on_what_is_drawn_there`, `the_wheel_turns_the_list_under_the_pointer` | a row opened by a press alone |
 | In a window, what is typed, composed, pasted and clicked is the core's, and nothing reaches the box while it connects | `the_box_is_the_apps_text_box`, `what_is_composed_is_what_opens`, by Enter and by a click on Open, `nothing_reaches_the_box_while_a_bucket_is_being_opened`, `a_click_is_on_what_is_under_the_pointer_here` | a box whose `Content` types while it connects; a composition that a click drops |
 | The box's menu goes from the screen with its box's keys, and doesn't open while it connects | `the_boxs_menu_goes_with_its_keys`, `nothing_reaches_the_box_while_a_bucket_is_being_opened` | a closed menu that stays drawn until something else changes |
@@ -5492,18 +5488,8 @@ nothing more, and waits for what is left.
 - **A Ctrl-C typed while the reader is being stopped still ends the app.** `stop_reading` returns
   what was read and not taken, and `leave` looks for `Key::is_ctrl_c` in it. Only one typed between
   the reader's last look and the drop, which follow one another, is lost.
-- **`Reader` is the one type that reads the terminal, for both screens**, and at most one runs. It
-  is stopped, and waited for, while the terminal is lent and between an open bucket and the start
-  screen. From the start screen to the open bucket the same one goes on, so no key is lost or
-  changes its place.
-  - `drop_unread` needs that no reader runs: on Windows it asks whether there is an event and then
-    reads it, and if a reader took it in between, the TUI's own thread would block.
-  - An open bucket can't have an `EventStream` any more. Its thread can't be waited for, and after
-    a way back it could take keys that are meant for a helper of the next sign-in. So crossterm's
-    `event-stream` feature goes.
-  - `LOOK_FOR` becomes 100 ms, since a reader now looks for as long as the TUI runs. A key still
-    wakes it at once; going back and lending wait for it at most that long, but for half a key
-    (*Connecting, and why it fails*).
+- **The reader is stopped between an open bucket and the start screen**, and else only while the
+  terminal is lent (*TUI § The event loop*).
 
 | Rule | Decider |
 | --- | --- |
@@ -5524,28 +5510,24 @@ nothing more, and waits for what is left.
 | A row that doesn't say a setting gets it from where the flags put it, and not from the last bucket | `going_back_fills_the_screen_in`: a delimiter typed, opened, back, then a row that doesn't say one | `Kept` made from `Connected`'s options |
 | The list has the search just run | `the_search_just_run_is_the_first_row`, on a real file | a list read before the log is closed |
 | An end during Leaving ends the app, once | `an_end_while_leaving_ends_the_app`, in each app: every way out of B9, over a download that is held | a signal that is lost, and a start screen after it |
-| At most one thing reads the terminal | clippy's `disallowed-methods` on crossterm's `event::read` and `event::poll`, with two `expect`s: `Reader`, and `drop_unread` on Windows, which is called only while no reader runs. `a_program_that_asks_has_the_terminal`, run after a way back too | an `EventStream` whose thread takes the helper's keys; a drop beside a live reader |
+| At most one thing reads the terminal | *What holds it*, and `a_program_that_asks_has_the_terminal`, run after a way back too | a reader left from the closed bucket, which takes the helper's keys |
 | Back is where it is drawn, and lies over nothing that starts | `a_click_is_on_what_is_drawn_there`; `nothing_that_starts_lies_under_the_button`, for Back under Open and the reverse | a double click on Open that goes back |
 | It is on the screen in every state but under the sheet, at every width that has the bucket's name | `back_is_always_shown`, in each app | settings' words that push it out |
 
 #### Its changes
 
 **To come: *Back from an open bucket***, in this order. Each lands alone, with its own tests, and
-rewrites what the rest of this document says of its part. The first needs nothing else; the other
-two come after the rest of *The options*:
+rewrites what the rest of this document says of its part. Both come after the rest of *The
+options*:
 
-1. **One reader of the terminal.** `Reader` for both screens, and no `EventStream`. Nothing changes
-   for the person. It rewrites every mention of `EventStream`: *A helper that may ask something*, and
-   in *TUI* where the keyboard protocol is asked for (*Line editing*), *Copying*, *The event loop*,
-   *Ending without a key*, *Modules* and the diagram.
-2. **The core, and the TUI over it.** In the core `Driver::close` in place of
+1. **The core, and the TUI over it.** In the core `Driver::close` in place of
    `stop_downloads`, for quitting too; `Kept`, `Opened` and `Start::again`; `pattern_text`;
    `at_stake`, `Question::Leave`, `Target::Back`, `Flow::Back` and Ctrl-O. In the TUI the border's
    Back, the loop that goes round, and Leaving. It adds to the key, query, mouse and question tables of
    *TUI*, and rewrites every mention of `stop_downloads`: *The driver's loop*, *In the GUI*,
    *History across runs*, *A download's lifecycle* with its D11, *Ending without a key*, and row 27
    of the query's table. In the window `page::route` has Ctrl-O do nothing until the next part.
-3. **The window**: the button, the Mac's menu, `Then`, no polling while it ends, and `State::Open`
+2. **The window**: the button, the Mac's menu, `Then`, no polling while it ends, and `State::Open`
    with its `Kept`. It adds a column to *In the GUI § Ending*.
 
 **To come: the rest of *The options***. The line and its five fields are in, with what
@@ -7039,8 +7021,8 @@ terminal delivers it:
 | Home/End | `CSI H` / `CSI F`, `ESC O H`, or `CSI 1~` / `CSI 4~`, all parsed as Home and End | crossterm 0.29 `event/sys/unix/parse.rs` |
 
 **The kitty keyboard protocol is turned on where the terminal has it.**
-`TerminalGuard::enter`, after entering the alternate screen and before
-`EventStream` exists (the stream's reader would take the reply), asks
+`TerminalGuard::enter`, after entering the alternate screen and while no
+`Reader` runs, which would take the reply, asks
 `crossterm::terminal::supports_keyboard_enhancement()`. That sends the
 protocol's query, `CSI ? u`, and a primary device attributes query, and
 reads until the device attributes reply, so a terminal without the
@@ -9702,7 +9684,7 @@ never reads its input blocks the TUI**, Ctrl-C included, when the text is
 larger than the pipe holds (64 KiB on Linux), and it then has to be killed
 from outside. The text is at most what is on screen, so that takes a stuck
 program and very long keys, and is accepted. The crate starts a thread
-that waits for the program to end; it is the crate's own, as `EventStream`'s is crossterm's.
+that waits for the program to end; it is the crate's own.
 
 **Which way it goes.** The crate uses the first of `xclip`, `xsel`,
 `wl-copy`, `pbcopy` and `clip.exe` that fits the machine, starts and takes
@@ -9841,7 +9823,7 @@ of these and `Driver::next_input`, which polls the rest in this order
 
 1. `Stops`: a stop signal, or the terminal's input having ended (*The
    terminal § Ending without a key*);
-2. the terminal: crossterm's `EventStream`;
+2. the terminal, through `Reader`;
 3. the debounce deadline, `Debounce`, only while it is set;
 4. `finishing.next()`, only while it is non-empty, then the past queries, once,
    when the query log has been read (*History § History across runs*);
@@ -9850,26 +9832,48 @@ of these and `Driver::next_input`, which polls the rest in this order
 6. the current query's `next()`, only in `Running`;
 7. a one-second tick, for the age's words and a stale cache size.
 
-A stop comes first: it must not wait behind a stream of keys, and `Stops`
-must see that the input has ended before crossterm's stream reads it. The
+A stop comes first: it must not wait behind a stream of keys. The
 terminal comes next so typing stays responsive under a stream of matches;
 the deadline comes before query events so a long stream can't delay a
 refinement. Every arm is cancel-safe, which a losing arm in a `select!`
 must be: `Stops` keeps what it has not yielded in tokio's signal streams
-and in the terminal; `EventStream::next` is documented so; and a pending
+and in the terminal; `Reader` keeps in its channel what nobody took; and a pending
 `poll_input` leaves everything in the `Driver`, the timers too.
 `QueryHandle::next` is made anew for each poll, and changes the handle's state
 only after its channel's `recv` returns (its doc comment says so, since the
 loop relies on it).
 
-**The TUI spawns nothing.** Every future it drives is polled by this one
+**The TUI spawns only its reader.** Every future it drives is polled by this one
 loop on `main`'s `block_on` thread; the queries' tasks are the session's
 and the downloads' are `download`'s pools', all spawned through
 `crate::spawn`. Nothing on the loop waits, apart from starting the
-clipboard's program for a copy (*The mouse § Copying*): input comes
-from `EventStream`, which runs its own reader thread inside crossterm.
-That thread is crossterm's, outside the crate's spawn rule, which covers
-the crate's own tasks and threads; it ends when the stream is dropped.
+clipboard's program for a copy (*The mouse § Copying*).
+
+**One `Reader` reads the terminal, from the start screen to the end.** It is
+blocking work in a run of its own (`spawn::StoppableWork`): it looks for an
+event for `LOOK_FOR` (100 ms) at a time, which a key ends at once, and sends
+what it read to the loop.
+
+- **It can be waited for.** `Reader::stop` returns once its thread has ended,
+  with what was read and not taken. crossterm's own `EventStream` can't be: its
+  thread is woken once, a wake that any other `event::poll` can take, and
+  could then read what is meant for a program that the terminal is lent to.
+  So nothing here uses it.
+- **It stops only while the terminal is lent** (*The start screen §
+  Connecting, and why it fails*), by `tui::stop_reading`, which has the order:
+  wait for the reader, give the terminal back, then `Stops::drop_unread`. On
+  Windows that one asks whether there is an event and then reads it. A reader
+  that took it in between would leave the TUI's own thread to wait, and so none
+  may run.
+- **The loop's end drops it, before the terminal is restored**, and doesn't
+  wait. From then on what is typed is the shell's, though the downloads and the
+  query log may take up to `STOP_WAIT` to end. Only the look it is at goes on, for up
+  to `LOOK_FOR`. It takes a line whose Enter comes within it, and no less: the
+  terminal is in line mode again by then.
+  `a_tui_that_is_slow_to_end_leaves_the_keys_to_the_shell` types while the log
+  hangs.
+- An error of the terminal's is the last thing it sends, and a panic of its
+  thread reads as one.
 
 **`FuturesUnordered` is on every platform.** `futures-util` moves from
 `[target.'cfg(unix)'.dependencies]` to `[dependencies]`, since `tui` is
@@ -9877,13 +9881,6 @@ not unix-only. CI gains a `windows-latest` job that runs `cargo clippy
 --all-targets -- -D warnings`, so a unix-only dependency used by
 cross-platform code fails CI. A cross `cargo check` from Linux was not
 used: it would need a Windows target and the C dependencies built for it.
-
-`EventStream` needs crossterm's `event-stream` feature, which ratatui
-does not forward. `Cargo.toml` gains a direct `crossterm` dependency at
-the version ratatui uses, with that one feature and no default features,
-only to turn it on; the code keeps using `ratatui::crossterm`. If ratatui
-moves to another crossterm version, the feature lands on a crate the code
-doesn't use and `ratatui::crossterm::event::EventStream` stops compiling.
 
 Tests drive the same `Screen` with the event stream replaced by a
 channel of `Event`s, `Stops` by a channel of `Stop`s and the terminal by
@@ -9964,10 +9961,8 @@ Windows it never yields.
   before the flag it reads is, because a signal's actions run in that order.
 - **The first stop signal bounds what follows it.** Its handler calls
   `alarm(2)`, and a later signal doesn't restart that clock, so
-  a TUI whose thread never gets to act on the signal still ends. A terminal
-  that closes needs this: crossterm can then read the ended input for ever
-  on the TUI's own thread (below), and nobody is left to send a second
-  signal. A clean exit is over in `STOP_WAIT` once the terminal has taken
+  a TUI whose thread never gets to act on the signal still ends, also when its
+  terminal has closed and nobody is left to send a second signal. A clean exit is over in `STOP_WAIT` once the terminal has taken
   the restore's output. A process started with SIGALRM ignored or blocked
   has no such clock.
 - **A second SIGHUP doesn't count.** When a terminal closes, the shell and
@@ -9984,12 +9979,11 @@ Windows it never yields.
   is a terminal, else `/dev/tty`) has hung up, asking for `POLLHUP` by
   name because macOS reports it only then, each time the loop polls it
   and at least once a second. It reads nothing, which would take keys. The
-  check before each read of crossterm's stream matters because that stream
-  also reads on the TUI's own thread, which would then never return. An
-  input that ends between the check and that read, or during `enter`, still
-  gets there. If the controlling terminal closed, its SIGHUP ends that
-  process, by the clock or, during `enter`, at once; if that terminal lives,
-  the process runs until a signal is sent.
+  reader's thread never returns from such a read, but it isn't the TUI's own,
+  and nothing waits for it: the loop ends, and then the process. An input that
+  ends during `enter`, whose query is read on the TUI's own thread, does hold
+  it. If the controlling terminal closed, its SIGHUP ends that process at once;
+  if that terminal lives, the process runs until a signal is sent.
 - **After a terminal closes every write fails**, so `run_on` shows the
   cursor itself and forgets a ratatui `Terminal` that couldn't: its drop
   reports the failure with `eprintln!`, which panics when stderr is that
@@ -10200,12 +10194,13 @@ test `Clock` shared by the cache and the driver.
   - `input_that_ends_ends_the_tui_while_its_terminal_lives`: stdin is
     another pseudo-terminal, which closes.
   - `a_terminal_that_closes_ends_the_tui_without_a_panic`, with the cursor
-    hidden, by exit 1 or, when crossterm wins the race, the clock; and
+    hidden, by exit 1 and not by the clock; and
     `a_terminal_that_closes_under_the_keyboard_query_ends_the_tui`.
   - `one_signal_ends_a_blocked_tui_in_time`: two SIGHUPs, 2 s apart, on a
     stopped terminal, and the clock runs from the first.
   - `a_second_signal_ends_a_tui_that_is_blocked`, on a stopped terminal,
     and a second SIGHUP doesn't.
+  - `a_tui_that_is_slow_to_end_leaves_the_keys_to_the_shell` (*The event loop*).
 - One named test per transition row, as listed in the table; it runs
   its input in the phases its test names. A test that covers a row in
   several phases loops over them, bringing a harness to each phase
@@ -10544,8 +10539,8 @@ In `tui`, `tui` itself owning the terminal, the panic hook and the event loop:
 - `tui::start`: `StartScreen`, the core's `Start` with the terminal's size: its layout,
   its drawing, which part of it a cell is, and `lent`, the wait while a program has the
   terminal.
-- `tui::reader`: `Reader`, which reads the terminal for the start screen, and ends when it
-  is told to.
+- `tui::reader`: `Reader`, the one thing that reads the terminal, for both screens. It ends
+  when it is told to, and can be waited for.
 - `tui::stop`: `Stop` and `Stops`: the core's stop signals and the ended input,
   which end the TUI.
 - `tui::render`: `layout`, the screen's geometry, `shown`, the panes'

@@ -1,9 +1,9 @@
-//! What the start screen reads the terminal through (ARCHITECTURE.md § The
-//! start screen § Connecting, and why it fails).
+//! The one thing that reads the terminal, for the start screen and for an open
+//! bucket (ARCHITECTURE.md § TUI § The event loop).
 //!
-//! crossterm's `EventStream` reads in a thread that can't be waited for, so
-//! nothing says when a program that the terminal is lent to has it alone. A
-//! [`Reader`] has one that has ended once [`Reader::stop`] is over.
+//! crossterm's own `EventStream` reads in a thread that can't be waited for, so
+//! nothing would say when a program that the terminal is lent to has it alone.
+//! A [`Reader`] has one that has ended once [`Reader::stop`] is over.
 
 use std::io;
 use std::pin::Pin;
@@ -16,21 +16,29 @@ use s3glob::spawn::StoppableWork;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 /// How long one look for a key lasts, and so at most the wait for the end of
-/// the thread, unless crossterm waits for the rest of a key.
-const LOOK_FOR: Duration = Duration::from_millis(20);
+/// the thread, unless crossterm waits for the rest of a key. A key ends the look
+/// at once.
+const LOOK_FOR: Duration = Duration::from_millis(100);
 
 /// How many events may lie read in crossterm, which reads as many bytes at once.
 const READ_AT_ONCE: usize = 1024;
 
+/// Dropping it ends the thread too, which then reads nothing after the look it
+/// is at.
 pub(super) struct Reader {
-    work: StoppableWork,
-    /// Closed only by the end of the thread.
+    /// Closed by the end of the thread, or first of all when this is dropped, so
+    /// that the thread can tell that from a stop.
     events: UnboundedReceiver<io::Result<Event>>,
+    work: StoppableWork,
 }
 
 impl Reader {
     /// Must be called inside a tokio runtime, while nothing else reads the
     /// terminal.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one reader: its thread can be waited for"
+    )]
     pub(super) fn start() -> Self {
         Self::over(|wait| {
             Ok(if event::poll(wait)? {
@@ -61,8 +69,12 @@ impl Reader {
                     }
                 }
             }
-            // What was typed until now, and not what will be.
+            // What was typed until now, and not what will be; but nothing for a
+            // reader that was dropped: that is the next program's.
             for _ in 0..READ_AT_ONCE {
+                if read.is_closed() {
+                    return;
+                }
                 let Some(last) = next(Duration::ZERO).transpose() else {
                     return;
                 };
@@ -72,7 +84,7 @@ impl Reader {
                 }
             }
         });
-        Reader { work, events }
+        Reader { events, work }
     }
 
     /// Have the thread end, and wait until it has: from then on nothing of this
@@ -146,6 +158,34 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(looks.load(Ordering::SeqCst), ended_after);
         assert!(reader.stop().await.is_empty());
+    }
+
+    /// Once dropped, it reads nothing after the look it is at.
+    #[tokio::test]
+    async fn a_reader_that_was_dropped_ends_with_its_look() {
+        let looks = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&looks);
+        let (ended, end) = std::sync::mpsc::channel::<()>();
+        let (look, looking) = std::sync::mpsc::channel();
+        let mut looking = Some(looking);
+        let reader = Reader::over(move |_| {
+            let _ends_with_the_thread = &ended;
+            seen.fetch_add(1, Ordering::SeqCst);
+            // The first look lasts until the reader has been dropped.
+            if let Some(looking) = looking.take() {
+                let _: Result<(), _> = looking.recv();
+            }
+            Ok(None)
+        });
+        while looks.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        drop(reader);
+        look.send(()).unwrap();
+        // An error is that the thread has let go of its end.
+        let thread = end.recv_timeout(Duration::from_secs(10));
+        assert_eq!(thread, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+        assert_eq!(looks.load(Ordering::SeqCst), 1);
     }
 
     /// An error, and a panic of the thread, are the last thing read.

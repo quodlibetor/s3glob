@@ -4,8 +4,8 @@
 //! click does and the queries behind it are the shared core's, [`s3glob::app`].
 //! Here [`screen`] turns the terminal's events into the core's inputs, with
 //! [`keys`] for the keys; [`start`] does the same for the screen before there
-//! is a bucket, over a [`reader`] of its own; [`render`] draws its state ([`line_view`] decides
-//! what a text box shows); [`select`] holds the text selected with the mouse
+//! is a bucket; [`reader`] reads the terminal for both; [`render`] draws the core's state
+//! ([`line_view`] decides what a text box shows); [`select`] holds the text selected with the mouse
 //! and [`clipboard`] sends it; [`stop`] says when a signal or the end of the
 //! input must end the TUI; this module owns the terminal and the event loop.
 
@@ -28,11 +28,11 @@ use std::thread::{self, ThreadId};
 
 use anyhow::{Result, anyhow};
 use futures_util::FutureExt as _;
-use futures_util::stream::{self, Stream, StreamExt as _};
+use futures_util::stream::{Stream, StreamExt as _};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::crossterm::event::{
-    DisableMouseCapture, Event, EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    DisableMouseCapture, Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
@@ -69,9 +69,9 @@ pub(crate) enum Opens {
 
 /// Run the TUI until the user quits, a signal stops it or its input ends;
 /// the last two are errors. The terminal is restored on return, on error
-/// and on a panic of this thread. Nothing here spawns: every
-/// future is polled by this loop; the queries' tasks are the session's, and
-/// the downloads' are `crate::download`'s.
+/// and on a panic of this thread. Nothing here spawns but the [`Reader`]:
+/// every future is polled by this loop; the queries' tasks are the session's,
+/// and the downloads' are `crate::download`'s.
 pub(crate) async fn run(
     opens: Opens,
     clipboard: ClipboardEnv,
@@ -87,14 +87,14 @@ pub(crate) async fn run(
         screen: Terminal::new(CrosstermBackend::new(stdout()))?,
         guard: &guard,
     };
-    let (config, typed) = match opens {
-        Opens::Bucket(config) => (config, Vec::new()),
+    let (config, reader) = match opens {
+        Opens::Bucket(config) => (config, Reader::start()),
         Opens::Start(config) => {
             let chosen = choose(&mut held, &mut stops, config, &*clock, &clipboard).await;
             match chosen {
-                Ok(Some((connected, typed))) => {
+                Ok(Some((connected, reader))) => {
                     let clock = Arc::clone(&clock);
-                    (connected.into_config(clock, Keymap::Terminal), typed)
+                    (connected.into_config(clock, Keymap::Terminal), reader)
                 }
                 Ok(None) => return held.leave(Ok(())),
                 Err(e) => return held.leave(Err(e)),
@@ -105,14 +105,13 @@ pub(crate) async fn run(
         screen: terminal,
         guard,
     } = held;
-    let events = stream::iter(typed).chain(EventStream::new());
     let screen = Screen::new(config, clipboard, terminal.size()?);
     let restore = || guard.restore();
     run_on(
         terminal,
         restore,
         screen,
-        events,
+        reader,
         stops,
         &*clock,
         clipboard::copy,
@@ -136,9 +135,9 @@ impl HeldTerminal<'_> {
     }
 }
 
-/// The bucket that answered, and what was typed that the start screen didn't
-/// take.
-type Chosen = (Box<Connected>, Vec<io::Result<Event>>);
+/// The bucket that answered, and the reader, which still has what was typed
+/// that the start screen didn't take.
+type Chosen = (Box<Connected>, Reader);
 
 /// Show the start screen until a bucket answers, or `None` when the person
 /// quits.
@@ -162,22 +161,32 @@ async fn choose(
             StartFlow::Continue | StartFlow::LendTerminal => {}
             StartFlow::Copy(text) => clipboard::copy(&text, clipboard::mode(clipboard, &text)),
             StartFlow::Quit => return Ok(None),
-            StartFlow::Open(connected) => {
-                let typed = stopped(&mut reader, stops).await?;
-                return Ok(Some((connected, typed)));
-            }
+            StartFlow::Open(connected) => return Ok(Some((connected, reader))),
             StartFlow::Fail(words) => return Err(anyhow!(words)),
         }
     }
 }
 
-/// Wait until `reader` has ended, or a stop comes.
-async fn stopped(reader: &mut Reader, stops: &mut Stops) -> io::Result<Vec<io::Result<Event>>> {
-    tokio::select! {
+/// Have nothing read the terminal: wait until `reader` has ended, or a stop
+/// comes, then `give_back` the terminal, then drop what nobody has read. What
+/// the reader read and nobody took is returned.
+///
+/// [`Stops::drop_unread`] comes last because it may read the terminal itself,
+/// and so that it drops what came until the terminal was given back, a drag of
+/// the mouse too.
+async fn stop_reading(
+    reader: &mut Reader,
+    stops: &mut Stops,
+    give_back: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Vec<io::Result<Event>>> {
+    let typed = tokio::select! {
         biased;
-        Some(stop) = stops.next() => Err(io::Error::other(stop)),
-        typed = reader.stop() => Ok(typed),
-    }
+        Some(stop) = stops.next() => return Err(io::Error::other(stop)),
+        typed = reader.stop() => typed,
+    };
+    give_back()?;
+    stops.drop_unread();
+    Ok(typed)
 }
 
 /// Give the terminal to the profile's `credential_process`, which may ask the
@@ -189,18 +198,18 @@ async fn lend(
     screen: &mut StartScreen,
     reader: &mut Reader,
 ) -> Result<StartFlow> {
-    // What was typed until now would be dropped by the screen, and so is what
-    // had not been read.
-    let _typed = stopped(reader, stops).await?;
-    held.screen.show_cursor()?;
-    held.guard.restore()?;
-    stops.drop_unread();
+    // Dropped: it was typed before the program asked for anything.
+    let _typed = stop_reading(reader, stops, || {
+        held.screen.show_cursor()?;
+        held.guard.restore()
+    })
+    .await?;
     message_err!("{}", screen.lent_words());
     let flow = screen.lent(stops).await?;
     if let StartFlow::Fail(_) = flow {
         return Ok(flow);
     }
-    // That was for a program that has ended.
+    // That was for a program that has ended. No reader runs yet.
     stops.drop_unread();
     // As at the start, but a SIGHUP may have come before this.
     stops.entering();
@@ -230,9 +239,9 @@ fn give_back<B: Backend>(
     restore()
 }
 
-/// Run the loop on `terminal`, then, however the loop ended, restore the
-/// terminal and stop the downloads. An error returned before that would end
-/// the process with temporary files left behind.
+/// Run the loop on `terminal`, then, however the loop ended, let go of
+/// `events`, restore the terminal and stop the downloads. An error returned
+/// before that would end the process with temporary files left behind.
 async fn run_on<B, S, E, T>(
     mut terminal: Terminal<B>,
     restore: impl FnOnce() -> io::Result<()>,
@@ -257,6 +266,10 @@ where
         copy,
     )
     .await;
+    // From the restore on, what is typed is the shell's, and stopping the
+    // downloads can take a while. The reader isn't waited for: it ends by
+    // itself within a look, or never, if the terminal has closed.
+    drop(events);
     let restored = give_back(terminal, restore);
     screen.stop_downloads().await;
     ended?;
@@ -337,7 +350,7 @@ impl TerminalGuard {
     }
 
     /// Take the terminal, again after a restore too. Must run while no
-    /// `EventStream` exists: the keyboard protocol's query reads its reply from
+    /// [`Reader`] does: the keyboard protocol's query reads its reply from
     /// the terminal's input.
     fn enter(&self) -> io::Result<()> {
         let Held {
@@ -358,7 +371,12 @@ impl TerminalGuard {
         // send Ctrl-Backspace as Backspace or C-h (Alt-Backspace, ESC DEL,
         // is distinct either way). Without it, or when the query fails or
         // times out, the TUI runs on legacy bytes.
-        if matches!(supports_keyboard_enhancement(), Ok(true)) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "asked before any reader of the terminal runs"
+        )]
+        let enhanced = supports_keyboard_enhancement();
+        if matches!(enhanced, Ok(true)) {
             // Marked first, so a failed push is still popped: popping an
             // empty stack is harmless.
             pushed.store(true, Ordering::SeqCst);
