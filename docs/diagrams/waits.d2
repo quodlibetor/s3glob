@@ -1,0 +1,35 @@
+# What a run's request waits for. ARCHITECTURE.md § What a run waits for is the
+# design; W1-W8 are its table's rows.
+
+vars: {d2-config: {layout-engine: elk}}
+
+direction: down
+
+start: "send_holding" {shape: oval}
+
+run: "Waits, one for each run" {
+  line: "In line\nno slot is free"
+  asked: "Asked\nsent, or to be sent again\nafter a silence"
+  told: "Told\nS3 said to slow down, or had an error;\nsent again at a known time"
+
+  line -> asked: "a slot: it is sent (W2, W7c)"
+  asked -> line: "to be sent again,\nand no slot is free (W7a)"
+  told -> line: "the same (W7a)"
+  asked -> told: "such an answer, and\na retry is left (W4)"
+  told -> told: "another (W4)"
+  asked -> asked: "no answer, and\na retry is left (W5)"
+  told -> asked: "no answer to the\nnext attempt (W5)"
+}
+
+over: "Gone" {shape: oval}
+
+start -> run.line: "no slot is free (W1)"
+start -> run.asked: "a slot is free (W2)"
+run.asked -> over: "any other answer:\nthe run moves (W3)"
+run.told -> over: "any other answer:\nthe run moves (W3)"
+run -> over: "given up, or dropped\nwith its run (W6)"
+
+reason: "Waits::reason\nthe first that has lasted 5 s:\nthe helper runs, Told, Asked, In line" {shape: diamond}
+shown: "the line of that search,\ndownload or attempt"
+run -> reason: "read by apply, after each input;\nthe tick is one, each second" {style.stroke-dash: 4}
+reason -> shown: "Reason::words"
