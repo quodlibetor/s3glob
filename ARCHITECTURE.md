@@ -4047,7 +4047,7 @@ Input = Key { key: Key, held: Held, selected }     a key press
       | AnswerDue | Deadline | Finished | Past | Looked | Progress | Query | StreamEnded | Tick
 Held     = No | Yes | Unknown                     the first press, a repeat, or the app can't tell
 Selected = Nothing | InPane
-Target   = Pattern | Limit | Download | Row(RowRef) | Mark(RowRef) | Answer(AnswerRef) | Look | CloseLook
+Target   = Pattern | Limit | Download | Row(RowRef) | Mark(RowRef) | Answer(AnswerRef) | Look | CloseLook | ReadOn | DownloadLooked
 Flow     = Continue | Quit | Scroll(Move)                 the last is a preview's text, which the app moves
 Key      = { code: KeyCode, modifiers: Modifiers }
 ```
@@ -4080,7 +4080,7 @@ among its arguments.
 - `Press(Elsewhere)` ends a question and a refusal's words, wherever the left button went down
   (*The mouse*). The other buttons send nothing.
 - `Click`, `Wheel`, `ScrolledTo` and `Press` do nothing while the sheet or a preview is open, but
-  on what is in it (To in the sheet, Close and the text in a preview), and on a question's answers
+  on what is in it (To in the sheet, Close, the offers and the text or list in a preview), and on a question's answers
   (*Questions, and what answers them*). `App::takes_mouse()` is that rule: `apply` asks it, and so does an app before it
   starts a selection of its own, as the TUI must (M19).
 - **A row is named by a `RowRef`**, which `App` hands out with each row and an
@@ -7543,7 +7543,7 @@ that names the wrong control for what is shown, fails. The words, with
 | `History`, the selected entry off screen | "↑↓ j k: move" · "Enter r d x: show selected entry" · "←: results" ⇒ `Results` · "q quit" |
 | `History`, no live download on the selected entry | "↑↓ j k: move" · "Enter: recall" · "r: rerun" · "d: download" · "←: results" ⇒ `Results` · "q quit" |
 | `History`, a live one | "↑↓ j k: move" · "Enter: recall" · "r: rerun" · "x: cancel download" · "q quit" |
-| a preview | "↑↓ PgUp PgDn: scroll", only over text · "Esc: back", or "Esc: stop" while it fetches |
+| a preview | "↑↓ PgUp PgDn: scroll", only over text or a list · "Esc: back", or "Esc: stop" while it fetches or does what was asked for (V21). What it offers is in its border, by key and size |
 | the sheet, by field | "Enter: download", only when the plan is `Ok` · "↑↓: field" · "← →: change", except in To and in What with one choice · "type: new glob", except in To · "Esc: back" |
 
 The history's words depend on the selected entry and whether it has a live
@@ -8013,7 +8013,7 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 49 | any | `Past(queries)`, at most once | — | `History::adopt` (H12); no query effect | unchanged | `past_queries_show_below_this_runs_and_run_again` |
 | 50 | any | `Leave`, or a click on Back | no download is live and nothing is marked | `Flow::Back` with the box's text; the app then calls `Driver::close`, which stops every query (B1) | — | `going_back_asks_about_what_it_loses`, `going_back_leaves_nothing_running` |
 | 51 | any | the same | a download is live or something is marked | asks `Question::Leave`, which `y` or a click on Yes answers as row 50. Any other key, a press that is not on an answer, a click on No, or the end of the last thing at stake withdraws it; no query effect (B2 to B6) | unchanged | `going_back_asks_about_what_it_loses` |
-| 52 | any | `Look`, a click on Preview, `Looked`, and every key while a preview is open | — | V1 to V10, and V13 to V17 with a question (*Previewing a file*); no query effect. The deadline stays set, and what it issues runs under the preview | unchanged | `look_table_is_exhaustive`, `new_rows_leave_the_preview_alone` |
+| 52 | any | `Look`, a click on Preview, `Looked`, and every key while a preview is open | — | V1 to V10, V18 to V26, and V13 to V17 with a question (*Previewing a file*); no query effect. The deadline stays set, and what it issues runs under the preview | unchanged | `look_table_is_exhaustive`, `new_rows_leave_the_preview_alone` |
 
 Every row that issues a query or empties the pattern goes through
 `Driver::retire_current`, which leaves the marked list and keeps the marks.
@@ -9351,7 +9351,9 @@ stored focus, is drawn plain.
 | Paths | from first glob, absolute, shortest: `dl`'s `--path-mode` | from first glob, `dl`'s default |
 | Flatten | no, yes: `dl`'s `--flatten` | no |
 
-What is stored as `Matched`, `WithLater`, `Row` or `Marked`. The marks can't
+A sheet that a preview opened is about its one file (*Previewing a file § Past the limits, when asked*): What has one value, the key.
+
+What is stored as `Matched`, `WithLater`, `Row`, `Marked` or `File`. The marks can't
 be added to or removed while the sheet is open, since keys go to it and the
 mouse does nothing. `WithLater` is offered
 only while the query lists, and once the listing has ended it reads as
@@ -10155,8 +10157,9 @@ selection in the sheet; detecting two keys that map to one path.
 ### Previewing a file
 
 A person can look inside the selected file before downloading it: Ctrl-L, or a click on "Preview",
-fetches its beginning and shows it in the place of both lists. Text shows in both apps, a common
-image in the window. Of anything else it says what it is, its size and its date.
+fetches its beginning and shows it in the place of both lists. Text shows in both apps, and so does a list of
+what is in a zip or a tar; a common
+image shows in the window. Of anything else it says what it is, its size and its date.
 
 **It is one thing over the lists, for one file, and what it holds lasts as long as it is open.**
 No pane follows the selection: each file looked at costs a request, so each is asked for.
@@ -10205,7 +10208,8 @@ mouse alone it is two clicks. The button takes no keys and is no stop for Tab.
 
 #### What is fetched
 
-**Nothing is fetched until the person asks, and then at most these**, whatever the server sends:
+**Nothing is fetched until the person asks, and then at most these**, whatever the server sends.
+An archive has limits of its own (*What is in an archive*), and a second asking raises some (*Past the limits, when asked*):
 
 | Constant | Value | Bounds |
 | --- | --- | --- |
@@ -10215,7 +10219,7 @@ mouse alone it is two clicks. The button takes no keys and is no stop for Tab.
 | `PICTURE_DECODED` | 256,000,000 | the bytes that the decoded image takes, by its decoder's `total_bytes`. What a decoder takes beside it isn't held by this: a decode takes up to about 1.2 GB for a moment (*Hostile content*) |
 | `PICTURE_SIDE` | 2,048 | the longer side of what is kept of it. The graphics card limits a texture's side |
 
-`Bucket::read_start(key, most)` is the one request: a GetObject with a `Range` from byte 0,
+`Bucket::read_start(key, most)` is a preview's first request: a GetObject with a `Range` from byte 0,
 through the bucket's `Retrier`. It returns the bytes, the object's whole size, its date and its
 ETag, unquoted as the listing's is (`bucket::unquote_etag`).
 
@@ -10229,7 +10233,7 @@ ETag, unquoted as the listing's is (`bucket::unquote_etag`).
   one that fits and hasn't all of it. Everything shown is then of the second answer alone: bytes,
   size, date, ETag, and `kind`, asked again. So no two versions are ever joined. An app that shows
   no images never asks again.
-- **There are at most two requests.** An image that isn't whole after the second has more than
+- **There are at most two requests**, for a zip three, and for what is asked for later as many again. An image that isn't whole after the second has more than
   `PICTURE_BYTES`, whatever size it says, and is `PictureNotShown(TooLarge)`. The object can have been
   replaced in between, so the second answer may be 16 MB of text or of a gzip: `Passage::new` and
   the unpacking take at most `LOOK_BYTES` of whatever they are given.
@@ -10252,9 +10256,11 @@ it:
 | The bytes | `Kind` | Shown |
 | --- | --- | --- |
 | none | `Empty` | "empty" |
+| begin with a tar's header, whose checksum is right | `Tar` | the list of what is in it |
 | begin as a PNG, JPEG, GIF or WebP | `Image(Format)` | the image, in the window; in the TUI "a PNG image: only the window shows images" |
-| begin as a gzip | `Gzip` | what it holds, when that is text; else "gzip" |
-| begin as a zip, zstd, bzip2, xz, PDF or Parquet | `Other(name)` | its name |
+| begin as a gzip | `Gzip` | what it holds, when that is text or a tar; else "gzip" |
+| begin as a zip | `Zip` | the list of what is in it. A docx, a jar, an epub and an apk are zips too |
+| begin as a zstd, bzip2, xz, PDF or Parquet | `Other(name)` | its name |
 | hold a NUL, which is git's rule | `Binary` | "not text" |
 | anything else | `Text` | the text |
 
@@ -10264,7 +10270,7 @@ has NULs, and is not text here.
 **A gzip is unpacked, since logs usually are one**, by
 `flate2::bufread::MultiGzDecoder`: joined gzips are one file, and `GzDecoder` would stop after the
 first. At most `LOOK_BYTES` go in, and it stops once `LOOK_BYTES` have come out. `kind` is asked once more, of what came out, and only
-`Text` and `Empty` count: a gzip in a gzip isn't opened. What came out is
+`Text`, `Empty` and `Tar` count: a gzip in a gzip isn't opened. A tar is then read as *What is in an archive* says. Else what came out is
 
 - *whole*, when the object fitted in `LOOK_BYTES`, the decoder reached its end without an error,
   and the output didn't reach the cap;
@@ -10347,21 +10353,241 @@ Whoever can write to the bucket chooses the bytes.
   | A CMYK JPEG of 1.5 kB with 99 scans, 50 megapixels | 950 MB |
   | Other crafted JPEGs, PNGs, GIFs and WebPs of 50 megapixels | up to 750 MB |
 
+#### What is in an archive
+
+**A zip, a tar and a tar in a gzip show a list of what is in them**: each entry's date, size and
+name, in the archive's order. It is only a list: no entry can be selected, opened or taken out.
+
+```text
+┏ backup/2026-01.tar.gz ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ Close: Esc ┓
+┃5.20 GB · 2026-01-02T03:04:06Z · tar.gz · the first 212 files, from the first ┃
+┃16 MB                                                                         ┃
+┃                                                                              ┃
+┃2026-01-01T00:00:00Z          folder  etc/                                    ┃
+┃2026-01-01T00:00:00Z         1.02 kB  etc/passwd                              ┃
+┃2026-01-01T00:00:00Z            link  etc/localtime                           ┃
+┗ 1 marked · 1.24 MB ━━━━━━━━━━━━━━ List all (5.20 GB): Ctrl-R ━ Download: d ━━┛
+```
+
+**Two libraries read them, and neither sends a request or asks for memory that a file only claims to
+need:**
+
+| Format | Library | Why |
+| --- | --- | --- |
+| zip | [`rawzip`](https://crates.io/crates/rawzip) (MIT) | reads the index entry by entry out of a buffer that it is given, and depends on nothing. An index that is broken after 5 entries gives those 5 |
+| tar | [`tar-core`](https://crates.io/crates/tar-core) (MIT or Apache-2.0), of `tar`'s maintainers | takes bytes and gives entries, with limits for what stands before one: `x` and `g` headers, long names, sparse maps. It adds nothing else to the lock file |
+| gzip | `flate2::write::MultiGzDecoder` | is pushed bytes as they arrive, and passes on 32 kB at a time |
+
+| Not used | Why |
+| --- | --- |
+| `rc-zip` | does no I/O either, but keeps every header until the end: 405 MB for a million entries, against 80 MB. One wrong count, or a bad header after good ones, and it gives no list |
+| `zip` | needs a `Read + Seek` that waits for the network; 504 MB for a million entries, room for them made by the index's own numbers; the same all or nothing |
+| `async_zip` | reads through an async `Seek`, which would have to be built over range requests. Makes room for as many entries as the file says: a zip of a hundred bytes can end the app |
+| `tar` | reads a long name or a pax header whole, however long: one that says 8 GB took all the memory there was. It has no limit to set, and it blocks a thread for the whole read |
+| `tokio-tar`, `astral-tokio-tar` | unmaintained, by their advisories |
+| `tar-framing`, the reader under Astral's `tar-codec` | bounds everything it reads, needs no work-around for sparse files, and says more exactly how a tar ended. But it stops at the first header that isn't strictly pax or GNU, without a setting for it: a file of more than 8 GB as libarchive's default format (bsdtar, macOS's `tar`) and busybox write it, whose size fills its whole field; every v7 tar, as Automake made by default before 1.18; GNU tar's `-S`; and a date before 1970. Those show nothing, or only what stands before |
+
+**A zip is read from its end.** After the first 64 kB come at most two requests: the last
+`TAIL_BYTES`, then the index, if it isn't in those. An object that the first answer has whole needs
+none. `rawzip` reads through a `ReaderAt` over the parts that are here (`look::zip::Parts`), which
+notes the first place that was missed, and that is where the next request begins.
+
+- **All parts are of one `Version`**: ETag, whole size and date (*Past the limits, when asked*). Else it is `Replaced`.
+- An answer that isn't a part from the byte asked for is `Failed`: "the server sends no part of a
+  file".
+- **The index decides, not what stands before each file, and not the numbers about it.** Its place
+  is tried as it says, and by its size before its end. How long it is is measured, from the place
+  that holds an entry to the end record, since `rawzip` ignores the size that it claims: one that
+  claimed 5 bytes listed its 10 files. Its count is only compared with what was found
+  (`Miscounted`). Where neither place holds an entry, it is `NotListed`.
+- zip64 is read, also when only its record says so. A comment can hold what looks like an end: the
+  search goes on before it, at most `FALSE_ENDS` times.
+- An encrypted zip lists its names. One whose index is encrypted too is `NotListed`.
+- It is parsed on the blocking pool: a million entries take about 0.1 s.
+
+**A tar is read from its start.** One that the first answer has whole is listed from that. Of any other
+there is one more GetObject from byte 0, whose body goes through
+`look::tar::Lister::push(&[u8])` as it arrives, and is not kept. So everything shown is of that
+second answer, as with an image. The task gives way after each 16 kB of the body: unpacking and
+reading that takes a few milliseconds at the most.
+
+- Its contents are skipped by counting. Long names, of GNU's and of pax headers, and a file's size
+  from a pax header, are `tar-core`'s work. A `g` header is no entry, and what it sets for all is
+  left out.
+- A sparse file has its whole size, a link the word "link", a folder "folder", a device or a pipe
+  "special".
+- **A `size` in a pax header that is no number ends the list, `Damaged`.** The lister looks for it
+  in the record itself (`ParsedEntry::pax`): `tar-core` is told to let bad records pass, since a
+  date before 1970 is one to it, and then takes the size from the header, which is another place
+  for the next entry.
+- **A pax `mtime` is read from the record too**, and may be negative and have a fraction: for a date before 1970
+  `tar-core` falls back to the header's, which is then 1970 or nonsense.
+- **It ends at its end mark**, as for every tar. Up to `AFTER_END` more is unpacked, to see whether
+  anything but zeros follows: a second tar put behind the first is not listed, and that is said.
+- Joined gzips are one tar.
+- **`tar-core` can't follow every sparse file in pax format 1.0**, and the list ends there, in words that don't blame the archive (`PastSparse`):
+  - with its size in a pax record, it counts the map twice, and the entries that follow would be missing unsaid.
+    So the list ends after this file;
+  - with more than 8 GiB stored, GNU tar writes 0 as the header's size. `tar-core` compares the map with that before it looks at
+    the record, and fails. So the list ends before this file. A map that is really broken, or has more than its 10,000
+    entries, gives the same kinds of error (`InvalidPaxSparseMap`, `TooManySparseEntries`), and ends the same way.
+
+**What bounds it.** No room is made by a number that a file gives, but for two that can only be small,
+in the second table: memory that is refused ends the app, and nothing catches that.
+
+| Constant | Value | Bounds | Why this |
+| --- | --- | --- | --- |
+| `LIST_BYTES` | 16,000,000 | the bytes of a tar, or of a zip's index, that are read without being asked for | `PICTURE_BYTES`' reason: a few seconds on a slow line |
+| `TAIL_BYTES` | 128,000 | the end of a zip that is read | the longest comment, 65,535, and the three records before it fit, and an index of about a thousand files |
+| `INDEX_BYTES` | 250,000,000 | a zip's index when more of it was asked for, which is held while it is read | a million entries with names of 40 characters are 86 MB |
+| `ENTRIES` | 1,000,000 | the entries of a list | they take about 80 MB, and no person reads more |
+| `NAMES_BYTES` | 100,000,000 | all their names together | a million names of 100 bytes |
+| `NAME_BYTES` | 1,024 | of one name; of a longer one its end is kept, behind a `…` | the longest key that S3 has |
+| `HEAD_BYTES` | 2,000,000 | what is held of a tar's headers before one entry | twice `tar-core`'s own limit of 1 MiB. **`tar-core` alone doesn't bound a sparse map without a line end, or empty sparse blocks that each announce another. Of a map's line of more than 512 bytes it asks for fewer bytes than are held already, again and again.** So each time that it wants more the lister gives it at least twice what it held, and ends the list here |
+| `AFTER_END` | 1,000,000 | what is unpacked after a tar's end mark | `tar` pads to 10 kB unless told otherwise |
+| `FALSE_ENDS` | 16 | ends of a zip that turn out to be none | one is an accident |
+
+- **What a gzip unpacks to needs no limit**: nothing of it is kept but the entries, and deflate
+  makes at most 1,032 bytes of one. 2 GB of zeros, 1.9 MB packed, took 0.2 s. The slowest is a gzip
+  of 800,000 empty ones: 3 s for 16 MB. So "List all" of a bomb ends too, and Esc stops it.
+- **Every room that the libraries make**, found in their source and run under `prlimit --as`:
+
+| Where | By which number of the file | Bounded by |
+| --- | --- | --- |
+| `rawzip`, reading | none: it borrows from the buffer it is given | that buffer, 256 kB: more than a header with the longest name, extra field and comment |
+| `tar-core`, a sparse map | its count | 1,024 at once, then entry by entry, 10,000 in all |
+| `tar-core`, a map in a pax record, and extended attributes | the header's length | it is refused by its length when over 1 MiB, and is here before anything is made of it. The worst, 1 MiB of commas, took 15 MB |
+| `flate2`, a gzip's extra field | its length | the field's two bytes: 65,535 |
+| `flate2`, a gzip's name and comment | none: byte by byte | 65,535 each, then an error |
+| `look::zip`, `look::tar` | none | bytes that have arrived, by the constants above |
+
+**Names are a stranger's text.** `Entries` keeps them private and gives them out only through
+`passage::symbols`, so what a name in the list may hold is what a text may. `Entries::row(i, &impl Fit) -> Row
+{ date, size, name }` is that way, and words all three columns for both apps. `..` and a leading `/`
+are shown as they are, since nothing is written. A zip's name is UTF-8 when it says so or when it
+is; else code page 437, the format's own. A tar's is UTF-8, with `�` for what isn't. A date in a zip
+often has no time zone, and is then shown without the `Z`.
+
+**How it ended is said, and a list that isn't whole never looks it.** `Ended`, worded by
+`look::found_words`; "files" counts what isn't a folder:
+
+| `Ended` | When | The words |
+| --- | --- | --- |
+| `All` | the end mark; a zip's whole index | "212 files" |
+| `AtBytes` | `LIST_BYTES` were read, or `INDEX_BYTES` | "the first 212 files, from the first 16 MB"; of a zip "the first 130,000 files of 1,000,000", its own number |
+| `AtEntries` | `ENTRIES` or `NAMES_BYTES` | "the first 1,000,000 files: s3glob lists no more" |
+| `Stopped` | Esc | "the first 34,211 files, from the first 1.20 GB: stopped" |
+| `BrokeOff` | the body broke off, or a request for more was refused | the same, with "couldn't read on", and what was said on a line of its own |
+| `CutShort` | the object ends before an end mark | "212 files · it has no end mark: it may be cut short" |
+| `Damaged` | a header, a pax `size` or the gzip can't be read, or headers of more than `HEAD_BYTES` | "the first 212 files · damaged after them" |
+| `PastSparse` | a sparse file, as above | "the first 212 files · s3glob can't read on after them"; with none before it "s3glob can't read what is in it" |
+| `MoreAfterEnd` | anything but zeros after a tar's end mark | "212 files · more follows its end mark, which tar doesn't read either" |
+| `Miscounted { says }` | a zip's index has another number of entries than it says; without zip64 only the last 16 bits count | "212 files · its index says 213" |
+
+`NotListed(ArchiveKind)` is "zip: its index can't be read".
+
+#### Past the limits, when asked
+
+**Where a limit cut something off, the preview offers to go on, and to download the file.** Never by
+itself, and the size is said before. `look::offers(&Look) -> Offers { read_on: Option<ReadOn>,
+download: bool }` is the one decider, for the keys, the clicks and what is drawn. While a preview
+fetches or reads, and where it was refused, there are none. Else:
+
+| What shows | Read on | Download |
+| --- | --- | --- |
+| a list: `All` | no | no |
+| a tar: `AtBytes`, `Stopped`, `BrokeOff` | "List all (5.20 GB)": the object's size | yes |
+| a zip: the same, but not `AtBytes` once it was asked for | "List all (86 MB)": its index's length, as measured. Of an index longer than `INDEX_BYTES`, "List more (250 MB)" | yes |
+| a list: any other `Ended`; `NotListed` | no | yes |
+| an image that is `TooLarge` or has `TooManyPixels`, wasn't asked for yet, and is within `ASKED_BYTES` and `ASKED_PIXELS` | "View anyway (42 MB)" | yes |
+| any other `PictureNotShown`, `NoImagesHere` included | no | yes |
+| anything that is `stuck` because it was `Replaced` | no | as above |
+| a text, or anything else | no | no: Esc, then `d` |
+
+| Constant | Value | Bounds | Why this |
+| --- | --- | --- | --- |
+| `ASKED_BYTES` | 256,000,000 | an image's file, in place of `PICTURE_BYTES`. It is held beside what its decoder takes | JPEGs of 200 megapixels were 42 and 58 MB |
+| `ASKED_DECODED` | 1,000,000,000 | the bytes that it takes once decoded, in place of `PICTURE_DECODED` | the memory of a usual computer |
+| `ASKED_PIXELS` | 200,000,000 | its pixels, in place of `PICTURE_PIXELS` | the largest photograph that a phone takes, 16,320 × 12,240 |
+
+**All of it together is at most about 2.5 GB**, for as long as the decode runs: a progressive JPEG in four colours has 256 MB
+of file, 600 MB of pixels, and 1.6 GB of its decoder's own, 2 bytes for each colour of each pixel.
+In three colours, from 58 MB, it took 1.9 GB and 3 s; a usual JPEG of as many pixels 0.7 GB and 1 s.
+
+- **What is read is what was offered.** `Found` has the `Version { etag, size, modified }` of its
+  answer. Each request of an asked run sends that ETag as `If-Match`, and each answer's `Version` must equal
+  it before any of the body is read, since a server may ignore the header, or have no ETag: then the
+  size and the date decide. Else, as on a 412, it is `Replaced`: what shows stays, with the reason, and Esc then
+  Ctrl-L looks at the new one.
+- **The key is Ctrl-R, "read on"; the click is on what says it.** It is a chord, as Ctrl-L is, and
+  for the same reason: a glob typed over a preview must not cost gigabytes. It isn't Ctrl-L, which a
+  held key would then answer. It does nothing where nothing is offered, and its repeats do nothing,
+  as those of a key that answered a question.
+- **It reads again from the start, by a run of its own, and adds to the list that shows.** One version gives the same
+  entries, so the lister counts those that show already, and sends only what comes after them. There is one list in
+  memory, and nothing in it moves. A read that ends before it has counted that far is `Replaced`:
+  only a server without ETags can bring that about, by another file of the same size and date.
+  **What remains:** if that other file has at least as many entries, the list is the old one's start and the
+  new one's rest, and nothing says so. S3 always sends an ETag.
+- A tar has no limit of bytes then: `ENTRIES`, `NAMES_BYTES` and Esc end it. Those two count everything the lister reads, the entries that it skips because they show already included. Of a zip the tail and the index are read, not the first 64 kB.
+- **It says how far it is**: "reading: 1.20 GB of 5.20 GB · 34,211 files", at most ten times a
+  second (`LIST_GAP`).
+- **Esc stops it and keeps the list; a later Esc closes.** While it reads, the border says "Stop: Esc" where it said "Close: Esc", and a click there
+  does what Esc does.
+- **For `STOPPED_GAP`, 800 ms, after an asked read has ended, Esc and a click on Close do nothing**,
+  whichever ended it: Esc, or the read itself just before Esc was pressed to stop it. `Look` holds when that
+  was (`asked_ended`), and `Look::may_close` compares; no timer runs. Such an Esc leaves the driver's
+  `answered` set, so the repeats of a held one do nothing either: the first comes within 700 ms, and from then on each
+  is less than `REPEAT_GAP` after the one before. The cost is that a second Esc pressed at once must be pressed again.
+  What remains, only where a repeat looks like a press: Esc pressed some time after the read has ended by itself, and held, closes the
+  preview by its first repeat if that comes after the 800 ms.
+- **A click reads on only if its press came `DOUBLE_CLICK` or more after the offer appeared or
+  changed** (`Look::pressed_late`), so the second click of any double click never does.
+- **It holds one slot of the shared limit for as long as it reads**, as the download of one large
+  file does. With `--max-parallelism 1`, or throttled down to one, searches and downloads wait for
+  it.
+- The limits of *How long a request may take* hold. A body that breaks off isn't tried again: the
+  list stays, `BrokeOff`, and Ctrl-R begins anew. An image's refusal stays with the words it had.
+- An image that is larger than a texture may be is no case of its own: what is kept has at most
+  `PICTURE_SIDE` a side. The checks of `picture::decode` are the same, in the same order; it is given the
+  numbers (`look::Limits`), and has none of its own.
+- **`d` and a click on Download open the sheet for this one file**, in the preview's place:
+  `About::File`, whose What has one value, the key. It holds the object as it was listed, and the
+  glob and the literal lead that it was found by, all taken when the preview opened, so rows that
+  came since change nothing. Its one refusal is `NoDestination`. Esc closes it to the results, and
+  the list is gone. `d` keeps the rule of *What typed text can start*: it is a command here, and
+  Enter must follow.
+
 #### Its states
 
 ```text
 App::over    = Nothing | Sheet(Sheet) | Look(Look)         what covers the lists: one thing, by type
 Look         = { key: String, listed: Option<S3Object>, state: LookState }      a prefix has no `listed`
-LookState    = Fetching(Work) | Found(Found) | Refused(LookRefusal)
-Work         = { run: RunControl, answer: oneshot::Receiver<Result<Found, LookRefusal>> }     dropping it cancels the run
-Found        = { size, modified, changed: bool, got: Got }
+LookState    = Fetching { run: Run, first: oneshot::Receiver<First> } | Reading(Reading) | Found(Found) | Refused(LookRefusal)
+Run          = RunControl, cancelled when it is dropped
+First        = Found(Found) | GoesOn(Found, mpsc::Receiver<More>) | Refused(LookRefusal)     what it is. Only an archive goes on
+More         = Part { entries, read: u64 }                 at most one each `LIST_GAP`. `entries` has only new ones, or none
+             | Ended(Ended)
+             | Picture(Result<Arc<Picture>, NotShown>)     an asked image's one answer
+             | Refused(LookRefusal)
+Reading      = { run: Run, more: mpsc::Receiver<More>, by: Itself | Asked, shown: Found, read: u64 }
+Look        += asked_ended: Option<Instant>                when an asked read last ended
+Version      = { etag: Option<String>, size, modified }    of one answer; compared whole
+Found        = { version: Version, changed: bool, asked: bool, got: Got, stuck: Option<LookRefusal> }     `asked`: what was asked for has come to its own end; `stuck`: why it could not go on
 Got          = Empty | Text { passage: Passage, unpacked: bool, extent: Whole | Beginning | Damaged }
              | Picture(Format, Arc<Picture>) | PictureNotShown(Format, NotShown) | NotText(Binary | Gzip | Other(name))
+             | Archive { of: ArchiveOf, entries: Entries, read: u64, ended: Option<Ended> } | NotListed(ArchiveKind)
+ArchiveOf    = Zip { index: u64, says: u64 } | Tar | TarGz     how long its index is, as measured, and the count that it gives
+ArchiveKind  = Zip | Tar | TarGz
+Entry        = { name, what: File(size) | Folder | Link | Special, modified: Option<Utc | Local> }     private but for `Entries`' ways out
 Picture      = { width, height, pixels: Vec<u8> }          at most PICTURE_SIDE a side
 NotShown     = NoImagesHere | TooLarge | TooManyPixels { width, height } | Broken
+Decode       = Fn(Format, &[u8], &Limits) -> Result<Picture, NotShown>
 Config      += decode: Option<Decode>                      the window's `picture::decode`, by `showing_images`; the TUI has none
-Input       += Looked(Result<Found, LookRefusal>)
-Target      += Look | CloseLook
+Input       += Looked(First | More) | Press(PressOn::ReadOn)
+Target      += Look | CloseLook | ReadOn | DownloadLooked
+KeyOutcome  += ReadOn | OpenSheetForLook
+About       += File { object, glob, lead }                 the sheet's
 Flow        += Scroll(Move)                                the preview's text moves; the app has where it is
 ```
 
@@ -10376,18 +10602,28 @@ Source: [`docs/diagrams/look.d2`](docs/diagrams/look.d2).
 | V3 | closed | the same | it is off screen | shows the row (*Focus and keys*) | closed |
 | V4 | closed | the same | there is no row; or a click, and the results don't have the keys | nothing | closed |
 | V5 | closed | Ctrl-L anywhere but in the results | — | nothing | closed |
-| V6 | `Fetching` | `Looked(Ok)` | — | shows it, from the top | `Found` |
-| V7 | `Fetching` | `Looked(Err)`, or the run's task is lost | — | says why | `Refused` |
-| V8 | any open | Esc, no question up; a click on Close | — | drops it, and with it the run. The keys are the results' again, and the closing Esc's repeats do nothing (`Driver`'s `answered`). A question that is up when Close is clicked stays | closed |
-| V9 | `Found`, with text | a key that scrolls | — | `Flow::Scroll` | the same |
+| V6 | `Fetching` | `Looked(First::Found)` | — | shows it, from the top | `Found` |
+| V6a | `Fetching` | `Looked(First::GoesOn)` | — | shows the list, which grows | `Reading` by itself |
+| V7 | `Fetching` | `Looked(First::Refused)`, or the run's task is lost | — | says why | `Refused` |
+| V8 | any open | Esc, no question up; a click on Close | neither V21 nor V24 | drops it, and with it the run. The keys are the results' again, and the closing Esc's repeats do nothing (`Driver`'s `answered`). A question that is up when Close is clicked stays | closed |
+| V9 | `Reading`, `Found`, with text or a list | a key that scrolls | — | `Flow::Scroll` | the same |
 | V10 | any open | any other key, Ctrl-L, Ctrl-O and `q` included; a paste; a press or a click on nothing that is a preview's or a question's | — | nothing | the same |
 | V11 | any open | the app ends or is closed: Ctrl-C in the TUI, a signal, the window's close once it doesn't ask or has been answered | — | `Driver::close` cancels the run and waits for it | — |
 | V12 | any open | the deadline, a query's events, a download's progress, a tick, a resize | — | what they do with nothing open. The preview stays: it is of the file that it was opened on | the same |
 | V13 | any open | the window's close, while a download runs | — | asks, over the preview | the same |
 | V14 | any open | with that question up: an answer, by its key or a click on its button, which `takes_mouse` doesn't stop | — | what it answers. Esc and `n` only say no | the same, or V11 |
-| V15 | any open | with it up: a key that is no answer | — | withdraws the question, and does its own work here (V9, V10) | the same |
-| V16 | any open | with it up: a press that is not on an answer | — | withdraws nothing, since `takes_mouse` is false | the same |
+| V15 | any open | with it up: a key that is no answer | — | withdraws the question, and does its own work here (V9, V10, V22, V23, V25, V26) | the same |
+| V16 | any open | with it up: a press that is not on an answer | — | withdraws nothing, since `takes_mouse` is false. A click on Close, Stop or an offer does what its row says (V8, V21, V22, V25), which is nothing in V23, V24 and V26, and the question stays | the same, or that row's |
 | V17 | closed, `Found`, `Refused` | `Looked` | — | nothing. No receiver is left that could give one | the same |
+| V18 | `Reading` | `Looked(More::Part)` | — | notes how far it is. Any entries go at the end of the list, which then has no `ended`; the scrolled place stays | the same |
+| V19 | `Reading` | `Looked(More::Ended)` or `Looked(More::Picture)` | — | a list notes how it ended; an image shows, or why it doesn't | `Found` |
+| V20 | `Reading` | `Looked(More::Refused)`, `Replaced` included, or the task is lost | — | keeps what shows, and says why. A list with no `ended` is `BrokeOff` | `Found` |
+| V21 | `Reading`, asked | Esc, no question up; a click on Stop | — | drops the run, and keeps what shows. A list with no `ended` is `Stopped`. This Esc's repeats do nothing | `Found` |
+| V22 | `Found` | Ctrl-R, a click on what says it | `offers` has it; the click's press was late enough | clears `stuck`, and starts a run with the limits for asking | `Reading`, asked |
+| V23 | any open | the same | nothing is offered, or the press was too early | nothing | the same |
+| V24 | `Found` | Esc, no question up; a click on Close | less than `STOPPED_GAP` since an asked read ended | nothing; `answered` is set | the same |
+| V25 | `Found` | `d`, a click on Download | `offers` has it | opens the sheet for this file | closed: `Over::Sheet` |
+| V26 | any open | the same | nothing is offered | nothing | the same |
 
 - **A held Esc closes the preview and nothing more**, where the app can tell that a key is held.
   In an app that can't tell, as most terminals and gpui under X11, its repeats are Esc pressed again in the results, as after the sheet:
@@ -10406,8 +10642,10 @@ Source: [`docs/diagrams/look.d2`](docs/diagrams/look.d2).
 | Key | Does | `KeyOutcome` |
 | --- | --- | --- |
 | Ctrl-C, in the TUI | | `Quit(Now)` |
-| Esc | closes it. The focus is still the results', and the selected row the same unless the rows have changed | `CloseLook` |
+| Esc | closes it, or stops what was asked for (V21); just after that, nothing (V24). The focus is still the results', and the selected row the same unless the rows have changed | `CloseLook` |
 | Up, `k`, Down, `j`; PgUp, PgDn, Space; Home, End | moves the text by a row, by a page, to an end; Space is PgDn | `Scroll(Move)` |
+| Ctrl-R | reads on, where that is offered | `ReadOn` |
+| `d` | the sheet for this file, where that is offered | `OpenSheetForLook` |
 | any other, `q` included | nothing: typed text neither closes it nor reaches a box | `Nothing` |
 
 **The app has where the text is scrolled to**, unlike a list's place: no key's meaning turns on
@@ -10428,13 +10666,13 @@ of the text.
 
 | | While a preview is open |
 | --- | --- |
-| The download sheet | can't be open too (`Over`). `d` does nothing: Esc, then `d` or Space, with the row still selected |
+| The download sheet | can't be open too (`Over`). `d` opens it in the preview's place where Download is offered; else Esc, then `d` or Space, with the row still selected |
 | Marks | stay. Their count is on the preview's bottom border in the TUI and at the right of its title in the window, as on the sheet's |
 | The status block | goes on: the query, the progress of a download, a question. Its hints are the preview's |
 | Back | does nothing, and nor does Ctrl-O, as with the sheet. The TUI doesn't draw it, and the window dims it, and Download, under the cover |
 | The TUI's text selection | dropped by the press or key that opens it, and none begins inside it. Shift+drag selects by the terminal, as everywhere |
 | Copy, in the window | copies what is selected of the text, else nothing (*The clipboard*). Of several selections, which the text area makes with Alt, each that isn't empty, on lines of its own and in the text's order |
-| The mouse | reaches Close, the wheel, the scrollbar and a question's answers, and in the window selects text. Nothing else: `App::takes_mouse` is false |
+| The mouse | reaches Close, what is offered, the wheel, the scrollbar and a question's answers, and in the window selects text. Nothing else: `App::takes_mouse` is false |
 
 In the window it is drawn over the cover: a frame with the key, the
 heading, and a gpui-component `Button` "Close". Text is gpui-component's `Textarea`, read-only and
@@ -10443,7 +10681,14 @@ drop. Its search and its menu are off: the page would have the keys of the searc
 offers Cut and Paste. The module `preview` is the only one that names its state,
 and frees it when the preview closes. An image is gpui's `img`, no larger than its pixels and the
 room (`ObjectFit::ScaleDown`); while it fetches there is a gpui-component `Spinner`. It is no gpui-component `Dialog`, which
-keeps for itself whether it is open and takes Esc first. When it closes, nothing holds the
+keeps for itself whether it is open and takes Esc first. **A list is gpui-component's `DataTable`**, with the columns Date, Size and Name, which draws only the rows on screen. At 1,000,000 rows of 30 pixels it
+shows the right rows up to the last, in under 1 ms a frame. Its place is an `f32`, whose steps are 2 pixels from the 560,000th row on, so
+there a touchpad moved very slowly, by a pixel an event or less, moves nothing; the wheel, the scrollbar and the keys do. It has no
+selection, sorting or menu, and `Preview::scroll` moves it, as the text. What is offered are two `Button`s in the heading's
+row, away from Close and from where Preview was; Close reads "Stop" while what was asked for is read, in the same place. In the TUI a list's row is one line, whose name loses its start, marked `…`,
+when it is too long, and the offers are words in the bottom border; where they have no room the keys work all the same.
+
+When it closes, nothing holds the
 image any more, and gpui takes one that nothing holds out of the graphics memory. `Wires::uncovered`
 makes the second click of a double click on Close do nothing to what was under it.
 
@@ -10460,6 +10705,7 @@ makes the second click of a double click on Close do nothing to what was under i
 | `CustomerKey` | `InvalidRequest` whose message names server-side encryption | "encrypted with a key that its owner sends along, which s3glob can't" |
 | `Gone` | `NoSuchKey`, or a 404 | "gone: it has been deleted since it was listed" |
 | `Failed(brief)` | any other, a body that broke off included | "couldn't read it" |
+| `Replaced` | an answer to a later request is of another `Version`, or a 412; or an asked list ended before what shows | "replaced while it was being read · Esc, then Ctrl-L: look again" |
 | `Lost` | the task panicked | "s3glob failed while reading it" |
 
 What S3 said (`RetryError::brief`), or `retry::silence` of a body that stopped, is on a line of
@@ -10481,21 +10727,28 @@ be read, and S3 knows.
 | Whether Preview is drawn or on | `App::offers_look` |
 | What a key does while it is open | `input::handle_look_key` |
 | What the bytes are | `look::kind` |
-| How much is fetched, and whether a second request follows | `look::fetch`, over `Bucket::read_start` |
+| How much is fetched, and which requests follow | `look::fetch`, over `Bucket::read_start`, and `Bucket::read_part` for a zip |
+| Which limits hold | `look::Limits`, made by `fetch` of whether it was asked for, and handed to the listers and to `Decode` |
+| Whether an answer is of the same version | `Version`'s equality |
+| Whether Esc or Close closes it yet | `Look::may_close` |
+| What is offered beside what shows, and with which size | `look::offers` |
+| What is in a zip, and where to read next | `look::zip::list` |
+| What is in a tar, and when to stop | `look::tar::Lister` |
 | Why it can't be shown | `look::refusal`; worded by `look::refusal_words` |
 | What a symbol of its text may be | `passage::symbols`, by the app's `Fit` |
 | How its text is broken into rows | `Passage::wrap` in the TUI, the text area in the window |
 | What the window copies of it | `Preview::selected` |
-| Whether an image is decoded | `picture::decode` |
+| Whether an image is decoded | `picture::decode`, by the limits it is given |
+| How an entry's date, size and name read | `Entries::row` |
 | What covers the lists | `App::over`; `takes_mouse`, `has_keys` and `box_with_keys` read it |
 
 | Invariant | Enforced by |
 | --- | --- |
-| Nothing is fetched unless Ctrl-L or a click on Preview asked | `only_ctrl_l_and_its_click_fetch`: every `KeyClass` from every focus, and the strings of `only_the_listed_strings_start_a_download`, against an S3 that counts GETs |
-| At most `LOOK_BYTES` are read, and for an image `PICTURE_BYTES` more, whatever the server sends | `a_preview_reads_no_more_than_it_says`: a server that ignores the range and never ends, an object that has grown since it was listed. `an_image_is_read_whole_or_only_described`: to the byte, one request for an image of at most 64 kB, for one that says it is too large, and in the TUI; else two |
-| What shows is of one version of the object | type: a `Found` is made of one answer. `an_image_replaced_between_two_requests_is_the_second`: by another image, by 16 MB of text, which is a `Beginning` of at most 64,000 bytes, and by a server that ignores the range |
+| Nothing is fetched unless Ctrl-L or a click on Preview asked, and no more than the limits unless Ctrl-R or its click did | `only_ctrl_l_and_its_click_fetch`: every `KeyClass` from every focus, and the strings of `only_the_listed_strings_start_a_download`, against an S3 that counts GETs |
+| Unasked, at most `LOOK_BYTES` are read of the first answer, whatever the server sends; then nothing more, but of an image `PICTURE_BYTES`, of a tar `LIST_BYTES`, and of a zip `TAIL_BYTES` and `LIST_BYTES` | `a_preview_reads_no_more_than_it_says`: a server that ignores the range and never ends, an object that has grown since it was listed. `an_image_is_read_whole_or_only_described`: to the byte, one request for an image of at most 64 kB, for one that says it is too large, and in the TUI; else two. `an_unasked_tar_stops_at_its_limit`: a plain one and one in a gzip, a server that ignores the range, and a body without end; and one of at most 64 kB takes one request |
+| What shows is of one version of the object, as far as its ETag tells, or without one its size and date | type: a `Found` is made of one answer, or of answers whose `Version`s are equal. `a_zip_replaced_between_two_requests_is_refused`: with an ETag, without one, and by a server that ignores `If-Match`. `an_image_replaced_between_two_requests_is_the_second`: by another image, by 16 MB of text, which is a `Beginning` of at most 64,000 bytes, and by a server that ignores the range |
 | An answer shows only under the key it was asked for | type: the receiver is in the `Look`. `a_late_answer_is_never_shown`: an answer held, closed, another file opened, the first released |
-| Whatever closes a preview stops its work, and nothing of a closed bucket's runs on | type: dropping `Work` cancels. `every_way_out_of_a_preview_stops_it`: V8 and V11, with the body held, and in `text_opens_while_a_decode_is_held` with a decode; `Driver::close`'s future ends only once each is over |
+| Whatever closes a preview stops its work, and nothing of a closed bucket's runs on | type: dropping `Run` cancels. `every_way_out_of_a_preview_stops_it`: V8 and V11, with the body held and while a list grows by itself; V21, by Esc and by a click on Stop, and V11, while what was asked for is read, of each kind; counting the bytes that are read after each; and in `text_opens_while_a_decode_is_held` with a decode; `Driver::close`'s future ends only once each is over |
 | At most one decode runs, and nothing else waits for it | `text_opens_while_a_decode_is_held`: the first image's decode held, it is closed; a text opens, and a second image's decode begins only once the first has ended |
 | A held key that closes a preview does nothing more | `a_held_key_closes_a_preview_and_nothing_more`: Esc and its repeats as `Held::Yes`, with marks and without; and a held `q` does nothing at all |
 | No raw byte of a file reaches a terminal or the window | type: `Passage`'s text is private. `prop_a_passage_is_drawn_whole_and_safe`: over arbitrary bytes, tabs, tag characters and long runs of accents, and widths from the widest symbol up: every symbol is visible and of at most `SYMBOL_CHARS`, no row is wider than the room, and each symbol is in one row, in order. In less room each row has one symbol. The unwrapped text has the same symbols |
@@ -10504,12 +10757,22 @@ be read, and S3 knows.
 | An image's sides, pixels and lengths of chunks are checked before room is made by them, and what is kept is at most 2,048 pixels a side. A decode's peak is only as small as *Hostile content* says | `a_hostile_image_is_refused_or_small`, by refusal or by the peak of what is allocated: a PNG of 7,000 × 7,000 with 16 bits a channel, one of 50,000,000 × 1, for each format a header of 60,000 × 60,000, a GIF of thousands of frames, a GIF and a WebP whose frame is larger than they say, a WebP whose chunk says it is longer than the file, and a cut file. `a_preview_whose_task_panics_says_so` has a decoder that panics |
 | Only `picture::decode` decodes, and gpui's image element is given only its pixels | clippy `disallowed-methods` and `disallowed-types`, for the ways that *Hostile content* names. A codec's own decoder and a widget that takes an image's source are left to the review |
 | Each answer of S3's has its words | `every_look_refusal_has_words`, through `FakeS3`, at 80 columns |
-| Every state decides every event | `look_table_is_exhaustive`: `LookState` with each `Got` × `KeyClass` × the click targets, through exhaustive `match`es; and each hint names a key that does something |
+| Every state decides every event | `look_table_is_exhaustive`: `LookState` with each `Got` × `KeyClass` × the click targets × a question up or not, through exhaustive `match`es; and each hint names a key that does something |
 | A preview is of the file it was opened on, whatever the rows do | `new_rows_leave_the_preview_alone`: another query's rows, an emptied list and a tick while it is open |
+| A list that isn't whole says so | `every_cut_list_says_so`: each `Ended`, by an archive that ends so. `the_list_is_what_tar_and_zip_say`: against fixed archives made by GNU tar in each of its formats and by Info-ZIP, with their own listings beside them; the pax sparse files that `tar-core` misreads among them, `paxsize.tar` and the first 8 kB of `zz-gnu-9gib.tar`, which say `PastSparse`; and by libarchive, busybox, Python, Go and `git archive`, with dates before 1970 and the header of a file of more than 8 GB |
+| A small archive can't take much memory, or go on without end | `a_hostile_archive_costs_little`, by the peak of what is allocated, as for images: a zip whose index lies of its place, size and count, with and without zip64; a comment of false ends; a tar with a pax header, a long name and a global header of 8 GB, with `x` and `g` headers without end, with a sparse map without a line end, one with a long line (`m-longline.tar`) and empty sparse blocks without end, and with a pax `size` that is no number; a gzip bomb; a million entries, and more |
+| A zip is read by at most three requests, and at most `LIST_BYTES` of its index unless asked | `a_zip_is_read_from_its_end`: the ranges asked for, of one that is small, one with a comment of 65,535 bytes, one whose index is further off, and one whose index is over the limit; and that the size offered is what is then read beside the tail, also when the index lies about it, or is longer than `INDEX_BYTES` |
+| An asked read is of what was offered | type: `Version`. `an_asked_read_is_of_what_was_offered`: replaced by a larger tar, and by another kind, for each kind that is offered; with an ETag, without one, and by a server that ignores `If-Match`. It counts the bytes read, which are none of the new one's, and what shows is unchanged |
+| A list only grows | type: `More` has nothing that takes from it. `an_asked_list_goes_on_where_it_was`: the list after an asked read is the one that a single read gives, with each entry once; stopped before it has counted as far, it is unchanged. A list that was stopped just below `ENTRIES`, and one just below `NAMES_BYTES`, end at the same entry when they are read on as when read at once |
+| No raw byte of a name reaches a terminal or the window | type: `Entries`' names are private. `prop_an_entry_is_drawn_safe`: arbitrary bytes, in each format |
+| A click or a held key never reads on by accident | `only_ctrl_r_and_a_late_click_read_on`: Ctrl-L held over the preview's opening, a double click where the offer appears, typed text and a paste, against an S3 that counts bytes |
+| Esc stops a read that was asked for, and the list outlives it | `esc_stops_then_closes`: a tar and an image, with the body held; Esc held, as `Held::Yes` and as `Unknown`, with a first repeat after 200 and after 700 ms; and a read that ends just before Esc or a click on Close, for each `Held`. `a_read_that_breaks_off_keeps_the_list`: a body that breaks off, a silent server, a 403 for the second request |
+| Download gets the file that was looked at | `the_sheet_is_of_the_file_looked_at`: with other rows since, from a search and from the marked list, in each path mode |
 | A closed preview leaves nothing in the window | `a_closed_preview_leaves_nothing_in_the_window`: a text and an image in turn, closed by the key and the button, by weak handles |
 
 **What it adds.** The core gets [`flate2`](https://crates.io/crates/flate2) with its Rust backend,
-and with it `miniz_oxide`, `crc32fast` and `adler2`: MIT, Apache-2.0, Zlib and 0BSD, all approved.
+and with it `miniz_oxide`, `crc32fast` and `adler2`: MIT, Apache-2.0, Zlib and 0BSD, all approved. `rawzip` and `tar-core` bring
+nothing that isn't there already.
 `s3glob-gui` names [`image`](https://crates.io/crates/image) 0.25 (MIT or Apache-2.0) with the
 features `png`, `jpeg`, `gif` and `webp`; gpui already builds that version with those.
 `licences/generate.sh` writes the lists again.
@@ -10518,8 +10781,10 @@ features `png`, `jpeg`, `gif` and `webp`; gpui already builds that version with 
 
 Following the selection, or going from file to file while it is open; more than the beginning, or
 the end of a log; finding text in it; a menu on its text; downloading or
-marking from inside it; colours, of the terminal's escapes or of syntax; UTF-16; zstd and what is
-in a zip or a Parquet file; animation; images in a terminal; saying that a JPEG is cut, which its
+marking from inside it; colours, of the terminal's escapes or of syntax; UTF-16; zstd, bzip2, xz, 7z and rar,
+also around a tar, and what is in a Parquet file; opening, extracting, selecting or finding an entry, where a link points, and an archive in an archive;
+more than the first 64 kB of a text, also when asked; reading only the headers of a plain tar, by a request for each;
+telling an image's pixels before its file is read; a zip's names in other code pages, and its Unicode path fields; animation; images in a terminal; saying that a JPEG is cut, which its
 decoder only logs and `image` doesn't pass on; an earlier version of the object;
 restoring an archived one.
 
@@ -10816,8 +11081,9 @@ cell is "under the open sheet", whatever it holds, and while a preview is, "unde
 | wheel up or down | not over a pane | nothing (M14) | unchanged | unchanged | unchanged |
 | the right or middle button, pointer motion, a sideways wheel | any | nothing (M15) | unchanged | unchanged | unchanged |
 | any | any but an answer, under the open sheet | nothing (M19) | unreachable | unreachable | unreachable |
-| press | "Close: Esc" in an open preview's border | closes it (M24) | unreachable | unreachable | unreachable |
-| wheel up or down | over an open preview | scrolls its text (M25) | unreachable | unreachable | unreachable |
+| press | "Close: Esc", or "Stop: Esc" in its place, in an open preview's border | closes it, or stops what was asked for (M24) | unreachable | unreachable | unreachable |
+| press | "List all", or "Download: d", in an open preview's border | reads on, or opens the sheet for the file (M27) | unreachable | unreachable | unreachable |
+| wheel up or down | over an open preview | scrolls its text or list (M25) | unreachable | unreachable | unreachable |
 | any other | any but an answer, under an open preview | nothing (M26) | unreachable | unreachable | unreachable |
 
 Modifiers are ignored: a terminal that uses Shift for itself never sends
@@ -10845,6 +11111,7 @@ the pattern (query rows 39 and 40), and M21 and M22, which can close the bucket 
 | M19 | `the_open_sheet_ignores_the_mouse`: every event over the sheet, the history, the text boxes and the button, the wheel included. No focus, scroll, selected row, field or text selection changes, before or after Esc |
 | M23, M24 | `a_click_previews_and_a_click_closes`: each of their cells and none beside it; with the row off screen it only shows the row, and from another focus Preview isn't there |
 | M25, M26 | `an_open_preview_takes_the_wheel_and_nothing_else` |
+| M27 | `only_ctrl_r_and_a_late_click_read_on`, and `the_sheet_is_of_the_file_looked_at` |
 | M16 | `a_press_on_a_text_box_focuses_it`: the pattern box and the shown limit control, from every focus; the cursors and a half-typed limit are unchanged. With the control hidden, a press on the cells it would take focuses the pattern box, which covers them |
 
 `mouse_table_is_exhaustive` enumerates `MouseEventKind` × where × state
@@ -11830,7 +12097,7 @@ core*), here `app::…`, and its `stop`, the stop signals; what needs the termin
 - `app::sheet`: `Sheet`, its fields and keys, `plan` with `Plan` and
   `StartRequest`, `refusal_words`, `what_words`, `destination` and `hints`.
 - `app::look`: `Look`, its states, `fetch`, `kind`, `Passage` and `Wrapped`, `Picture` and `Decode`, `LookRefusal` with its words, and
-  `hints`: a preview of a file.
+  `hints`: a preview of a file. `look::zip` and `look::tar` list an archive, into `Entries`.
 - `app::downloads`: `Download`, `Feed`, `SetOf`, `DownloadOutcome` and
   `of_entry`.
 - `app::key`: `Key`, `KeyCode` and `Modifiers`, a key press in the app's own

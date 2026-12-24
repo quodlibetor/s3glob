@@ -1,5 +1,5 @@
 # A preview of a file: its states, and what its work may fetch and decode.
-# ARCHITECTURE.md § TUI § Previewing a file is the design; V1-V17 are its
+# ARCHITECTURE.md § TUI § Previewing a file is the design; V1-V26 are its
 # table's rows.
 
 vars: {d2-config: {layout-engine: elk}}
@@ -9,13 +9,19 @@ direction: down
 closed: "Closed\nthe results have the keys"
 
 look: "App::over = Look" {
-  fetching: "Fetching\nholds the run and the\nreceiver of its answer"
-  found: "Found\nempty, text, a picture,\nor only what it is"
+  fetching: "Fetching\nholds the run and the\nreceiver of its First"
+  reading: "Reading\nby itself: a list that grows;\nasked: what shows stays,\nand a list grows on"
+  found: "Found\nempty, text, a list, a picture,\nor only what it is"
   refused: "Refused\na LookRefusal, in words"
 
-  fetching -> found: "an answer (V6)"
+  fetching -> found: "First::Found (V6)"
   fetching -> refused: "S3 refused, the body broke off,\nor the task was lost (V7)"
-  found -> found: "a key that scrolls the text (V9)"
+  found -> found: "a key that scrolls (V9)"
+  fetching -> reading: "First::GoesOn (V6a)"
+  reading -> reading: "More::Part:\nentries at the end (V18)"
+  reading -> found: "it ended (V19), or broke off or was\nReplaced (V20); Esc or Stop, when\nasked for (V21): what shows stays"
+  found -> found: "Esc or Close within STOPPED_GAP of the\nend of an asked read: nothing (V24)"
+  found -> reading: "Ctrl-R or a late click, where offered:\nreads again, with larger limits (V22)"
 }
 
 work: "the run's one task" {
@@ -28,18 +34,33 @@ work: "the run's one task" {
 
   first -> kind
   kind -> gunzip: "gzip"
-  kind -> again: "an image of at most 16 MB,\nin the window, not all here yet"
+  kind -> again: "an image within its limit,\nin the window, not all here yet"
   kind -> permit: "an image, all here"
   again -> kind: "once"
   permit -> decode
+  tar: "a tar, or one in a gzip:\nasks again from byte 0,\nunless all of it is here"
+  lister: "look::tar::Lister\ncounts the entries that show,\nsends those after them"
+  zip: "a zip: its end,\nthen its index"
+  list: "look::zip::list\non the blocking pool"
+  kind -> tar
+  tar -> lister
+  kind -> zip
+  zip -> list: "all of one Version"
+  version: "Is the answer's Version the one\nthat shows? If-Match, then ETag,\nsize and date, before any body;\nno: Replaced" {shape: diamond}
+  version -> tar: "yes"
+  version -> zip: "yes"
+  version -> permit: "yes: an image"
 }
 
+sheet: "The download sheet\nfor this one file"
 ended: "the app ends" {shape: oval}
 
 closed -> look.fetching: "Ctrl-L or a click on Preview,\nthe selected row a file on screen (V1)"
 closed -> look.refused: "the same on a prefix:\nnothing is sent (V2)"
 closed -> closed: "the same with the row off screen:\nonly shows it (V3)"
 look -> closed: "Esc or a click on Close: drops it,\nand cancels the run (V8)"
+look -> sheet: "d or a click on Download, where\nthe file found is offered (V25)"
 look -> ended: "Ctrl-C, a signal, closing: Driver::close\ncancels the run and waits for it (V11)"
 look.fetching -> work.first: "spawns"
-work -> look.fetching: "one answer" {style.stroke-dash: 4}
+look.reading -> work.version: "spawns, when asked"
+work -> look: "a First, then Mores" {style.stroke-dash: 4}
