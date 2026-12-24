@@ -83,7 +83,7 @@ async fn going_back_asks_about_what_it_loses() {
                 assert_eq!(h.feed(key(KeyClass::CtrlO.example(), held)), Flow::Continue);
                 assert_eq!(h.says(), question);
             }
-            h.feed(Input::Press);
+            h.feed(Input::Press(PressOn::Elsewhere));
             assert_eq!(h.asked(), None);
             assert_eq!(h.feed(click()), Flow::Continue);
             assert_eq!(h.says(), question);

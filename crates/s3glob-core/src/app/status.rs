@@ -14,8 +14,10 @@ use std::time::Duration;
 use humansize::{DECIMAL, FixedAt, SizeFormatter};
 
 use super::downloads::{self, DownloadEnd, DownloadOutcome, EntryDownload, News, SetOf};
-use super::driver::{AtStake, Matched, Outcome, PhaseView, Question, QuitBy, Refused, RowsState};
-use super::input::{self, HasMarks, LiveDownload, ResultsShow};
+use super::driver::{
+    AtStake, Matched, Outcome, PhaseView, QueryView, Question, QuitBy, Refused, RowsState,
+};
+use super::input::{self, HasMarks, LiveDownload, ResultsShow, Says};
 use super::limit::{LimitBox, NotALimit};
 use super::line_edit::MAX_BYTES;
 use super::marks::MarkRefusal;
@@ -98,17 +100,7 @@ pub struct StatusLine {
 /// The left side: the query's state, or a download's.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum QueryState {
-    /// The app was to end while this many downloads run.
-    QuitAsked {
-        downloads: usize,
-        by: QuitBy,
-    },
-    /// Esc was pressed in the results with this many files marked.
-    ClearAsked {
-        marks: usize,
-    },
-    /// The person was to go back to the start screen, which loses this.
-    LeaveAsked(AtStake),
+    Asked(Asks),
     /// The history has focus, on an entry with a download.
     Download(EntryDownload),
     /// The pattern is empty.
@@ -133,6 +125,32 @@ pub(crate) enum QueryState {
     ParseError {
         message: String,
     },
+}
+
+/// The question that is up, with what it is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asks {
+    /// The app was to end while this many downloads run.
+    Quit { downloads: usize, by: QuitBy },
+    /// Esc was pressed in the results with this many files marked.
+    Clear { marks: usize },
+    /// The person was to go back to the start screen, which loses this.
+    Leave(AtStake),
+}
+
+impl Asks {
+    fn of(view: &QueryView) -> Option<Self> {
+        Some(match view.asked()? {
+            Question::Quit(by) => Asks::Quit {
+                downloads: view.live_downloads(),
+                by,
+            },
+            Question::ClearMarks => Asks::Clear {
+                marks: view.marks().total().objects,
+            },
+            Question::Leave => Asks::Leave(view.at_stake()),
+        })
+    }
 }
 
 /// Why a query is incomplete, the first that applies.
@@ -162,15 +180,8 @@ pub fn line(app: &App, now: ListedAt) -> StatusLine {
     let download = app
         .followed()
         .and_then(|of| downloads::of_entry(view.downloads(), &of));
-    let state = match (view.asked(), download) {
-        (Some(Question::Quit(by)), _) => QueryState::QuitAsked {
-            downloads: view.live_downloads(),
-            by,
-        },
-        (Some(Question::ClearMarks), _) => QueryState::ClearAsked {
-            marks: view.marks().total().objects,
-        },
-        (Some(Question::Leave), _) => QueryState::LeaveAsked(view.at_stake()),
+    let state = match (Asks::of(view), download) {
+        (Some(asks), _) => QueryState::Asked(asks),
         (None, Some(download)) => QueryState::Download(download),
         (None, None) => query_state(app),
     };
@@ -636,6 +647,80 @@ pub(super) fn parse_error_words(message: &str) -> String {
     format!("parse error: {first}")
 }
 
+/// Between the parts of a line.
+pub const SEPARATOR: &str = " · ";
+
+/// What a question asks, and its two answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionWords {
+    pub asks: String,
+    pub yes: AnswerWords,
+    pub no: AnswerWords,
+}
+
+/// An answer to a question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerWords {
+    /// Its keys and what they do. `None` if no key gives it.
+    pub by_key: Option<String>,
+    /// A button's label.
+    pub button: &'static str,
+}
+
+impl QuestionWords {
+    /// The question's line, part by part, with the answer that a part is about.
+    pub fn parts(self) -> Vec<(String, Option<Says>)> {
+        let QuestionWords { asks, yes, no } = self;
+        let answer = |words: AnswerWords, says| Some((words.by_key?, Some(says)));
+        let answers = [answer(yes, Says::Yes), answer(no, Says::No)];
+        std::iter::once((asks, None))
+            .chain(answers.into_iter().flatten())
+            .collect()
+    }
+}
+
+/// The words of the question that is up.
+pub fn question(app: &App) -> Option<QuestionWords> {
+    Asks::of(&app.view).map(question_words)
+}
+
+fn question_words(asks: Asks) -> QuestionWords {
+    let answer = |by_key: Option<String>, button| AnswerWords { by_key, button };
+    let stay = || Some("Esc or n: stay".to_owned());
+    match asks {
+        Asks::Quit { downloads, by } => {
+            let them = if downloads == 1 { "it" } else { "them" };
+            let again = match by {
+                QuitBy::Key => "q again",
+                QuitBy::Window => "close the window again, or y",
+            };
+            QuestionWords {
+                asks: format!("{} running", plural(downloads, "download")),
+                yes: answer(
+                    Some(format!("{again}: stop {them} and quit")),
+                    "Stop and quit",
+                ),
+                no: answer(stay(), "Keep going"),
+            }
+        }
+        Asks::Clear { marks } => QuestionWords {
+            asks: format!("clear {}?", plural(marks, "mark")),
+            yes: answer(Some("Esc again: clear".to_owned()), "Clear marks"),
+            no: answer(None, "Keep marks"),
+        },
+        Asks::Leave(AtStake { downloads, marks }) => {
+            let stops = (downloads > 0).then(|| format!("stops {}", plural(downloads, "download")));
+            let clears = (marks > 0).then(|| format!("clears {}", plural(marks, "mark")));
+            let lost: Vec<String> = stops.into_iter().chain(clears).collect();
+            QuestionWords {
+                asks: format!("go back? {}", lost.join(", ")),
+                yes: answer(Some("y: go back".to_owned()), "Go back"),
+                no: answer(stay(), "Stay"),
+            }
+        }
+    }
+}
+
 /// The status line's words, in a line `width` wide. The one wording map. A
 /// download and a question take the whole line: the right side is about
 /// something else.
@@ -648,27 +733,10 @@ pub fn words(line: &StatusLine, fit: &dyn Fit, width: usize) -> StatusWords {
     } = line;
     let mut tone = Tone::Plain;
     let left = match state {
-        QueryState::QuitAsked { downloads, by } => {
-            let (s, them) = match downloads {
-                1 => ("", "it"),
-                _ => ("s", "them"),
-            };
-            let again = match by {
-                QuitBy::Key => "q again",
-                QuitBy::Window => "close the window again, or y",
-            };
-            let words = format!(
-                "{downloads} download{s} running · {again}: stop {them} and quit · Esc or n: stay"
-            );
-            return StatusWords::alone(words, Tone::Question);
-        }
-        QueryState::ClearAsked { marks } => {
-            let words = format!("clear {}? · Esc again: clear", plural(*marks, "mark"));
-            return StatusWords::alone(words, Tone::Question);
-        }
-        QueryState::LeaveAsked(at_stake) => {
-            let words = leave_words(*at_stake);
-            return StatusWords::alone(words, Tone::Question);
+        QueryState::Asked(asks) => {
+            let parts = question_words(*asks).parts();
+            let words: Vec<String> = parts.into_iter().map(|(words, _)| words).collect();
+            return StatusWords::alone(words.join(SEPARATOR), Tone::Question);
         }
         QueryState::Download(download) => {
             let words = download_words(download, fit, width);
@@ -966,15 +1034,6 @@ pub fn current_hints(app: &App) -> &'static [input::Hint] {
     }
 }
 
-/// The question before going back, which names only what is lost.
-fn leave_words(AtStake { downloads, marks }: AtStake) -> String {
-    let stops = (downloads > 0).then(|| format!("stops {}", plural(downloads, "download")));
-    let clears = (marks > 0).then(|| format!("clears {}", plural(marks, "mark")));
-    let lost: Vec<String> = stops.into_iter().chain(clears).collect();
-    let lost = lost.join(", ");
-    format!("go back? {lost} · y: go back · Esc or n: stay")
-}
-
 /// How a query of an earlier app ended, and when.
 fn past_words(ended: Ended, ran_at: RanAt, now: ListedAt) -> String {
     let ran = ago(ran_at.ago(now));
@@ -1142,10 +1201,10 @@ mod tests {
 
     #[test]
     fn the_questions_before_leaving_fit_80_columns() {
-        let asked = QueryState::QuitAsked {
+        let asked = QueryState::Asked(Asks::Quit {
             downloads: 42,
             by: QuitBy::Key,
-        };
+        });
         let (asked, _) = said(asked, Age::NotListed);
         assert!(asked.contains("q again: stop them and quit"), "{asked}");
         assert!(asked.ends_with(" · Esc or n: stay"), "{asked}");
@@ -1154,7 +1213,7 @@ mod tests {
             downloads: 42,
             marks: 9999,
         };
-        let (asked, _) = said(QueryState::LeaveAsked(at_stake), Age::NotListed);
+        let (asked, _) = said(QueryState::Asked(Asks::Leave(at_stake)), Age::NotListed);
         assert!(asked.ends_with(" · Esc or n: stay"), "{asked}");
         assert!(Chars(1).width(&asked) <= 78, "{asked}");
     }

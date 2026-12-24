@@ -160,7 +160,9 @@ pub fn input_name(input: &Input) -> &'static str {
         Input::Key { .. } => "key",
         Input::Text { .. } => "text",
         Input::Paste(_) => "paste",
-        Input::Press | Input::Click(_) | Input::Wheel { .. } | Input::ScrolledTo { .. } => "mouse",
+        Input::Press(_) | Input::Click(_) | Input::Wheel { .. } | Input::ScrolledTo { .. } => {
+            "mouse"
+        }
         Input::Viewport(_) | Input::Other => "other",
         Input::Close => "close",
         Input::AnswerDue => "answer_due",

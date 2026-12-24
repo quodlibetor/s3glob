@@ -17,29 +17,33 @@
 //! sheet is drawn in the results' place. A control with the keyboard has a
 //! coloured edge with a ring around it.
 //!
+//! A question takes the place of the two last lines, with a button for each of its
+//! answers at the right.
+//!
 //! Each pane's items are in a gpui list, which makes only those in view. What a
 //! click is on is said here, by the element that takes it.
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App as Gpui, BoxShadow, Div, ElementId, FocusHandle, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement as _, ListSizingBehavior, ParentElement as _, Pixels,
-    Role, SharedString, Size, Stateful, StatefulInteractiveElement as _, Styled as _, Text,
-    Toggled, UniformListScrollHandle, Window, WindowTextSystem, canvas, div, font, px,
-    uniform_list,
+    AnyElement, App as Gpui, BoxShadow, Div, ElementId, FocusHandle, FontWeight, Hitbox,
+    HitboxBehavior, Hsla, InteractiveElement as _, IntoElement as _, ListSizingBehavior,
+    ParentElement as _, Pixels, Role, SharedString, Size, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Text, Toggled, UniformListScrollHandle, Window,
+    WindowTextSystem, canvas, div, font, px, uniform_list,
 };
 use gpui_component::button::Button;
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::{ActiveTheme as _, Theme};
 use s3glob::app::downloads;
 use s3glob::app::driver::{HistoryItem, ResultsRow, RowRef, Target};
-use s3glob::app::input::Pane;
+use s3glob::app::input::{Pane, Says};
 use s3glob::app::line_edit::LineBox;
 use s3glob::app::sheet::{self, Field, Sheet};
 use s3glob::app::state::{App, BoxId, Focus};
-use s3glob::app::status::{self, LimitWords, Said, StatusWords, Tone};
+use s3glob::app::status::{self, LimitWords, QuestionWords, Said, StatusWords, Tone};
 use s3glob::columns::{decimal_format, match_columns, object_columns};
 use s3glob::session::ListedAt;
 
@@ -56,6 +60,9 @@ pub type Drew = Rc<dyn Fn(Part, Size<Pixels>, &mut Window, &mut Gpui)>;
 /// Told what a click is on.
 pub type Clicked = Rc<dyn Fn(Target, &mut Window, &mut Gpui)>;
 
+/// The place of a question's answers in the last frame, `None` without a question.
+pub type AnswersAt = Rc<RefCell<Option<Hitbox>>>;
+
 /// The state again, for the items that a list makes once it knows its size.
 pub type ReadApp = Rc<dyn for<'a> Fn(&'a Gpui) -> &'a App>;
 
@@ -64,6 +71,8 @@ pub struct Hooks {
     pub app: ReadApp,
     pub drew: Drew,
     pub clicked: Clicked,
+    /// Where the answers are, for the press that is on them.
+    pub answers: AnswersAt,
     pub text_boxes: TextBoxes,
     /// What has the window's keys.
     pub focus: FocusHandle,
@@ -85,6 +94,8 @@ const LEAST_PATTERN_WIDTH: Pixels = px(120.);
 const RESULT_HEIGHT: Pixels = px(22.);
 const ENTRY_HEIGHT: Pixels = px(42.);
 const PREVIEW_HEIGHT: Pixels = px(20.);
+/// Of a question's buttons, which are beside two lines of words.
+const ANSWER_HEIGHT: Pixels = px(30.);
 /// Of a sheet's field.
 const FIELD_HEIGHT: Pixels = px(30.);
 /// Of a field in a sheet that has no room for its words otherwise.
@@ -457,11 +468,13 @@ pub fn screen(app: &App, now: ListedAt, look: &Rc<Look>) -> Div {
                 })
                 .child(history(app, now, look)),
         )
+        // Before the status area, whose answers take a click all the same.
+        .children((!app.takes_mouse()).then(cover))
         .child(status_lines(app, now, look))
 }
 
-/// Over the whole window while the mouse does nothing: whatever is under it has
-/// no click, no wheel and no scrollbar.
+/// Over the whole window where the mouse does nothing: whatever was drawn before
+/// it has no click, no wheel and no scrollbar.
 pub fn cover() -> Div {
     div().absolute().inset_0().occlude()
 }
@@ -1079,12 +1092,70 @@ fn sheet_field(app: &App, sheet: &Sheet, field: Field, look: &Look) -> Stateful<
     row.child(value)
 }
 
+/// The question's answers, each a button. No key of its own needs them, so they are
+/// no stops for Tab, and a click leaves the keys where they are.
+fn answers(app: &App, words: &QuestionWords, look: &Look) -> Div {
+    let QuestionWords { asks: _, yes, no } = words;
+    let button = |says, id: &'static str, label: &'static str| {
+        let answer = app.view().answer(says)?;
+        let clicked = Rc::clone(&look.hooks.clicked);
+        // One for each question, or a press on another's would do.
+        let button = Button::new(SharedString::from(format!("{answer:?}")))
+            .debug_selector(|| id.to_owned())
+            .label(label)
+            .tab_stop(false)
+            .h(ANSWER_HEIGHT)
+            .text_size(WORDS_SIZE)
+            .border_color(look.paint.colors.edge)
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                clicked(Target::Answer(answer), window, cx);
+            });
+        Some(match says {
+            // It loses something.
+            Says::Yes => button.text_color(look.paint.colors.alert),
+            Says::No => button,
+        })
+    };
+    let place = Rc::clone(&look.hooks.answers);
+    let place = canvas(
+        move |bounds, window, _| {
+            let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+            *place.borrow_mut() = Some(hitbox);
+        },
+        |_, (), _, _| {},
+    );
+    div()
+        .relative()
+        .flex()
+        .flex_none()
+        .gap(px(8.))
+        .child(place.absolute().inset_0())
+        .children(button(Says::No, "answer-no", no.button))
+        .children(button(Says::Yes, "answer-yes", yes.button))
+}
+
 /// The status line, and the hints for where the keys go or why nothing was done.
+/// With a question, that and its keys in their place, and its answers beside them.
 fn status_lines(app: &App, now: ListedAt, look: &Look) -> impl gpui::IntoElement {
     let view = app.view();
     let line = status::line(app, now);
     let (small, width) = (look.paint.small(), look.width(Part::Status));
-    let StatusWords { left, right } = status::words(&line, &small, width);
+    let question = status::question(app);
+    let StatusWords { left, right } = match &question {
+        Some(QuestionWords {
+            asks,
+            yes: _,
+            no: _,
+        }) => StatusWords {
+            left: Said {
+                words: asks.clone(),
+                tone: Tone::Question,
+            },
+            right: Vec::new(),
+        },
+        None => status::words(&line, &small, width),
+    };
     let bucket = status::bucket_words(app, &small, width);
     let color = look.paint.colors.of(left.tone, look.paint.colors.text);
     let weight = match left.tone {
@@ -1106,15 +1177,32 @@ fn status_lines(app: &App, now: ListedAt, look: &Look) -> impl gpui::IntoElement
             .text_size(SMALL_SIZE)
             .text_color(look.paint.colors.alert),
         None => {
+            let keys = question.iter().flat_map(|it| [&it.yes, &it.no]);
+            let keys = keys.filter_map(|answer| answer.by_key.as_deref());
             // Ctrl-C is no quit here.
-            let words: Vec<&str> = status::current_hints(app)
+            let hints = status::current_hints(app)
                 .iter()
                 .filter(|hint| !hint.is_ctrl_c())
-                .map(|hint| hint.words)
-                .collect();
-            look.paint.aside("hints", words.join(" · "))
+                .map(|hint| hint.words);
+            let words: Vec<&str> = keys.chain(hints).collect();
+            look.paint.aside("hints", words.join(status::SEPARATOR))
         }
     };
+    let lines = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .gap(px(2.))
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .text_size(SMALL_SIZE)
+                .child(left)
+                .child(div().flex().flex_none().children(right)),
+        )
+        .child(hints);
     div()
         .id("status")
         .debug_selector(|| "status".to_owned())
@@ -1128,13 +1216,12 @@ fn status_lines(app: &App, now: ListedAt, look: &Look) -> impl gpui::IntoElement
             div()
                 .relative()
                 .flex()
-                .justify_between()
-                .text_size(SMALL_SIZE)
+                .items_center()
+                .gap(px(12.))
                 .child(look.measured(Part::Status))
-                .child(left)
-                .child(div().flex().flex_none().children(right)),
+                .child(lines)
+                .children(question.map(|words| answers(app, &words, look))),
         )
-        .child(hints)
 }
 
 #[cfg(test)]

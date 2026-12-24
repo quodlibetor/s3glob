@@ -11,6 +11,8 @@ use tui_panel_select::ClipboardMode;
 use super::*;
 use crate::tui::render;
 use crate::tui::select::{Notice, Run, Selection, runs};
+use assert_fs::TempDir;
+use s3glob::app::driver::{DOUBLE_CLICK, Question, QuitBy, Target};
 use s3glob::app::scroll::Wheel;
 
 pub(super) const LEFT_DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
@@ -895,6 +897,85 @@ async fn a_click_on_back_goes_back() {
     assert_eq!(h.app().view().asked(), None);
 }
 
+/// M22: every cell of the question's line, and none of another. Under the sheet, a
+/// press beside the answers does nothing.
+#[tokio::test(start_paused = true)]
+async fn a_click_on_the_questions_words_answers_it() {
+    let dir = TempDir::new().unwrap();
+    let mut h = Harness::half_saved(dir.path()).await;
+    let line = HEIGHT - 3;
+    let quit = "stop it and quit";
+    for (question, yes, no) in [
+        (
+            Question::Quit(QuitBy::Key),
+            format!("q again: {quit}"),
+            true,
+        ),
+        (
+            Question::Quit(QuitBy::Window),
+            format!("close the window again, or y: {quit}"),
+            true,
+        ),
+        (Question::ClearMarks, "Esc again: clear".to_owned(), false),
+        (Question::Leave, "y: go back".to_owned(), true),
+    ] {
+        let mut answered = [0, 0];
+        for at in (0..WIDTH).map(|x| (x, line)).chain([(20, line + 1)]) {
+            if h.marked().is_empty() {
+                h.mark("d/whole-1").await;
+            }
+            match question {
+                Question::Quit(QuitBy::Window) => h.feed(driver::Input::Close),
+                Question::Leave => h.feed(driver::Input::Click(Target::Back)),
+                Question::Quit(QuitBy::Key) => h.press(KeyCode::Char('q')).await.flow,
+                Question::ClearMarks => h.press(KeyCode::Esc).await.flow,
+            };
+            assert_eq!(h.app().view().asked(), Some(question));
+            let status = h.status();
+            let is_on = |words: &str| {
+                let before = status.find(words).expect(words);
+                let from = status[..before].chars().count();
+                let x = usize::from(at.0);
+                at.1 == line && (from..from + words.len()).contains(&x)
+            };
+            let on_yes = is_on(&yes);
+            let on_no = no && is_on("Esc or n: stay");
+            tokio::time::advance(DOUBLE_CLICK).await;
+            let flow = h.mouse(LEFT_DOWN, at).await;
+            let want = match question {
+                _ if !on_yes => Flow::Continue,
+                Question::Quit(_) => Flow::Quit,
+                Question::ClearMarks => Flow::Continue,
+                Question::Leave => Flow::Back("bkt/d/*".to_owned()),
+            };
+            assert_eq!(flow, want, "{question:?} {at:?}");
+            // Elsewhere it is withdrawn, as ever.
+            assert_eq!(h.app().view().asked(), None, "{question:?} {at:?}");
+            let cleared = on_yes && question == Question::ClearMarks;
+            assert_eq!(h.marked().is_empty(), cleared, "{question:?} {at:?}");
+            h.mouse(LEFT_UP, at).await;
+            answered[0] += usize::from(on_yes);
+            answered[1] += usize::from(on_no);
+        }
+        let no = if no { "Esc or n: stay".len() } else { 0 };
+        assert_eq!(answered, [yes.len(), no], "{question:?}");
+    }
+
+    h.press(KeyCode::Char('d')).await;
+    h.feed(driver::Input::Close);
+    let status = h.status();
+    let column = |words: &str| {
+        let before = status.find(words).unwrap();
+        u16::try_from(status[..before].chars().count()).unwrap()
+    };
+    let (asks, no) = (column("1 download running"), column("Esc or n"));
+    h.click((asks, line)).await;
+    assert!(h.app().view().asked().is_some());
+    h.click((no, line)).await;
+    assert_eq!(h.app().view().asked(), None);
+    assert!(h.app().sheet().is_some());
+}
+
 /// M19: every event, on every control.
 #[tokio::test(start_paused = true)]
 async fn the_open_sheet_ignores_the_mouse() {
@@ -1149,6 +1230,8 @@ enum Place {
     TextBox,
     DownloadButton,
     BackButton,
+    /// The words of a question's no.
+    Answer,
     /// Anywhere, with the download sheet open. A text selection can't be:
     /// what opens the sheet drops it.
     UnderSheet,
@@ -1168,6 +1251,7 @@ fn places(kind: MouseEventKind) -> &'static [Place] {
             Place::TextBox,
             Place::DownloadButton,
             Place::BackButton,
+            Place::Answer,
             Place::UnderSheet,
         ],
         K::Drag(MouseButton::Left) | K::Up(MouseButton::Left) => &[
@@ -1202,6 +1286,9 @@ fn mouse_row(kind: MouseEventKind, place: Place, held: Held) -> (Held, &'static 
             (H::Nothing, "a_click_on_the_button_opens_the_sheet")
         }
         (K::Down(MouseButton::Left), P::BackButton, _) => (H::Nothing, "a_click_on_back_goes_back"),
+        (K::Down(MouseButton::Left), P::Answer, _) => {
+            (H::Nothing, "a_click_on_the_questions_words_answers_it")
+        }
         (K::Up(MouseButton::Left), P::PressedMark, H::Pressed) => {
             (H::Nothing, "a_click_in_the_mark_column_marks_the_row")
         }
@@ -1288,6 +1375,9 @@ async fn mouse_table_is_exhaustive() {
                 if place == Place::PressedMark && held == Held::Pressed {
                     h.mouse(LEFT_DOWN, mark).await;
                 } else {
+                    if place == Place::Answer {
+                        h.mark("k/00").await;
+                    }
                     h.hold(held).await;
                 }
                 if place == Place::UnderSheet {
@@ -1295,6 +1385,13 @@ async fn mouse_table_is_exhaustive() {
                     assert!(h.app().sheet().is_some());
                 }
                 let at = match place {
+                    Place::Answer => {
+                        h.feed(driver::Input::Click(Target::Back));
+                        let status = h.status();
+                        let before = status.find("n: stay").unwrap();
+                        let column = status[..before].chars().count();
+                        (u16::try_from(column).unwrap(), HEIGHT - 3)
+                    }
                     Place::Pressed | Place::UnderSheet => (KEY_LEFT, RESULTS_TOP),
                     Place::PressedMark => mark,
                     Place::OtherCell | Place::PaneMoves | Place::PaneAtEnd => {
@@ -1326,6 +1423,13 @@ async fn mouse_table_is_exhaustive() {
                 assert_eq!(h.app().sheet().is_some(), opens, "{case}");
                 if opens {
                     h.press(KeyCode::Esc).await;
+                }
+                if place == Place::Answer {
+                    assert_eq!(h.app().view().asked(), None, "{case}");
+                    h.focus_on(Focus::Results).await;
+                    h.select_row("k/00").await;
+                    h.press(KeyCode::Char(' ')).await;
+                    assert!(h.marked().is_empty(), "{case}");
                 }
                 cells += 1;
             }

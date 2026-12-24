@@ -11,7 +11,7 @@ use gpui::{
     Context, Entity, IntoElement, ParentElement as _, Pixels, Render, Size, Subscription, Task,
     Window,
 };
-use s3glob::app::driver::{Config, Driver, Flow, Held, Input, Selected, Target, Viewport};
+use s3glob::app::driver::{Config, Driver, Flow, Held, Input, PressOn, Selected, Target, Viewport};
 use s3glob::app::input::Pane;
 use s3glob::app::key::Key;
 use s3glob::app::line_edit::LineBox;
@@ -159,6 +159,7 @@ pub struct Screen<S: PageSource> {
     /// The room of the last frame, and where the lists are in it.
     panes: Panes,
     text_boxes: TextBoxes,
+    answers: draw::AnswersAt,
     /// Set once the bucket is left, by either way. From then on nothing that a
     /// person does is applied, and the driver isn't polled. Only a new size still
     /// is, which starts nothing.
@@ -204,6 +205,7 @@ impl<S: PageSource + 'static> Screen<S> {
                 limit: page::text_box(BoxId::Limit, cx),
                 to: page::text_box(BoxId::To, cx),
             },
+            answers: draw::AnswersAt::default(),
             ending: None,
             back: Some(back),
             wires: Wires::new(feed, window, cx),
@@ -382,7 +384,17 @@ impl<S: PageSource + 'static> Page for Screen<S> {
     }
 
     fn on_press(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.send_by_hand(Input::Press, window, cx);
+        let answers = self.answers.borrow();
+        let on_answers = answers
+            .as_ref()
+            .is_some_and(|place| place.is_hovered(window));
+        drop(answers);
+        let on = if on_answers {
+            PressOn::Answer
+        } else {
+            PressOn::Elsewhere
+        };
+        self.send_by_hand(Input::Press(on), window, cx);
     }
 
     fn on_key(&mut self, key: Key, held: Held, window: &mut Window, cx: &mut Context<Self>) {
@@ -448,10 +460,13 @@ impl<S: PageSource + 'static> Render for Screen<S> {
                 let _ = this.update(cx, |this, cx| this.drew(part, size, window, cx));
             });
         });
+        // The frame that is made now says anew where they are.
+        *self.answers.borrow_mut() = None;
         let hooks = draw::Hooks {
             app,
             drew,
             clicked,
+            answers: Rc::clone(&self.answers),
             text_boxes: self.text_boxes.clone(),
             focus: self.wires.focus.clone(),
             results: self.panes.handle(Pane::Results).clone(),
@@ -461,7 +476,7 @@ impl<S: PageSource + 'static> Render for Screen<S> {
         let app = self.driver.app();
         page::root(self, cx)
             .child(draw::screen(app, self.clock.now(), &look))
-            .children((!app.takes_mouse() || self.ending.is_some()).then(draw::cover))
+            .children(self.ending.is_some().then(draw::cover))
     }
 }
 

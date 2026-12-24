@@ -252,6 +252,8 @@ struct Harness<S: PageSource + 'static> {
     /// Pressed when the next step comes.
     keys: VecDeque<Key>,
     fixture: Fixture<S>,
+    exits: Exits,
+    back: WentBack,
 }
 
 impl<S: PageSource + 'static> Harness<S> {
@@ -300,14 +302,9 @@ impl<S: PageSource + 'static> Drive for Harness<S> {
         let policy = ErrorPolicy::KeepGoing;
         let idle = testing::config(cache, s3, "", "", glob_options(1), policy, None);
         let clock = Arc::clone(clock) as Arc<dyn Clock>;
-        let (host, _exits) = host(Handle::current());
-        let (mut cx, screen) = open(
-            config,
-            clock,
-            host,
-            WentBack::default().hears(),
-            Feed::ByHand,
-        );
+        let (host, exits) = host(Handle::current());
+        let back = WentBack::default();
+        let (mut cx, screen) = open(config, clock, host, back.hears(), Feed::ByHand);
         read_aloud(&mut cx);
         cx.run_until_parked();
         let viewport = screen.update(&mut cx, |screen, _| screen.viewport());
@@ -318,6 +315,8 @@ impl<S: PageSource + 'static> Drive for Harness<S> {
             driver,
             keys: VecDeque::new(),
             fixture,
+            exits,
+            back,
         };
         harness.swap();
         harness
@@ -533,13 +532,14 @@ async fn a_held_key_asks_and_never_answers() {
         let dir = TempDir::new().unwrap();
         let mut h = Harness::half_saved(dir.path()).await;
         assert!(h.act(|cx, _| takes(cx, os, stroke.clone())), "{name}");
-        assert!(h.said().contains(asks), "{name}: {}", h.said());
+        let keys = |h: &mut Harness<_>| h.see().lines_in("hints").concat();
+        assert!(keys(&mut h).contains(asks), "{name}: {}", keys(&mut h));
         for _ in 0..30 {
             tokio::time::advance(Duration::from_millis(30)).await;
             let stroke = stroke.clone();
             assert!(h.act(|cx, _| takes_held(cx, os, stroke, true)), "{name}");
         }
-        assert!(h.said().contains(asks), "{name}: {}", h.said());
+        assert!(keys(&mut h).contains(asks), "{name}: {}", keys(&mut h));
         h.act(|cx, screen| {
             screen.read_with(cx, |screen, _| assert!(!screen.is_ending(), "{name}"))
         });
@@ -571,9 +571,13 @@ async fn asking_brings_the_window_forward_and_moves_nothing() {
         screen.read_with(cx, |screen, _| screen.viewport())
     });
     h.act(|cx, _| assert!(!cx.simulate_close()));
-    assert!(h.said().contains("close the window again"));
-    // The hints are gone, and their line's room is not.
-    assert_eq!(h.see().lines_in("hints").concat(), "");
+    let words = h.see();
+    assert_eq!(words.lines_in("said").concat(), "1 download running");
+    // Its keys are where the hints were, and need no more room.
+    assert_eq!(
+        words.lines_in("hints").concat(),
+        "close the window again, or y: stop it and quit · Esc or n: stay"
+    );
     h.act(|cx, screen| {
         assert!(is_active(cx));
         assert_eq!(screen.read_with(cx, |screen, _| screen.viewport()), before);
@@ -1129,9 +1133,10 @@ fn every_way_out_leaves_whole_files_and_the_log() {
         let ended = match way {
             Way::CloseTwice | Way::CloseThenY | Way::PlatformWhileEnding => {
                 close(cx);
+                see(cx, "1 download running");
                 see(
                     cx,
-                    "1 download running · close the window again, or y: stop it and quit · Esc or n: stay",
+                    "close the window again, or y: stop it and quit · Esc or n: stay",
                 );
                 assert_half_saved(dir.path());
                 if way == Way::CloseTwice {

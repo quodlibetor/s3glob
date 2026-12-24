@@ -175,7 +175,7 @@ async fn rounds_leave_nothing_behind() {
 async fn going_back_asks_in_the_window() {
     let dir = TempDir::new().unwrap();
     let mut window = half_saved(&dir).await;
-    let asks = "go back? stops 1 download · y: go back · Esc or n: stay";
+    let asks = "go back? stops 1 download";
     let cx = &mut window.cx;
     // Only then does gpui say that a menu has lost the keys.
     cx.update(|window, _| window.activate_window());
@@ -190,6 +190,10 @@ async fn going_back_asks_in_the_window() {
         assert!(takes_held(cx, LINUX, struck("y"), true));
         assert_eq!(Seen::of(cx).lines_in("said").concat(), asks, "{by:?}");
     }
+    assert_eq!(
+        Seen::of(cx).lines_in("hints").concat(),
+        "y: go back · Esc or n: stay"
+    );
     write(cx, "n");
     assert!(!Seen::of(cx).lines_in("said").concat().contains("go back?"));
 

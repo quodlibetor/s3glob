@@ -3866,7 +3866,7 @@ with the same options while the app runs.
 ```text
 Input = Key { key: Key, held: Held, selected }     a key press
       | Paste(String)                              text pasted, for the box that has the keys
-      | Press                                      the left button went down anywhere
+      | Press(PressOn)                             the left button went down: on the answers, or elsewhere
       | Click(Target)                              a control or a row was clicked
       | Wheel { pane, wheel }                      the window moves by items, the selection stays
       | ScrolledTo { pane, first, whole }          the app has moved the window to start at an item,
@@ -3878,12 +3878,12 @@ Input = Key { key: Key, held: Held, selected }     a key press
       | AnswerDue | Deadline | Finished | Past | Progress | Query | StreamEnded | Tick
 Held     = No | Yes | Unknown                     the first press, a repeat, or the app can't tell
 Selected = Nothing | InPane
-Target   = Pattern | Limit | Download | Row(RowRef) | Mark(RowRef)
+Target   = Pattern | Limit | Download | Row(RowRef) | Mark(RowRef) | Answer(AnswerRef)
 Flow     = Continue | Quit
 Key      = { code: KeyCode, modifiers: Modifiers }
 ```
 
-An app sends `Press` before the press's `Click`: `Press` is what withdraws a
+An app sends `Press` before the press's `Click`: `Press(Elsewhere)` is what withdraws a
 question and a refusal's words. A history entry has no mark, so `Mark` on
 one is `Row`.
 
@@ -3908,9 +3908,10 @@ among its arguments.
 - `Selected::InPane` says that the app holds a selection of a pane's text (in the
   TUI, a `Selection`), a press or a drag still in progress included, which Esc
   takes away first (E2). The app owns that selection, and drops it itself.
-- `Press` ends a question and a refusal's words, wherever the left button went down
+- `Press(Elsewhere)` ends a question and a refusal's words, wherever the left button went down
   (*The mouse*). The other buttons send nothing.
-- `Click`, `Wheel`, `ScrolledTo` and `Press` do nothing while the sheet is open.
+- `Click`, `Wheel`, `ScrolledTo` and `Press` do nothing while the sheet is open, but on a
+  question's answers (*Questions, and what answers them*).
   `App::takes_mouse()` is that rule: `apply` asks it, and so does an app before it
   starts a selection of its own, as the TUI must (M19).
 - **A row is named by a `RowRef`**, which `App` hands out with each row and an
@@ -5505,11 +5506,12 @@ returns to the bucket as it was. What that costs:
 | a held Ctrl-O | does nothing more: it is no key on the start screen, and a question isn't answered by it |
 | a double click on Back | does nothing more. In a window the second press is dropped (`Wires`), and in a terminal it lands on the start screen's empty message line. With a question up it asks the same again |
 
-**The question is answered by `y`, and not by the act that asked it.** `Question::Leave`'s words
+**The question is answered by `y` or a click on its answers, and not by the act that asked it.** `Question::Leave`'s words
 name what is lost, and only that. A terminal can't tell a held Ctrl-O, which would else answer
-itself, and the press of a second click withdraws a question before it is a click. Esc and `n`
-stay, and do nothing else. Any other key, or a press, withdraws it and does its own work; so does
-the end of the last thing at stake. `q` and closing under it ask their own.
+itself. A second click on Back asks anew, and one on an answer says yes only `DOUBLE_CLICK` after
+it was asked. Esc, `n` and a click on No stay, and do nothing else. Any other key, or a press that
+is not on an answer, withdraws it and does its own work; the end of the last thing at stake
+withdraws it too. `q` and closing under it ask their own.
 
 **A download can't go on behind the start screen.** The closed `Driver`'s view owns it, the start
 screen has nowhere to show it, and that screen quits without asking because no download can run
@@ -5522,8 +5524,8 @@ These rows continue *States*. *Open* has a `Driver`; *Leaving* waits for it to s
 | B1 | Open | Ctrl-O, a click on Back, the menu | no sheet; no download runs and nothing is marked | `Flow::Back(text)` | Leaving |
 | B2 | Open | the same | no sheet; a download runs or something is marked | asks `Leave` | Open |
 | B3 | Open | the same | the sheet is open | nothing | Open |
-| B4 | Open, `Leave` asked | `y` | — | `Flow::Back(text)` | Leaving |
-| B5 | Open, `Leave` asked | Esc, `n` | — | withdraws it, and nothing else | Open |
+| B4 | Open, `Leave` asked | `y`, or a click on Yes that counts | — | `Flow::Back(text)` | Leaving |
+| B5 | Open, `Leave` asked | Esc, `n`, a click on No | — | withdraws it, and nothing else | Open |
 | B6 | Open, `Leave` asked | Progress, once no download runs | nothing is marked | withdraws it | Open |
 | B7 | on entering Leaving | — | — | `Driver::close`, below | Leaving |
 | B8 | Leaving | its future is ready, within `STOP_WAIT` | — | drops the `Driver`, then `Start::again` | Choosing |
@@ -5694,6 +5696,9 @@ feature adds crates.
 | Whether a key that may be a repeat is one, and when an answer by the key that asked acts | `Driver::is_repeat` and `Driver::again` |
 | Whether hints are shown | `status::current_hints` |
 | Which key answers that question, and how | `input::answers` |
+| What a click on an answer does, and for which question | `Driver::on_answer` |
+| What a yes and a no do | `Driver::answer` |
+| What a question asks, and what its answers are called | `status::question` |
 | What a stop signal does to the process | `stop::StopSignals`, for both apps |
 | How the GUI's process ends, and with what status | `main`'s `Host`, from `shell::Exit` |
 | Which row a click means, and whether it is still there | `App`, which makes each `RowRef` and resolves it |
@@ -5726,6 +5731,8 @@ feature adds crates.
 | Every way out of the GUI that the process outlives leaves no unfinished file, and the query log whole, unless a disk outlasts `STOP_WAIT` | `every_way_out_leaves_whole_files_and_the_log` |
 | No question is answered by the act that asked it: a held key, a double click on the close button | `no_question_is_answered_by_the_act_that_asked_it`; from gpui's events `a_held_key_asks_and_never_answers` |
 | Nor, where a repeat looks like a press, by a key that is held | `a_held_key_that_looks_like_presses_answers_nothing`, `an_answer_that_waits_goes_with_its_question` |
+| Nor by a click that comes too soon, or that was meant for another question | `a_click_on_an_answer_is_for_the_question_it_was_drawn_for`, `a_press_that_came_too_soon_says_no_yes_however_late_its_release` |
+| Each question can be declined and agreed to by the mouse alone, over the sheet too | `each_question_is_answered_by_its_buttons`; in the TUI `a_click_on_the_questions_words_answers_it` |
 | While a question is up there are no hints, and the GUI's lists keep their room | `a_question_takes_the_hints_away`, `asking_brings_the_window_forward_and_moves_nothing` |
 | A stop signal reaches the GUI, connected or not, and is the reason it gives | `a_stop_signal_ends_the_app_and_is_its_reason`; what `StopSignals` does to a process, `tests/tui_pty.rs` on the TUI |
 
@@ -5796,8 +5803,17 @@ the same by its action, and a page drops the rest of a double click that began o
 (*The start screen § The button*). A row is as wide
 as its pane, and its mark takes clicks from the pane's edge. The
 left button sends `Press` first, wherever it goes down. While
-`App::takes_mouse()` is false, a cover over the whole window takes what the mouse
-does.
+`App::takes_mouse()` is false, a cover over the controls and the panes takes what the mouse
+does there. It lies under the status area, where the answers are.
+
+**A question is in the status area, with a button for each answer at its right**
+(`draw::answers`): gpui-component's `Button`, two of them. The question is in the status
+line's place and its keys in that of the hints, so nothing moves when it comes up. A
+canvas under the buttons, and the gap between them, leaves its hitbox for
+`Screen::on_press`, which asks it whether the press is there. The library's own ways to ask don't fit. A `Dialog` is open or not
+by the window's `Root`, takes the focus, and closes itself at Esc or a press beside it, so
+there would be a second answer to whether a question is up. A `Notification` closes itself
+too, and an `Alert` has no place for an answer.
 
 **Scrolling.** The core owns the scroll position in items, and a pane's `list::List`
 owns only the pixels: it wraps the position of a gpui `uniform_list`, which makes
@@ -5845,7 +5861,8 @@ at once, a `credential_process` that runs or not.
 | Closing: the window's button, Alt-F4, a Mac's Cmd-W and Cmd-Q | quits, 0 | ends, 0 | asks | ends, 0 | ends, 0 once it is closed | nothing more |
 | `q`, where it is a command | quits, 0 | ends, 0 | asks | ends, 0 | nothing | nothing more |
 | `y` | — | as ever | as ever | if closing asked: ends, 0. If `q` did: as ever | nothing | nothing more |
-| `n`, Esc | — | as ever | as ever | withdraws the question, and does nothing else | nothing | nothing more |
+| A click on "Stop and quit" (*Questions, and what answers them*) | — | — | — | ends, 0 | nothing | nothing more |
+| `n`, Esc, a click on "Keep going" | — | as ever | as ever | withdraws the question, and does nothing else | nothing | nothing more |
 | The first SIGINT, SIGTERM or SIGHUP | exits 1 | ends, 1 | ends, 1 | ends, 1 | ends, 1 once it is closed | nothing more; the status is that of what ended it |
 | A SIGINT or SIGTERM after it | the signal's default: ends now | the same | the same | the same | — | the same |
 | A SIGHUP after it | nothing more | the same | the same | the same | — | the same |
@@ -6504,6 +6521,7 @@ needs no row and no reason. The wheel is no difference: in both it leaves the se
 | A dead key, on Windows | the terminal composes it | composes in a text box. From the results `^` then `e` starts a glob with `^e` |
 | `C-k` in a text box | fills the kill buffer | also copies what it took |
 | Going back to the start screen | Ctrl-O, or a click on the status frame's border | a button beside the pattern box; its key is Ctrl-O, and on macOS Cmd-O, by a menu |
+| Answering a question by the mouse | a click on the words that say so. "clear 3 marks?" has none for no: a press anywhere else keeps them | two buttons |
 | Closing the window | no such thing; the terminal's end stops downloads | asks while a download runs, as `q` does |
 | A held key while a question is up | does nothing. An answer by the key that asked takes 100 ms, since a terminal's repeat looks like a press (*Focus, `d`, `x` and `q`*) | does nothing, and a second press answers at once, but under X11 it is as in a terminal |
 | A key held as the start screen becomes another | acts there, since a repeat is a press | does nothing until a key is pressed, but under X11 it acts, for the same reason |
@@ -7309,7 +7327,7 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 41 | any | `OpenSheetForEntry` | the history is non-empty | `LineBox::replace` with the selected entry's glob, storing its id as the selection as in row 33; then row 39 or 40 | as there | `d_in_the_history_downloads_that_entry` |
 | 42 | any | `OpenSheetForEntry` | the history is empty | nothing | unchanged | `recall_and_rerun_on_an_empty_history_do_nothing` |
 | 43 | any | `StartDownload`, `CancelDownloads`, progress frame | — | D1, D6 or D8, and D3 to D7 (*Downloading § A download's lifecycle*); no query effect | unchanged | those rows' |
-| 44 | any | `Quit(Ask)` | a download is live and the question is not asked | asks it; the next key press of any other outcome, a press of the left button anywhere, or the last live download ending, withdraws it. `n` only withdraws it | unchanged | `q_asks_before_stopping_a_download_and_ctrl_c_does_not`; `n_and_esc_stay_and_change_nothing` |
+| 44 | any | `Quit(Ask)` | a download is live and the question is not asked | asks it; the next key press of any other outcome, a press of the left button anywhere but on its answers, or the last live download ending, withdraws it. `n` only withdraws it | unchanged | `q_asks_before_stopping_a_download_and_ctrl_c_does_not`; `n_and_esc_stay_and_change_nothing` |
 | 44a | any | the same, by `q` again, where a repeat looks like a press | the question is asked by `q` | waits for `REPEAT_GAP`, then as row 27 (*Downloading § Focus, `d`, `x` and `q`*) | unchanged | `a_held_key_that_looks_like_presses_answers_nothing` |
 | 45 | any | `Mark(m)` | — | K1 to K4 (*Marking files*); no query effect | unchanged | `mark_table_is_exhaustive` and the tests named there; `marks_and_esc_change_no_query` |
 | 46 | any | `ShowMarked` | (the Marked entry is selected) | shows the marked list; no query effect | unchanged | `the_marked_list_shows_unmarked_files_until_it_is_left`; `marks_and_esc_change_no_query` |
@@ -7317,7 +7335,7 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 48 | any | `OpenMarkedSheet`, and `OpenSheet` when `sheet::offer` says the sheet is about the marks | — | clears the deadline; opens the sheet on the marks. Issues nothing and leaves the box alone, so a glob typed just before waits there for Enter | unchanged | `the_sheet_offers_what_the_person_is_working_on`; `marks_and_esc_change_no_query` |
 | 49 | any | `Past(queries)`, at most once | — | `History::adopt` (H12); no query effect | unchanged | `past_queries_show_below_this_runs_and_run_again` |
 | 50 | any | `Leave`, or a click on Back | no download is live and nothing is marked | `Flow::Back` with the box's text; the app then calls `Driver::close`, which stops every query (B1) | — | `going_back_asks_about_what_it_loses`, `going_back_leaves_nothing_running` |
-| 51 | any | the same | a download is live or something is marked | asks `Question::Leave`, which `y` answers as row 50, and any other press or the end of the last thing at stake withdraws; no query effect (B2 to B6) | unchanged | `going_back_asks_about_what_it_loses` |
+| 51 | any | the same | a download is live or something is marked | asks `Question::Leave`, which `y` or a click on Yes answers as row 50. Any other key, a press that is not on an answer, a click on No, or the end of the last thing at stake withdraws it; no query effect (B2 to B6) | unchanged | `going_back_asks_about_what_it_loses` |
 
 Every row that issues a query or empties the pattern goes through
 `Driver::retire_current`, which leaves the marked list and keeps the marks.
@@ -7537,9 +7555,7 @@ and nothing else words a query's state.
 
 ```text
 StatusLine = { state: QueryState, news: Option<News>, cache_bytes: usize, age: Age }
-QueryState = QuitAsked  { downloads, by }             q pressed, or the window closed, with downloads live
-           | ClearAsked { marks }                     Esc pressed in the results with marks
-           | LeaveAsked(AtStake { downloads, marks }) Ctrl-O or Back, with either to lose
+QueryState = Asked(Asks)                              a question is up
            | Download(EntryDownload)                  history focused, on an entry with one
            | Prompt                                   empty pattern
            | Typing                                   the deadline is set
@@ -7548,6 +7564,9 @@ QueryState = QuitAsked  { downloads, by }             q pressed, or the window c
            | Incomplete { matched, why }
            | Cancelled  { matched }
            | ParseError { message }
+Asks       = Quit { downloads, by }                   q pressed, or the window closed, with downloads live
+           | Clear { marks }                          Esc pressed in the results with marks
+           | Leave(AtStake { downloads, marks })      Ctrl-O or Back, with either to lose
 Age        = NotListed | Listing | Listed(Duration)
 Matched    = { objects, prefixes: usize, bytes: u64 }  the query's matches so far
 News       = Live     { files, total, growing }        the downloads, while the line is about
@@ -7558,8 +7577,8 @@ StatusWords = { left: Said, right: Vec<Said> }         the right's drawn one aft
 
 The left side, decided in this order:
 
-1. The question asked, if any, gives `QuitAsked`, `ClearAsked`
-   (*Marking files § Keys and clicks*) or `LeaveAsked` (*Back from an open bucket*); then history focus on an entry
+1. The question asked, if any, gives `Asked`
+   (*Downloading § Questions, and what answers them*); then history focus on an entry
    with a download gives `Download` (*Downloading § Progress*).
    `App::followed` says which entry that is.
 2. `Ended` with `ParseError` gives `ParseError`, even while the deadline
@@ -8344,9 +8363,10 @@ The question takes the status line whole, as `q`'s does:
 
 **One question at a time, by type**: `QueryView::asked: Option<Question>`, where
 `Question = Quit | ClearMarks | Leave`. `apply` takes it out before it acts on
-any key press or press of the left button, and only the question's own key puts
-its answer in force: Esc answers `ClearMarks`, `q` answers `Quit` and `y`
-answers `Leave`. Any other key withdraws it and does its own work, but for `n`
+any key press, or press of the left button that is not on an answer. Only the
+question's own key or a click on an answer puts the answer in force: Esc
+answers `ClearMarks`, `q` answers `Quit` and `y` answers `Leave`
+(*Downloading § Questions, and what answers them*). Any other key withdraws it and does its own work, but for `n`
 under `Quit` and `Leave` (*Downloading § Focus, `d`, `x` and `q`*), so `q` under
 "clear 3 marks?" is a first `q`, which quits when no download is running, and
 the question promises nothing about other keys. The last live download ending
@@ -8356,8 +8376,8 @@ them without a press, so the second Esc is always there too. The Esc that closes
 the sheet goes to the sheet and never comes here. Outside the results Esc clears
 nothing.
 
-Only Esc, Esc clears the marks, and no printable character is an Esc, so
-typed text can't.
+Only Esc, Esc, or Esc and a click on Yes, clears the marks, and no printable
+character is an Esc, so typed text can't.
 
 #### The marked list
 
@@ -8571,7 +8591,7 @@ The rest:
   another size: the mark and the total stay; Space twice on the row takes the
   row's; Space twice in the marked list puts back the mark's own.
 - `esc_asks_before_it_clears_the_marks`: the words; the second Esc clears;
-  any other key and a left press keep them and withdraw the question; under
+  any other key and a left press elsewhere keep them and withdraw the question; under
   `q`'s question, a press, a drag, copied text and a refusal the first Esc
   only takes that away; the last download ending leaves the question; and Esc
   in the sheet, then one Esc, only asks.
@@ -8964,8 +8984,8 @@ again, while `q` also stops downloads the person may not be looking at.
 **`q` asks before it stops a download.** With a download running, `q`
 outside the pattern box shows "1 download running · q again: stop it and
 quit · Esc or n: stay", and a second `q` quits. Any other key, a press of
-the mouse's left button, or the last download ending, withdraws the
-question. Ctrl-C always quits at once. With no
+the mouse's left button but on its answers, or the last download ending, withdraws
+the question. Ctrl-C always quits at once. With no
 download running `q` quits at once.
 
 **Closing the GUI's window asks the same question** (`Input::Close`), in words of
@@ -8998,7 +9018,7 @@ one tells the two apart. So with `Held::Unknown`:
 | the key that asked it, `REPEAT_GAP` (100 ms) or more after the last press of that key | the answer waits `REPEAT_GAP`, and the question stays up |
 | the same key while its answer waits, or less than `REPEAT_GAP` after that key's last press, whatever that one did | it is held: an answer that waits is dropped, and the question stays |
 | nothing, until the time is over (`Input::AnswerDue`) | the answer acts |
-| another key, a press of the mouse, a changed text | what it does as ever. A question that it withdraws or replaces takes the answer that waits with it |
+| another key, a press of the mouse, a changed text | what it does as ever. A question that it withdraws or replaces takes the answer that waits with it, and a press on an answer drops it too |
 | the end of what the question is about | the question goes, and the answer with it |
 
 - The answer that waits is `Asked`'s own (`Asked::answer`), so there is none without its
@@ -9020,6 +9040,54 @@ one tells the two apart. So with `Held::Unknown`:
 **While a question is up there are no key hints** (`status::current_hints`), in
 either app: the question names its own keys, and Esc and typing don't do what the
 hints would say.
+
+##### Questions, and what answers them
+
+At most one question is up, `QueryView::asked`. Each has two answers, `Says::Yes` and
+`Says::No`, and both can be clicked: in the window a button each, named by what it does,
+and in the TUI the words of the status line that say so.
+
+| `Question` | Asked by | Yes does | The buttons |
+| --- | --- | --- | --- |
+| `Quit(Key)` | `q`, while a download runs | stops the downloads and quits | "Stop and quit", "Keep going" |
+| `Quit(Window)` | closing the window, while a download runs | the same | the same |
+| `ClearMarks` | Esc in the results, with marks | clears them | "Clear marks", "Keep marks" |
+| `Leave` | Ctrl-O, Back, a Mac's menu, with something `AtStake` | goes back | "Go back", "Stay" |
+
+What each act does to the question that is up. No is the same for all: it withdraws the
+question and does nothing else.
+
+| Act | `Quit(Key)` | `Quit(Window)` | `ClearMarks` | `Leave` |
+| --- | --- | --- | --- | --- |
+| a click on Yes, pressed `DOUBLE_CLICK` or more after it was asked | yes | yes | yes | yes |
+| a click on Yes, pressed before that | nothing | nothing | nothing | nothing |
+| a click on No | no | no | no | no |
+| a press on an answer | nothing, but that a yes that waits is dropped | the same | the same | the same |
+| a press anywhere else | withdraws it, but under the sheet | the same | the same | the same |
+| `y` | as with no question, and withdraws it | yes | as with no question, and withdraws it | yes |
+| `n` | no | no | as with no question, and withdraws it | no |
+| Esc | no | no | yes | no |
+| `q`, where it is a command | yes | yes | asks `Quit(Key)`, or quits | the same |
+| closing the window | yes, from `DOUBLE_CLICK` on | the same | asks `Quit(Window)`, or quits | the same |
+| Enter, and any other key | as with no question, and withdraws it | the same | the same | the same |
+
+- **No key chooses a button, Enter least of all.** The buttons are no stop for Tab and
+  never have the keys, so the keys mean the same with them as without.
+- **A press on an answer leaves the question up**, or the button would be gone before the
+  release that makes the press a click. The app says where the press is, and the core
+  what that does. In the window the gap between the two buttons is on an answer too: a
+  press there does nothing.
+- **A click answers the question that it was drawn for.** `Target::Answer` holds an
+  `AnswerRef`, which `QueryView::answer` hands out: the question's own number and which
+  answer. Another question in its place, or none, and the click does nothing.
+- **A click says yes only if its press came `DOUBLE_CLICK` or more after the question**,
+  as closing the window does; the press notes it (`Asked::pressed_late`), and when the
+  release comes doesn't matter. So no double click both asks and answers, whatever lies where
+  the answer is then drawn. No loses nothing, and is taken at once.
+- **An answer can be clicked wherever the question is up**, also while `App::takes_mouse()`
+  is false: the open sheet doesn't cover it.
+- What a yes does is one function's, `Driver::answer`, for a key and a click alike. What
+  is asked, and each answer's keys and name, are `status::question`'s, for both apps.
 
 **`n` and Esc say no, and do nothing else** (`input::answers`). As text `n` would
 go into the pattern box, whose glob is then issued, and a download that takes
@@ -9235,7 +9303,7 @@ sizes first.
 **The details are on the status line** while the history has focus and
 the selected entry has a download, which is where a start puts the
 person. `status::line` has two states for them, decided before the others:
-`QuitAsked { downloads, by }`, then `Download(EntryDownload)`. The words are
+`Asked(Asks)`, then `Download(EntryDownload)`. The words are
 the count, then the set, then the rest:
 
 | State | Words |
@@ -9294,7 +9362,7 @@ So news of a failure stays until the person goes to see it, and one that ends
 under their eyes is never news. One they cancelled, with nothing lost, is no news
 either. News moves no focus and no selection.
 
-In `QuitAsked`, `ClearAsked` and `Download` the left side takes the whole width:
+In `Asked` and `Download` the left side takes the whole width:
 the news, the cache size and the age are not drawn. When the words
 still don't fit, the destination goes first, then the sizes, then the ends of the
 messages, then the prefixes left out. The file counts, the set's words,
@@ -9667,7 +9735,8 @@ terminal's size says which control an event is on and how wide each pane is
 changes the selection first, and then sends one input, since every input
 refreshes the history, which can move its rows: `Press` for the left button
 going down, wherever it was; `Click(Target)` for a click; `Wheel` for the
-wheel over a pane; and `Other` for all else. A press on a control that takes
+wheel over a pane; and `Other` for all else. A press on an answer is `Press(Answer)`.
+A press on a control that takes
 no drag sends its `Click` after the `Press`.
 
 Events are the left button's unless the table says otherwise. "On a row"
@@ -9685,6 +9754,7 @@ cell is "under the open sheet", whatever it holds.
 | press | the pattern box, or the limit control while shown | focuses it (M16) | `None`, and focuses it (M16) | as M16 | as M16 |
 | press | the Download button | does what Enter on it does (M18) | `None`, and as M18 | as M18 | as M18 |
 | press | "◂ Back: Ctrl-O" in the status block's border | does what Ctrl-O does, and moves no focus (M21) | `None`, and as M21 | as M21 | as M21 |
+| press | an answer's words on the status line, under the open sheet too | answers (M22) | `None`, and as M22 | as M22 | as M22 |
 | drag, same cell as the press | — | nothing (M5) | nothing (M6) | extends (M7) | nothing (M5) |
 | drag, in the pane or out of it | any | nothing (M5) | `Dragging`, extended to the nearest run (M7), or `None` when the press had no run (M17) | extends (M7) | nothing (M5) |
 | release, same cell as the press | — | nothing (M5) | **a click**: `None`, and the row is selected and its pane focused (M8); in the results' mark column, its mark also changes (M20) | as M9: a drag that came back is still a drag | nothing (M5) |
@@ -9693,11 +9763,11 @@ cell is "under the open sheet", whatever it holds.
 | wheel up or down | over a pane already at that end | nothing | unchanged (M13) | as M13 | as M13 |
 | wheel up or down | not over a pane | nothing (M14) | unchanged | unchanged | unchanged |
 | the right or middle button, pointer motion, a sideways wheel | any | nothing (M15) | unchanged | unchanged | unchanged |
-| any | any, under the open sheet | nothing (M19) | unreachable | unreachable | unreachable |
+| any | any but an answer, under the open sheet | nothing (M19) | unreachable | unreachable | unreachable |
 
 Modifiers are ignored: a terminal that uses Shift for itself never sends
 the event. No cell has a query effect but M18, whose `OpenSheet` can issue
-the pattern (query rows 39 and 40), and M21, which can close the bucket (rows 50 and 51).
+the pattern (query rows 39 and 40), and M21 and M22, which can close the bucket (rows 27, 50 and 51).
 
 | Rows | Test |
 | --- | --- |
@@ -9715,6 +9785,7 @@ the pattern (query rows 39 and 40), and M21, which can close the bucket (rows 50
 | M15 | `other_mouse_events_change_nothing`, from each state |
 | M18 | `a_click_on_the_button_opens_the_sheet`: from every focus and with text selected, at the button's corners and not one cell outside; with an empty pattern it focuses the pattern box; the release that follows does nothing; Esc leaves the focus on the button |
 | M21 | `a_click_on_back_goes_back`: from every focus and with text selected; with a mark it asks, and a second click asks the same again. `back_is_always_shown`: each of its cells, and none beside it |
+| M22 | `a_click_on_the_questions_words_answers_it`: each question, each cell of the words and none beside them, and under the sheet |
 | M8, M20 | `a_click_on_a_row_that_is_gone_does_nothing`: a `RowRef` from before the query was replaced, the marked list shown again or the marks cleared; one of an entry that has moved still selects it. With the sheet open a click and the wheel do nothing |
 | M19 | `the_open_sheet_ignores_the_mouse`: every event over the sheet, the history, the text boxes and the button, the wheel included. No focus, scroll, selected row, field or text selection changes, before or after Esc |
 | M16 | `a_press_on_a_text_box_focuses_it`: the pattern box and the shown limit control, from every focus; the cursors and a half-typed limit are unchanged. With the control hidden, a press on the cells it would take focuses the pattern box, which covers them |
@@ -9730,7 +9801,7 @@ pressed, so `Screen` asks `render::in_mark_column(Pane, Rect,
 Position)` once a click is known, and sends `Target::Mark` or `Target::Row`. It acts on the release, since the press
 may start a drag, and a drag, which copies text, must leave the selected row
 and the focus alone. **A control that takes no drag acts on the press**: the
-pattern box and the limit control (M16), the Download button (M18) and Back (M21).
+pattern box and the limit control (M16), the Download button (M18), Back (M21) and an answer (M22).
 Without M16 a click into the results could not be undone with the mouse. It
 moves only the focus: the cursor stays where it was, and so does a
 half-typed limit.
@@ -9778,7 +9849,7 @@ drops the selection** itself (query row 25), whatever it shows.
 | a history entry is added above it, moves to the top or folds away | dropped |
 | the terminal changes size | dropped |
 | the download sheet opens | dropped: it opens by a key press or a press on the button (M18) |
-| the person goes back, or is asked | dropped: by a key press or a press on Back (M21) |
+| the person goes back, or is asked | dropped: by a key press or a press on Back (M21) or on an answer (M22) |
 
 A **key press** also drops it (`Screen`, which tells the driver with
 `Selected` that there was one; a release is no `Key` and drops nothing), whatever the key does, so the notice below goes and the key
@@ -10236,7 +10307,7 @@ process-global; its tests rely on nextest's one process per test.
 | Only an object can be marked | type: `Marks::add` takes the `&S3Object` that `marks::can_mark` returns; `mark_table_is_exhaustive` |
 | The marks' count, size, lead and common directory are those of the marked files | `prop_marks_match_a_from_scratch_count` |
 | All the files of one download lose the same prefix, and each starts with it | `Settings` holds one `strip`; `LiteralLead::shared_with` only shortens; `prop_shared_with_is_a_lead_of_both`, `marked_files_from_two_searches_keep_apart` |
-| Marks are cleared only by Esc twice with nothing between, the first having nothing else to take away, or lost with the bucket, when `y` answers the question that names them | type: `asked` holds one `Question`, taken out by every press; `esc_table_is_exhaustive`, `no_typed_text_clears_the_marks_or_takes_old_ones` |
+| Marks are cleared only by Esc twice with nothing between, or Esc and a click on Yes, the first Esc having nothing else to take away, or lost with the bucket, when `y` or a click on Yes answers the question that names them | type: `asked` holds one `Question`, taken out by every key press and by every press that is not on an answer; `esc_table_is_exhaustive`, `no_typed_text_clears_the_marks_or_takes_old_ones` |
 | Marks made only for other globs are never what the sheet of a search opens on | `sheet::offer`; `the_sheet_offers_what_the_person_is_working_on` |
 | Copied text never holds the marker or the Marked entry's words | type: they are in `Shown::lead`, and the panel is given `Shown::text`; `a_click_in_the_mark_column_marks_the_row` |
 | A new query's rows start at the top | the results' `Scroll` lives in `Rows`, and new `Rows` start at `Scroll::TOP`; `a_new_query_resets_the_selection_to_the_top` |
@@ -10256,7 +10327,7 @@ process-global; its tests rely on nextest's one process per test.
 | No query, re-run or fold cancels or hides a download; replacing the query only ends its later matches | it has its own `RunControl`; the TUI finds its entry by glob, and a kept entry never folds; `a_new_query_leaves_the_download_running`, `an_entry_with_a_download_survives_a_rerun_that_matches_nothing` |
 | A typed string of printable characters, then Enter, starts a download only when every character is a command where it lands and the last is `d` (text typed into To aside; so does a paste from a terminal that sends it as keys, *Downloading § Keys in the sheet*) | on the button and on every sheet field but To, a printable key that is not a command goes to the pattern box; `only_the_listed_strings_start_a_download` |
 | The sheet's count and preview are of what it would download: the current query's, or the marks | keys go to the sheet and the deadline is clear while it is open, so nothing issues; `sheet::plan` reads the rows only when the current query owns them; `opening_the_sheet_issues_the_pattern_in_the_box` |
-| While the sheet is open no text is selected and no mouse event does anything | each way to open it is a key press or a press on the button, and both drop the selection; `App::takes_mouse` is asked by `Screen::on_mouse` before `Selection::on_mouse`, and by `Driver::apply` for `Press`, `Click` and `Wheel`. `the_open_sheet_ignores_the_mouse`, `a_click_on_a_row_that_is_gone_does_nothing` |
+| While the sheet is open no text is selected and no mouse event does anything, but a press on a question's answers | each way to open it is a key press or a press on the button, and both drop the selection; `App::takes_mouse` is asked by `Screen::on_mouse` before `Selection::on_mouse`, and only `Screen::answer_at` before it, and by `Driver::apply` for `Press`, `Click` and `Wheel`. `the_open_sheet_ignores_the_mouse`, `a_click_on_a_row_that_is_gone_does_nothing` |
 | Text from a key, in the sheet or a download's words, shows every character | the sheet's boxes, keys and paths go through `LineView`, the words through `Fit::symbols`, which is `line_view::graphemes`; `keys_in_the_sheet_and_the_words_are_marked` |
 | A key acts once | `keys::key` makes no `Key` of a release or a repeat; `a_press_is_its_key_and_a_release_or_a_repeat_is_none`; `other_terminal_events_change_nothing` sends a release |
 | Mouse capture is undone on every way out | `TerminalGuard` records it before it asks, and `restore_once` undoes it, first; `the_terminal_is_restored_in_order_and_once`, `a_signal_ends_the_tui_and_restores_the_terminal` |

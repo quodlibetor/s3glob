@@ -7,6 +7,7 @@
 //! query log's in [`past`] and the way back to the start screen's in [`back`];
 //! what an app draws is that app's to test.
 
+mod answers;
 mod back;
 mod download;
 mod held;
@@ -28,8 +29,8 @@ use tokio::time::Instant;
 
 use super::downloads;
 use super::driver::{
-    DEBOUNCE, Finished, Flow, Held, HistoryItem, Input, Matched, PhaseView, Selected, Target,
-    Viewport,
+    DEBOUNCE, Finished, Flow, Held, HistoryItem, Input, Matched, PhaseView, PressOn, Selected,
+    Target, Viewport,
 };
 use super::input::{
     Hint, HistoryAt, KEY_CLASSES, KeyClass, KeyOutcome, Pane, Panes, Quit, ResultsAt, ResultsShow,
@@ -1573,7 +1574,7 @@ fn input_cases(input: &Input) -> Vec<Case> {
         // As the key that does the same.
         Input::Text { .. } => vec![Case::KeyNothing, Case::EditNonEmpty, Case::EditEmpty],
         Input::Paste(_) => vec![Case::KeyNothing, Case::EditNonEmpty],
-        Input::Press | Input::Click(_) | Input::Wheel { .. } | Input::ScrolledTo { .. } => {
+        Input::Press(_) | Input::Click(_) | Input::Wheel { .. } | Input::ScrolledTo { .. } => {
             vec![Case::Mouse]
         }
         Input::Close => vec![Case::CloseQuits, Case::CloseAsks],
@@ -1612,7 +1613,7 @@ fn sample_inputs() -> Vec<Input> {
             act: TextAct::Undo,
         },
         Input::Paste(String::new()),
-        Input::Press,
+        Input::Press(PressOn::Elsewhere),
         Input::Click(Target::Pattern),
         Input::Wheel {
             pane: Pane::Results,

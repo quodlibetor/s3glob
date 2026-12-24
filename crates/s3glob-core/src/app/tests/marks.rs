@@ -131,7 +131,7 @@ async fn mark_table_is_exhaustive() {
                     }
                     Marking::Toggle => {
                         let row = h.app().view().row_ref(Pane::Results, 1).unwrap();
-                        h.feed(Input::Press);
+                        h.feed(Input::Press(PressOn::Elsewhere));
                         h.feed(Input::Click(Target::Mark(row)));
                     }
                     Marking::RunDown => {

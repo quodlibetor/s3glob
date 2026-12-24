@@ -22,7 +22,7 @@ use super::select::{Act, Button, PaneText, Selection};
 use super::stop::Stop;
 use crate::listing::PageSource;
 use crate::session::ListedAt;
-use s3glob::app::driver::{self, Config, Driver, Selected, Target, Viewport};
+use s3glob::app::driver::{self, AnswerRef, Config, Driver, PressOn, Selected, Target, Viewport};
 use s3glob::app::input::Pane;
 use s3glob::app::scroll::Wheel;
 use s3glob::app::state::{App, Focus, LimitShown};
@@ -194,9 +194,6 @@ impl<S: PageSource> Screen<S> {
 
     /// Apply a mouse event (ARCHITECTURE.md § TUI § The mouse has the table).
     fn on_mouse(&mut self, event: MouseEvent) -> Flow {
-        if !self.app().takes_mouse() {
-            return self.send(driver::Input::Other);
-        }
         let MouseEvent {
             kind,
             column,
@@ -205,6 +202,17 @@ impl<S: PageSource> Screen<S> {
             modifiers: _,
         } = event;
         let at = Position::new(column, row);
+        if kind == MouseEventKind::Down(MouseButton::Left)
+            && let Some(answer) = self.answer_at(at)
+        {
+            self.selection = None;
+            // The press alone changes nothing that the loop has to hear of.
+            self.send(driver::Input::Press(PressOn::Answer));
+            return self.send(driver::Input::Click(Target::Answer(answer)));
+        }
+        if !self.app().takes_mouse() {
+            return self.send(driver::Input::Other);
+        }
         let limit = LimitShown::of(self.app().limit_box());
         // A control that takes no drag acts on the press.
         let (pane, control) = match areas(self.size, limit).control_at(at) {
@@ -239,6 +247,13 @@ impl<S: PageSource> Screen<S> {
         }
     }
 
+    /// The answer whose words are at `at`.
+    fn answer_at(&self, at: Position) -> Option<AnswerRef> {
+        let status = areas(self.size, LimitShown::No).status;
+        let says = render::answer_at(self.app(), status, at)?;
+        self.app().view().answer(says)
+    }
+
     /// Apply an event of the left button to the text selection, and tell the
     /// driver of it.
     fn on_button(&mut self, button: Button, at: Position) -> Flow {
@@ -252,7 +267,9 @@ impl<S: PageSource> Screen<S> {
             (Act::Click(pane, line), _) => self
                 .target(*pane, *line, at)
                 .map_or(driver::Input::Other, driver::Input::Click),
-            (Act::Nothing | Act::Copy { .. }, Button::Press(_)) => driver::Input::Press,
+            (Act::Nothing | Act::Copy { .. }, Button::Press(_)) => {
+                driver::Input::Press(PressOn::Elsewhere)
+            }
             (Act::Nothing | Act::Copy { .. }, Button::Drag | Button::Release) => {
                 driver::Input::Other
             }

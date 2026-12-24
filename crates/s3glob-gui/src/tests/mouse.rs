@@ -9,7 +9,7 @@ use gpui::{
     Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Point, ScrollDelta, ScrollEvent, point,
 };
 use proptest::prelude::*;
-use s3glob::app::driver::{Held, Selected, Target};
+use s3glob::app::driver::{DOUBLE_CLICK, Held, Question, QuitBy, Selected, Target};
 use s3glob::app::input::Pane;
 use s3glob::app::scroll::Scroll;
 use s3glob::glob_matcher::{PrefixLimit, PrefixResult};
@@ -44,9 +44,9 @@ impl<S: PageSource + 'static> Harness<S> {
         self.act(|cx, _| cx.simulate_mouse_up(at, button, Modifiers::none()));
     }
 
+    /// In one go, since a button is drawn only while the driver is in the window.
     fn click_at(&mut self, at: Point<Pixels>) {
-        self.down(at, LEFT);
-        self.up(at, LEFT);
+        self.act(|cx, _| cx.simulate_click(at, Modifiers::none()));
     }
 
     fn click(&mut self, selector: &str) {
@@ -171,6 +171,87 @@ async fn a_press_anywhere_withdraws_a_question() {
         h.down(at, LEFT);
         assert!(h.app().view().asked().is_none(), "{on}");
         h.up(at, LEFT);
+    }
+}
+
+/// Each of the questions, over the sheet too, answered by the mouse alone. A press
+/// on an answer that is let go elsewhere is none, and the keys stay where they were.
+#[tokio::test(start_paused = true)]
+async fn each_question_is_answered_by_its_buttons() {
+    type Ask = fn(&mut Harness<FakeKeyspace>);
+    let close: Ask = |h| h.act(|cx, _| assert!(!cx.simulate_close()));
+    let q: Ask = |h| h.act(|cx, _| press(cx, KeyCode::Char('q')));
+    let esc: Ask = |h| h.act(|cx, _| press(cx, KeyCode::Esc));
+    let back: Ask = |h| h.click("back");
+    let quit = ["Stop and quit", "Keep going"];
+    for (question, ask, sheet, buttons) in [
+        (Question::Quit(QuitBy::Window), close, false, quit),
+        (Question::Quit(QuitBy::Window), close, true, quit),
+        (Question::Quit(QuitBy::Key), q, false, quit),
+        (
+            Question::ClearMarks,
+            esc,
+            false,
+            ["Clear marks", "Keep marks"],
+        ),
+        (Question::Leave, back, false, ["Go back", "Stay"]),
+    ] {
+        let name = format!("{question:?}, sheet: {sheet}");
+        let dir = TempDir::new().unwrap();
+        let mut h = Harness::half_saved(dir.path()).await;
+        h.mark("d/whole-1").await;
+        if sheet {
+            h.press(KeyCode::Char('d')).await;
+        }
+        let viewport =
+            |h: &mut Harness<_>| h.act(|cx, screen| screen.read_with(cx, |it, _| it.viewport()));
+        let state = |h: &mut Harness<_>| {
+            let focused = h.see().focused().to_owned();
+            let asked = h.app().view().asked();
+            (asked, h.app().sheet().is_some(), h.marked().len(), focused)
+        };
+        let before = (viewport(&mut h), state(&mut h));
+        assert!(h.find("answer-yes").is_none());
+
+        ask(&mut h);
+        let up = (Some(question), sheet, 1, before.1.3.clone());
+        assert_eq!(state(&mut h), up, "{name}");
+        assert_eq!(viewport(&mut h), before.0, "{name}: nothing moves");
+        let words = h.lines().join("\n");
+        for button in buttons {
+            assert!(words.contains(button), "{name}: {words}");
+        }
+        let (yes, no) = (h.at("answer-yes").center(), h.at("answer-no").center());
+        // The rest of a double click.
+        h.click("answer-yes");
+        assert_eq!(state(&mut h), up, "{name}: too soon");
+        tokio::time::advance(DOUBLE_CLICK).await;
+        h.act(|cx, _| {
+            cx.simulate_mouse_down(yes, LEFT, Modifiers::none());
+            cx.simulate_mouse_up(no, LEFT, Modifiers::none());
+        });
+        assert_eq!(state(&mut h), up, "{name}: let go elsewhere");
+        h.click("answer-no");
+        assert_eq!(state(&mut h), before.1, "{name}: declined");
+        assert!(h.find("answer-yes").is_none());
+
+        ask(&mut h);
+        tokio::time::advance(DOUBLE_CLICK).await;
+        h.click("answer-yes");
+        for _ in 0..50 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            h.cx.run_until_parked();
+        }
+        let ended = (h.exits.all().len(), h.back.all());
+        let want = match question {
+            Question::Quit(_) => (1, vec![]),
+            Question::ClearMarks => (0, vec![]),
+            Question::Leave => (0, vec!["bkt/d/*".to_owned()]),
+        };
+        assert_eq!(ended, want, "{name}: agreed to");
+        if question == Question::ClearMarks {
+            assert_eq!(state(&mut h).2, 0, "{name}: agreed to");
+        }
     }
 }
 

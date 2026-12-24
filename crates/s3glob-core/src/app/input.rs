@@ -481,12 +481,12 @@ pub(super) fn selection_move(code: KeyCode) -> Option<Move> {
     }
 }
 
-/// What a key says to a question.
+/// An answer to a question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Answer {
-    Quit,
-    GoBack,
-    Stay,
+pub enum Says {
+    /// Do what the question names, which loses something.
+    Yes,
+    No,
 }
 
 /// What `key` answers to `question`, if it is an answer wherever the focus is.
@@ -496,17 +496,16 @@ pub(super) enum Answer {
 ///
 /// Ctrl-O doesn't answer the question that it asked: a terminal can't tell that
 /// it is held.
-pub(super) fn answers(question: Question, key: &Key) -> Option<Answer> {
+pub(super) fn answers(question: Question, key: &Key) -> Option<Says> {
     let yes = match question {
         Question::ClearMarks => return None,
         Question::Quit(QuitBy::Key) => None,
         // `q` can't be typed in a text box, where the window can be closed.
-        Question::Quit(QuitBy::Window) => Some(Answer::Quit),
-        Question::Leave => Some(Answer::GoBack),
+        Question::Quit(QuitBy::Window) | Question::Leave => Some(Says::Yes),
     };
     match key.code {
-        KeyCode::Esc => Some(Answer::Stay),
-        KeyCode::Char('n' | 'N') if key.modifiers.at_most_shift() => Some(Answer::Stay),
+        KeyCode::Esc => Some(Says::No),
+        KeyCode::Char('n' | 'N') if key.modifiers.at_most_shift() => Some(Says::No),
         KeyCode::Char('y' | 'Y') if key.modifiers.at_most_shift() => yes,
         _ => None,
     }

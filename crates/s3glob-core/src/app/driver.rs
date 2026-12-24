@@ -22,7 +22,7 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 
 use super::downloads::{self, Download, DownloadOf, EntryDownload, SetOf};
 use super::input::{
-    Answer, Click, HistoryAt, KeyOutcome, Pane, Panes, Quit, ResultsAt, ResultsShow, Then, answers,
+    Click, HistoryAt, KeyOutcome, Pane, Panes, Quit, ResultsAt, ResultsShow, Says, Then, answers,
     handle_click, handle_key, handle_sheet_key, pattern_outcome,
 };
 use super::key::Key;
@@ -340,8 +340,8 @@ impl Rows {
 }
 
 /// What the person was asked. The next press of a key or of the left button
-/// withdraws it, and [`answers`] has the keys that answer it instead. The same act
-/// again says yes, but for [`Question::Leave`].
+/// withdraws it, but for the keys that answer it, which [`answers`] has, and a press
+/// on its answers. The same act again says yes, but for [`Question::Leave`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Question {
     /// While a download runs: stop it and quit?
@@ -378,10 +378,34 @@ pub enum QuitBy {
 
 /// A question that is up.
 struct Asked {
+    id: AskedId,
     question: Question,
     since: Instant,
     /// Set while a yes by the key that asked waits: see [`REPEAT_GAP`].
     answer: Timer,
+    /// Whether the last press on its answers came [`DOUBLE_CLICK`] or more after
+    /// `since`. One before may be the rest of what asked.
+    pressed_late: bool,
+}
+
+/// Tells a question from any other that is asked before or after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AskedId(u64);
+
+/// An answer to the question that was up when it was made, from
+/// [`QueryView::answer`], and to no other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnswerRef {
+    to: AskedId,
+    says: Says,
+}
+
+/// What the left button went down on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PressOn {
+    /// What answers the question that is up.
+    Answer,
+    Elsewhere,
 }
 
 /// The repeats of a held key come closer together than this, but for the first,
@@ -518,6 +542,8 @@ pub enum Target {
     Mark(RowRef),
     /// The control that goes back to the start screen.
     Back,
+    /// An answer to a question. It takes a click whatever covers the rest.
+    Answer(AnswerRef),
 }
 
 /// The queries' and the downloads' state as shown. Only `Driver::apply` writes it.
@@ -548,6 +574,8 @@ pub struct QueryView {
     /// its entry.
     downloads: Vec<Download>,
     asked: Option<Asked>,
+    /// The next question's.
+    next_asked: AskedId,
 }
 
 /// Why what the person did did nothing.
@@ -576,6 +604,7 @@ impl Default for QueryView {
             viewport: Viewport::default(),
             downloads: Vec::new(),
             asked: None,
+            next_asked: AskedId(0),
         }
     }
 }
@@ -713,11 +742,21 @@ impl QueryView {
         self.asked.as_ref().map(|asked| asked.question)
     }
 
+    /// An answer to that question, for a click.
+    pub fn answer(&self, says: Says) -> Option<AnswerRef> {
+        let to = self.asked.as_ref()?.id;
+        Some(AnswerRef { to, says })
+    }
+
     fn ask(&mut self, question: Question) {
+        let id = self.next_asked;
+        self.next_asked = AskedId(id.0 + 1);
         self.asked = Some(Asked {
+            id,
             question,
             since: Instant::now(),
             answer: Timer::default(),
+            pressed_late: false,
         });
     }
 
@@ -1130,9 +1169,10 @@ pub enum Input {
     /// A text was pasted, for the box that has the keys. Without one it does
     /// nothing.
     Paste(String),
-    /// The left button went down, anywhere. It withdraws a question and the
-    /// words of a refusal, so an app sends it before the press's `Click`.
-    Press,
+    /// The left button went down. Elsewhere than on an answer it withdraws a
+    /// question and the words of a refusal, so an app sends it before the press's
+    /// `Click`.
+    Press(PressOn),
     /// The press was on `Target`. `Press` comes before it.
     Click(Target),
     /// The wheel turned over a pane.
@@ -1497,15 +1537,10 @@ impl<S: PageSource> Driver<S> {
                     self.answered = false;
                 }
                 self.app.view.refused = None;
-                let asked = before.asked.as_ref();
-                match asked.and_then(|asked| answers(asked.question, &key)) {
-                    Some(Answer::Quit) => return Flow::Quit,
-                    Some(Answer::GoBack) => return self.back(),
-                    Some(Answer::Stay) => {
-                        self.answered = true;
-                        return Flow::Continue;
-                    }
-                    None => {}
+                if let Some(asked) = &before.asked
+                    && let Some(says) = answers(asked.question, &key)
+                {
+                    return self.answer(asked.question, says);
                 }
                 let App {
                     keymap,
@@ -1535,7 +1570,14 @@ impl<S: PageSource> Driver<S> {
                     return self.on_text(text_box, TextAct::Paste(text));
                 }
             }
-            Input::Press => {
+            // The question stays for the click, and has no other answer by then.
+            Input::Press(PressOn::Answer) => {
+                if let Some(asked) = &mut self.app.view.asked {
+                    asked.answer.clear();
+                    asked.pressed_late = asked.since.elapsed() >= DOUBLE_CLICK;
+                }
+            }
+            Input::Press(PressOn::Elsewhere) => {
                 if self.app.takes_mouse() {
                     self.app.view.asked = None;
                     self.app.view.refused = None;
@@ -1608,7 +1650,7 @@ impl<S: PageSource> Driver<S> {
     /// may be held, once [`REPEAT_GAP`] has passed without another.
     fn again(&mut self, mut asked: Asked, held: Held) -> Flow {
         match held {
-            Held::No => self.say_yes(asked.question),
+            Held::No => self.answer(asked.question, Says::Yes),
             // A repeat never comes here: it does nothing while a question is up.
             Held::Unknown | Held::Yes => {
                 asked.answer.arm(REPEAT_GAP);
@@ -1621,20 +1663,41 @@ impl<S: PageSource> Driver<S> {
     /// An answer has waited for long enough.
     fn answer_due(&mut self) -> Flow {
         match self.app.view.asked.take() {
-            Some(asked) => self.say_yes(asked.question),
+            Some(asked) => self.answer(asked.question, Says::Yes),
             None => Flow::Continue,
         }
     }
 
-    /// What a yes to `question` does.
-    fn say_yes(&mut self, question: Question) -> Flow {
-        match question {
-            Question::Quit(_) => Flow::Quit,
-            Question::ClearMarks => {
+    /// Do what `question`, which is up no more, was answered.
+    fn answer(&mut self, question: Question, says: Says) -> Flow {
+        self.answered = true;
+        match (question, says) {
+            (_, Says::No) => Flow::Continue,
+            (Question::Quit(_), Says::Yes) => Flow::Quit,
+            (Question::ClearMarks, Says::Yes) => {
                 self.app.view.marks.clear();
                 Flow::Continue
             }
-            Question::Leave => self.back(),
+            (Question::Leave, Says::Yes) => self.back(),
+        }
+    }
+
+    /// An answer was clicked. One to a question that is no longer up does nothing,
+    /// and neither does a yes whose press came too soon.
+    fn on_answer(&mut self, AnswerRef { to, says }: AnswerRef) -> Flow {
+        let counts = |asked: &mut Asked| {
+            asked.id == to
+                && match says {
+                    Says::Yes => asked.pressed_late,
+                    Says::No => true,
+                }
+        };
+        match self.app.view.asked.take_if(counts) {
+            Some(asked) => {
+                self.app.view.refused = None;
+                self.answer(asked.question, says)
+            }
+            None => Flow::Continue,
         }
     }
 
@@ -1652,7 +1715,7 @@ impl<S: PageSource> Driver<S> {
                     self.app.view.asked = Some(asked);
                     return Flow::Continue;
                 }
-                (Question::Quit(_), _) => return self.say_yes(asked.question),
+                (Question::Quit(_), _) => return self.answer(asked.question, Says::Yes),
                 (Question::ClearMarks | Question::Leave, _) => {}
             }
         }
@@ -1661,8 +1724,8 @@ impl<S: PageSource> Driver<S> {
     }
 
     /// Go back to the start screen, or ask first: while something is at stake.
-    /// Only a key [`answers`] that question, so that a held key or a second click
-    /// can't.
+    /// The same act again doesn't answer that question, so that a held key or a second
+    /// click can't.
     fn back_or_ask(&mut self) -> Flow {
         if self.app.view.at_stake() == AtStake::NOTHING {
             return self.back();
@@ -1906,14 +1969,17 @@ impl<S: PageSource> Driver<S> {
         }
     }
 
-    /// Apply a click: M8, M16, M18 and M20 of the table in ARCHITECTURE.md §
+    /// Apply a click: M8, M16, M18 and M20 to M22 of the table in ARCHITECTURE.md §
     /// TUI § The mouse. One on a control or a row that is gone does nothing.
     fn on_click(&mut self, target: Target) -> Flow {
-        if let Some(sheet) = &mut self.app.sheet {
-            if target == Target::To {
+        match (&mut self.app.sheet, target) {
+            (_, Target::Answer(answer)) => return self.on_answer(answer),
+            (Some(sheet), Target::To) => {
                 sheet.go_to_to();
+                return Flow::Continue;
             }
-            return Flow::Continue;
+            (Some(_), _) => return Flow::Continue,
+            (None, _) => {}
         }
         let App {
             keymap: _,
@@ -1935,7 +2001,7 @@ impl<S: PageSource> Driver<S> {
             Target::Download => Click::Download(pattern),
             // It is no place for the keys.
             Target::Back => return self.back_or_ask(),
-            Target::To => return Flow::Continue,
+            Target::To | Target::Answer(_) => return Flow::Continue,
             Target::Row(row) => match view.select_row(row) {
                 Some(pane) => Click::Row(pane),
                 None => return Flow::Continue,
@@ -2028,6 +2094,7 @@ impl<S: PageSource> Driver<S> {
             viewport: _,
             downloads,
             asked: _,
+            next_asked: _,
         } = &mut self.app.view;
         // Events come only from the handle inside `Running`.
         let Phase::Running(running) = phase else {

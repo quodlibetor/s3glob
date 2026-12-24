@@ -118,10 +118,10 @@ async fn an_answer_that_waits_goes_with_its_question() {
         (Q, press_of(KeyCode::Char('n')), None),
         (Q, press_of(ESC), None),
         (Q, press_of(KeyCode::Down), None),
-        (Q, Input::Press, None),
+        (Q, Input::Press(PressOn::Elsewhere), None),
         (ESC, press_of(KeyCode::Down), None),
         (ESC, press_of(Q), by_q),
-        (ESC, Input::Press, None),
+        (ESC, Input::Press(PressOn::Elsewhere), None),
         (ESC, Input::Close, by_closing),
     ] {
         let dir = TempDir::new().unwrap();

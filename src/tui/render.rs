@@ -28,7 +28,7 @@ use super::select::{Selection, copy_words, runs};
 use crate::session::ListedAt;
 use s3glob::app::downloads;
 use s3glob::app::driver::{HistoryItem, QueryView, ResultsRow};
-use s3glob::app::input::Pane;
+use s3glob::app::input::{Pane, Says};
 use s3glob::app::limit::LimitBox;
 use s3glob::app::line_edit::LineBox;
 use s3glob::app::scroll::Window;
@@ -153,6 +153,30 @@ fn back_in(status: Rect) -> Rect {
         width,
         height: 1,
     }
+}
+
+/// Which answer `at` is on, of the question on the status line, whose block is in
+/// `area`. The words between the answers are none.
+pub(crate) fn answer_at(app: &App, area: Rect, at: Position) -> Option<Says> {
+    let inside = inside(area);
+    let line = Rect {
+        height: 1,
+        ..inside
+    }
+    .intersection(inside);
+    let words = status::question(app)?;
+    if !line.contains(at) {
+        return None;
+    }
+    let mut from = usize::from(line.x);
+    for (words, says) in words.parts() {
+        let to = from + columns(&words);
+        if (from..to).contains(&usize::from(at.x)) {
+            return says;
+        }
+        from = to + columns(status::SEPARATOR);
+    }
+    None
 }
 
 /// The part of a pane's area inside its border.
