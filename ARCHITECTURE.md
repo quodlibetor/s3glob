@@ -2930,6 +2930,37 @@ Only the request is retried: a failure while the body streams fails that
 file. An existing file of the same name is replaced, whole, when its
 download completes.
 
+**What runs at once fits the open files.** Each request holds a connection until its body is
+read, and a download's a temporary file too, while a system can allow a process as few as 256
+of both together (macOS, `ulimit -n`). `open_files` (`crates/s3glob-core/src/open_files.rs`)
+has the rule:
+
+- **Both programs raise their soft limit first** (`raise_limit`), to 32,768 or to the hard
+  limit if that is less. macOS can refuse that though its hard limit says "unlimited", and
+  is then asked for the 10,240 that it always allows. Windows has no such limit. A program
+  that s3glob starts, as a `credential_process`, inherits the raised limit. That matters only
+  to one that itself opens more than 1,024 files and waits for them by `select`. The number
+  is no higher because some programs close every number up to their limit as they start.
+- **`requests_at_once` is the one decider of the rest**: the limit less 64 for all else, by
+  two for each request, if that is less than `--max-parallelism`. That is 96 for a limit of
+  256 and 480 for 1,024. It is the ceiling of the `Retrier`, whose slots every listing and
+  download shares, so a pool may start more downloads than that, and they wait for a slot
+  with nothing open.
+- **Our client has no more connections to a server than there can be requests**
+  (`platform_tls::AtMost`), idle ones included. hyper by itself opens one for each request
+  that finds none idle, and keeps it when a returned one serves the request first. The count
+  is for each server, or the bucket's idle connections could keep out a request for
+  credentials.
+- **The SDK's client can't be bounded so**, with `S3GLOB_PLATFORM_TLS=0`. Four connections are
+  counted for each of its requests. Over TLS it can open more, and the next rule saves the
+  files then.
+- **A download waits for room** when its temporary file can't be opened for want of it, by
+  this process's limit or the system's: up to 30 s (`WAIT_FOR_ROOM`), with its connection
+  open. A connection that can't be opened is a transient error, which `Retrier` retries.
+
+Tests: `tests/open_files.rs` runs the program with a limit of 128, with and without a higher
+hard limit.
+
 **A key never chooses a path outside the destination.** Keys are untrusted:
 whoever can write to the bucket names them. `download::local_path` is the
 only function that turns a key into a local path. It strips the path mode's

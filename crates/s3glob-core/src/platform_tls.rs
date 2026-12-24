@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
+use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -15,16 +17,23 @@ use aws_smithy_runtime_api::client::result::ConnectorError;
 use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
 use aws_smithy_runtime_api::http::Response as SmithyResponse;
 use aws_smithy_types::body::SdkBody;
+use hyper::Uri;
+use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector as HyperHttpConnector;
+use hyper_util::client::legacy::connect::{
+    Connected, Connection, HttpConnector as HyperHttpConnector,
+};
 use hyper_util::rt::TokioExecutor;
 use parking_lot::Mutex;
 use rustls_platform_verifier::BuilderVerifierExt as _;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower::Service as _;
 
+use crate::open_files;
+
 type TlsConnector = HttpsConnector<HyperHttpConnector>;
-type HyperClient = Client<ConnectWithin<TlsConnector>, SdkBody>;
+type HyperClient = Client<AtMost<ConnectWithin<TlsConnector>>, SdkBody>;
 
 /// Builds a [`SharedHttpClient`] that verifies TLS certificates using the
 /// platform's native trust store (macOS Keychain, Windows Cert Store, etc.)
@@ -33,6 +42,15 @@ type HyperClient = Client<ConnectWithin<TlsConnector>, SdkBody>;
 /// Of the SDK's [`HttpConnectorSettings`] it honours the connect timeout, and
 /// ignores the read timeout.
 pub(crate) fn build() -> SharedHttpClient {
+    // One for each request there can be, so that no request is without.
+    build_with(open_files::requests_at_once(
+        usize::MAX,
+        open_files::Client::Ours,
+    ))
+}
+
+/// [`build`], with at most `most` connections to one server.
+fn build_with(most: usize) -> SharedHttpClient {
     let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let tls_config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -48,6 +66,7 @@ pub(crate) fn build() -> SharedHttpClient {
         .build();
     SharedHttpClient::new(PlatformTlsClient {
         connector,
+        most,
         clients: Mutex::default(),
     })
 }
@@ -101,6 +120,106 @@ where
     }
 }
 
+/// Opens connections with `inner`, and keeps at most `most` to one server at
+/// once, idle ones included. hyper opens one for each request that finds none
+/// idle, and keeps it when one that is returned serves the request first.
+///
+/// Another waits its turn before its [`ConnectWithin`] begins, or takes a
+/// connection that is returned meanwhile. For each server on its own: an idle
+/// connection to one is of no use to a request to another.
+#[derive(Clone)]
+struct AtMost<C> {
+    inner: C,
+    most: usize,
+    servers: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+}
+
+impl<C> tower::Service<Uri> for AtMost<C>
+where
+    C: tower::Service<Uri, Error = BoxError> + Clone + Send + 'static,
+    C::Response: Send,
+    C::Future: Send,
+{
+    type Response = Counted<C::Response>;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, BoxError>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        // `inner` is asked once it is its turn.
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, to: Uri) -> Self::Future {
+        let server = to.authority().map(ToString::to_string).unwrap_or_default();
+        let turns =
+            Arc::clone((self.servers.lock().entry(server)).or_insert_with(|| {
+                Arc::new(Semaphore::new(self.most.min(Semaphore::MAX_PERMITS)))
+            }));
+        let mut inner = self.inner.clone();
+        Box::pin(async move {
+            let turn = turns.acquire_owned().await?;
+            std::future::poll_fn(|cx| inner.poll_ready(cx)).await?;
+            Ok(Counted {
+                io: inner.call(to).await?,
+                _turn: turn,
+            })
+        })
+    }
+}
+
+/// A connection of [`AtMost`]'s, which ends its turn once it is closed.
+struct Counted<T> {
+    // Dropped in this order.
+    io: T,
+    _turn: OwnedSemaphorePermit,
+}
+
+impl<T: Connection> Connection for Counted<T> {
+    fn connected(&self) -> Connected {
+        self.io.connected()
+    }
+}
+
+impl<T: Read + Unpin> Read for Counted<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<T: Write + Unpin> Write for Counted<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
+}
+
 /// The SDK's name for an error of the hyper client.
 fn connector_error(err: hyper_util::client::legacy::Error) -> ConnectorError {
     let mut cause: Option<&(dyn Error + 'static)> = Some(&err);
@@ -144,6 +263,8 @@ impl HttpConnector for PlatformTlsConnector {
 
 struct PlatformTlsClient {
     connector: TlsConnector,
+    /// Of each of `clients`, the connections to one server.
+    most: usize,
     /// The client for each connect timeout asked for so far. The SDK asks for
     /// a connector on every request, and a client holds the pool of open
     /// connections, so a new one each time would never reuse a connection.
@@ -168,9 +289,13 @@ impl HttpClient for PlatformTlsClient {
             .lock()
             .entry(limit)
             .or_insert_with(|| {
-                Client::builder(TokioExecutor::new()).build(ConnectWithin {
-                    inner: self.connector.clone(),
-                    limit,
+                Client::builder(TokioExecutor::new()).build(AtMost {
+                    inner: ConnectWithin {
+                        inner: self.connector.clone(),
+                        limit,
+                    },
+                    most: self.most,
+                    servers: Arc::default(),
                 })
             })
             .clone();
@@ -284,6 +409,46 @@ mod tests {
 
         let result = head_bucket(&build(), format!("https://{addr}"), LIMIT).await;
         assert_given_up_at(LIMIT, result);
+    }
+
+    #[tokio::test]
+    async fn more_requests_than_connections_take_turns() {
+        const MOST: usize = 2;
+        let http = build_with(MOST);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let open = std::cell::Cell::new(0);
+        let answer = async |mut conn: TcpStream| {
+            open.set(open.get() + 1);
+            assert!(open.get() <= MOST);
+            while conn.readable().await.is_ok() && conn.peek(&mut [0]).await.unwrap() > 0 {
+                read_request(&mut conn).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+            open.set(open.get() - 1);
+        };
+        let serve = async {
+            let mut conns = futures::stream::FuturesUnordered::new();
+            loop {
+                tokio::select! {
+                    conn = listener.accept() => conns.push(answer(conn.unwrap().0)),
+                    Some(()) = futures::StreamExt::next(&mut conns) => {}
+                }
+            }
+        };
+        let requests = futures::future::join_all(
+            (0..MOST * 5).map(|_| head_bucket(&http, endpoint.clone(), LIMIT)),
+        );
+        let answers = tokio::select! {
+            answers = requests => answers,
+            () = serve => unreachable!("it serves for ever"),
+        };
+        for (answer, _) in answers {
+            answer.unwrap();
+        }
     }
 
     #[tokio::test]

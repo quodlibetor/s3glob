@@ -9,6 +9,7 @@
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use aws_sdk_s3::operation::get_object::GetObjectError;
@@ -20,6 +21,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::bucket::Bucket;
 use crate::glob_matcher::LiteralLead;
 use crate::object::S3Object;
+use crate::open_files;
 use crate::path_mode::PathMode;
 use crate::retry::RetryError;
 use crate::run_control::{FailureKind, Lost, ReportOutcome, RunControl, RunEnd, RunToken};
@@ -289,6 +291,27 @@ impl Downloader {
         run_blocking(&self.token, lost, call).await
     }
 
+    /// [`temporary_file`] in `dir`, once there is room for another open file:
+    /// other programs have theirs, and the system has a limit for all.
+    async fn temporary_file(
+        &self,
+        key: &str,
+        dir: PathBuf,
+    ) -> Result<ScopeGuard<OpenTemporary, impl FnOnce(OpenTemporary) + use<>>> {
+        let began = tokio::time::Instant::now();
+        loop {
+            let (dir, token) = (dir.clone(), self.token.clone());
+            let made = self.on_disk(key, move || temporary_file(&dir, token)).await;
+            match made {
+                Err(e)
+                    if (e.downcast_ref()).is_some_and(open_files::none_left)
+                        && began.elapsed() < WAIT_FOR_ROOM => {}
+                made => return made,
+            }
+            tokio::time::sleep(ROOM_LOOKED_FOR_EVERY).await;
+        }
+    }
+
     async fn download_object(&self, object: S3Object) {
         let notification = match self.try_download_object(&object.key).await {
             Ok(local_path) => Notification::ObjectDownloaded { object, local_path },
@@ -317,10 +340,7 @@ impl Downloader {
         // fails this download. The slot is held until the body is read, so
         // downloads count against the throttling-adjusted limit.
         let (mut response, _slot) = self.bucket.get_object(key).await?;
-        let token = self.token.clone();
-        let mut temporary = self
-            .on_disk(key, move || temporary_file(&dir, token))
-            .await?;
+        let mut temporary = self.temporary_file(key, dir).await?;
         let (file, temp_path) = &mut *temporary;
         while let Some(bytes) = response.body.try_next().await? {
             file.write_all(&bytes)
@@ -351,6 +371,11 @@ impl Downloader {
     }
 }
 
+/// How long a download that has begun waits while no more files may be open,
+/// before it fails.
+const WAIT_FOR_ROOM: Duration = Duration::from_secs(30);
+const ROOM_LOOKED_FOR_EVERY: Duration = Duration::from_millis(100);
+
 /// A temporary file and the path that removes it.
 type OpenTemporary = (tokio::fs::File, TempPath);
 
@@ -366,13 +391,17 @@ fn temporary_file(
 ) -> Result<ScopeGuard<OpenTemporary, impl FnOnce(OpenTemporary) + use<>>> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(".s3glob-tmp-");
-    // The mode `File::create` asks for, less the umask: the finished file
-    // keeps it, and `tempfile`'s default is `0o600`.
+    // As `File::create`, whose mode is 0o666 less the umask: the finished file
+    // keeps it, and `tempfile`'s default is `0o600`. `tempfile`'s own errors
+    // hide the system's code for them, which `open_files::none_left` reads.
     #[cfg(unix)]
-    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
-    let file = builder
-        .tempfile_in(dir)
-        .with_context(|| format!("creating a temporary file in {}", dir.display()))?;
+    let file = builder.make_in(dir, |path| {
+        let mut options = std::fs::File::options();
+        options.read(true).write(true).create_new(true).open(path)
+    });
+    #[cfg(not(unix))]
+    let file = builder.tempfile_in(dir);
+    let file = file.with_context(|| format!("creating a temporary file in {}", dir.display()))?;
     let (file, temp_path) = file.into_parts();
     #[cfg(any(test, feature = "test-support"))]
     fake::at_disk(fake::Disk::Create, &temp_path);
@@ -560,6 +589,72 @@ mod tests {
         check!(Tally::default().record(&failed, &run) == ReportOutcome::Stopped);
         run.drained().await;
         check!(names(dir.path()) == Vec::<String>::new());
+    }
+
+    /// A download into a process that has as many files open as it may. It is
+    /// a child, since the limit is for every test of a process.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn no_room_of_a_child() {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+        if std::env::var_os("TEST_NO_ROOM").is_none() {
+            return;
+        }
+        let dir = assert_fs::TempDir::new().unwrap();
+        let few = Rlimit {
+            current: Some(64),
+            maximum: getrlimit(Resource::Nofile).maximum,
+        };
+        setrlimit(Resource::Nofile, few).unwrap();
+        let run = RunControl::new(ErrorPolicy::KeepGoing);
+        let (queue, mut downloads) = FakeS3::default().begin(&run, dir.path());
+        for is_released in [true, false] {
+            let mut others = Vec::new();
+            let full = loop {
+                match std::fs::File::open(dir.path()) {
+                    Ok(file) => others.push(file),
+                    Err(e) => break e,
+                }
+            };
+            check!(open_files::none_left(&full));
+            let began = tokio::time::Instant::now();
+            check!(queue.push(object("whole")) == Queued::Yes);
+            if is_released {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                others.clear();
+            }
+            let saved = loop {
+                match downloads.recv().await.unwrap() {
+                    Notification::BytesDownloaded(_) => {}
+                    Notification::ObjectDownloaded { .. } => break None,
+                    Notification::Failed(e) => break Some(format!("{e:#}")),
+                }
+            };
+            match saved {
+                None => {
+                    check!(is_released);
+                }
+                Some(error) => {
+                    check!(
+                        !is_released && error.contains("Too many open files"),
+                        "{error}"
+                    );
+                    check!(began.elapsed() >= WAIT_FOR_ROOM);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_download_waits_for_room_for_its_file() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "download::tests::no_room_of_a_child"])
+            .env("TEST_NO_ROOM", "yes")
+            .output()
+            .unwrap();
+        check!(output.status.success(), "{output:?}");
     }
 
     /// The cancel comes while the file is being created, on the blocking

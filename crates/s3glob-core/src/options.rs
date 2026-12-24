@@ -78,7 +78,8 @@ pub struct GlobalOpts {
     /// When S3 throttles requests (a SlowDown error) s3glob halves its
     /// parallelism and then slowly raises it again, never above this
     /// value. Lower it if you want to start out gentler on a bucket that
-    /// you know is busy.
+    /// you know is busy. Fewer run at once where the system allows few open
+    /// files (`ulimit -n`).
     #[clap(short = 'M', long, global = true, default_value = "10000")]
     pub max_parallelism: usize,
 

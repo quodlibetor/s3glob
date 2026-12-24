@@ -29,7 +29,6 @@ test-support = [
   "dep:bytes",
   "dep:futures",
   "dep:http-body-util",
-  "dep:hyper",
   "dep:proptest",
 ]
 
@@ -49,6 +48,7 @@ aws-smithy-runtime-api = { version = "1.23", features = ["client", "http-1x"] }
 aws-smithy-types = { version = "1.10", features = ["http-body-1-x"] }
 aws-types = "1.8"
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "tls12"] }
+hyper.workspace = true
 hyper-util.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 rustls-platform-verifier = "0.7"
@@ -79,11 +79,11 @@ url.workspace = true
 bytes = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
-hyper = { workspace = true, optional = true }
 proptest = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["process"] }
 signal-hook.workspace = true
 
 [dev-dependencies]
@@ -92,7 +92,6 @@ assert2.workspace = true
 bytes.workspace = true
 futures.workspace = true
 http-body-util.workspace = true
-hyper.workspace = true
 proptest.workspace = true
 rstest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

@@ -8,7 +8,7 @@
 //! with two additions:
 //!
 //! - Concurrency adapts to throttling. All requests share one limit that
-//!   starts at `--max-parallelism`. When S3 throttles a request the limit
+//!   starts at `--max-parallelism`, or at what the open files allow. When S3 throttles a request the limit
 //!   drops to half the number of requests then in flight, and it grows by
 //!   one after a full limit's worth of successes (AIMD, as in TCP
 //!   congestion control).
@@ -184,7 +184,8 @@ pub struct Retrier {
 struct Inner {
     max_retries: u32,
     max_backoff: Duration,
-    /// The concurrency limit never grows past this (`--max-parallelism`).
+    /// The concurrency limit never grows past this (`--max-parallelism`, or what
+    /// `open_files::requests_at_once` allows).
     ceiling: usize,
     permits: Arc<Semaphore>,
     state: Mutex<State>,
@@ -339,7 +340,7 @@ impl Retrier {
         (state.throttled_requests > 0).then(|| {
             format!(
                 "S3 throttled {} ({} in all); parallelism went as low as {} \
-                 (--max-parallelism {})",
+                 (it may be {})",
                 plural(state.throttled_requests, "request"),
                 plural(state.throttled_responses, "throttled response"),
                 state.lowest_limit,

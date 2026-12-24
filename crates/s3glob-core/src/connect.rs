@@ -33,7 +33,7 @@ use crate::query_log::Place;
 use crate::retry::RetryError;
 use crate::session::Clock;
 use crate::settings::{Endpoint, PLAIN_REGION, Settings};
-use crate::{bucket, credential_process, platform_tls, retry};
+use crate::{bucket, credential_process, open_files, platform_tls, retry};
 use refusal::Asked;
 pub(crate) use refusal::{BadEndpoint, Refusal, Remedy};
 
@@ -179,8 +179,12 @@ impl Access {
 pub fn new_retrier(opts: &GlobalOpts) -> Result<retry::Retrier> {
     let max_backoff = Duration::try_from_secs_f64(opts.max_backoff)
         .map_err(|e| anyhow!("invalid --max-backoff {}: {e}", opts.max_backoff))?;
+    let client = match platform_tls_enabled() {
+        true => open_files::Client::Ours,
+        false => open_files::Client::Sdks,
+    };
     Ok(retry::Retrier::new(
-        opts.max_parallelism,
+        open_files::requests_at_once(opts.max_parallelism, client),
         opts.max_retries,
         max_backoff,
     ))

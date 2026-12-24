@@ -7715,6 +7715,7 @@ dependencies = [
  "regex",
  "regex-automata",
  "rstest",
+ "rustix",
  "rustls",
  "rustls-platform-verifier",
  "scopeguard",

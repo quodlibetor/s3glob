@@ -21,6 +21,7 @@ pub mod listing;
 pub mod logging;
 pub mod messaging;
 pub mod object;
+pub mod open_files;
 pub mod options;
 pub mod path_mode;
 mod platform_tls;

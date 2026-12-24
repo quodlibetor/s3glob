@@ -58,6 +58,7 @@ fn main() -> ExitCode {
         started_by_s3glob,
     } = GuiOpts::parse();
     setup_logging(global.log_directive());
+    s3glob::open_files::raise_limit();
     let _ = MESSAGE_LEVEL.set(global.message_level());
     #[cfg(unix)]
     let (has_terminal, left) = launch::ask_then_leave();

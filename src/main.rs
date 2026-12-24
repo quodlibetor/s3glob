@@ -417,6 +417,7 @@ fn main() {
     }));
     let opts = Opts::parse();
     setup_logging(opts.global.log_directive());
+    s3glob::open_files::raise_limit();
     let level = opts.global.message_level();
     let _ = MESSAGE_LEVEL.set(level);
     if matches!(opts.command, Command::Tui { .. }) {
