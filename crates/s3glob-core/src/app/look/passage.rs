@@ -12,16 +12,17 @@ use crate::app::status::Fit;
 const SYMBOL_CHARS: usize = 16;
 
 /// The width of a tab, in spaces.
-const TAB: usize = 8;
+pub const TAB: usize = 8;
 
 /// Stands for what can't be shown.
 const UNSHOWN: char = '\u{FFFD}';
 
 const BYTE_ORDER_MARK: &[u8] = b"\xef\xbb\xbf";
 
-/// The text of a file. The one way to it is [`Passage::wrap`], which gives no
-/// control character and no symbol that would not be seen. Within one that is, joiners
-/// and variation selectors stay, unseen: emoji are made with them.
+/// The text of a file. The ways to it are [`Passage::wrap`] and
+/// [`Passage::unwrapped`]. Both give what [`symbols`] does: no control character and
+/// no symbol that would not be seen. Within one that is, joiners and variation
+/// selectors stay, unseen: emoji are made with them.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Passage {
     /// Its lines end in `\n`. It may hold any other control character.
@@ -89,6 +90,25 @@ impl Passage {
             .flatten()
     }
 
+    /// The text for a view that breaks lines itself, in the symbols that `fit` draws.
+    /// A tab stays one, and between lines there is a `\n`: no other control
+    /// character is left.
+    pub fn unwrapped(&self, fit: &impl Fit) -> String {
+        let mut text = String::with_capacity(self.text.len());
+        for (i, line) in self.lines().enumerate() {
+            if i > 0 {
+                text.push('\n');
+            }
+            for (i, stretch) in line.split('\t').enumerate() {
+                if i > 0 {
+                    text.push('\t');
+                }
+                text.extend(symbols(stretch, fit));
+            }
+        }
+        text
+    }
+
     /// The text in rows of `room`, as `fit` measures and draws it: every symbol is
     /// in one row, in order. A row takes one symbol at the least, whatever the room.
     pub fn wrap(&self, room: usize, fit: &impl Fit) -> Wrapped {
@@ -125,6 +145,17 @@ fn begins_a_character(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_err_and(|e| e.error_len().is_none())
 }
 
+/// What is shown of a text without a tab or a line's end: the one decider.
+fn symbols(stretch: &str, fit: &impl Fit) -> impl Iterator<Item = String> {
+    fit.symbols(stretch).into_iter().map(|symbol| {
+        if symbol.chars().nth(SYMBOL_CHARS).is_some() {
+            UNSHOWN.into()
+        } else {
+            symbol
+        }
+    })
+}
+
 /// Add `line` to `drawn`, symbol by symbol and with spaces for its tabs, and
 /// return where each ends.
 fn draw_line(line: &str, fit: &impl Fit, drawn: &mut String) -> Vec<usize> {
@@ -142,12 +173,8 @@ fn draw_line(line: &str, fit: &impl Fit, drawn: &mut String) -> Vec<usize> {
             wide = to;
         }
         let from = drawn.len();
-        for symbol in fit.symbols(stretch) {
-            if symbol.chars().nth(SYMBOL_CHARS).is_some() {
-                drawn.push(UNSHOWN);
-            } else {
-                drawn.push_str(&symbol);
-            }
+        for symbol in symbols(stretch, fit) {
+            drawn.push_str(&symbol);
             ends.push(drawn.len());
         }
         if drawn.len() > from {

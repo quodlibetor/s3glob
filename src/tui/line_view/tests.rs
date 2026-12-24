@@ -202,6 +202,13 @@ proptest! {
             prop_assert!(!symbol.contains(char::is_control), "{symbol:?}");
             prop_assert!(!symbol.contains('\u{e0041}'), "{symbol:?}");
         }
+        // A view that breaks the lines itself gets the same, and its tabs.
+        let unwrapped = passage.unwrapped(&Columns);
+        for symbol in graphemes(&unwrapped.replace(['\t', '\n'], "")) {
+            prop_assert!(symbol.symbol.chars().count() <= 16, "{:?}", symbol.symbol);
+        }
+        let without_spaces = |text: &str| text.replace([' ', '\t', '\n'], "");
+        prop_assert_eq!(without_spaces(&unwrapped), without_spaces(&symbols.concat()));
         let widest = symbols.iter().map(|s| columns(s)).max().unwrap_or(0);
         let width = widest + more;
         let rows = rows(&passage, width);

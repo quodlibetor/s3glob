@@ -3995,7 +3995,7 @@ among its arguments.
 - `Press(Elsewhere)` ends a question and a refusal's words, wherever the left button went down
   (*The mouse*). The other buttons send nothing.
 - `Click`, `Wheel`, `ScrolledTo` and `Press` do nothing while the sheet or a preview is open, but
-  on what is in it (To in the sheet, Close in a preview), and on a question's answers
+  on what is in it (To in the sheet, Close and the text in a preview), and on a question's answers
   (*Questions, and what answers them*). `App::takes_mouse()` is that rule: `apply` asks it, and so does an app before it
   starts a selection of its own, as the TUI must (M19).
 - **A row is named by a `RowRef`**, which `App` hands out with each row and an
@@ -6566,6 +6566,8 @@ What gpui and the toolkit offer everybody is held by clippy. Each allowed use ha
 | `disallowed-methods`, clipboard, all of `gpui::App` | `read_from_clipboard`, `read_from_clipboard_async`, `write_to_clipboard`, `read_from_primary`, `write_to_primary`, `read_from_find_pasteboard`, `write_to_find_pasteboard` |
 | `disallowed-types` | `gpui::ElementInputHandler`, `gpui::UTF16Selection`; `gpui_component::input::{InputState, TextareaState, EditorState}`, `gpui_base::OtpState`; `gpui_component::clipboard::Clipboard`, a button that copies |
 
+`TextareaState` has one user, the module `preview`, whose text is read-only.
+
 The entries are `allow-invalid`, since most packages don't build gpui. clippy doesn't
 see an `impl` of gpui's `EntityInputHandler`, but no such type takes input without
 `handle_input`. `tui-input` is held by the lints of *Line editing*.
@@ -6970,13 +6972,15 @@ behind. The TUI matches any, as its *Focus and keys* says.
 | Copy | a box with a selection | copies it |
 | Copy | a box with nothing selected | nothing: the clipboard stays as it is |
 | Copy | the results, their selected row on screen | copies that row's key, character for character |
+| Copy | an open preview | copies what is selected of its text; with nothing selected, nothing |
 | Copy | anywhere else | nothing |
 | Cut | a box with a selection | copies it, then deletes it |
 | Cut | anywhere else | nothing |
 | Paste | anywhere | sends the clipboard's text as `Input::Paste` (*A paste, and how long a text is*) |
 | `C-k` | a box | *Selection, undo and the kill buffer* |
 
-`App::copied` decides what is copied, for the key and the menu. Ctrl-C copies on
+`App::copied` decides what is copied, for the key and the menu, but for an open preview's text,
+whose selection the window has (`Preview::selected`). Ctrl-C copies on
 Windows and Linux and Cmd-C on macOS. Neither quits, and Ctrl-C on macOS does
 nothing. All of it goes through the module `clipboard`, `write` and `read`, the only
 code that reaches the clipboard. The clipboard's keys settle a composition first, as any other does.
@@ -7016,7 +7020,7 @@ X11, whether a composition that a key ended is typed twice.
 | What a word is, and where a move by word stops | `line_edit::word_at`, `line_edit::word_stop` |
 | What of a paste goes in, and how long a text may get | `LineBox::act`, for `Paste`, and `LineBox::edit` |
 | Which box a paste goes to | `App::box_with_keys` and `Start::box_with_keys` |
-| What goes to the clipboard | `App::copied` for a copy or a cut, `Applied::Killed` for `C-k` |
+| What goes to the clipboard | `App::copied` for a copy or a cut, `Preview::selected` for a copy from a preview, `Applied::Killed` for `C-k` |
 | What an act does to a text, its selection and its history | `LineBox::apply`, `act` and `replace` |
 | Which box an act reaches | `Driver::apply`, by the table above |
 | Which key leaves a box, or acts in place of editing it | `input::leaves_box`; what it then does, `handle_key` and `handle_sheet_key` |
@@ -10195,25 +10199,27 @@ has the listing's size and date, and "reading".
 Whoever can write to the bucket chooses the bytes.
 
 - **Text has one way out, and it is a safe one.** `Passage` holds the text in a private field, and
-  gives only rows of symbols. `Passage::new` drops a byte order mark, puts `�` for what isn't
+  gives only symbols: in rows (`wrap`), or whole, for a view that breaks lines itself
+  (`unwrapped`). `Passage::new` drops a byte order mark, puts `�` for what isn't
   UTF-8 and for each tag character, and ends lines at `\n` and `\r\n`. It makes the cut at
   `LOOK_BYTES` itself, and drops a character that the cut left in two.
-- **What a symbol may be is `Passage`'s rule.** `Fit::symbols` (*Words*) makes `�` of a control
+- **What a symbol may be is one rule, `passage::symbols`**, and both ways out go through it.
+  `Fit::symbols` (*Words*) makes `�` of a control
   character, an escape and whatever takes no width by itself, as in a key. It says nothing of what
   hides in a symbol that has a width, or of its length: one letter with 31,000 accents is one
   symbol. So a symbol of more than 16 characters (`SYMBOL_CHARS`) is `�` too. Joiners and
   variation selectors within a shorter visible symbol stay, unseen, since emoji are made with
   them.
-- **A long line is wrapped, never cut**: much JSON is one line. `Passage::wrap(room, &impl Fit) ->
+- **`Passage::unwrapped(&impl Fit) -> String` is the window's.** Of control characters it has
+  only `\n` between lines and the tabs, which the window's text area draws up to the next stop.
+- **A long line is wrapped, never cut**: much JSON is one line. In the TUI `Passage::wrap(room, &impl Fit) ->
   Wrapped` breaks it between two symbols, and `Wrapped::row(i)` gives one row. A row takes at
   least one symbol, however little room there is. A tab becomes spaces there, to the next multiple
   of 8 spaces' width from its line's start; each stretch between two tabs is measured once.
 - **A row is measured whole**, since `Measure::width` rounds up and a sum of symbols would come
   out too wide. The first guess is the number of symbols that the row before took; doubling and
   then halving finds the most that fit. So a row costs a few measurements of about its own length,
-  never of the rest of its line. The window's `Fit` here is `fit::Fixed`, which counts printable
-  ASCII at the font's one advance and shapes only a text with anything else.
-- An app wraps once for each width, not for each frame.
+  never of the rest of its line. The TUI wraps once for each width, not for each frame.
 - **An image is decoded by `picture::decode`, in `s3glob-gui`, and not by gpui**, whose own
   decoding sets no limit to a JPEG's or a GIF's pixels and decodes every frame of an animation.
   `decode`, in this order:
@@ -10300,8 +10306,14 @@ Source: [`docs/diagrams/look.d2`](docs/diagrams/look.d2).
 **The app has where the text is scrolled to**, unlike a list's place: no key's meaning turns on
 it. The TUI's `Screen` keeps the place in the text that the last scroll put first, and finds its
 row again at each size (`tui::look::Scrolled`), so that a resize of many steps ends where it began;
-the window has gpui's own `uniform_list`. The wheel over the preview moves it by 3
+the window's text area has its own. The wheel over the preview moves it by 3
 rows, or by pixels in the window.
+
+**The text area in the window never gets a key**, though a press in it gives it gpui's focus:
+`page` stops each one before any widget's binding (*The window*). So Esc closes the
+preview at the first press, and a question's keys answer it. `Preview::scroll` does
+what `Flow::Scroll` says. The key that selects all of a box (`line_edit::selects_all`) selects all
+of the text.
 
 #### In place of the lists
 
@@ -10310,16 +10322,19 @@ rows, or by pixels in the window.
 | | While a preview is open |
 | --- | --- |
 | The download sheet | can't be open too (`Over`). `d` does nothing: Esc, then `d` or Space, with the row still selected |
-| Marks | stay. Their count is on the preview's bottom border, as on the sheet's |
+| Marks | stay. Their count is on the preview's bottom border in the TUI and at the right of its title in the window, as on the sheet's |
 | The status block | goes on: the query, the progress of a download, a question. Its hints are the preview's |
-| Back | isn't drawn, and Ctrl-O does nothing, as with the sheet |
+| Back | does nothing, and nor does Ctrl-O, as with the sheet. The TUI doesn't draw it, and the window dims it, under the cover |
 | The TUI's text selection | dropped by the press or key that opens it, and none begins inside it. Shift+drag selects by the terminal, as everywhere |
-| Copy, in the window | copies nothing (*The clipboard*) |
-| The mouse | reaches Close, the wheel, the scrollbar and a question's answers, and nothing else. `App::takes_mouse` is false |
+| Copy, in the window | copies what is selected of the text, else nothing (*The clipboard*). Of several selections, which the text area makes with Alt, each that isn't empty, on lines of its own and in the text's order |
+| The mouse | reaches Close, the wheel, the scrollbar and a question's answers, and in the window selects text. Nothing else: `App::takes_mouse` is false |
 
-In the window it is drawn over the cover (gpui's `deferred`), like To: a frame with the key, the
-heading, and a gpui-component `Button` "Close". Text is a `uniform_list` in the fixed font with
-gpui-component's `Scrollbar`; an image is gpui's `img`, no larger than its pixels and the room;
+In the window it is drawn over the cover: a frame with the key, the
+heading, and a gpui-component `Button` "Close". Text is gpui-component's `Textarea`, read-only and
+in the fixed font, which wraps, scrolls and selects. It takes no edit, paste or
+drop. Its search and its menu are off: the page would have the keys of the search's box, and the menu
+offers Cut and Paste. The module `preview` is the only one that names its state,
+and frees it when the preview closes. An image is gpui's `img`, no larger than its pixels and the room;
 while it fetches there is a gpui-component `Spinner`. It is no gpui-component `Dialog`, which
 keeps for itself whether it is open and takes Esc first. When it closes, the image is taken out of
 the graphics memory by `App::drop_image`, and `Wires::uncovered` makes the second click of a double
@@ -10361,7 +10376,9 @@ be read, and S3 knows.
 | What the bytes are | `look::kind` |
 | How much is fetched, and whether a second request follows | `look::fetch`, over `Bucket::read_start` |
 | Why it can't be shown | `look::refusal`; worded by `look::refusal_words` |
-| What a symbol of its text may be, and how it is broken into rows | `Passage::wrap`, by the app's `Fit` |
+| What a symbol of its text may be | `passage::symbols`, by the app's `Fit` |
+| How its text is broken into rows | `Passage::wrap` in the TUI, the text area in the window |
+| What the window copies of it | `Preview::selected` |
 | Whether an image is decoded | `picture::decode` |
 | What covers the lists | `App::over`; `takes_mouse`, `has_keys` and `box_with_keys` read it |
 
@@ -10374,7 +10391,8 @@ be read, and S3 knows.
 | Whatever closes a preview stops its work, and nothing of a closed bucket's runs on | type: dropping `Work` cancels. `every_way_out_of_a_preview_stops_it`: V8 and V11, with the body held and with a decode held; `Driver::close`'s future ends only once each is over |
 | At most one decode runs, and nothing else waits for it | `text_opens_while_a_decode_is_held`: the first image's decode held, it is closed; a text opens, and a second image's decode begins only once the first has ended |
 | A held key that closes a preview does nothing more | `a_held_key_closes_a_preview_and_nothing_more`: Esc and its repeats as `Held::Yes`, with marks and without; and a held `q` does nothing at all |
-| No raw byte of a file reaches a terminal | type: `Passage`'s text is private. `prop_a_passage_is_drawn_whole_and_safe`: over arbitrary bytes, tabs, tag characters and long runs of accents, and widths from the widest symbol up: every symbol is visible and of at most `SYMBOL_CHARS`, no row is wider than the room, and each symbol is in one row, in order. In less room each row has one symbol |
+| No raw byte of a file reaches a terminal or the window | type: `Passage`'s text is private. `prop_a_passage_is_drawn_whole_and_safe`: over arbitrary bytes, tabs, tag characters and long runs of accents, and widths from the widest symbol up: every symbol is visible and of at most `SYMBOL_CHARS`, no row is wider than the room, and each symbol is in one row, in order. In less room each row has one symbol. The unwrapped text has the same symbols |
+| The window's text takes no key and no edit | `the_text_takes_no_key_and_no_edit`: after a press in it, letters, the keys of edits, of the clipboard and of the library's search, a middle and a right click |
 | A small gzip can't become a large text, and a part is never shown as the whole | `a_gzip_is_unpacked_no_further_than_it_says`: tens of MB of zeros in 64 kB; two members; an empty first one; one cut by the range; one damaged in the middle, and one at its start |
 | A small image can't become a large one | `a_hostile_image_is_refused_or_small`, by refusal or by the peak of what is allocated: a PNG of 7,000 × 7,000 with 16 bits a channel, one of 50,000,000 × 1, for each format a header of 60,000 × 60,000, a GIF of thousands of frames, a cut file, and a decoder that panics |
 | Only `picture::decode` decodes | clippy `disallowed-methods` |
@@ -10393,19 +10411,13 @@ features `png`, `jpeg`, `gif` and `webp`; gpui already builds that version with 
 
 Each leaves both apps whole:
 
-1. `app::look` without a screen: `kind`, the unpacking, `Passage`, `Bucket::read_start`,
-   `look::fetch` and the refusals, with a `FakeS3` that answers ranges. It proves by a run that
-   the checksum setting reaches one request: a part of an object that is sent with the checksum of
-   the whole is read without an error, and not without the setting.
-2. `App::over`, the states, the keys, and the TUI's preview.
-3. The window's preview, of text. It times the wrap of 64 kB of short lines that aren't ASCII, the
-   dearest there is, and moves it off the main thread if a person would see it.
-4. Images: `picture::decode`, `Config::pictures`, the second request and the semaphore.
+1. The preview of text, in both apps.
+2. Images: `picture::decode`, `Config::pictures`, the second request and the semaphore.
 
 #### What a preview leaves out
 
 Following the selection, or going from file to file while it is open; more than the beginning, or
-the end of a log; finding text in it; selecting and copying its text in the window; downloading or
+the end of a log; finding text in it; a menu on its text; downloading or
 marking from inside it; colours, of the terminal's escapes or of syntax; UTF-16; zstd and what is
 in a zip or a Parquet file; animation; images in a terminal; an earlier version of the object;
 restoring an archived one.
@@ -11769,6 +11781,7 @@ In `s3glob-gui`, whose `main` starts the runtime and gpui:
 - `draw`: draws an `App`, and tells the room and what a click is on; `items_in`,
   `item_height`, `Columns` and `Colors`.
   It reads state only. `draw::start` does the same for a `Start`, with its own `Room`.
+- `preview`: `Preview`, the text of an open preview: its scrolling, its selection and its text area.
 - `picture`: `decode`, an image's bytes to the pixels that gpui draws, within limits.
 - `text_box`: `TextBox`, where a person types, points and composes, behind the
   interface in *The text box*. All of gpui's text input is in it.

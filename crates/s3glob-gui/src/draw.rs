@@ -27,6 +27,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App as Gpui, BoxShadow, Div, ElementId, FocusHandle, FontWeight, Hitbox,
     HitboxBehavior, Hsla, InteractiveElement as _, IntoElement as _, ListSizingBehavior,
@@ -36,7 +37,7 @@ use gpui::{
 };
 use gpui_component::button::Button;
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
-use gpui_component::{ActiveTheme as _, Theme};
+use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, Theme};
 use s3glob::app::downloads;
 use s3glob::app::driver::{HistoryItem, Matched, ResultsRow, RowRef, Target};
 use s3glob::app::input::{Pane, Says};
@@ -47,10 +48,12 @@ use s3glob::app::status::{self, LimitWords, QuestionWords, Said, StatusWords, To
 use s3glob::columns::{decimal_format, match_columns, object_columns};
 use s3glob::session::ListedAt;
 
+mod preview;
 pub mod start;
 
 use crate::fit::{Measure, drawn};
 use crate::keys;
+use crate::preview::Preview;
 use crate::screen::{Part, Room, TextBoxes};
 use crate::text_box::{Style, TextBox};
 
@@ -76,6 +79,8 @@ pub struct Hooks {
     pub text_boxes: TextBoxes,
     /// What has the window's keys.
     pub focus: FocusHandle,
+    /// An open preview's text, once there is one.
+    pub preview: Option<Preview>,
     /// Where each pane's list is scrolled to.
     pub results: UniformListScrollHandle,
     pub history: UniformListScrollHandle,
@@ -86,6 +91,9 @@ const WORDS_SIZE: Pixels = px(13.);
 const SMALL_SIZE: Pixels = px(12.);
 const KEY_SIZE: Pixels = px(13.);
 const BOX_HEIGHT: Pixels = px(32.);
+/// Less high than the title that it is in.
+const TITLE_BUTTON_HEIGHT: Pixels = px(22.);
+const TITLE_BUTTON_INSET: Pixels = px(8.);
 /// Fits its word in bold too, so that focus moves nothing.
 const DOWNLOAD_WIDTH: Pixels = px(104.);
 const LIMIT_WIDTH: Pixels = px(230.);
@@ -259,7 +267,7 @@ impl Paint {
     }
 
     /// The measure of small words.
-    fn small(&self) -> Measure {
+    pub fn small(&self) -> Measure {
         self.measure_of(&self.words, SMALL_SIZE)
     }
 
@@ -444,6 +452,12 @@ fn whole_window(paint: &Paint) -> Div {
 
 /// The whole window, `now` being what listings' ages are counted to.
 pub fn screen(app: &App, now: ListedAt, look: &Rc<Look>) -> Div {
+    let covered = !app.takes_mouse();
+    // The mouse reaches what is in a preview, which is one of the panes.
+    let (under, over) = match app.look() {
+        Some(_) => (covered, false),
+        None => (false, covered),
+    };
     whole_window(&look.paint)
         .child(
             div()
@@ -451,25 +465,25 @@ pub fn screen(app: &App, now: ListedAt, look: &Rc<Look>) -> Div {
                 .flex_none()
                 .items_end()
                 .gap(px(10.))
-                .child(back(look))
+                .child(back(app, look))
                 .child(pattern(app, look))
                 .children(limit(app, look))
                 .child(download(app, look)),
         )
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .gap(px(10.))
-                .child(match app.sheet() {
-                    Some(sheet) => sheet_pane(app, sheet, look),
-                    None => results(app, now, look),
-                })
-                .child(history(app, now, look)),
-        )
+        .children(under.then(cover))
+        .child(div().flex().flex_1().min_h_0().gap(px(10.)).map(|panes| {
+            match (app.look(), app.sheet()) {
+                (Some(open), _) => panes.child(preview::pane(app, open, look)),
+                (None, Some(sheet)) => panes
+                    .child(sheet_pane(app, sheet, look))
+                    .child(history(app, now, look)),
+                (None, None) => panes
+                    .child(results(app, now, look))
+                    .child(history(app, now, look)),
+            }
+        }))
         // Before the status area, whose answers take a click all the same.
-        .children((!app.takes_mouse()).then(cover))
+        .children(over.then(cover))
         .child(status_lines(app, now, look))
 }
 
@@ -480,8 +494,9 @@ pub fn cover() -> Div {
 }
 
 /// The button that goes back to the start screen. No key of its own needs it, so
-/// it is no stop for Tab, and a click leaves the keys where they are.
-fn back(look: &Look) -> impl gpui::IntoElement {
+/// it is no stop for Tab, and a click leaves the keys where they are. It is dimmed
+/// under a cover.
+fn back(app: &App, look: &Look) -> impl gpui::IntoElement {
     let clicked = Rc::clone(&look.hooks.clicked);
     let chord = look.back_chord;
     Button::new("back")
@@ -492,6 +507,7 @@ fn back(look: &Look) -> impl gpui::IntoElement {
             "Open another bucket, or change the options ({chord})"
         ))
         .tab_stop(false)
+        .disabled(!app.takes_mouse())
         .h(BOX_HEIGHT)
         .border_color(look.paint.colors.edge)
         .text_size(WORDS_SIZE)
@@ -617,18 +633,31 @@ fn text_box(
         .child(TextBox::element(text_boxes.get(id), style, before, focus))
 }
 
-/// A pane: its title, words at the title's other end, and what is in it.
+/// A pane: its title, what is at the title's right end, and what is in it.
 fn pane(
     id: &'static str,
     title: &str,
-    aside: Option<AnyElement>,
+    end: impl IntoIterator<Item = AnyElement>,
     focused: bool,
     paint: &Paint,
 ) -> (Stateful<Div>, Div) {
-    let title = drawn(title.trim());
+    let title = title.trim();
+    let line = paint.line("title", title);
+    pane_with(id, title, line, end, focused, paint)
+}
+
+/// A [`pane`] named `name`, whose title is drawn already.
+fn pane_with(
+    id: &'static str,
+    name: &str,
+    title: Div,
+    end: impl IntoIterator<Item = AnyElement>,
+    focused: bool,
+    paint: &Paint,
+) -> (Stateful<Div>, Div) {
     let frame = paint
         .framed(id, Role::Group, focused)
-        .aria_label(title.clone())
+        .aria_label(drawn(name))
         .flex()
         .flex_col()
         .min_w_0()
@@ -646,15 +675,41 @@ fn pane(
                 .border_color(paint.colors.divider)
                 .text_size(SMALL_SIZE)
                 .child(
-                    paint
-                        .line("title", title)
+                    title
+                        .flex_1()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(paint.colors.text),
                 )
-                .children(aside),
+                .children(end),
         );
     let body = div().relative().flex_1().min_h_0().my(px(4.));
     (frame, body)
+}
+
+/// A button for the end of a pane's title. A key does the same, so it is no stop
+/// for Tab, and a click leaves the keys to the core.
+fn title_button(
+    id: &'static str,
+    label: &'static str,
+    tooltip: &'static str,
+    paint: &Paint,
+    clicked: impl Fn(&mut Window, &mut Gpui) + 'static,
+) -> Button {
+    Button::new(id)
+        .debug_selector(|| id.to_owned())
+        .xsmall()
+        .label(label)
+        .accessibility_label(label)
+        .tooltip(tooltip)
+        .tab_stop(false)
+        .flex_none()
+        .h(TITLE_BUTTON_HEIGHT)
+        .px(TITLE_BUTTON_INSET)
+        .border_color(paint.colors.edge)
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            clicked(window, cx);
+        })
 }
 
 /// How many files are marked, at the right of a pane's title.
@@ -766,8 +821,10 @@ fn results(app: &App, now: ListedAt, look: &Rc<Look>) -> Stateful<Div> {
     let view = app.view();
     let (title, _) = status::results_title(app);
     let focused = app.has_keys(Focus::Results);
-    let marks = marks(view.marks().total(), &look.paint);
-    let (frame, body) = pane("results", &title, marks, focused, &look.paint);
+    let end = marks(view.marks().total(), &look.paint)
+        .into_iter()
+        .chain([preview::opener(app, look).into_any_element()]);
+    let (frame, body) = pane("results", &title, end, focused, &look.paint);
     let frame = has_keys(frame, focused).flex_1();
     let body = body.child(look.measured(Part::Results));
     frame.child(match status::instead_of_rows(app) {

@@ -239,7 +239,7 @@ impl Page for StartScreen {
         false
     }
 
-    fn copied(&self) -> Option<String> {
+    fn copied(&self, _: &gpui::App) -> Option<String> {
         self.start.copied()
     }
 

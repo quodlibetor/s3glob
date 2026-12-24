@@ -256,6 +256,11 @@ fn without_shift(key: &Key, keymap: Keymap) -> Option<Key> {
     Some(Key::new(code, modifiers))
 }
 
+/// Whether `key` selects all of a text. An app asks where the text is no box's.
+pub fn selects_all(key: &Key, keymap: Keymap) -> bool {
+    row(key, keymap) == Some(Edit::SelectAll)
+}
+
 /// Whether `key` is an edit other than typing its character. An app asks where
 /// one press can be both, as Option with a letter is on a Mac.
 pub fn is_edit_key(key: &Key, keymap: Keymap) -> bool {

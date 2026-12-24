@@ -32,7 +32,7 @@ use crate::run_control::{ErrorPolicy, Lost, RunControl};
 use crate::spawn::spawn_until_cancelled;
 
 pub use self::kind::Format;
-pub use self::passage::{Passage, Place, Wrapped};
+pub use self::passage::{Passage, Place, TAB, Wrapped};
 
 /// The most bytes that are read of an object, that become text or are unpacked,
 /// and that come out of a gzip.

@@ -9,9 +9,9 @@ use gpui::{
     IntoElement as _, Length, ParentElement, Pixels, Role, Size, Stateful,
     StatefulInteractiveElement as _, Styled, Text, UniformListScrollHandle, Window, div, px,
 };
+use gpui_component::Disableable as _;
 use gpui_component::button::Button;
 use gpui_component::select::Select;
-use gpui_component::{Disableable as _, Sizable as _};
 use s3glob::app::scroll::Scroll;
 use s3glob::app::start::{Action, PaneAct, Start, StartBox, StartFocus, Target};
 use s3glob::app::status::{self, Fit as _, Said, Tone};
@@ -20,7 +20,7 @@ use s3glob::session::ListedAt;
 use super::{
     BAR_INSET, BOX_HEIGHT, INSET, KEY_SIZE, Paint, RESULT_HEIGHT, SMALL_SIZE, WINDOW_INSET,
     WORDS_SIZE, cover, empty, has_keys, item_height_of, measured, on_click, pane, pixels, scrolled,
-    whole, whole_window,
+    title_button, whole, whole_window,
 };
 use crate::choices;
 use crate::list::Shape;
@@ -37,10 +37,6 @@ const LEAST_SIGN_IN: Pixels = px(200.);
 const MOST_SIGN_IN: Pixels = px(440.);
 /// Wider than the control, for names that begin alike.
 const SIGN_IN_LIST: Pixels = px(480.);
-/// Of the button in the title of the list's pane, which is less high than the
-/// title.
-const ACT_HEIGHT: Pixels = px(22.);
-const ACT_INSET: Pixels = px(8.);
 /// What is beside the button's words and the title's in their line.
 const ACT_AROUND: Pixels = px(60.);
 /// Between a label and what it is of.
@@ -361,31 +357,18 @@ fn searches(start: &Start, now: ListedAt, look: &Rc<Look>) -> Stateful<Div> {
 }
 
 /// The button in the pane's title: an element for each thing that it does, so that
-/// a press on the one and a release on the other is no click. As Ctrl-L does the
-/// same, it is no stop for Tab, and a click leaves the keys to the core.
-fn pane_act(start: &Start, act: PaneAct, look: &Look) -> impl gpui::IntoElement + use<> {
+/// a press on the one and a release on the other is no click.
+fn pane_act(start: &Start, act: PaneAct, look: &Look) -> Button {
     let clicked = Rc::clone(&look.hooks.clicked);
     let (id, tooltip) = match act {
         PaneAct::ListBuckets => ("list-buckets", "List the buckets of this account (Ctrl-L)"),
         PaneAct::ShowSearches => ("show-searches", "Show the recent searches again (Ctrl-L)"),
     };
     let words = status::pane_act_words(act);
-    Button::new(id)
-        .debug_selector(|| id.to_owned())
-        .xsmall()
-        .label(words)
-        .accessibility_label(words)
-        .tooltip(tooltip)
-        .tab_stop(false)
-        .disabled(start.is_connecting())
-        .flex_none()
-        .h(ACT_HEIGHT)
-        .px(ACT_INSET)
-        .border_color(look.paint.colors.edge)
-        .on_click(move |_, window, cx| {
-            cx.stop_propagation();
-            clicked(Target::Pane(act), window, cx);
-        })
+    title_button(id, words, tooltip, &look.paint, move |window, cx| {
+        clicked(Target::Pane(act), window, cx);
+    })
+    .disabled(start.is_connecting())
 }
 
 /// A search with what is said of it at its right, or a bucket.

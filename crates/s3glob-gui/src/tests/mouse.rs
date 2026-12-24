@@ -49,13 +49,13 @@ impl<S: PageSource + 'static> Harness<S> {
         self.act(|cx, _| cx.simulate_click(at, Modifiers::none()));
     }
 
-    fn click(&mut self, selector: &str) {
+    pub(super) fn click(&mut self, selector: &str) {
         let at = self.at(selector).center();
         self.click_at(at);
     }
 
     /// Scroll what is at `at` down by `by`.
-    fn wheel(&mut self, at: Point<Pixels>, by: f32) {
+    pub(super) fn wheel(&mut self, at: Point<Pixels>, by: f32) {
         let delta = ScrollDelta::Pixels(point(px(0.), px(-by)));
         self.act(|cx, _| {
             cx.simulate_event(ScrollEvent {

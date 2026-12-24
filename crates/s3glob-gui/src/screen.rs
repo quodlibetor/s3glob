@@ -14,14 +14,17 @@ use gpui::{
 use s3glob::app::driver::{Config, Driver, Flow, Held, Input, PressOn, Selected, Target, Viewport};
 use s3glob::app::input::Pane;
 use s3glob::app::key::Key;
-use s3glob::app::line_edit::LineBox;
+use s3glob::app::line_edit::{LineBox, selects_all};
+use s3glob::app::look::Look;
 use s3glob::app::state::BoxId;
 use s3glob::listing::PageSource;
 use s3glob::session::Clock;
 
 use crate::fit::drawn;
+use crate::keys::keymap;
 use crate::list::{Panes, Shape};
 use crate::page::{self, BoxAct, Feed, Page, Wires};
+use crate::preview::Preview;
 use crate::shell::{Entered, Exit, Host};
 use crate::text_box::{Content, TextBox};
 use crate::{clipboard, draw};
@@ -160,6 +163,8 @@ pub struct Screen<S: PageSource> {
     panes: Panes,
     text_boxes: TextBoxes,
     answers: draw::AnswersAt,
+    /// An open preview's text, once there is one.
+    preview: Option<Preview>,
     /// Set once the bucket is left, by either way. From then on nothing that a
     /// person does is applied, and the driver isn't polled. Only a new size still
     /// is, which starts nothing.
@@ -206,6 +211,7 @@ impl<S: PageSource + 'static> Screen<S> {
                 to: page::text_box(BoxId::To, cx),
             },
             answers: draw::AnswersAt::default(),
+            preview: None,
             ending: None,
             back: Some(back),
             wires: Wires::new(feed, window, cx),
@@ -216,6 +222,7 @@ impl<S: PageSource + 'static> Screen<S> {
     /// Apply `input`, draw what it changed, and end the app if it says so.
     pub fn send(&mut self, input: Input, window: &mut Window, cx: &mut Context<Self>) {
         let had_keys = self.driver.app().box_with_keys();
+        let had_look = self.driver.app().look().is_some();
         let flow = {
             let _entered = self.host.runtime.enter();
             self.panes.apply(&mut self.driver, input)
@@ -225,12 +232,36 @@ impl<S: PageSource + 'static> Screen<S> {
             // A box's open menu may have them, and would keep them.
             window.focus(&self.wires.focus, cx);
         }
+        self.follow_look(had_look, window, cx);
         match flow {
-            // No preview is open here.
-            Flow::Continue | Flow::Scroll(_) => {}
+            Flow::Continue => {}
+            Flow::Scroll(step) => {
+                if let Some(preview) = &self.preview {
+                    preview.scroll(step, cx);
+                }
+            }
             Flow::Copy(text) => clipboard::write(text, cx),
             Flow::Quit => self.end(Exit::Quit, window, cx),
             Flow::Back(text) => self.close(Then::Back(text), window, cx),
+        }
+    }
+
+    /// Make the text of a preview that has got one, and free that of a closed one.
+    /// A preview has none when it opens, so a text is never another file's.
+    fn follow_look(&mut self, was_open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let look = self.driver.app().look();
+        if was_open && look.is_none() {
+            self.wires.uncovered();
+            // A press in the text took them there.
+            window.focus(&self.wires.focus, cx);
+        }
+        let Some(passage) = look.and_then(Look::passage) else {
+            self.preview = None;
+            return;
+        };
+        if self.preview.is_none() {
+            let fit = draw::Paint::new(window, cx).small();
+            self.preview = Some(Preview::new(passage, &fit, window, cx));
         }
     }
 
@@ -362,8 +393,11 @@ impl<S: PageSource + 'static> Page for Screen<S> {
         self.driver.drops_repeats()
     }
 
-    fn copied(&self) -> Option<String> {
-        self.driver.app().copied()
+    fn copied(&self, cx: &gpui::App) -> Option<String> {
+        match &self.preview {
+            Some(preview) => preview.selected(cx),
+            None => self.driver.app().copied(),
+        }
     }
 
     fn refuses_edits(&self) -> bool {
@@ -399,10 +433,7 @@ impl<S: PageSource + 'static> Page for Screen<S> {
     }
 
     fn on_key(&mut self, key: Key, held: Held, window: &mut Window, cx: &mut Context<Self>) {
-        // It opens a preview, which would have the keys, and none is drawn here.
-        if key.is_ctrl_l() {
-            return;
-        }
+        let selects_all = selects_all(&key, keymap(cx.platform_info().os));
         let selected = Selected::Nothing;
         let key = Input::Key {
             key,
@@ -410,6 +441,12 @@ impl<S: PageSource + 'static> Page for Screen<S> {
             selected,
         };
         self.send_by_hand(key, window, cx);
+        // To the core it is no key of a preview's.
+        if let Some(preview) = &self.preview
+            && selects_all
+        {
+            preview.select_all(window, cx);
+        }
     }
 
     fn on_box(&mut self, id: BoxId, act: BoxAct, window: &mut Window, cx: &mut Context<Self>) {
@@ -474,6 +511,7 @@ impl<S: PageSource + 'static> Render for Screen<S> {
             answers: Rc::clone(&self.answers),
             text_boxes: self.text_boxes.clone(),
             focus: self.wires.focus.clone(),
+            preview: self.preview.clone(),
             results: self.panes.handle(Pane::Results).clone(),
             history: self.panes.handle(Pane::History).clone(),
         };
@@ -493,6 +531,10 @@ impl<S: PageSource> Screen<S> {
 
     pub(crate) fn is_ending(&self) -> bool {
         self.ending.is_some()
+    }
+
+    pub(crate) fn preview(&self) -> &Preview {
+        self.preview.as_ref().unwrap()
     }
 
     pub(crate) fn driver(&self) -> &Driver<S> {

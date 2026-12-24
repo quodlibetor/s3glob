@@ -64,7 +64,7 @@ pub trait Page: Render + Sized + 'static {
     /// Whether the repeats of a held key do nothing now.
     fn drops_repeats(&self) -> bool;
     /// What Copy puts on the clipboard.
-    fn copied(&self) -> Option<String>;
+    fn copied(&self, cx: &Gpui) -> Option<String>;
     /// Whether an edit is refused, and so may not reach the clipboard either.
     fn refuses_edits(&self) -> bool;
 
@@ -251,7 +251,7 @@ fn on_out<P: Page>(this: &mut P, id: P::Box, out: Out, window: &mut Window, cx: 
 fn clip<P: Page>(this: &mut P, clip: Clip, window: &mut Window, cx: &mut Context<P>) {
     match clip {
         Clip::Copy => {
-            if let Some(copied) = this.copied() {
+            if let Some(copied) = this.copied(cx) {
                 clipboard::write(copied, cx);
             }
         }
@@ -260,7 +260,7 @@ fn clip<P: Page>(this: &mut P, clip: Clip, window: &mut Window, cx: &mut Context
                 .box_with_keys()
                 .and_then(|id| Some((id, this.line(id)?.selection())));
             // With nothing selected, nothing is copied.
-            let Some(((id, range), copied)) = in_box.zip(this.copied()) else {
+            let Some(((id, range), copied)) = in_box.zip(this.copied(cx)) else {
                 return;
             };
             // The cut would be refused, so nothing may be copied for it.

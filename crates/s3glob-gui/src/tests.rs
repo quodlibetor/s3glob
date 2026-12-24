@@ -50,6 +50,7 @@ use crate::screen::{Back, Screen};
 use crate::shell::{Again, Asked, Close, Exit, Hide, Host, Minimize, OpenAnother, Quit, Shell};
 
 mod back;
+mod look;
 mod menu;
 mod model;
 mod mouse;
@@ -117,6 +118,9 @@ impl Seen {
             "TextInput" => {
                 lines.push(format!("[{}{}]", inside().concat(), text("value")));
             }
+            "MultilineTextInput" => {
+                lines.extend(text("value").split('\n').map(str::to_owned));
+            }
             "Button" => lines.push(format!("({})", text("label"))),
             "ListItem" => {
                 let selected = if aria["selected"] == true { "> " } else { "" };
@@ -127,6 +131,14 @@ impl Seen {
             }
             _ => lines.extend(inside()),
         }
+    }
+
+    /// Whether the button of this name takes a click, or is dimmed.
+    fn acts(&self, name: &str) -> bool {
+        let nodes = self.0["nodes"].as_object().unwrap();
+        let button = nodes.values().find(|node| id_of(node) == Some(name));
+        let actions = button.unwrap()["aria"]["on_action"].as_array();
+        actions.is_some_and(|actions| actions.iter().any(|it| it == "Click"))
     }
 
     /// The control that has the keys: a widget's by itself, and one of the
@@ -434,6 +446,7 @@ async fn the_empty_start_shows_every_control() {
             "[s3://bkt/]",
             "(Download)",
             "Results",
+            "(Preview)",
             "Type a glob to list s3://bkt/",
             "For example: logs/**/*.gz",
             "History",
@@ -453,9 +466,9 @@ async fn a_search_shows_its_matches_as_they_arrive_and_that_it_ended() {
     let row = |i: usize| format!("1970-01-01T00:00:00Z  0B  p/x-{i}");
     let running = h.lines();
     assert_eq!(running[2], "[s3://bkt/p/**]");
-    assert_eq!(running[5..10], [0, 1, 2, 3, 4].map(row));
+    assert_eq!(running[6..11], [0, 1, 2, 3, 4].map(row));
     assert_eq!(
-        running[10..14],
+        running[11..15],
         [
             "History",
             "p/**  5 matches · listing",
@@ -468,9 +481,9 @@ async fn a_search_shows_its_matches_as_they_arrive_and_that_it_ended() {
     h.run_to_end().await;
     let ended = h.lines();
     assert_eq!(ended[4], "Results: p/** · 10");
-    assert_eq!(ended[5..15], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(row));
+    assert_eq!(ended[6..16], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(row));
     assert_eq!(
-        ended[15..19],
+        ended[16..20],
         [
             "History",
             "p/**  10 matches · just now",
@@ -510,6 +523,7 @@ async fn the_status_line_says_every_state() {
         h.pane("results"),
         [
             "Results: */x · 0 · incomplete",
+            "(Preview)",
             "No matches before the prefix limit",
             "Raise it in the box beside Download",
         ]
@@ -691,10 +705,11 @@ async fn marks_show_on_their_rows_in_the_titles_and_in_the_history() {
     let mut h = Harness::listing(&["a/b", "a/c", "a/d/e"], "a/*").await;
     h.mark("a/c").await;
     assert_eq!(
-        h.lines()[4..12],
+        h.lines()[4..13],
         [
             "Results: a/* · 3",
             "1 marked · 0 B",
+            "(Preview)",
             "1970-01-01T00:00:00Z  0B  a/b",
             "* 1970-01-01T00:00:00Z  0B  a/c",
             ">   PRE  a/d/",
@@ -706,16 +721,17 @@ async fn marks_show_on_their_rows_in_the_titles_and_in_the_history() {
     // A prefix can't be marked, and the hints' line says so.
     h.press(KeyCode::Char(' ')).await;
     assert_eq!(
-        h.lines()[15],
+        h.lines()[16],
         "only files can be marked · Tab: list what is under this prefix"
     );
 
     h.show_marked().await;
     assert_eq!(
-        h.lines()[4..8],
+        h.lines()[4..9],
         [
             "Marked files",
             "1 marked · 0 B",
+            "(Preview)",
             "> * 1970-01-01T00:00:00Z  0B  a/c",
             "History",
         ]
@@ -730,7 +746,7 @@ async fn whatever_has_a_line_break_is_one_line() {
     let to = dir.path().join("x\ny");
     let mut h = Harness::listing(&["a/b\nc"], "a/*").await;
     let mut seen = h.lines();
-    assert_eq!(seen[5], "1970-01-01T00:00:00Z  0B  a/b\u{FFFD}c");
+    assert_eq!(seen[6], "1970-01-01T00:00:00Z  0B  a/b\u{FFFD}c");
     // Tab on it makes it the glob.
     h.focus_on(Focus::Results).await;
     h.press(KeyCode::Tab).await;
@@ -768,18 +784,6 @@ async fn the_bucket_is_named_whole() {
 // ---------------------------------------------------------------------
 // Keys
 // ---------------------------------------------------------------------
-
-/// No preview is drawn here, so its key must open none: that would have the keys.
-#[tokio::test(start_paused = true)]
-async fn ctrl_l_opens_no_preview() {
-    let mut h = Harness::listing(&["a/b", "a/c"], "a/*").await;
-    h.focus_on(Focus::Results).await;
-    h.send_key(s3glob::app::input::KeyClass::CtrlL.example());
-    // The next key is still the results'.
-    h.press(KeyCode::Down).await;
-    h.step_until(|h| h.selected_file() == 1).await;
-    assert!(h.app().look().is_none());
-}
 
 #[tokio::test(start_paused = true)]
 async fn the_limit_is_raised_from_its_box() {
@@ -927,9 +931,9 @@ async fn a_small_window_keeps_what_matters_most() {
         assert!(end < px(height - 80.), "{end:?} is over the status area");
     }
     h.press(KeyCode::Esc).await;
-    assert_eq!(h.lines()[5..7], ["0B  d/a", "0B  d/b"]);
+    assert_eq!(h.lines()[6..8], ["0B  d/a", "0B  d/b"]);
     h.act(|cx, _| cx.simulate_resize(size(px(800.), px(500.))));
-    assert_eq!(h.lines()[5], "1970-01-01T00:00:00Z  0B  d/a");
+    assert_eq!(h.lines()[6], "1970-01-01T00:00:00Z  0B  d/a");
 }
 
 // ---------------------------------------------------------------------
