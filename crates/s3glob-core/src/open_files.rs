@@ -11,6 +11,7 @@ const WANTED: u64 = 32_768;
 
 /// `OPEN_MAX` of macOS: what it always allows below its hard limit. It can
 /// refuse more, though that limit says "unlimited".
+#[cfg(unix)]
 const SURE: u64 = 10_240;
 
 /// For all that is no request: the streams, the log of queries, the runtime,
