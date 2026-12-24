@@ -21,6 +21,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
 use crate::retry::NO_ANSWER;
+use crate::waits::{Reason, Waits};
 use parking_lot::Mutex;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -366,6 +367,8 @@ pub struct RunToken {
     token: CancellationToken,
     /// See [`Stage`]; `None` of a run's own tokens.
     waiting_since: Option<Instant>,
+    /// The run's record, shared by all its tokens.
+    waits: Waits,
     /// The run's task count, shared by its listing and root tokens.
     tasks: TaskTracker,
     /// The run this token belongs to. Weak: the run's shared state holds
@@ -413,6 +416,7 @@ impl RunToken {
         Stage(RunToken {
             token: self.token.child_token(),
             waiting_since,
+            waits: self.waits.clone(),
             tasks: self.tasks.clone(),
             run: self.run.clone(),
         })
@@ -420,6 +424,10 @@ impl RunToken {
 
     pub(crate) fn waiting_since(&self) -> Option<Instant> {
         self.waiting_since
+    }
+
+    pub(crate) fn waits(&self) -> &Waits {
+        &self.waits
     }
 
     /// Name what a task leaves undone, if its run or its stage ended for want of
@@ -452,7 +460,7 @@ impl RunToken {
 /// The token of a part of a run's listing whose requests are all begun before what
 /// follows them. One that is given up ends the stage, and the run goes on with what
 /// was found. The next stage takes over the time since which there was no sign
-/// ([`crate::retry::waiting_since`]): if there still is none, the first of its
+/// ([`crate::retry::in_run`]): if there still is none, the first of its
 /// requests that fails ends the run.
 #[derive(Clone)]
 pub struct Stage(RunToken);
@@ -502,18 +510,21 @@ impl RunControl {
         let root = CancellationToken::new();
         let listing = root.child_token();
         let tasks = TaskTracker::new();
+        let waits = Waits::default();
         Self {
             shared: Arc::new_cyclic(|run| Shared {
                 policy,
                 root: RunToken {
                     token: root,
                     waiting_since: None,
+                    waits: waits.clone(),
                     tasks: tasks.clone(),
                     run: run.clone(),
                 },
                 listing: RunToken {
                     token: listing,
                     waiting_since: None,
+                    waits: waits.clone(),
                     tasks: tasks.clone(),
                     run: run.clone(),
                 },
@@ -649,6 +660,12 @@ impl RunControl {
     /// The token the matcher (discovery and listing) runs on.
     pub fn listing_token(&self) -> &RunToken {
         &self.shared.listing
+    }
+
+    /// Why the run gets nowhere, if it doesn't.
+    #[expect(dead_code, reason = "no app reads it before the next change")]
+    pub(crate) fn waits_for(&self) -> Option<Reason> {
+        self.shared.root.waits.reason()
     }
 
     /// The token downloads hold.

@@ -43,10 +43,44 @@ const FAILURE_ANSWERS_FOR: Duration = Duration::from_secs(1);
 /// cache keeps those that name no expiry.
 const UNTAKEN_KEPT_FOR: Duration = Duration::from_secs(15 * 60);
 
+/// What a connection's helper does, for each run of the connection: its identity
+/// cache lets one request ask for credentials, and the others wait for that one,
+/// whatever run they are of.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HelperRuns(Arc<Mutex<LastRun>>);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum LastRun {
+    #[default]
+    None,
+    Runs,
+    Ended(Instant),
+}
+
+impl HelperRuns {
+    pub(crate) fn last(&self) -> LastRun {
+        *self.0.lock()
+    }
+
+    pub(crate) fn begin(&self) -> HelperRunning {
+        *self.0.lock() = LastRun::Runs;
+        HelperRunning(self.clone())
+    }
+}
+
+/// While this is there, the helper runs.
+pub(crate) struct HelperRunning(HelperRuns);
+
+impl Drop for HelperRunning {
+    fn drop(&mut self) {
+        *self.0.0.lock() = LastRun::Ended(Instant::now());
+    }
+}
+
 /// Whether credentials come from a program that s3glob starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) enum Helper {
-    Yes,
+    Yes(HelperRuns),
     No,
 }
 
@@ -95,11 +129,11 @@ pub(crate) fn guard(
         Access::Unsigned => false,
     };
     let helper = if asks_profile && profiles.is_some_and(names_a_helper) {
-        Helper::Yes
+        Helper::Yes(HelperRuns::default())
     } else {
         Helper::No
     };
-    (guard_for(config, helper), helper)
+    (guard_for(config, &helper), helper)
 }
 
 /// Whether the environment has the keys that the SDK's chain takes before any
@@ -115,7 +149,7 @@ pub(crate) fn usual_profile(env: &Env) -> Option<String> {
     (!name.is_empty() && !has_keys(env)).then_some(name)
 }
 
-fn guard_for(config: SdkConfig, helper: Helper) -> SdkConfig {
+fn guard_for(config: SdkConfig, helper: &Helper) -> SdkConfig {
     let Some(inner) = config.credentials_provider() else {
         return config;
     };
@@ -123,16 +157,17 @@ fn guard_for(config: SdkConfig, helper: Helper) -> SdkConfig {
     let builder = config.into_builder();
     // Only with a helper: the SDK's limit is what ends the wait for a machine
     // role's address where nothing answers there.
-    if helper == Helper::No {
+    let Helper::Yes(runs) = helper else {
         return builder
             .credentials_provider(SharedCredentialsProvider::new(unquoted))
             .build();
-    }
+    };
     debug!(limit = ?HELPER_LIMIT, "the profile has a credential_process");
     // Past two runs and the pause between them: the limit is each run's.
     let past_ours = HELPER_LIMIT * 4;
+    let guard = OneRun::new(unquoted, runs.clone());
     builder
-        .credentials_provider(SharedCredentialsProvider::new(OneRun::new(unquoted)))
+        .credentials_provider(SharedCredentialsProvider::new(guard))
         .identity_cache(IdentityCache::lazy().load_timeout(past_ours).build())
         .build()
 }
@@ -212,6 +247,7 @@ type Run = watch::Receiver<Option<Answer>>;
 #[derive(Debug)]
 struct OneRun {
     inner: Unquoted,
+    runs: HelperRuns,
     state: Mutex<State>,
 }
 
@@ -224,9 +260,10 @@ struct State {
 }
 
 impl OneRun {
-    fn new(inner: Unquoted) -> Self {
+    fn new(inner: Unquoted, runs: HelperRuns) -> Self {
         OneRun {
             inner,
+            runs,
             state: Mutex::default(),
         }
     }
@@ -257,9 +294,9 @@ impl OneRun {
             state.renews |= succeeded;
         }
         let (tell, run) = watch::channel(None);
-        let (inner, renews) = (self.inner.clone(), state.renews);
+        let (inner, runs, renews) = (self.inner.clone(), self.runs.clone(), state.renews);
         let work = async move {
-            let credentials = run_helper(&inner, renews).await;
+            let credentials = run_helper(&inner, &runs, renews).await;
             let at = Instant::now();
             // An error is that the connection is gone.
             let _ = tell.send(Some(Answer { at, credentials }));
@@ -307,7 +344,12 @@ impl ProvideCredentials for OneRun {
 }
 
 /// Run the helper, and once more if a renewal fails.
-async fn run_helper(inner: &Unquoted, renews: bool) -> Result<Credentials, Failure> {
+async fn run_helper(
+    inner: &Unquoted,
+    runs: &HelperRuns,
+    renews: bool,
+) -> Result<Credentials, Failure> {
+    let _running = runs.begin();
     let mut answer = timeout(HELPER_LIMIT, inner.credentials()).await;
     // Not one that is given up: its process is still there.
     if renews && matches!(answer, Ok(Err(_))) {
@@ -421,12 +463,14 @@ mod tests {
     }
 
     async fn client(runs: &Path, script: &str) -> Client {
-        Client::new(&guard_for(config(runs, script).await, Helper::Yes))
+        let helper = Helper::Yes(HelperRuns::default());
+        Client::new(&guard_for(config(runs, script).await, &helper))
     }
 
     async fn one_run(runs: &Path, script: &str) -> OneRun {
         let config = config(runs, script).await;
-        OneRun::new(Unquoted(config.credentials_provider().unwrap()))
+        let inner = Unquoted(config.credentials_provider().unwrap());
+        OneRun::new(inner, HelperRuns::default())
     }
 
     async fn error(client: &Client) -> String {
@@ -529,9 +573,11 @@ mod tests {
             let asked = timeout(Duration::from_millis(20), guard.credentials());
             check!(asked.await.is_err());
         }
+        check!(guard.runs.last() == LastRun::Runs);
         std::fs::write(&go, "").unwrap();
         let mut run = guard.join();
         run.wait_for(Option::is_some).await.unwrap();
+        check!(matches!(guard.runs.last(), LastRun::Ended(_)));
         // It ended with nobody there, and is given out once.
         check!(guard.credentials().await.is_ok());
         check!(count(&runs) == 1);

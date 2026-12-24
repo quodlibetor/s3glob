@@ -24,8 +24,9 @@ use super::region::{
 };
 use super::resolve::Flags;
 use super::sso::SsoLogin;
-use crate::credential_process::{self, Helper};
+use crate::credential_process::{self, Helper, HelperRuns};
 use crate::platform_tls;
+use crate::retry::Retrier;
 use crate::settings::{Endpoint, RegionSaid};
 
 /// How long a request to S3 may take up to the head of its answer: what the AWS
@@ -122,8 +123,16 @@ impl Loaded {
     }
 
     /// Whether a request may run a `credential_process`.
-    pub(super) fn helper(&self) -> Helper {
-        self.helper
+    pub(super) fn has_helper(&self) -> bool {
+        matches!(self.helper, Helper::Yes(_))
+    }
+
+    /// `shared`, for the requests of these clients.
+    pub(super) fn retrier(&self, shared: &Retrier) -> Retrier {
+        shared.of_connection(match &self.helper {
+            Helper::Yes(runs) => runs.clone(),
+            Helper::No => HelperRuns::default(),
+        })
     }
 
     /// Those in force, whether the environment or the profile set them.

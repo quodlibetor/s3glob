@@ -12,7 +12,7 @@ use super::region::Asked;
 use super::resolve::{self, Flags, PLAIN_BUCKET};
 use super::sso::SsoLogin;
 use super::{Access, BadEndpoint, Refusal, WasAt};
-use crate::credential_process::Helper;
+use crate::retry::Retrier;
 use crate::settings::{Endpoint, PLAIN_REGION, Settings, TypedUrl};
 
 /// Settings that a request can be made with, whatever the bucket. Nothing was
@@ -72,7 +72,7 @@ impl Prepared {
     /// Await `before_helper` if a `credential_process` may run with the first
     /// request.
     async fn announce(&self, before_helper: impl Future<Output = ()>) {
-        if self.loaded.helper() == Helper::Yes {
+        if self.loaded.has_helper() {
             before_helper.await;
         }
     }
@@ -127,6 +127,11 @@ impl Lists {
         self.0.client.list_buckets()
     }
 
+    /// As [`Loaded::retrier`].
+    pub(super) fn retrier(&self, shared: &Retrier) -> Retrier {
+        self.0.loaded.retrier(shared)
+    }
+
     /// The region that [`Self::request`] asks in.
     pub(super) fn asked(&self) -> &Asked {
         self.0.loaded.asked()
@@ -164,6 +169,11 @@ impl Passed {
             ..
         } = &self.0.prepared;
         loaded.client_in(region, said, *path_style)
+    }
+
+    /// As [`Loaded::retrier`].
+    pub(super) fn retrier(&self, shared: &Retrier) -> Retrier {
+        self.0.prepared.loaded.retrier(shared)
     }
 
     /// The region that [`Self::client`] asks in.

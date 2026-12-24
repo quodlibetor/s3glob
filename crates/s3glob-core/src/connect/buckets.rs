@@ -142,7 +142,9 @@ pub(crate) async fn buckets(
         })
     };
 
-    let few = retrier.with_retries_at_most(START_RETRIES, START_PATIENCE);
+    let few = lists
+        .retrier(&retrier)
+        .with_retries_at_most(START_RETRIES, START_PATIENCE);
     let most = usize::from(MOST);
     let mut given = BTreeSet::new();
     let mut token: Option<String> = None;

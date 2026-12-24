@@ -240,8 +240,9 @@ async fn open(
     let said = Endpoint::AsSet;
     let settings = opts.settings(said.clone());
     let loaded = load(&settings.region, None, &Access::of(opts)).await?;
+    let retrier = loaded.retrier(retrier);
     let (mut client, mut endpoint) = loaded.client(&said, opts.force_path_style);
-    if let Err(err) = head(&client, bucket, retrier).await {
+    if let Err(err) = head(&client, bucket, &retrier).await {
         let named = region_of(&err)
             .and_then(|region| loaded.client_in(region, &said, opts.force_path_style));
         (client, endpoint) = named.ok_or_else(|| {
@@ -252,7 +253,7 @@ async fn open(
             anyhow!(err).context(words)
         })?;
     }
-    let opened = bucket::Bucket::new(client, retrier.clone(), bucket.to_owned(), endpoint);
+    let opened = bucket::Bucket::new(client, retrier, bucket.to_owned(), endpoint);
     Ok((
         opened.with_page_size(opts.page_size),
         loaded.asked().clone(),
@@ -351,6 +352,7 @@ pub(crate) async fn checked(
         asked: Some(Box::new(passed.asked().clone())),
     };
 
+    let retrier = passed.retrier(&retrier);
     let few = retrier.with_retries_at_most(START_RETRIES, START_PATIENCE);
     let bucket_of = |client, endpoint, retrier: &retry::Retrier| {
         bucket::Bucket::new(client, retrier.clone(), arg.bucket.clone(), endpoint)

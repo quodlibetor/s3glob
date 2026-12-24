@@ -40,7 +40,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tracing::debug;
 
+use crate::credential_process::HelperRuns;
 use crate::progress;
+use crate::waits::{Request, Trying, Waits, Why};
 
 /// Backoff bases from the AWS retry spec.
 const THROTTLING_BASE: Duration = Duration::from_millis(1000);
@@ -66,7 +68,7 @@ const NEWEST_WAIT_COUNTS: f64 = 1.0 / 8.0;
 const QUIET_LIMIT: Duration = Duration::from_secs(210);
 
 /// How long a request itself must have wanted an answer before it is given up for a
-/// silence that its run met before it ([`waiting_since`]): just under one silent
+/// silence that its run met before it ([`in_run`]): just under one silent
 /// attempt. A lost connection takes less.
 const OWN_WAIT: Duration = Duration::from_secs(55);
 
@@ -311,6 +313,8 @@ impl<E: std::error::Error + 'static> std::error::Error for RetryError<E> {}
 pub(crate) struct Slot {
     retrier: Retrier,
     permit: Option<OwnedSemaphorePermit>,
+    /// Of the run that reads the body.
+    waits: Option<Waits>,
 }
 
 impl Slot {
@@ -318,6 +322,9 @@ impl Slot {
     pub(crate) fn heard(&self) {
         let now = Instant::now();
         self.retrier.inner.state.lock().unwrap().life.sign(now);
+        if let Some(waits) = &self.waits {
+            waits.heard();
+        }
     }
 }
 
@@ -332,6 +339,8 @@ impl Drop for Slot {
 #[derive(Clone)]
 pub struct Retrier {
     inner: Arc<Inner>,
+    /// Of the connection whose requests go through this handle.
+    helper: HelperRuns,
 }
 
 struct Inner {
@@ -390,7 +399,7 @@ struct Life {
 
 /// What one request keeps of the server's life.
 struct Wait {
-    /// When it began to want an answer, or its run did ([`waiting_since`]). It is
+    /// When it began to want an answer, or its run did ([`in_run`]). It is
     /// not given up for a silence that is older.
     wanted: Instant,
     /// When it began itself.
@@ -411,16 +420,30 @@ enum Unanswered {
 }
 
 tokio::task_local! {
-    static WAITING_SINCE: Option<Instant>;
+    static IN_RUN: InRun;
 }
 
-/// `task`, whose requests count as wanting an answer `since` then: its run was
-/// waiting already. Any sign of life makes that void, as for all requests.
-pub(crate) fn waiting_since<F: Future>(
-    since: Option<Instant>,
+/// What a run gives its requests.
+#[derive(Clone, Default)]
+struct InRun {
+    waiting_since: Option<Instant>,
+    /// `None` outside any run.
+    waits: Option<Waits>,
+}
+
+/// `task`, whose requests are put down in `waits`, and count as wanting an answer
+/// `waiting_since` then: their run was waiting already. Any sign of life makes that
+/// void, as for all requests.
+pub(crate) fn in_run<F: Future>(
+    waiting_since: Option<Instant>,
+    waits: Waits,
     task: F,
 ) -> impl Future<Output = F::Output> {
-    WAITING_SINCE.scope(since, task)
+    let run = InRun {
+        waiting_since,
+        waits: Some(waits),
+    };
+    IN_RUN.scope(run, task)
 }
 
 impl Life {
@@ -519,7 +542,14 @@ impl Retrier {
                     },
                 }),
             }),
+            helper: HelperRuns::default(),
         }
+    }
+
+    /// The same for the requests of a connection that has this helper.
+    pub(crate) fn of_connection(&self, helper: HelperRuns) -> Self {
+        let inner = self.inner.clone();
+        Retrier { inner, helper }
     }
 
     /// One of its own with these settings, but at most `most` retries, and none
@@ -535,6 +565,7 @@ impl Retrier {
         } = &*self.inner;
         let retries = most.min(*max_retries);
         Retrier::with_patience(*ceiling, retries, *max_backoff, Some(patience))
+            .of_connection(self.helper.clone())
     }
 
     /// Run `op` (one S3 request) until it succeeds, fails with an error
@@ -570,8 +601,13 @@ impl Retrier {
         let mut throttled = false;
         let mut began = None;
         let now = Instant::now();
+        let InRun {
+            waiting_since,
+            waits,
+        } = IN_RUN.try_with(InRun::clone).unwrap_or_default();
+        let mut request = Request::new(waits, &self.helper);
         let mut wait = Wait {
-            wanted: (WAITING_SINCE.try_with(|since| *since).ok().flatten()).unwrap_or(now),
+            wanted: waiting_since.unwrap_or(now),
             began: now,
             charged: None,
         };
@@ -579,7 +615,8 @@ impl Retrier {
             // Read before waiting for a slot: a decrease that lands while
             // this request is queued must not count as "before" it.
             let generation = self.inner.state.lock().unwrap().generation;
-            let slot = self.acquire().await;
+            let mut slot = self.acquire(&mut request).await;
+            request.asked();
             // Silence takes a minute to show, by when those that were queued at
             // the last decrease are all that is sent: each that is silent too
             // says that the server still has too much to do.
@@ -594,6 +631,7 @@ impl Retrier {
             let err = match result {
                 Ok(v) => {
                     self.on_success();
+                    slot.waits = request.answered();
                     return Ok((v, slot));
                 }
                 Err(err) => err,
@@ -602,6 +640,9 @@ impl Retrier {
             let class = classify(&err);
             let delay = match class {
                 Class::Fatal => {
+                    if is_answered {
+                        request.answered();
+                    }
                     return Err(RetryError {
                         retries,
                         exhausted: None,
@@ -660,6 +701,9 @@ impl Retrier {
             let out_of_patience = class == Class::Transient
                 && (self.inner.patience).is_some_and(|patience| began.elapsed() >= patience);
             if left == 0 || out_of_patience {
+                if is_answered {
+                    request.answered();
+                }
                 return Err(RetryError {
                     retries,
                     exhausted: Some(class),
@@ -667,26 +711,30 @@ impl Retrier {
                     source: Box::new(err),
                 });
             }
+            let mut trying = Trying { count: None };
             if let Some(silence) = silence {
                 silences += u32::from(!is_free);
+                trying.count = (!is_free).then(|| (silences, silences + left - 1));
                 if lowered.is_some() || self.silence_notice_is_due() {
-                    let count = match is_free {
-                        true => String::new(),
-                        false => format!(" ({silences} of {})", silences + left - 1),
-                    };
                     let fewer = match lowered {
                         Some(Lowered { in_flight: _, to }) => {
                             format!(", with at most {to} requests at once")
                         }
                         None => String::new(),
                     };
-                    progress::get().error(format_args!("{silence}; trying again{count}{fewer}"));
+                    progress::get().error(format_args!("{silence}; {trying}{fewer}"));
                 }
             }
             retries += 1;
             free += u32::from(is_free);
             debug!(?class, retries, is_free, ?delay, code = ?err.code(), "retrying S3 request");
-            tokio::time::sleep(delay).await;
+            let until = Instant::now() + delay;
+            match class {
+                Class::Throttling { retry_after: _ } => request.told(Why::SlowDown, until),
+                Class::Transient | Class::Fatal if is_answered => request.told(Why::Error, until),
+                Class::Transient | Class::Fatal => request.unanswered(trying),
+            }
+            tokio::time::sleep_until(until).await;
         }
     }
 
@@ -706,18 +754,22 @@ impl Retrier {
         })
     }
 
-    async fn acquire(&self) -> Slot {
-        let permit = self
-            .inner
-            .permits
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("retry semaphore is never closed");
+    async fn acquire(&self, request: &mut Request) -> Slot {
+        let permits = &self.inner.permits;
+        // It finds one only if nobody is in line before it.
+        let permit = match Arc::clone(permits).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                request.in_line();
+                (Arc::clone(permits).acquire_owned().await)
+                    .expect("retry semaphore is never closed")
+            }
+        };
         self.inner.state.lock().unwrap().in_flight += 1;
         Slot {
             retrier: self.clone(),
             permit: Some(permit),
+            waits: None,
         }
     }
 
@@ -834,6 +886,29 @@ impl Retrier {
     }
 }
 
+/// S3's answer with this status, its code and the wait it asks for, in ms.
+#[cfg(test)]
+pub(crate) fn service_error(
+    status: u16,
+    code: Option<&str>,
+    retry_after: Option<&str>,
+) -> SdkError<aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error, HttpResponse> {
+    use aws_sdk_s3::error::ErrorMetadata;
+    use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error;
+    use aws_smithy_runtime_api::http::StatusCode;
+    use aws_smithy_types::body::SdkBody;
+
+    let mut meta = ErrorMetadata::builder();
+    if let Some(code) = code {
+        meta = meta.code(code);
+    }
+    let mut raw = HttpResponse::new(StatusCode::try_from(status).unwrap(), SdkBody::empty());
+    if let Some(ms) = retry_after {
+        raw.headers_mut().insert("x-amz-retry-after", ms.to_owned());
+    }
+    SdkError::service_error(ListObjectsV2Error::generic(meta.build()), raw)
+}
+
 /// An attempt that a server takes and never answers.
 #[cfg(test)]
 #[expect(
@@ -877,22 +952,6 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-
-    fn service_error(
-        status: u16,
-        code: Option<&str>,
-        retry_after: Option<&str>,
-    ) -> SdkError<ListObjectsV2Error, HttpResponse> {
-        let mut meta = ErrorMetadata::builder();
-        if let Some(code) = code {
-            meta = meta.code(code);
-        }
-        let mut raw = HttpResponse::new(StatusCode::try_from(status).unwrap(), SdkBody::empty());
-        if let Some(ms) = retry_after {
-            raw.headers_mut().insert("x-amz-retry-after", ms.to_owned());
-        }
-        SdkError::service_error(ListObjectsV2Error::generic(meta.build()), raw)
-    }
 
     #[test]
     fn classifies_like_the_aws_retry_spec() {
@@ -982,7 +1041,7 @@ mod tests {
         let r = Retrier::new(100, 3, Duration::from_secs(1));
         let mut slots = Vec::new();
         for _ in 0..8 {
-            slots.push(r.acquire().await);
+            slots.push(r.acquire(&mut Request::new(None, &r.helper)).await);
         }
         let gen0 = generation(&r);
         // Two of the eight in-flight requests come back throttled; each
@@ -998,7 +1057,7 @@ mod tests {
         drop(slots);
         check!(r.inner.permits.available_permits() == 4);
         // A request issued after the decrease lowers it again.
-        let slot = r.acquire().await;
+        let slot = r.acquire(&mut Request::new(None, &r.helper)).await;
         let gen1 = generation(&r);
         drop(slot);
         r.on_throttle(gen1, true, Some("SlowDown"), None);
@@ -1134,7 +1193,7 @@ mod tests {
     async fn patience_begins_with_a_slot() {
         let patience = Duration::from_secs(30);
         let r = Retrier::new(1, 9, Duration::from_millis(1)).with_retries_at_most(3, patience);
-        let slot = r.acquire().await;
+        let slot = r.acquire(&mut Request::new(None, &r.helper)).await;
         let mut attempts = 0;
         let queued = r.send(|| {
             attempts += 1;
@@ -1576,7 +1635,7 @@ mod tests {
                 }
             }
         });
-        check!(waiting_since(since, next).await.is_ok());
+        check!(in_run(since, Waits::default(), next).await.is_ok());
         check!(sent.get() == 2);
     }
 

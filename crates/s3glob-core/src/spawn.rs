@@ -42,7 +42,11 @@ where
 {
     let watched = token.clone();
     let caught = CatchPanic {
-        fut: Some(Box::pin(retry::waiting_since(token.waiting_since(), fut))),
+        fut: Some(Box::pin(retry::in_run(
+            token.waiting_since(),
+            token.waits().clone(),
+            fut,
+        ))),
         token: token.clone(),
         lost: Some(lost),
     };
