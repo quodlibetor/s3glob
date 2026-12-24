@@ -257,7 +257,16 @@ async fn run_from<S: PageSource>(
     for event in events {
         h.keys.unbounded_send(event).unwrap();
     }
-    let terminal = Terminal::new(Flaky {
+    let Harness {
+        screen,
+        // Held, or the input would have ended.
+        keys: _keys,
+        mut events,
+        stop: _stop,
+        mut stops,
+        fixture,
+    } = h;
+    let mut terminal = Terminal::new(Flaky {
         inner: TestBackend::new(WIDTH, HEIGHT),
         fails: draw_fails,
     })
@@ -268,16 +277,12 @@ async fn run_from<S: PageSource>(
         Ok(())
     };
     let copy = |_: &str, _| {};
-    let ended = crate::tui::run_on(
-        terminal,
-        restore,
-        h.screen,
-        h.events,
-        h.stops,
-        &*h.fixture.clock,
-        copy,
-    )
-    .await;
+    let clock = &*fixture.clock;
+    let shown = crate::tui::show(&mut terminal, screen, &mut events, &mut stops, clock, copy).await;
+    let Err(ending) = shown else {
+        panic!("it goes back");
+    };
+    let ended = ending.finish(terminal, restore, events).await;
     assert_eq!(on_disk_at_restore, on_disk, "restored first");
     assert_eq!(names(dir.path()), complete, "no partial file is left");
     ended

@@ -39,6 +39,7 @@ use crate::download::CommonDir;
 use crate::glob_matcher::{GlobOptions, LiteralLead, PrefixResult, pattern_for_match};
 use crate::listing::PageSource;
 use crate::object::S3Object;
+use crate::options::pattern_text;
 use crate::query_log::{self, Place, QueryLog};
 use crate::run_control::{ErrorPolicy, Lost, RunControl};
 use crate::session::history::{EntryId, Past};
@@ -62,11 +63,11 @@ const TICK: Duration = Duration::from_secs(1);
 /// report.
 pub(crate) const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
-/// How long an app's end waits for the downloads it stopped to remove
+/// How long [`Driver::close`] waits for the downloads it stopped to remove
 /// their temporary files. It takes a disk that doesn't answer to need more.
 pub const STOP_WAIT: Duration = Duration::from_secs(2);
 
-/// How long an app's end waits for its last queries to be in the query log.
+/// How long [`Driver::close`] waits for the last queries to be in the query log.
 /// It is part of [`STOP_WAIT`], not after it.
 pub(crate) const LOG_WAIT: Duration = Duration::from_millis(500);
 
@@ -339,13 +340,31 @@ impl Rows {
 }
 
 /// What the person was asked. The next press of a key or of the left button
-/// withdraws it; the same act again says yes.
+/// withdraws it, and [`answers`] has the keys that answer it instead. The same act
+/// again says yes, but for [`Question::Leave`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Question {
     /// While a download runs: stop it and quit?
     Quit(QuitBy),
     /// By Esc in the results: clear all the marks?
     ClearMarks,
+    /// While something is [`AtStake`]: go back to the start screen?
+    Leave,
+}
+
+/// What going back to the start screen loses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AtStake {
+    /// How many run.
+    pub(crate) downloads: usize,
+    pub(crate) marks: usize,
+}
+
+impl AtStake {
+    const NOTHING: AtStake = AtStake {
+        downloads: 0,
+        marks: 0,
+    };
 }
 
 /// What asked to end the app, which the question names.
@@ -374,8 +393,8 @@ pub const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 pub(crate) enum EscDoes {
     /// It answers [`Question::ClearMarks`].
     Clear,
-    /// The question before quitting, the selected text and a mark's refusal, which every
-    /// key press drops: those that there are.
+    /// The question before quitting or going back, the selected text and a mark's
+    /// refusal, which every key press drops: those that there are.
     TakeAway,
     /// Back from the marked list to the search's rows.
     LeaveList,
@@ -490,6 +509,8 @@ pub enum Target {
     Row(RowRef),
     /// The mark of a row of the results.
     Mark(RowRef),
+    /// The control that goes back to the start screen.
+    Back,
 }
 
 /// The queries' and the downloads' state as shown. Only `Driver::apply` writes it.
@@ -659,6 +680,15 @@ impl QueryView {
 
     pub fn live_downloads(&self) -> usize {
         self.downloads.iter().filter(|d| d.is_live()).count()
+    }
+
+    /// What going back now loses: whether that asks, what the question says, and
+    /// whether it still stands.
+    pub(crate) fn at_stake(&self) -> AtStake {
+        AtStake {
+            downloads: self.live_downloads(),
+            marks: self.marks.total().objects,
+        }
     }
 
     /// The question on the screen.
@@ -958,7 +988,7 @@ impl QueryView {
     pub(crate) fn esc_does(&self, selected: Selected) -> EscDoes {
         match self.asked() {
             Some(Question::ClearMarks) => EscDoes::Clear,
-            Some(Question::Quit(_)) => EscDoes::TakeAway,
+            Some(Question::Quit(_) | Question::Leave) => EscDoes::TakeAway,
             None if selected == Selected::InPane || self.mark_refused.is_some() => {
                 EscDoes::TakeAway
             }
@@ -1117,6 +1147,9 @@ pub enum Flow {
     Continue,
     /// Put this on the clipboard.
     Copy(String),
+    /// [`Driver::close`] this bucket, then show the start screen with this text in
+    /// its box, `Start::again`.
+    Back(String),
     Quit,
 }
 
@@ -1259,6 +1292,21 @@ impl<S: PageSource> Driver<S> {
         self.finishing.len()
     }
 
+    /// The runs of its queries and downloads, while they may still do something.
+    #[cfg(test)]
+    pub(crate) fn runs(&self) -> Vec<RunControl> {
+        let downloads = self
+            .app
+            .view
+            .downloads
+            .iter()
+            .filter_map(Download::live_run);
+        let mut runs = self.session.runs();
+        runs.extend(downloads.cloned());
+        runs.retain(|run| !run.is_over());
+        runs
+    }
+
     /// Whether the query log is still to be read.
     #[cfg(test)]
     pub(crate) fn reads_log(&self) -> bool {
@@ -1392,17 +1440,14 @@ impl<S: PageSource> Driver<S> {
                 }
                 self.app.view.asked = None;
                 self.app.view.mark_refused = None;
-                match before.asked.map(|asked| asked.question) {
-                    Some(Question::Quit(by)) => match answers(by, &key) {
-                        Some(Answer::Quit) => return Flow::Quit,
-                        Some(Answer::Stay) => {
-                            self.answered = true;
-                            return Flow::Continue;
-                        }
-                        None => {}
-                    },
-                    // Clearing the marks leaves Esc nothing more to do.
-                    Some(Question::ClearMarks) | None => {}
+                match before.asked.and_then(|asked| answers(asked.question, &key)) {
+                    Some(Answer::Quit) => return Flow::Quit,
+                    Some(Answer::GoBack) => return self.back(),
+                    Some(Answer::Stay) => {
+                        self.answered = true;
+                        return Flow::Continue;
+                    }
+                    None => {}
                 }
                 let App {
                     keymap,
@@ -1473,7 +1518,12 @@ impl<S: PageSource> Driver<S> {
                 for download in &mut view.downloads {
                     download.drain();
                 }
-                if view.live_downloads() == 0 && matches!(view.asked(), Some(Question::Quit(_))) {
+                let stands = match view.asked() {
+                    Some(Question::Quit(_)) => view.live_downloads() > 0,
+                    Some(Question::Leave) => view.at_stake() != AtStake::NOTHING,
+                    Some(Question::ClearMarks) | None => true,
+                };
+                if !stands {
                     view.asked = None;
                 }
             }
@@ -1503,7 +1553,7 @@ impl<S: PageSource> Driver<S> {
                 QuitBy::Window | QuitBy::Key => Flow::Quit,
             },
             Some(Asked {
-                question: Question::ClearMarks,
+                question: Question::ClearMarks | Question::Leave,
                 since: _,
             })
             | None => {
@@ -1513,11 +1563,28 @@ impl<S: PageSource> Driver<S> {
         }
     }
 
+    /// Go back to the start screen, or ask first: while something is at stake.
+    /// Only a key [`answers`] that question, so that a held key or a second click
+    /// can't.
+    fn back_or_ask(&mut self) -> Flow {
+        if self.app.view.at_stake() == AtStake::NOTHING {
+            return self.back();
+        }
+        self.app.view.ask(Question::Leave);
+        Flow::Continue
+    }
+
+    /// With the bucket and what the pattern box has now, issued or not.
+    fn back(&self) -> Flow {
+        Flow::Back(pattern_text(&self.app.bucket, self.app.pattern.value()))
+    }
+
     /// Act on what a key, or a click on a control, asks for.
     fn apply_outcome(&mut self, outcome: KeyOutcome, before: Before) -> Flow {
         match outcome {
             KeyOutcome::Quit(Quit::Now) => return Flow::Quit,
             KeyOutcome::Quit(Quit::Ask) => return self.quit_or_ask(QuitBy::Key, before.asked),
+            KeyOutcome::Leave => return self.back_or_ask(),
             KeyOutcome::Mark(marking) => self.app.view.mark(marking),
             KeyOutcome::ShowMarked => self.app.view.show_marked(),
             KeyOutcome::Back => match before.esc {
@@ -1690,18 +1757,26 @@ impl<S: PageSource> Driver<S> {
         ));
     }
 
-    /// Row D11: cancel every running download, and close the query log, now.
-    /// The future waits, for at most [`STOP_WAIT`] in all, until the downloads
-    /// have removed their temporary files and, for at most [`LOG_WAIT`] of it,
-    /// until the log is written; it borrows nothing, so the driver can be
-    /// dropped before it, and must be polled inside a tokio runtime.
-    pub fn stop_downloads(&mut self) -> impl Future<Output = ()> + Send + use<S> {
+    /// Close the bucket, to go back or to end the app (rows B7 and D11). Now:
+    /// clear the debounce, so that no search begins; close the query log, with
+    /// the search that still lists; and cancel every download and every query,
+    /// the replaced ones too. A second call cancels nothing more, and waits for
+    /// what is left.
+    ///
+    /// The future waits, for at most [`STOP_WAIT`] in all, until those have
+    /// ended, the downloads with their temporary files removed, and, for at most
+    /// [`LOG_WAIT`] of it, until the log is written. It borrows nothing, so the
+    /// driver can be dropped before it, and must be polled inside a tokio
+    /// runtime.
+    pub fn close(&mut self) -> impl Future<Output = ()> + Send + use<S> {
+        self.app.view.debounce.clear();
+        self.session.close_log();
         let mut runs = Vec::new();
         for download in &mut self.app.view.downloads {
             runs.extend(download.live_run().cloned());
             download.cancel();
         }
-        self.session.close_log();
+        runs.extend(self.session.cancel_all());
         let log = self.log.clone();
         async move {
             let logged = async {
@@ -1749,6 +1824,8 @@ impl<S: PageSource> Driver<S> {
                 None => return Flow::Continue,
             },
             Target::Download => Click::Download(pattern),
+            // It is no place for the keys.
+            Target::Back => return self.back_or_ask(),
             Target::To => return Flow::Continue,
             Target::Row(row) => match view.select_row(row) {
                 Some(pane) => Click::Row(pane),
@@ -1762,7 +1839,7 @@ impl<S: PageSource> Driver<S> {
             },
         };
         let outcome = handle_click(focus, click);
-        // No click asks a question or answers one.
+        // No click on these asks a question or answers one.
         let before = Before {
             asked: None,
             esc: EscDoes::Nothing,

@@ -6,12 +6,12 @@ use assert2::check;
 use aws_sdk_s3::presigning::PresigningConfig;
 
 use super::*;
-use crate::app::driver::{Driver, Held, Phase, Viewport};
+use crate::app::driver::{self, Driver, Held, Phase, Selected, Viewport};
 use crate::app::input::KeyClass;
 use crate::app::key::{Key, KeyCode, Modifiers};
 use crate::app::line_edit::TextAct;
 use crate::app::start::{
-    Field, Flow, Input, Start, StartBox, StartConfig, StartViewport, Target, Turn,
+    Field, Flow, Input, Opened, Start, StartBox, StartConfig, StartViewport, Target, Turn,
 };
 use crate::app::status;
 use crate::app::testing::Chars;
@@ -205,19 +205,14 @@ async fn screen_of_a_child() {
         first: None,
     };
     let mut start = Start::new(config, StartViewport::default());
-    let mut to_read = 2;
-    while to_read > 0 {
-        let input = start.next_input().await;
-        to_read -= usize::from(matches!(input, Input::Saved(_) | Input::Profiles(_)));
-        start.apply(input);
-    }
+    read(&mut start).await;
     let press = |start: &mut Start, class: KeyClass| {
         start.apply(Input::Key {
             key: class.example(),
             held: Held::No,
         })
     };
-    let mut opened = None;
+    let mut opened: Option<Box<Opened>> = None;
     for step in steps.split(", ") {
         let (act, of) = step.split_once(' ').unwrap_or((step, ""));
         match act {
@@ -266,28 +261,45 @@ async fn screen_of_a_child() {
             "bucket-in" => {
                 start.apply(Input::Click(Target::Turn(Field::BucketIn, Turn::Next)));
             }
+            "back" => {
+                let Opened { connected, kept } = *opened.take().unwrap();
+                let (_, text) = in_bucket(connected).await;
+                start = Start::again(kept, text, StartViewport::default());
+                read(&mut start).await;
+            }
             "options" => drop(start.apply(Input::Click(Target::Options))),
             "undo" => drop(start.apply(Input::Text(StartBox::Endpoint, TextAct::Undo))),
             _ => unreachable!("{step}"),
         }
         while start.is_connecting() && opened.is_none() {
             let input = start.next_input().await;
-            if let Flow::Open(connected) = start.apply(input) {
-                opened = Some(connected);
+            if let Flow::Open(open) = start.apply(input) {
+                opened = Some(open);
             }
         }
     }
     let lines = status::start_message(&start, &Chars(1), 200);
     let lines: Vec<String> = lines.into_iter().map(|said| said.words).collect();
     let text = match opened {
-        Some(connected) => format!("opened{}", matches(*connected).await),
+        Some(opened) => format!("opened{}", in_bucket(opened.connected).await.0),
         None => lines.join("\n"),
     };
     std::fs::write(said, text).unwrap();
 }
 
+/// Until the log and the profiles are read.
+async fn read(start: &mut Start) {
+    let mut to_read = 2;
+    while to_read > 0 {
+        let input = start.next_input().await;
+        to_read -= usize::from(matches!(input, Input::Saved(_) | Input::Profiles(_)));
+        start.apply(input);
+    }
+}
+
 /// The results of the search that the bucket opens with, and the bucket's words.
-async fn matches(connected: Connected) -> String {
+/// Then the text that the person goes back with, once the bucket is closed.
+async fn in_bucket(connected: Connected) -> (String, String) {
     let config = connected.into_config(Arc::new(WallClock), Keymap::Linux);
     let mut driver = Driver::new(config, Viewport::default());
     while matches!(driver.app().view().phase(), Phase::Running(_)) {
@@ -299,9 +311,17 @@ async fn matches(connected: Connected) -> String {
     let rows: String = rows.map(|row| format!(" {}", row.key())).collect();
     let words = status::bucket_words(driver.app(), &Chars(1), 200);
     let said = format!("{rows}\n{words}");
+    let back = driver.apply(driver::Input::Key {
+        key: KeyClass::CtrlO.example(),
+        held: Held::No,
+        selected: Selected::Nothing,
+    });
+    let driver::Flow::Back(text) = back else {
+        panic!("nothing is lost");
+    };
     // It writes the log to its end.
-    driver.stop_downloads().await;
-    said
+    driver.close().await;
+    (said, text)
 }
 
 impl Home {
@@ -385,6 +405,61 @@ async fn a_rows_endpoint_waits_for_the_person() {
         let heard = signed_with(&theirs);
         let heard: Vec<_> = heard.iter().step_by(2).map(Option::as_deref).collect();
         check!(heard == signed, "{steps}: {said}");
+    }
+}
+
+/// The same once a bucket has been open there: what was agreed to still is, for
+/// that sign-in and that host, and nothing else is.
+#[tokio::test]
+async fn an_agreement_outlives_the_way_back() {
+    let (agreed, other) = (
+        Store::new(refuses_by_name).await,
+        Store::new(refuses_by_name).await,
+    );
+    let (url, other_url) = (agreed.url(), other.url());
+    let home = Home::new(WORK, &KEYS);
+    // The newest is the last, and the list's first.
+    let log = [
+        line_at(&other_url, "other/*", r#""none""#),
+        line_at(&url, "work/*", r#"{"profile":"work"}"#),
+        line_at(&url, "public/*", r#""none""#),
+    ]
+    .map(|line| line.replace("AccessDenied", "Listable"));
+    std::fs::write(home.path("log"), log.join("\n") + "\n").unwrap();
+    let run = async |steps: &str| {
+        let said = agreed
+            .while_it(other.while_it(home.screen("", steps)))
+            .await;
+        (said, signed_with(&agreed), signed_with(&other))
+    };
+    const OPENED: &str = "click 0, tab, enter, back";
+    let (_, before, _) = run(OPENED).await;
+    check!(before.len() > 2 && before.iter().all(Option::is_none));
+    let (none, work) = (None, Some("WORKKEY"));
+    for (steps, signed, opens) in [
+        ("enter", Some(none), true),
+        ("click 0", Some(none), true),
+        ("enter, back, enter", Some(none), true),
+        ("click 1", None, false),
+        ("click 1, enter", None, false),
+        ("click 1, click 0", None, false),
+        ("enter, back, click 1", Some(none), false),
+        ("options, undo, click 1", None, false),
+        ("click 1, tab, enter", Some(work), true),
+        ("click 2", None, false),
+        ("click 2, enter", None, false),
+        ("click 2, click 1", None, false),
+    ] {
+        let (said, heard, elsewhere) = run(&format!("{OPENED}, {steps}")).await;
+        check!(elsewhere.is_empty(), "{steps}: {said}");
+        check!(heard[..before.len()] == before, "{steps}");
+        let after: Vec<_> = heard[before.len()..].iter().map(Option::as_deref).collect();
+        check!(after.is_empty() == signed.is_none(), "{steps}: {said}");
+        check!(
+            after.iter().all(|key| Some(*key) == signed),
+            "{steps}: {said}"
+        );
+        check!(said.starts_with("opened") == opens, "{steps}: {said}");
     }
 }
 

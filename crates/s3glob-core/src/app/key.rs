@@ -99,4 +99,9 @@ impl Key {
     pub fn is_ctrl_c(self) -> bool {
         self.code == KeyCode::Char('c') && self.modifiers.ctrl
     }
+
+    /// Whether it is Ctrl-O, with nothing else held.
+    pub fn is_ctrl_o(self) -> bool {
+        self.code == KeyCode::Char('o') && self.modifiers == Modifiers::CTRL
+    }
 }

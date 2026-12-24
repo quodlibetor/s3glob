@@ -3,9 +3,11 @@
 //! guard over (phase, input, guard case). Each drives a `Driver` through the
 //! real `next_input` and `apply` over a `Session` on a `Cache` over the fake
 //! keyspace, on a paused tokio clock, and reads the state and the core's
-//! words. The downloads' are in [`download`], the marked files' in [`marks`] and
-//! the query log's in [`past`]; what an app draws is that app's to test.
+//! words. The downloads' are in [`download`], the marked files' in [`marks`], the
+//! query log's in [`past`] and the way back to the start screen's in [`back`];
+//! what an app draws is that app's to test.
 
+mod back;
 mod download;
 mod marks;
 mod past;
@@ -1041,6 +1043,7 @@ fn key_row(
     let off = "returned above";
     match (focus, class) {
         (_, K::CtrlC) => (focus, O::Quit(Quit::Now)),
+        (_, K::CtrlO) => (focus, O::Leave),
         (F::Results, K::Tab) => (F::Results, O::Pick(Then::Run)),
         (F::Pattern, K::Tab) => (F::Download, O::Nothing),
         (F::Download, K::Tab) => (past_download, O::Nothing),
@@ -1235,6 +1238,7 @@ fn did(focus: Focus, class: KeyClass, panes: Panes, shown: LimitShown, limit_tex
         KeyClass::Right | KeyClass::CtrlRight => 0,
         KeyClass::Left | KeyClass::CtrlLeft => limit_text.len(),
         KeyClass::CtrlC
+        | KeyClass::CtrlO
         | KeyClass::Tab
         | KeyClass::BackTab
         | KeyClass::RightNotAtEnd
@@ -1457,6 +1461,8 @@ enum Case {
     EntrySheetEmpty,
     StartDownload,
     CancelDownloads,
+    Leave,
+    LeaveAsks,
     Quit,
     QuitAsks,
     CloseQuits,
@@ -1481,7 +1487,7 @@ enum Case {
     Tick,
 }
 
-fn key_outcomes() -> [KeyOutcome; 24] {
+fn key_outcomes() -> [KeyOutcome; 25] {
     [
         KeyOutcome::Nothing,
         KeyOutcome::Edited,
@@ -1505,6 +1511,7 @@ fn key_outcomes() -> [KeyOutcome; 24] {
         KeyOutcome::OpenSheetForEntry,
         KeyOutcome::StartDownload(StartRequest::sample()),
         KeyOutcome::CancelDownloads,
+        KeyOutcome::Leave,
         KeyOutcome::Quit(Quit::Now),
         KeyOutcome::Quit(Quit::Ask),
     ]
@@ -1533,6 +1540,7 @@ fn key_cases(outcome: KeyOutcome) -> Vec<Case> {
         KeyOutcome::OpenSheetForEntry => vec![Case::EntrySheetNonEmpty, Case::EntrySheetEmpty],
         KeyOutcome::StartDownload(_) => vec![Case::StartDownload],
         KeyOutcome::CancelDownloads => vec![Case::CancelDownloads],
+        KeyOutcome::Leave => vec![Case::Leave, Case::LeaveAsks],
         KeyOutcome::Quit(Quit::Now) => vec![Case::Quit],
         KeyOutcome::Quit(Quit::Ask) => vec![Case::Quit, Case::QuitAsks],
     }
@@ -1844,6 +1852,8 @@ fn classified() -> Vec<(PhaseKind, Case, &'static str)> {
         C::Other,
         "in the TUI: other_terminal_events_change_nothing",
     );
+    each(&all, C::Leave, "going_back_leaves_nothing_running");
+    each(&all, C::LeaveAsks, "going_back_asks_about_what_it_loses");
     each(&all, C::Mouse, "in the TUI: mouse_table_is_exhaustive");
     each(
         &all,

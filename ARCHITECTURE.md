@@ -4068,8 +4068,9 @@ Four things follow from polling and not awaiting:
 runs it under `block_on`, gpui on its main thread. The core has no lock and
 no second thread for app state.
 
-**Ending.** `stop_downloads` cancels the downloads and closes the query log at
-once, and returns a future
+**Ending.** `Driver::close` ends a bucket, for quitting and for going back to the
+start screen (*Back from an open bucket*). At once it clears the debounce, closes
+the query log and cancels the downloads and the searches, and it returns a future
 that owns what it waits for, up to `STOP_WAIT`, so it borrows no `Driver`. It has
 a tokio timer in it, so it is polled with a runtime entered. The stop signals are
 the core's too, `stop::StopSignals`, since both apps end on them alike (*TUI §
@@ -4079,8 +4080,8 @@ are the TUI's.
 ### The start screen
 
 What `s3glob tui`, `s3glob gui` and a double-clicked app show when they are given no
-bucket: a box to type one in, a button that opens it, and the searches of earlier runs. *Its
-changes*, at the end, is what is left.
+bucket, and when a person goes back from one: a box to type one in, a button that opens it, and
+the searches of earlier runs. *Its changes*, at the end, is what is left.
 
 **With an argument the TUI is as before**: it connects on the normal screen and prints why it
 can't. **The GUI opens its argument on this screen**, as if it had been typed and Enter pressed
@@ -5353,7 +5354,9 @@ there is one bucket at a time, and no state in which two are half open.
 - The Mac's menu item first ends what is being composed, as Close does (`page::settle`), so that
   the box gets its text.
 - In the TUI it takes no row, and no width from the pattern box. In the border the name comes
-  first, then Back, and the settings' words take what is left, cut as on the start screen.
+  first, then Back, and the settings' words take what is left, cut as on the start screen. A name
+  too long for the room beside Back is cut in its middle. On a terminal of fewer than 32 columns
+  the name alone is there, and the key still works.
 - While the sheet is open neither the key, the button nor the menu does anything: Esc closes the
   sheet first.
 
@@ -5442,15 +5445,15 @@ returns to the bucket as it was. What that costs:
 | the `Retrier` | the app's own, and stays: what S3 has throttled still counts, as does its summary at the end |
 | an endpoint that was agreed to | still agreed to, for that host, that sign-in and this run of the app: `Fields` goes back whole, its offers with it. A row there with another sign-in asks |
 | a row's expected store | still expected |
-| a held `y`, the question's answer | its repeats are typed in the start screen's box in a terminal and under X11. Elsewhere the window drops them (`Wires`) |
+| a held `y`, the question's answer | its repeats are dropped while the bucket closes, and then typed in the start screen's box in a terminal and under X11. Elsewhere the window drops them (`Wires`) |
 | a held Ctrl-O | does nothing more: it is no key on the start screen, and a question isn't answered by it |
 | a double click on Back | does nothing more. In a window the second press is dropped (`Wires`), and in a terminal it lands on the start screen's empty message line. With a question up it asks the same again |
 
-**The question is answered by `y`, and not by the act that asked it.** `Question` gains `Leave`,
-whose words name what is lost, and only that. A terminal can't tell a held Ctrl-O, which would
-else answer itself, and the press of a second click withdraws a question before it is a click. Esc
-and `n` stay, and do nothing else. Any other key, or a press, withdraws it and does its own work;
-so does the end of the last thing at stake. `q` and closing under it ask their own.
+**The question is answered by `y`, and not by the act that asked it.** `Question::Leave`'s words
+name what is lost, and only that. A terminal can't tell a held Ctrl-O, which would else answer
+itself, and the press of a second click withdraws a question before it is a click. Esc and `n`
+stay, and do nothing else. Any other key, or a press, withdraws it and does its own work; so does
+the end of the last thing at stake. `q` and closing under it ask their own.
 
 **A download can't go on behind the start screen.** The closed `Driver`'s view owns it, the start
 screen has nowhere to show it, and that screen quits without asking because no download can run
@@ -5476,17 +5479,14 @@ These rows continue *States*. *Open* has a `Driver`; *Leaving* waits for it to s
 While Leaving the last frame stays, without the question. It takes some milliseconds, and up to
 `STOP_WAIT` when a disk doesn't answer.
 
-**`Driver::close` is the one function that closes a bucket, for going back and for quitting.** It
-takes the place of `stop_downloads`. At once, in this order, it clears the debounce, closes the
-query log, so that H14 writes the search that still lists, and cancels every download and every
-query of the session, those that were replaced too. Its future waits until all of them have
-drained and the log is written, within the same `STOP_WAIT` and `LOG_WAIT`. A second call cancels
-nothing more, and waits for what is left.
+**`Driver::close` is the one function that closes a bucket, for going back and for quitting.** At
+once, in this order, it clears the debounce, closes the query log, so that H14 writes the search
+that still lists, and cancels every download and every query of the session, those that were
+replaced too. Its future waits until all of them have drained and the log is written, within the
+same `STOP_WAIT` and `LOG_WAIT`. A second call cancels nothing more, and waits for what is left.
 
-- **For quitting this changes** when the search stops: at once, and not when the `Driver` is
-  dropped after the wait. The end also waits for the search's tasks, within the bound it has.
-  And a glob typed just before the end is no longer issued while a window waits for a download:
-  `Screen::poll_own` polls nothing once `ending` is set, whatever it is for.
+- **A quit too** stops the search at once and waits for its tasks, and a glob typed just before
+  it is never issued, whoever polls the `Driver` meanwhile.
 - **What outlives `STOP_WAIT` goes on in a process that lives**, where a quit would end it. The
   closed bucket's last line can then come after a line of the bucket that was opened next, and so
   count as the newer. A download whose rename had begun still puts its whole file in place. Both
@@ -5504,7 +5504,7 @@ nothing more, and waits for what is left.
   `Fields`. Its own fields are private to `app::start`.
 
   ```text
-  start::Flow   = … | Open(Opened { connected, kept })
+  start::Flow   = … | Open(Box<Opened { connected, kept }>)
   Kept::of(StartConfig) -> Kept                     for the TUI's argument, which had no start screen
   Start::again(Kept, text, StartViewport) -> Start
   driver::Flow  = … | Back(String)                  the text for the box
@@ -5526,54 +5526,52 @@ nothing more, and waits for what is left.
 - **In the window**, `Screen::ending` holds what the wait is for, `Then::Exit(Exit)` or
   `Then::Back(text)`. In B9 `Screen::end` puts an exit in the place of a `Back`, and nothing
   replaces an exit. `StartScreen::new` sets the window's title back to "s3glob".
-- **In the TUI**, `run` goes round: choose, open, leave, inside one `TerminalGuard`, with one
-  `Stops`. Leaving ends as lending begins, by the same function: `stop_reading` stops the reader,
-  waits for it, and only then has `Stops::drop_unread` drop what nobody read, so that no caller has
-  the order to remember. Then a new reader starts. A resize may be among what is dropped, so the
-  start screen asks the terminal for its size.
-- **A Ctrl-C typed while the reader is being stopped still ends the app.** `stop_reading` returns
-  what was read and not taken, and `leave` looks for `Key::is_ctrl_c` in it. Only one typed between
-  the reader's last look and the drop, which follow one another, is lost.
-- **The reader is stopped between an open bucket and the start screen**, and else only while the
-  terminal is lent (*TUI § The event loop*).
+- **In the TUI**, `go_round` goes round: `choose`, `open`, and `leave` within it, inside one
+  `TerminalGuard`, with one `Stops` and one `Reader`. Each ends early only with an `Ending`, which
+  holds a bucket that is still closing: `run` restores the terminal and then waits for that.
+- **What has come by the time the bucket has closed never reaches the start screen.** `leave`
+  takes all that the reader has before it asks whether the bucket has closed, and drops it, but
+  for what ends the app (B9). Then `open` has `Stops::drop_left_by_reader` drop what still lies in
+  the terminal. crossterm takes 1024 bytes of what comes at once, and the rest only when more
+  comes: the next key would bring it to the start screen, line ends and all. So a Ctrl-C that lies
+  behind more than that is lost. On Windows this does nothing: the reader takes all that the
+  console has, one event after another, and what it has not reached when the bucket has closed
+  counts as coming later.
+- **What comes later is the start screen's**, as a key typed while a bucket connects is the
+  bucket's. That holds for the end of a paste that is still arriving when the bucket has closed:
+  it is typed in the box, and a line end in it opens what the box has. A resize may be among what
+  is dropped, so the start screen asks the terminal for its size.
 
 | Rule | Decider |
 | --- | --- |
-| Which key goes back, from where | `input::handle_key` and `handle_sheet_key`, before the focus counts. With a Mac's keymap none does: its menu has Cmd-O |
+| Which key goes back, from where | `input::handle_key`, before the focus counts; `handle_sheet_key` has none. With a Mac's keymap none does: its menu has Cmd-O |
 | What is lost by going back, whether that asks, and when the question goes | `QueryView::at_stake() -> AtStake { downloads, marks }`, for `Driver::back_or_ask`, B6 and the words |
 | What answers the question | `input::answers` |
 | What closing a bucket stops, and what is waited for | `Driver::close` |
 | The text for the box | `options::pattern_text`, the inverse of `split_pattern`; `query_log`'s rows use it too |
 | What the screen is filled in with | `Start::again` |
-| What a second end does to the first | `Screen::end` in the window, the loop's `leave` in the TUI |
+| What a second end does to the first | `Screen::end` in the window, `leave` in the TUI, by `end_of` |
 
 | Invariant | Test | The fault it catches |
 | --- | --- | --- |
-| Nothing of a closed bucket runs once the start screen is there, but for a `credential_process` that a listing had started, and on a disk that doesn't answer | `going_back_leaves_nothing_running`: an S3 that counts, with a listing and a download held; back, change the delimiter, open, five times over: each held request is dropped, no part file is left, each closed `Driver`'s runs, queries and downloads, have drained. Then a glob typed, and back within `DEBOUNCE` while a download's clean-up is held: no request arrives after B7. The same with a quit | a `close` that leaves the query or the deadline; a page that polls its driver while it leaves |
-| What is lost is asked about, and only then | `going_back_asks_about_what_it_loses`: downloads and marks, none, each and both; every `KeyClass` as the answer; Ctrl-O again, held or not; the last download ending with and without marks | marks cleared without a word; a question that stays when nothing is at stake |
+| Nothing of a closed bucket runs once the start screen is there, but for a `credential_process` that a listing had started, and on a disk that doesn't answer | `going_back_leaves_nothing_running`: an S3 that counts, with a listing, the one that it replaced and a download held; back, and the same with a quit, while a task of the one listing or of the other holds on: the wait is `STOP_WAIT` for each, no part file is left, and a second call waits until the closed `Driver`'s runs, queries and downloads, have drained. Then a glob typed, and back within `DEBOUNCE` while a download's clean-up is held: no request arrives after B7, though the `Driver` is polled. Back and open again in turn, four times, with each listing held: `the_search_just_run_is_the_first_row` | a `close` that leaves the query, the replaced one or the deadline, or that stops one and doesn't wait for it; a page that polls its driver while it leaves |
+| What is lost is asked about, and only then | `going_back_asks_about_what_it_loses`: downloads and marks, none, each and both; every `KeyClass` as the answer; Ctrl-O again, held or not; the last download ending with and without marks. `ctrl_o_goes_back_but_on_a_mac`: with each keymap | marks cleared without a word; a question that stays when nothing is at stake |
 | The box, opened as it is, is the search that was open | `prop_a_pattern_text_splits_back`: buckets and globs, empty and beginning with `/`; `going_back_fills_the_screen_in`: text, sign-in, each setting, the first row | the last issued glob in place of the box's |
-| Going back agrees to no store and forgets no agreement | `an_agreement_outlives_the_way_back`, against a server that counts: agreed, opened, back; Enter opens; a row there with another sign-in sends nothing | an endpoint rebuilt from `Settings` |
+| Going back agrees to no store and forgets no agreement | `an_agreement_outlives_the_way_back`, against a server that counts: agreed, opened, back; Enter opens; a row there with the same sign-in opens, one with another sends nothing, nor does a row at another host | an endpoint rebuilt from `Settings`; an agreement for any sign-in |
 | A row that doesn't say a setting gets it from where the flags put it, and not from the last bucket | `going_back_fills_the_screen_in`: a delimiter typed, opened, back, then a row that doesn't say one | `Kept` made from `Connected`'s options |
-| The list has the search just run | `the_search_just_run_is_the_first_row`, on a real file | a list read before the log is closed |
-| An end during Leaving ends the app, once | `an_end_while_leaving_ends_the_app`, in each app: every way out of B9, over a download that is held | a signal that is lost, and a start screen after it |
-| At most one thing reads the terminal | *What holds it*, and `a_program_that_asks_has_the_terminal`, run after a way back too | a reader left from the closed bucket, which takes the helper's keys |
-| Back is where it is drawn, and lies over nothing that starts | `a_click_is_on_what_is_drawn_there`; `nothing_that_starts_lies_under_the_button`, for Back under Open and the reverse | a double click on Open that goes back |
+| The list has the search just run | `the_search_just_run_is_the_first_row`, the built program on a real file and terminal, over a listing that never ends | a list read while the bucket is still open |
+| An end during Leaving ends the app, once | `an_end_while_leaving_ends_the_app`, in each app: every way out of B9, over a download that is held; on a real terminal `each_key_goes_to_the_screen_it_was_typed_on`: Ctrl-C a moment after Ctrl-O | a signal that is lost, and a start screen after it |
+| What has come by the time the bucket has closed is not for the start screen, and what comes later is | `what_is_typed_for_a_bucket_is_not_for_the_start_screen`, with a thousand keys read before the bucket has closed; `each_key_goes_to_the_screen_it_was_typed_on`: text sent with Ctrl-O, and once the start screen is there; `a_long_paste_behind_ctrl_o_opens_nothing`: four kilobytes of lines, then a key | keys for the closed bucket in the start screen's box, or a bucket that they open; one lost there |
+| At most one thing reads the terminal | *What holds it*, and `a_program_that_asks_has_the_terminal`, run after a way back too | a second reader for the bucket or the screen after it, which takes the helper's keys |
+| Back is where it is drawn, and lies over nothing that starts | `back_is_always_shown`; `a_click_on_back_goes_back`; `nothing_that_starts_lies_under_the_button`, for Back under Open; `nothing_that_starts_lies_under_back`, for what the start screen has there | a double click on Open that goes back |
 | It is on the screen in every state but under the sheet, at every width that has the bucket's name | `back_is_always_shown`, in each app | settings' words that push it out |
 
 #### Its changes
 
-**To come: *Back from an open bucket***, in this order. Each lands alone, with its own tests, and
-rewrites what the rest of this document says of its part:
-
-1. **The core, and the TUI over it.** In the core `Driver::close` in place of
-   `stop_downloads`, for quitting too; `Kept`, `Opened` and `Start::again`; `pattern_text`;
-   `at_stake`, `Question::Leave`, `Target::Back`, `Flow::Back` and Ctrl-O. In the TUI the border's
-   Back, the loop that goes round, and Leaving. It adds to the key, query, mouse and question tables of
-   *TUI*, and rewrites every mention of `stop_downloads`: *The driver's loop*, *In the GUI*,
-   *History across runs*, *A download's lifecycle* with its D11, *Ending without a key*, and row 27
-   of the query's table. In the window `page::route` has Ctrl-O do nothing until the next part.
-2. **The window**: the button, the Mac's menu, `Then`, no polling while it ends, and `State::Open`
-   with its `Kept`. It adds a column to *In the GUI § Ending*.
+**To come: *Back from an open bucket* in the window**: the button, the Mac's menu, `Then`, no
+polling while it ends, and `State::Open` with its `Kept`. Until then `page::route` has Ctrl-O do
+nothing there. It lands with its own tests, adds a column to *In the GUI § Ending*, and rewrites what
+the rest of this document says of the window.
 
 #### What is left out
 
@@ -5778,8 +5776,8 @@ and `drew` after it.
   is what gpui would round it to. At a scale of 1.25, 22 pixels would be drawn as
   22.4, and the pane would hold fewer rows than the core was told.
 
-**Ending.** To end is `Screen::end`: the downloads stop, keys and clicks are
-ignored, the window stays, and once `stop_downloads`' future is ready the app
+**Ending.** To end is `Screen::end`: the bucket is closed, keys and clicks are
+ignored, the window stays, and once `Driver::close`'s future is ready the app
 quits. That is within `STOP_WAIT`, with the unfinished files removed and the query
 log's last line written. Before there is a `Screen` there is nothing to stop, and the app quits
 at once, a `credential_process` that runs or not.
@@ -5815,8 +5813,8 @@ at once, a `credential_process` that runs or not.
   the end of a session leave no choice of status: gpui or the system exits with 0.
 - **The quit hook blocks.** gpui drops a hook's future after 200 ms
   (`SHUTDOWN_TIMEOUT`), but calls the hook itself on the main thread with no
-  limit, so the hook waits for `stop_downloads` before it returns its future. That
-  is `STOP_WAIT` at most, and with no download `LOG_WAIT`. The systems allow it:
+  limit, so the hook waits for `Driver::close` before it returns its future. That
+  is `STOP_WAIT` at most. The systems allow it:
   macOS calls the hook in `applicationWillTerminate:` and Windows in
   `WM_ENDSESSION`, each of which holds the process until it returns; Windows calls
   an app hung after 5 s. On Linux nobody waits for the process at all.
@@ -6514,7 +6512,7 @@ through the code `dl` runs on (*Downloading*).
 │ … and 17 more                        ││ logs/**                 │
 │                                      ││   9 matches · incomplete│
 └──────────────────────────────────────┘└─────────────────────────┘
-┌ s3://bucket ──────────────────────────────────────────────────────┐
+┌ s3://bucket ────────────────────────────────────── ◂ Back: Ctrl-O ┐
 │ query state                    cache 1.2 MB · listed 3m ago       │
 │ key hints for the focused control                                 │
 └───────────────────────────────────────────────────────────────────┘
@@ -6539,10 +6537,13 @@ through the code `dl` runs on (*Downloading*).
   listing age right) and one line of key hints, or of what was copied
   while copied text is highlighted (*The mouse § Copying*), or of why a
   row can't be marked (*Marking files*). A download's
-  progress and result, and the questions `q` and Esc ask, are on the status
+  progress and result, and the questions `q`, Esc and Ctrl-O ask, are on the status
   line, so they show beside either; on the second line the copy notice wins.
 - The status block's title is the bucket, and what was changed of how it is asked and
-  what a glob matches there: "s3://bucket · region garage" (*The options*).
+  what a glob matches there: "s3://bucket · region garage" (*The options*). At the right
+  end of the same border is "◂ Back: Ctrl-O", which a click goes back by
+  (*Back from an open bucket*). `render::layout` gives its cells as `Areas::back`.
+  It isn't drawn under the open sheet, which Esc closes first.
 - A key or glob too long for its pane ends in `…` (*The mouse § What is
   selectable*).
 
@@ -6629,7 +6630,9 @@ control*).
 | Key | Focus | Focus becomes | `KeyOutcome` |
 | --- | --- | --- | --- |
 | Ctrl-C | any | unchanged | `Quit(Now)` |
-| `n` or `N`, while `q`'s question is asked | any | unchanged | none: the question goes, and `handle_key` isn't asked (*Downloading § Focus, `d`, `x` and `q`*) |
+| Ctrl-O, with no other modifier, except with a Mac's keymap | any | unchanged | `Leave`: goes back to the start screen, or asks first (*Back from an open bucket*) |
+| `n` or `N`, while `q`'s or Ctrl-O's question is asked | any | unchanged | none: the question goes, and `handle_key` isn't asked (*Downloading § Focus, `d`, `x` and `q`*) |
+| `y` or `Y`, while Ctrl-O's question is asked | any | unchanged | none: `Driver::apply` goes back, and `handle_key` isn't asked |
 | a key that acts on the selected row (below), that row off screen | `Results`, `History` | unchanged | `Show(pane)`, and nothing else: the rows below don't apply |
 | Tab | `Results` | unchanged | `Pick(Then::Run)` |
 | Tab | `Pattern`, `Limit`, `Download`, `History` | `next()` | `Nothing` |
@@ -6695,7 +6698,7 @@ on: moving harms nothing. Any other key acts as ever.
 | `r` | text | shows the entry |
 | `x` | text | shows the entry; cancels nothing |
 | `d` | as ever: it is about the search or the marks, and with an empty pattern it goes to the pattern box. The window stays. The sheet's "selected row" shows the key it means, whole or its end, before Enter takes it | shows the entry; opens nothing |
-| Esc, `q`, Ctrl-C, Shift-Tab, Left, Right, text | as ever; the window stays | as ever; the window stays |
+| Esc, `q`, Ctrl-C, Ctrl-O, Shift-Tab, Left, Right, text | as ever; the window stays | as ever; the window stays |
 
 `handle_key` decides it in one place, after its `match`:
 `KeyOutcome::needs_row(&self) -> Option<Pane>` is an exhaustive `match` that
@@ -6797,7 +6800,7 @@ the selection, so the hint would read as a move. "→" from the pattern box
 to the Download button isn't either: it needs the cursor at the end. PgUp,
 PgDn, Home and End move in both panes and aren't hinted. Nor, for want of
 room, are "→: history" and typing a new glob in the results, moving, Tab and
-Enter there with marks, Ctrl-C on the button, and `d` and
+Enter there with marks, Ctrl-C on the button, Ctrl-O, which the border names, and `d` and
 "←: results" beside a live download; the keys work all the same. Every
 control's hints fit an 80-column terminal, which
 `every_controls_hints_fit_80_columns` checks, over every value of those enums
@@ -7220,9 +7223,9 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 25 | any | terminal resize | — | `Screen` records the size, drops the text selection when it changed (*The mouse § The selection's states*) and sends the pane heights as `Viewport`, which re-follows both scrolls; redraw | unchanged | `a_resize_keeps_the_selection_in_view`, `a_selection_lasts_while_its_lines_stay_put` |
 | 26 | any | any other terminal event (`Paste`, `FocusGained`, `FocusLost`), the sheet open or not | — | nothing; redraw | unchanged | `other_terminal_events_change_nothing` |
 | 26a | any | a mouse event | — | *The mouse*'s table decides. No query effect, but for a press on the Download button: its outcome `OpenSheet` is row 39 or 40. A click in the mark column is row 45 | unchanged, or as row 39 | `mouse_table_is_exhaustive` and the tests it names |
-| 27 | any | `Quit(Now)`, or `Quit(Ask)` | no download is live, or `Quit(Now)`, or the question is already asked | returns; `tui::run` stops the live downloads (D11); dropping the driver drops every unfinished handle, which cancels its query | — | `ctrl_c_quits_from_the_download_button`, `quitting_cancels_the_running_query`, and 011's `q_is_text_in_the_pattern_and_quits_elsewhere_and_ctrl_c_always_quits` |
+| 27 | any | `Quit(Now)`, or `Quit(Ask)` | no download is live, or `Quit(Now)`, or the question is already asked | returns; `Driver::close` then stops the live downloads (D11) and every query | — | `ctrl_c_quits_from_the_download_button`, `quitting_cancels_the_running_query`, and 011's `q_is_text_in_the_pattern_and_quits_elsewhere_and_ctrl_c_always_quits` |
 | 28 | any | the terminal's event stream ends | — | returns, as Quit | — | `the_input_ending_quits` |
-| 29 | any | the terminal's event stream errors | — | ends the loop with the error; `tui::run` restores the terminal, stops the live downloads (D11), then returns it | — | `an_input_error_ends_the_loop_with_it`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file` |
+| 29 | any | the terminal's event stream errors | — | ends the loop with the error; the bucket is closed (D11), and `tui::run` restores the terminal, waits for that, then returns it | — | `an_input_error_ends_the_loop_with_it`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file` |
 | 29a | any | a `Stop`: SIGHUP, SIGINT, SIGTERM, or the terminal's input ended (*The terminal § Ending without a key*), the sheet open or not | — | ends the loop with an error that names it; then as row 29 | — | `a_stop_ends_the_loop_with_its_reason`, `a_stop_during_a_download_leaves_no_partial_file` |
 | 30 | any | `Move(pane, m)` | — | moves that pane's scroll by `m` (*Results and history scrolling*); no query effect | unchanged | results: `the_results_scroll_and_the_more_line_counts_only_rows_below`; history: `the_history_lists_queries_newest_first_and_enter_recalls_one` |
 | 30a | any | `Show(pane)` | (the wheel left that pane's selected row off screen) | brings it into the window with `Scroll::show`; no query effect | unchanged | `a_key_shows_an_off_screen_row_before_it_acts` |
@@ -7247,6 +7250,8 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 47 | any | `Back` | — | what `QueryView::esc_does` answered, E1 to E5 (*Marking files*); no query effect | unchanged | `esc_table_is_exhaustive`; `marks_and_esc_change_no_query` |
 | 48 | any | `OpenMarkedSheet`, and `OpenSheet` when `sheet::offer` says the sheet is about the marks | — | clears the deadline; opens the sheet on the marks. Issues nothing and leaves the box alone, so a glob typed just before waits there for Enter | unchanged | `the_sheet_offers_what_the_person_is_working_on`; `marks_and_esc_change_no_query` |
 | 49 | any | `Past(queries)`, at most once | — | `History::adopt` (H12); no query effect | unchanged | `past_queries_show_below_this_runs_and_run_again` |
+| 50 | any | `Leave`, or a click on Back | no download is live and nothing is marked | `Flow::Back` with the box's text; the app then calls `Driver::close`, which stops every query (B1) | — | `going_back_asks_about_what_it_loses`, `going_back_leaves_nothing_running` |
+| 51 | any | the same | a download is live or something is marked | asks `Question::Leave`, which `y` answers as row 50, and any other press or the end of the last thing at stake withdraws; no query effect (B2 to B6) | unchanged | `going_back_asks_about_what_it_loses` |
 
 Every row that issues a query or empties the pattern goes through
 `Driver::retire_current`, which leaves the marked list and keeps the marks.
@@ -7262,8 +7267,8 @@ whoever owns them: the dim rows of an earlier query, shown while a new
 one has sent nothing, can be picked from like any others. The delimiter
 is the session's `GlobOptions::delimiter`, which the driver holds.
 
-Quit does not wait for the queries' drains: a cancelled task holds
-nothing that outlives the process, and waiting would delay the exit.
+Quitting and going back both wait for the queries' drains, within `STOP_WAIT`: a
+query's requests are dropped at their next await, so that takes no time to notice.
 
 ### The limit control
 
@@ -7468,6 +7473,7 @@ and nothing else words a query's state.
 StatusLine = { state: QueryState, news: Option<News>, cache_bytes: usize, age: Age }
 QueryState = QuitAsked  { downloads, by }             q pressed, or the window closed, with downloads live
            | ClearAsked { marks }                     Esc pressed in the results with marks
+           | LeaveAsked(AtStake { downloads, marks }) Ctrl-O or Back, with either to lose
            | Download(EntryDownload)                  history focused, on an entry with one
            | Prompt                                   empty pattern
            | Typing                                   the deadline is set
@@ -7486,8 +7492,8 @@ StatusWords = { left: Said, right: Vec<Said> }         the right's drawn one aft
 
 The left side, decided in this order:
 
-1. The question asked, if any, gives `QuitAsked` or `ClearAsked`
-   (*Marking files § Keys and clicks*); then history focus on an entry
+1. The question asked, if any, gives `QuitAsked`, `ClearAsked`
+   (*Marking files § Keys and clicks*) or `LeaveAsked` (*Back from an open bucket*); then history focus on an entry
    with a download gives `Download` (*Downloading § Progress*).
    `App::followed` says which entry that is.
 2. `Ended` with `ParseError` gives `ParseError`, even while the deadline
@@ -8040,10 +8046,11 @@ it is too big, then writes what is queued, one call at a time, each in
 
 - The first frame doesn't wait: the entries arrive as `Input::Past` (row 49). On a
   home directory that hangs they never do, and one pool thread is stuck.
-- `Driver::stop_downloads` also calls `History::close`. Its future waits for the
-  queue as well, for at most `LOG_WAIT` (500 ms), at the same time as for the
-  downloads and so within `STOP_WAIT`. The futures of a second call wait for the
-  same queue, since each waits for the task's `RunControl` to drain.
+- `Driver::close` also calls `History::close`, before it cancels the searches, so
+  that the one still listing gets its line. Its future waits for the queue as
+  well, for at most `LOG_WAIT` (500 ms), at the same time as for the downloads and
+  the searches, and so within `STOP_WAIT`. The futures of a second call wait for
+  the same queue, since each waits for the task's `RunControl` to drain.
 - **A failure shows nowhere in the app.** The first one is a `debug!` line that
   names the file, never a glob; `s3glob -v tui` prints it when it ends. A missing
   log is no failure. A warning would greet each quit on a read-only home.
@@ -8251,7 +8258,7 @@ closed enum with a variant for each row, `Clear`, `TakeAway`, `LeaveList`,
 | # | What there is | Esc does |
 | --- | --- | --- |
 | E1 | the question "clear 3 marks?" | clears all the marks |
-| E2 | `q`'s question, selected text (a press or a drag in progress included), or a mark's refusal | takes away all of these there are, and asks nothing |
+| E2 | `q`'s or Ctrl-O's question, selected text (a press or a drag in progress included), or a mark's refusal | takes away all of these there are, and asks nothing |
 | E3 | the marked list | goes back to the search's results |
 | E4 | marks | asks: "clear 3 marks? · Esc again: clear" |
 | E5 | none of these | nothing |
@@ -8269,18 +8276,19 @@ The question takes the status line whole, as `q`'s does:
 │clear 3 marks? · Esc again: clear                                             │
 ```
 
-**One question at a time, by type**: `QueryView::asked: Option<Question>`,
-where `Question = Quit | ClearMarks`. `apply` takes it out before it acts on
-any key press or press of the left button, and only the same key puts its
-answer in force: Esc answers `ClearMarks` and `q` answers `Quit`. Any other
-key withdraws it and does its own work, but for `n` under `Quit`
-(*Downloading § Focus, `d`, `x` and `q`*), so `q` under "clear 3 marks?" is a
-first `q`, which quits when no download is running, and the question promises
-nothing about other keys. The last live download ending withdraws `Quit`
-alone, never `ClearMarks`. `ClearMarks` is asked only by a key in the
-results, and the focus can't leave them without a press, so the second Esc is
-always there too. The Esc that closes the sheet goes to the sheet and never
-comes here. Outside the results Esc clears nothing.
+**One question at a time, by type**: `QueryView::asked: Option<Question>`, where
+`Question = Quit | ClearMarks | Leave`. `apply` takes it out before it acts on
+any key press or press of the left button, and only the question's own key puts
+its answer in force: Esc answers `ClearMarks`, `q` answers `Quit` and `y`
+answers `Leave`. Any other key withdraws it and does its own work, but for `n`
+under `Quit` and `Leave` (*Downloading § Focus, `d`, `x` and `q`*), so `q` under
+"clear 3 marks?" is a first `q`, which quits when no download is running, and
+the question promises nothing about other keys. The last live download ending
+withdraws `Quit`, and `Leave` when nothing is marked, never `ClearMarks`.
+`ClearMarks` is asked only by a key in the results, and the focus can't leave
+them without a press, so the second Esc is always there too. The Esc that closes
+the sheet goes to the sheet and never comes here. Outside the results Esc clears
+nothing.
 
 Only Esc, Esc clears the marks, and no printable character is an Esc, so
 typed text can't.
@@ -9016,7 +9024,7 @@ query stays current through `Ending`, and its feeds wait for the outcome
 | D8 | `Ended` | `x` on its entry | — | nothing | `Ended` | `x_does_nothing_without_a_live_download` |
 | D9 | `Live`, `Fixed` | anything that happens to a query, its entry's re-run included | — | nothing | unchanged | `a_new_query_leaves_the_download_running`, `matches_so_far_are_the_matches_at_enter` |
 | D10 | `Live`, `Ended` | the entry's re-run ends with no matches, and a later run settles | — | nothing: a kept entry doesn't fold | unchanged | `an_entry_with_a_download_survives_a_rerun_that_matches_nothing` |
-| D11 | `Live` | the app ends (the GUI's ways are in *In the GUI*): quit, a stop signal, the terminal's input ending, the input stream ending or failing, or a draw failing | — | `Driver::stop_downloads` | — | `quitting_stops_downloads_and_leaves_no_partial_file`, `a_stop_during_a_download_leaves_no_partial_file`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file` |
+| D11 | `Live` | the app ends (the GUI's ways are in *In the GUI*): quit, a stop signal, the terminal's input ending, the input stream ending or failing, or a draw failing; or the person goes back to the start screen, having said yes | — | `Driver::close` | — | `going_back_leaves_nothing_running`, `quitting_stops_downloads_and_leaves_no_partial_file`, `a_stop_during_a_download_leaves_no_partial_file`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file` |
 | D12 | `Live` | a download task panics | — | `crate::spawn` records its `Lost`; the rest go on | `Live`; then `SomeFailed` at D7 | `a_panicking_download_is_lost_and_the_rest_are_saved` |
 | D13 | `Live`, `Growing` | the current query's `Matches` | — | queues the batch's objects and adds the batch to `total` | unchanged | `all_with_later_matches_saves_what_the_listing_finds_after_the_start` |
 | D14 | `Live`, `Growing` | the current query's `Finished` | — | drops the queue; `SetOf::of_outcome` | `Live`, `Fixed` | the same test for `Whole`; `an_incomplete_listing_never_reports_all`, one case each for a failed request and the prefix limit |
@@ -9041,31 +9049,31 @@ sent. That drain's report meets a run already `Ended`, which answers
 `a_failure_read_after_a_late_cancel_is_some_failed` sends it through the
 driver, under both policies.
 
-**Ending the TUI.** `tui::run` keeps the loop's result, whether a quit, a
-stop or an error from the input or from drawing. It restores the terminal, awaits
-`Screen::stop_downloads`, and only then returns the first error or `Ok`, because on an
-error `main` exits the process without dropping its tasks. No `?` in the
-loop's caller comes before those two steps. A helper generic over the
-backend does all three, so the tests run it with a failing input, a stop
-and a failing backend. It takes the function that `Flow::Copy` hands its text
-to, which in `run` is `clipboard::copy`; a copy that fails doesn't end
-the loop.
+**Ending the TUI.** `tui::show` runs the loop of an open bucket, and calls
+`Screen::close` as soon as it ends, whether by a quit, a stop, an error from the
+input or from drawing, or by going back. But for going back, which waits (*Back
+from an open bucket*), it returns an `Ending`: the loop's result and the bucket
+that is closing. `Ending::finish` restores the terminal, awaits the bucket, and
+only then returns the first error or `Ok`, because on an error `main` exits the
+process without dropping its tasks. Both are generic over the backend, so the
+tests run them with a failing input, a stop and a failing backend. `show` takes
+the function that `Flow::Copy` hands its text to, which in `run` is
+`clipboard::copy`; a copy that fails doesn't end the loop.
 
-`stop_downloads` cancels every live run at once, and its future waits for each
-to drain, for at most `STOP_WAIT` (2 s) in all, so that the dropped downloads remove
-their temporary files. It waits for the query log at the same time, for less
-(*History § History across runs*). The wait is normally as long as the filesystem
-calls under way and those removals take; the bound is for a disk that
-has stopped answering, and **a wait that times out may leave temporary
-files**. The bound holds on such a disk because no download calls the
-filesystem on an async worker, whose timers it needs (*Downloads*).
-Complete files stay. `a_stop_that_cannot_drain_returns_after_the_bound`
-holds a tracked task on a paused clock, and
-`a_disk_that_hangs_blocks_neither_the_timers_nor_the_stop` holds real
-filesystem calls on a runtime with one worker. A panic of the TUI's
-thread, SIGKILL, a second SIGINT or SIGTERM, and the stop signal's clock
-(*The terminal § Ending without a key*) skip the wait and may leave
-temporary files too.
+`Driver::close` cancels every live run at once, the searches' too, and its
+future waits for each to drain, for at most `STOP_WAIT` (2 s) in all, so that
+the dropped downloads remove their temporary files. It waits for the query log
+at the same time, for less (*History § History across runs*). The wait is
+normally as long as the filesystem calls under way and those removals take; the
+bound is for a disk that has stopped answering, and **a wait that times out may
+leave temporary files**. The bound holds on such a disk because no download
+calls the filesystem on an async worker, whose timers it needs (*Downloads*).
+Complete files stay. `a_stop_that_cannot_drain_returns_after_the_bound` holds a
+tracked task on a paused clock, and
+`a_disk_that_hangs_blocks_neither_the_timers_nor_the_stop` holds real filesystem
+calls on a runtime with one worker. A panic of the TUI's thread, SIGKILL, a
+second SIGINT or SIGTERM, and the stop signal's clock (*The terminal § Ending
+without a key*) skip the wait and may leave temporary files too.
 
 **Who owns the tasks.** The pools spawn through
 `crate::spawn::spawn_until_cancelled` on the download's own root token,
@@ -9570,7 +9578,7 @@ means inside a pane's border on a line of an item: the mark, date and size
 columns and an entry's second line count, and so does a row too narrow to
 show any of its key, whose press has no run. "Elsewhere" is any cell not on
 a row and not on a text box: borders, the empty part of a pane, the
-"… more" line, the status block. While the sheet is open every
+"… more" line, the status block but for Back. While the sheet is open every
 cell is "under the open sheet", whatever it holds.
 
 | Event | Where | `None` | `Pressed` | `Dragging` | `Copied` |
@@ -9579,6 +9587,7 @@ cell is "under the open sheet", whatever it holds.
 | press | elsewhere | nothing (M3) | `None` (M4) | as M4 | as M4 |
 | press | the pattern box, or the limit control while shown | focuses it (M16) | `None`, and focuses it (M16) | as M16 | as M16 |
 | press | the Download button | does what Enter on it does (M18) | `None`, and as M18 | as M18 | as M18 |
+| press | "◂ Back: Ctrl-O" in the status block's border | does what Ctrl-O does, and moves no focus (M21) | `None`, and as M21 | as M21 | as M21 |
 | drag, same cell as the press | — | nothing (M5) | nothing (M6) | extends (M7) | nothing (M5) |
 | drag, in the pane or out of it | any | nothing (M5) | `Dragging`, extended to the nearest run (M7), or `None` when the press had no run (M17) | extends (M7) | nothing (M5) |
 | release, same cell as the press | — | nothing (M5) | **a click**: `None`, and the row is selected and its pane focused (M8); in the results' mark column, its mark also changes (M20) | as M9: a drag that came back is still a drag | nothing (M5) |
@@ -9591,7 +9600,7 @@ cell is "under the open sheet", whatever it holds.
 
 Modifiers are ignored: a terminal that uses Shift for itself never sends
 the event. No cell has a query effect but M18, whose `OpenSheet` can issue
-the pattern (query rows 39 and 40).
+the pattern (query rows 39 and 40), and M21, which can close the bucket (rows 50 and 51).
 
 | Rows | Test |
 | --- | --- |
@@ -9608,6 +9617,7 @@ the pattern (query rows 39 and 40).
 | M12, M13 | `a_selection_lasts_while_its_lines_stay_put` |
 | M15 | `other_mouse_events_change_nothing`, from each state |
 | M18 | `a_click_on_the_button_opens_the_sheet`: from every focus and with text selected, at the button's corners and not one cell outside; with an empty pattern it focuses the pattern box; the release that follows does nothing; Esc leaves the focus on the button |
+| M21 | `a_click_on_back_goes_back`: from every focus and with text selected; with a mark it asks, and a second click asks the same again. `back_is_always_shown`: each of its cells, and none beside it |
 | M8, M20 | `a_click_on_a_row_that_is_gone_does_nothing`: a `RowRef` from before the query was replaced, the marked list shown again or the marks cleared; one of an entry that has moved still selects it. With the sheet open a click and the wheel do nothing |
 | M19 | `the_open_sheet_ignores_the_mouse`: every event over the sheet, the history, the text boxes and the button, the wheel included. No focus, scroll, selected row, field or text selection changes, before or after Esc |
 | M16 | `a_press_on_a_text_box_focuses_it`: the pattern box and the shown limit control, from every focus; the cursors and a half-typed limit are unchanged. With the control hidden, a press on the cells it would take focuses the pattern box, which covers them |
@@ -9623,7 +9633,7 @@ pressed, so `Screen` asks `render::in_mark_column(Pane, Rect,
 Position)` once a click is known, and sends `Target::Mark` or `Target::Row`. It acts on the release, since the press
 may start a drag, and a drag, which copies text, must leave the selected row
 and the focus alone. **A control that takes no drag acts on the press**: the
-pattern box and the limit control (M16), and the Download button (M18).
+pattern box and the limit control (M16), the Download button (M18) and Back (M21).
 Without M16 a click into the results could not be undone with the mouse. It
 moves only the focus: the cursor stays where it was, and so does a
 half-typed limit.
@@ -9671,6 +9681,7 @@ drops the selection** itself (query row 25), whatever it shows.
 | a history entry is added above it, moves to the top or folds away | dropped |
 | the terminal changes size | dropped |
 | the download sheet opens | dropped: it opens by a key press or a press on the button (M18) |
+| the person goes back, or is asked | dropped: by a key press or a press on Back (M21) |
 
 A **key press** also drops it (`Screen`, which tells the driver with
 `Selected` that there was one; a release is no `Key` and drops nothing), whatever the key does, so the notice below goes and the key
@@ -9855,14 +9866,15 @@ should be read before it is taken.
 
 ### The event loop
 
-`tui::run(cache, config, clipboard, clock)` is async; the clock is the
-cache's, and dates the status line's ages. It enters the terminal, builds the
-`Screen`, and loops: draw, then `Screen::next_input`, then `Screen::apply`, until
-`apply` says to stop. When `apply` returns `Flow::Copy`, the loop
-sends the text to the clipboard before the next draw (*The mouse §
-Copying*). `Screen::next_input` is a biased `tokio::select!` over the first two
-of these and `Driver::next_input`, which polls the rest in this order
-(`Driver::poll_input`):
+`tui::run(opens, clipboard, clock)` is async; the clock is the cache's, and
+dates the status line's ages. It enters the terminal and goes round: the start
+screen, an open bucket, and back (*Back from an open bucket*). For a bucket it
+builds the `Screen`, and loops: draw, then `Screen::next_input`, then
+`Screen::apply`, until `apply` says to quit or to go back. When `apply` returns
+`Flow::Copy`, the loop sends the text to the clipboard before the next draw
+(*The mouse § Copying*). `Screen::next_input` is a biased `tokio::select!` over
+the first two of these and `Driver::next_input`, which polls the rest in this
+order (`Driver::poll_input`):
 
 1. `Stops`: a stop signal, or the terminal's input having ended (*The
    terminal § Ending without a key*);
@@ -9909,7 +9921,7 @@ what it read to the loop.
   that took it in between would leave the TUI's own thread to wait, and so none
   may run.
 - **The loop's end drops it, before the terminal is restored**, and doesn't
-  wait. From then on what is typed is the shell's, though the downloads and the
+  wait. From then on what is typed is the shell's, though the downloads, the searches and the
   query log may take up to `STOP_WAIT` to end. Only the look it is at goes on, for up
   to `LOOK_FOR`. It takes a line whose Enter comes within it, and no less: the
   terminal is in line mode again by then.
@@ -9995,7 +10007,8 @@ Windows it never yields.
 | SIGHUP | `TerminalGuard::enter` runs, the first time or after the terminal was lent | the default action; one that came before the second is found first, and ends the TUI |
 | `END_WITHIN` (4 s) after the first stop signal | the process is still there | SIGALRM's default action: the process ends, and nothing more is restored or removed |
 | the terminal's input ended | the loop runs | `Stop::InputEnded`, within a second |
-| the first stop signal | the loop has ended, and `stop_downloads` waits | nothing: the process ends by itself within `STOP_WAIT` |
+| the first stop signal | the loop has ended for good, and `Driver::close` waits | nothing: the process ends by itself within `STOP_WAIT` |
+| the first stop signal, or the terminal's input ended | the TUI goes back, and `Driver::close` waits | as while the loop runs: the app ends in place of going back (B9) |
 
 - **A second signal is for a TUI that is blocked**: on a stopped terminal,
   or a clipboard program that never reads. It ends that one at once, where
@@ -10027,7 +10040,7 @@ Windows it never yields.
   ends during `enter`, whose query is read on the TUI's own thread, does hold
   it. If the controlling terminal closed, its SIGHUP ends that process at once;
   if that terminal lives, the process runs until a signal is sent.
-- **After a terminal closes every write fails**, so `run_on` shows the
+- **After a terminal closes every write fails**, so `give_back` shows the
   cursor itself and forgets a ratatui `Terminal` that couldn't: its drop
   reports the failure with `eprintln!`, which panics when stderr is that
   terminal.
@@ -10083,7 +10096,7 @@ process-global; its tests rely on nextest's one process per test.
 | Only the current query's events reach the rows and the phase | type: only `Phase::Running` holds a `QueryHandle` whose `next()` the loop polls; issuing moves the old handle into a `finish()` future, which drops its events. `a_refining_key_cancels_the_running_query_and_issues_the_next` parks the old query mid-listing and asserts no row of it appears after the refinement |
 | A parse error never changes the rows | `apply`'s `InvalidGlob` arm writes no rows; `a_parse_error_shows_in_the_status_line_and_keeps_the_results` |
 | The deadline is the last edit plus `DEBOUNCE`, and issuing clears it | `apply` is its only writer; `an_edit_arms_the_debounce_and_the_next_edit_resets_it` on a paused clock: no request at the old deadline, one at the new |
-| Every issued query is finished, or dropped (and so cancelled) at quit | a handle leaves `Phase::Running` only into `finishing`, and the driver owns both |
+| Every issued query is finished, or cancelled when the bucket is closed | a handle leaves `Phase::Running` only into `finishing`, and the driver owns both; `Session::cancel_all` in `Driver::close`; `going_back_leaves_nothing_running` |
 | The age shown is the age of the rows shown | `status::line` reads `Age` from `Rows` only |
 | Every field the history pane shows comes from the session | type: `HistoryEntry`'s fields are private to `session::history` and it has no non-test constructor (`for_test` is under `test-support`), so production TUI code can only hold what `Session::history()` returned; the driver hands past queries to the session and keeps none. `the_history_lists_queries_newest_first_and_enter_recalls_one` asserts the pane's entries against `Session::history()` |
 | An entry shows its latest run: a superseded run's matches, end or drop never change it | the `RunId` check in each of `Recorder::add`, `end` and `Drop`, the only mutators after `begin` (`session::history`'s privacy); `a_superseded_run_never_overwrites_the_newer_one` re-issues a parked glob, grows the keyspace, then lets the old run add and complete, fail, be cancelled or be dropped after the new one completes |
@@ -10105,11 +10118,11 @@ process-global; its tests rely on nextest's one process per test.
 | A window the wheel moved stays until the wheel, a key that moves the selection or acts on it, a click on a row, a download's start (the history) or other rows move it, the list shrinks past it, the pane has no height, or the selected row comes back into the window, after which it is followed | `follow` under `Keeps::Window`; `the_window_stays_where_the_wheel_left_it` |
 | No key acts on a selected row that is off screen, but for Enter on the sheet's "selected row", whose key the sheet shows | `KeyOutcome::needs_row`, an exhaustive `match` that `handle_key` asks last, for every outcome; `key_table_is_exhaustive` over `OffScreen` in both panes, `a_key_shows_an_off_screen_row_before_it_acts` |
 | Arriving rows keep a visible selected row visible, and on its line, except once: when the count line first appears under a view that showed the last row, the window moves down one so the selection stays above it | `Rows::items` is private and only appended to while its owner is unchanged; row 13 follows the scroll after the append and stores it, so a move starts from the drawn window. `arriving_rows_keep_the_selected_row_in_place` checks both: a mid-list selection keeps its line exactly, and the bottom case shifts by exactly one with the selection still visible, then Up moves the highlight one line with the content unchanged |
-| Only Space, a click in the mark column and a confirmed clear remove a mark | `Marks`' fields are private to `app::marks`, and `QueryView::mark` and E1 are the only callers that remove; `a_mark_outlives_its_search`, `a_marked_download_lives_on_the_marked_entry` |
+| Only Space, a click in the mark column and a confirmed clear remove a mark while the bucket is open | `Marks`' fields are private to `app::marks`, and `QueryView::mark` and E1 are the only callers that remove; `a_mark_outlives_its_search`, `a_marked_download_lives_on_the_marked_entry` |
 | Only an object can be marked | type: `Marks::add` takes the `&S3Object` that `marks::can_mark` returns; `mark_table_is_exhaustive` |
 | The marks' count, size, lead and common directory are those of the marked files | `prop_marks_match_a_from_scratch_count` |
 | All the files of one download lose the same prefix, and each starts with it | `Settings` holds one `strip`; `LiteralLead::shared_with` only shortens; `prop_shared_with_is_a_lead_of_both`, `marked_files_from_two_searches_keep_apart` |
-| Marks are cleared only by Esc twice with nothing between, the first having nothing else to take away | type: `asked` holds one `Question`, taken out by every press; `esc_table_is_exhaustive`, `no_typed_text_clears_the_marks_or_takes_old_ones` |
+| Marks are cleared only by Esc twice with nothing between, the first having nothing else to take away, or lost with the bucket, when `y` answers the question that names them | type: `asked` holds one `Question`, taken out by every press; `esc_table_is_exhaustive`, `no_typed_text_clears_the_marks_or_takes_old_ones` |
 | Marks made only for other globs are never what the sheet of a search opens on | `sheet::offer`; `the_sheet_offers_what_the_person_is_working_on` |
 | Copied text never holds the marker or the Marked entry's words | type: they are in `Shown::lead`, and the panel is given `Shown::text`; `a_click_in_the_mark_column_marks_the_row` |
 | A new query's rows start at the top | the results' `Scroll` lives in `Rows`, and new `Rows` start at `Scroll::TOP`; `a_new_query_resets_the_selection_to_the_top` |
@@ -10150,6 +10163,7 @@ process-global; its tests rely on nextest's one process per test.
 | What a text box shows: prefix, markers, text and cursor column | `LineView::new` | `render`, for the pattern box, the limit control and To |
 | Another whole text in a box that is there | `LineBox::replace` | `Driver::apply` (rows 31, 33, 35, 36, 41); `sheet::handle_key`, for the text To opened with, in a terminal |
 | A new box's first text | `LineBox::new`, and `selected` for To in a window | `Driver::new` (row 38); `LimitBox::new`; `Sheet::open` |
+| Which cells go back | `render::layout`, as `Areas::back` | `render::draw`; `Screen`, for a click's `Target` |
 | Whether the limit control is shown | `QueryView::issued_is` with the phase's box, asked through `limit_box` and `limit_box_mut` | `render` and its `layout` (through `App::limit_box`), `handle_key` |
 | Where a click moves the focus, and what the Download button does | `input::handle_click` | `Driver::apply`; `handle_key`, for Enter on the button |
 | Which control has focus | `StoredFocus::get` | `handle_key`; `render`, through `App::has_keys` |
@@ -10210,9 +10224,9 @@ process-global; its tests rely on nextest's one process per test.
 
 ### Tests
 
-Those that need no screen are in the core, in `app::tests` with its `download`,
+Those that need no screen are in the core, in `app::tests` with its `back`, `download`,
 `marks`, `past` and `texts`; those that do are in `src/tui/tests.rs`, the mouse's in
-`src/tui/tests/mouse.rs`, what the wheel leaves behind in
+`src/tui/tests/mouse.rs`, going back's in `src/tui/tests/back.rs`, what the wheel leaves behind in
 `src/tui/tests/wheel.rs`, the downloads' and the marks' in `download.rs` and
 `marks.rs` beside them, and the built program's in `tests/tui_pty.rs`. All but
 the last run on `#[tokio::test(start_paused = true)]` (current-thread, paused
@@ -10244,6 +10258,9 @@ test `Clock` shared by the cache and the driver.
   - `a_second_signal_ends_a_tui_that_is_blocked`, on a stopped terminal,
     and a second SIGHUP doesn't.
   - `a_tui_that_is_slow_to_end_leaves_the_keys_to_the_shell` (*The event loop*).
+  - `the_search_just_run_is_the_first_row`, `each_key_goes_to_the_screen_it_was_typed_on`,
+    `a_long_paste_behind_ctrl_o_opens_nothing` and `a_program_that_asks_has_the_terminal`
+    (*Back from an open bucket*).
 - One named test per transition row, as listed in the table; it runs
   its input in the phases its test names. A test that covers a row in
   several phases loops over them, bringing a harness to each phase
@@ -10546,10 +10563,12 @@ core*), here `app::…`, and its `stop`, the stop signals; what needs the termin
   the panes' heights, the
   deadline, the stale-size mark), with fields private to
   this module and read-only accessors. `Input`, with `Selected`, `Target`,
-  `Viewport` and `RowRef`, is what it is told, and its `Flow` what it answers.
+  `Viewport` and `RowRef`, is what it is told, and its `Flow` what it answers. `close` ends it, and
+  `AtStake` is what that loses.
 - `app::start`: `Start`, the screen before there is a bucket: its box, its sign-in
-  control, its list and its attempt to connect; `poll_input`, `next_input` and `apply`,
-  as a `Driver` has them, over an `Input` and a `Flow` of its own.
+  control, its list and its attempt to connect; `poll_input`, `next_input` and
+  `apply`, as a `Driver` has them, over an `Input` and a `Flow` of its own; and
+  `Kept`, what the next one is made of.
 - `app::status`: the deciders and wording of the status line, the
   results title and the history's entries, `status::age`, `current_hints`, and
   `Fit`, the app's measure of a line.
@@ -10570,7 +10589,8 @@ core*), here `app::…`, and its `stop`, the stop signals; what needs the termin
   `go_to_end` and read accessors), the line-editing keymap and the text
   box every box is, over a private `tui-input` `Input`.
 
-In `tui`, `tui` itself owning the terminal, the panic hook and the event loop:
+In `tui`, `tui` itself owning the terminal, the panic hook, the event loop and the round from
+screen to screen:
 
 - `tui::select`: `Selection`, `Notice`, `Run` and `runs`, and what
   `on_mouse` takes and returns, `PaneText`, `Button` and `Act`: the text
@@ -10628,6 +10648,7 @@ Elsewhere in the core:
   the `Recorder`.
 - `query_log`: `LogLine`, `Place`, `SignIn`, `newest`, `saved` with `Saved`, `path`, and
   the task that reads the log and writes to it.
+- `options`: `split_pattern`, and `pattern_text`, its inverse.
 - `connect`: `connect` and `checked`, which make a `Connected`; `Access`; and `Refusal`,
   why a bucket didn't open.
 - `stderr_capture` (crate level, since `main`'s hook, `setup_logging` and

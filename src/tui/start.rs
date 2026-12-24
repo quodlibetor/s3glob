@@ -22,7 +22,7 @@ use options::Options;
 use s3glob::app::driver::Held;
 use s3glob::app::scroll::Wheel;
 use s3glob::app::start::{
-    self, Action, Flow, SavedRef, Start, StartConfig, StartFocus, StartViewport, Target, Turn,
+    self, Action, Flow, SavedRef, Start, StartFocus, StartViewport, Target, Turn,
 };
 use s3glob::app::status;
 
@@ -156,11 +156,7 @@ pub(super) struct StartScreen {
 }
 
 impl StartScreen {
-    /// Must be called inside a tokio runtime. `size` is the terminal's.
-    pub(super) fn new(config: StartConfig, size: Size) -> Self {
-        Self::over(Start::new(config, StartViewport::default()), size)
-    }
-
+    /// `size` is the terminal's.
     pub(super) fn over(start: Start, size: Size) -> Self {
         let mut screen = StartScreen {
             start,

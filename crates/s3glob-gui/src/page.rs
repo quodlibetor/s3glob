@@ -476,6 +476,10 @@ fn route_of_press<P: Page>(page: &P, stroke: &Keystroke, os: OperatingSystem, cx
     if key.is_ctrl_c() {
         return Route::Nothing;
     }
+    // It goes back to the start screen, which a window doesn't do.
+    if key.is_ctrl_o() {
+        return Route::Nothing;
+    }
     match wants {
         Some(Wants::Composing) if key.code == KeyCode::Other => Route::Composing,
         Some(Wants::Composing | Wants::Typing) if page.types_in_box(&key) => Route::Typing,

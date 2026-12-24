@@ -2,7 +2,7 @@
 //! what a signal, a closed terminal and an input that ends leave behind.
 //! The bucket is here too, on a loopback port of its own: it answers the one
 //! request of a TUI that lists nothing, the bucket's check at startup, or
-//! holds one key.
+//! holds one key. The way back from it to the start screen is here as well.
 //!
 //! Each TUI has a cleared environment and a `HOME` of the test's, which is what
 //! keeps it off the person's own query log.
@@ -10,7 +10,7 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
@@ -38,6 +38,9 @@ const KEYBOARD_REPLY: &[u8] = b"\x1b[?0u\x1b[?62c";
 const KEYBOARD_QUERY: &str = "\x1b[?u\x1b[c";
 /// The last of what the TUI turns on.
 const CAPTURED: &str = "\x1b[?1006h";
+const CTRL_O: &[u8] = b"\x0f";
+/// What only the start screen has, where an open bucket has nothing alike.
+const ON_START: &str = "Sign in with";
 /// The mouse modes, the keyboard flags and the alternate screen, turned off.
 const UNDONE: [&str; 5] = [
     "\x1b[?1000l",
@@ -171,6 +174,16 @@ fn state_in(home: &Path) -> PathBuf {
     } else {
         ".local/state/s3glob"
     })
+}
+
+/// A query log that never answers: opening it waits for somebody who writes to it.
+fn with_silent_log(home: &Path) {
+    let state = state_in(home);
+    std::fs::create_dir_all(&state).unwrap();
+    let log = Command::new("mkfifo")
+        .arg(state.join("queries.jsonl"))
+        .status();
+    assert!(log.unwrap().success());
 }
 
 /// Have the query log of `home` hold `line`.
@@ -484,13 +497,7 @@ fn a_terminal_that_closes_ends_the_tui_without_a_panic() {
 #[test]
 fn a_tui_that_is_slow_to_end_leaves_the_keys_to_the_shell() {
     let home = TempDir::new().unwrap();
-    let state = state_in(home.path());
-    std::fs::create_dir_all(&state).unwrap();
-    // Opening it waits for somebody who writes to it.
-    let log = std::process::Command::new("mkfifo")
-        .arg(state.join("queries.jsonl"))
-        .status();
-    assert!(log.unwrap().success());
+    with_silent_log(home.path());
     with_bucket(|endpoint| {
         let mut terminal = Pty::open();
         let mut tui = Tui::at_home(&mut terminal, home.path(), endpoint, &["bucket"]);
@@ -507,6 +514,65 @@ fn a_tui_that_is_slow_to_end_leaves_the_keys_to_the_shell() {
         }
         assert!(left >= 3, "{left} of {typed} lines are left");
     });
+}
+
+/// Going back, here with a query log that never answers: what is typed with Ctrl-O
+/// goes nowhere, what is typed once the start screen is there goes to it whole, and
+/// a Ctrl-C a moment after Ctrl-O ends the TUI.
+#[test]
+fn each_key_goes_to_the_screen_it_was_typed_on() {
+    let home = TempDir::new().unwrap();
+    with_silent_log(home.path());
+    with_bucket(|endpoint| {
+        let mut terminal = Pty::open();
+        let mut tui = Tui::at_home(&mut terminal, home.path(), endpoint, &["bucket/a*"]);
+        tui.read_until(&mut terminal, "a-key");
+        tui.output.clear();
+        terminal.master.write_all(b"\x0fzz\r").unwrap();
+        tui.read_until(&mut terminal, ON_START);
+        tui.output.clear();
+        terminal.master.write_all(b"-ke?\r").unwrap();
+        tui.read_until(&mut terminal, ": a*-ke? · 1");
+        tui.output.clear();
+        terminal.master.write_all(CTRL_O).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        terminal.master.write_all(b"\x03").unwrap();
+        let status = tui.end(Some(&mut terminal), DEADLINE);
+        assert_eq!(status.code(), Some(0), "{:?}", tui.output);
+        assert!(!tui.output.contains(ON_START), "{:?}", tui.output);
+    });
+}
+
+/// Nor does more than crossterm reads at once, whose rest would come with the next
+/// key.
+#[test]
+fn a_long_paste_behind_ctrl_o_opens_nothing() {
+    let home = TempDir::new().unwrap();
+    with_silent_log(home.path());
+    let s3 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", s3.local_addr().unwrap());
+    let mut terminal = Pty::open();
+    let stdin = terminal.stdio();
+    let mut tui = Tui::spawn(&terminal, stdin, home.path(), &endpoint, &["bucket"]);
+    answer(next_connection(&s3));
+    tui.read_until(&mut terminal, KEYBOARD_QUERY);
+    terminal.master.write_all(KEYBOARD_REPLY).unwrap();
+    tui.read_until(&mut terminal, "Pattern");
+    // As much as a terminal holds, nearly.
+    let pasted = [CTRL_O, &b"other/a*\r".repeat(440)].concat();
+    terminal.master.write_all(&pasted).unwrap();
+    tui.read_until(&mut terminal, ON_START);
+    tui.output.clear();
+    terminal.master.write_all(b"k").unwrap();
+    // Right after "bucket/", in the box.
+    tui.read_until(&mut terminal, "\x1b[2;9Hk");
+    terminal.master.write_all(b"\x03").unwrap();
+    let status = tui.end(Some(&mut terminal), DEADLINE);
+    assert_eq!(status.code(), Some(0), "{:?}", tui.output);
+    assert!(!tui.output.contains("Connecting"), "{:?}", tui.output);
+    s3.set_nonblocking(true).unwrap();
+    let asked = s3.accept().map_err(|e| e.kind());
+    assert!(matches!(asked, Err(ErrorKind::WouldBlock)), "{asked:?}");
 }
 
 /// crossterm reads the ended input for ever there too, on the TUI's own
@@ -680,6 +746,82 @@ fn no_argument_opens_what_is_picked() {
     });
 }
 
+/// Each time the person goes back, the request that the search waits for is dropped,
+/// and the search is the list's first row, though it hadn't ended. A Ctrl-C right
+/// after a Ctrl-O still quits.
+#[test]
+fn the_search_just_run_is_the_first_row() {
+    /// The next request for a second page, which nothing answers. Every other one
+    /// is for `bucket`, and has an answer.
+    fn until_held(s3: &TcpListener) -> TcpStream {
+        loop {
+            let mut stream = next_connection(s3);
+            let request = read_request(&mut stream);
+            assert!(request.contains(" /bucket"), "{request}");
+            if request.contains("continuation-token=") {
+                return stream;
+            }
+            // The directories, then all that is in the one there is, page by page.
+            let listed = if request.contains("delimiter=") {
+                "<IsTruncated>false</IsTruncated>\
+                <CommonPrefixes><Prefix>p/x/</Prefix></CommonPrefixes>"
+            } else {
+                "<IsTruncated>true</IsTruncated><NextContinuationToken>more</NextContinuationToken>\
+                <Contents><Key>p/x/a</Key><Size>1</Size>\
+                <LastModified>2026-01-02T03:04:05.000Z</LastModified></Contents>"
+            };
+            let body = match request.starts_with("get") {
+                true => {
+                    format!("<ListBucketResult><KeyCount>1</KeyCount>{listed}</ListBucketResult>")
+                }
+                false => String::new(),
+            };
+            let length = body.len();
+            let head =
+                format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n");
+            stream.write_all((head + &body).as_bytes()).unwrap();
+        }
+    }
+    let is_dropped = |mut held: TcpStream| assert_eq!(held.read(&mut [0]).unwrap(), 0);
+
+    let home = TempDir::new().unwrap();
+    let older = r#"{"at":"2026-01-02T03:04:05Z","bucket":"older","glob":"x*","matches":9,"end":"complete","sign_in":"usual"}"#;
+    write_log(home.path(), older);
+    let s3 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", s3.local_addr().unwrap());
+    let mut terminal = Pty::open();
+    // A recursive listing says what each page has.
+    let args = ["--max-retries=0", "bucket/p/**"];
+    let stdin = terminal.stdio();
+    let mut tui = Tui::spawn(&terminal, stdin, home.path(), &endpoint, &args);
+    answer(next_connection(&s3));
+    tui.read_until(&mut terminal, KEYBOARD_QUERY);
+    terminal.master.write_all(KEYBOARD_REPLY).unwrap();
+    // The first row, then what the box has, then the first row again.
+    for opens in [b"\x1b[B\r".as_slice(), b"\r", b"\x1b[B\r"] {
+        let held = until_held(&s3);
+        tui.read_until(&mut terminal, "p/x/a");
+        tui.output.clear();
+        terminal.master.write_all(CTRL_O).unwrap();
+        tui.read_until(&mut terminal, ON_START);
+        is_dropped(held);
+        // It says how a search ended once it has read the list.
+        tui.read_until(&mut terminal, "incomplete");
+        assert!(!tui.output.contains(CAPTURED), "{:?}", tui.output);
+        tui.output.clear();
+        terminal.master.write_all(opens).unwrap();
+    }
+    let held = until_held(&s3);
+    tui.read_until(&mut terminal, "p/x/a");
+    terminal.master.write_all(b"\x0f\x03").unwrap();
+    let status = tui.end(Some(&mut terminal), DEADLINE);
+    assert_eq!(status.code(), Some(0), "{:?}", tui.output);
+    is_dropped(held);
+    let logged = std::fs::read_to_string(state_in(home.path()).join("queries.jsonl")).unwrap();
+    let cancelled = logged.matches(r#""end":"cancelled""#).count();
+    assert_eq!(cancelled, 4, "{logged}");
+}
+
 /// A signal ends an attempt on the start screen that nothing answers, and one
 /// that has given the terminal to a program, which is then not restored again.
 #[test]
@@ -729,20 +871,27 @@ echo '{"Version": 1, "AccessKeyId": "A", "SecretAccessKey": "s"}'
         tui.read_until(&mut terminal, KEYBOARD_QUERY);
         terminal.master.write_all(KEYBOARD_REPLY).unwrap();
         tui.read_until(&mut terminal, "try again");
-        terminal.master.write_all(b"\r").unwrap();
-        tui.read_until(&mut terminal, "Code: ");
-        assert_eq!(settings(&tcgetattr(&terminal.slave).unwrap()), shell);
-        terminal.master.write_all(b"123").unwrap();
-        thread::sleep(Duration::from_millis(100));
-        // The last line is for nobody: it would go to the Download button.
-        terminal.master.write_all(b"456\n789\n\t\n").unwrap();
-        tui.output.clear();
-        tui.read_until(&mut terminal, KEYBOARD_QUERY);
-        terminal.master.write_all(KEYBOARD_REPLY).unwrap();
-        tui.read_until(&mut terminal, "a-key");
-        let codes = std::fs::read_to_string(home.path().join("codes")).unwrap();
-        assert_eq!(codes, "123456-789\n");
-        assert!(!tui.output.contains("type: new glob"), "{:?}", tui.output);
+        for opened in 1..=2 {
+            terminal.master.write_all(b"\r").unwrap();
+            tui.read_until(&mut terminal, "Code: ");
+            assert_eq!(settings(&tcgetattr(&terminal.slave).unwrap()), shell);
+            terminal.master.write_all(b"123").unwrap();
+            thread::sleep(Duration::from_millis(100));
+            // The last line is for nobody: it would go to the Download button.
+            terminal.master.write_all(b"456\n789\n\t\n").unwrap();
+            tui.output.clear();
+            tui.read_until(&mut terminal, KEYBOARD_QUERY);
+            terminal.master.write_all(KEYBOARD_REPLY).unwrap();
+            tui.read_until(&mut terminal, "a-key");
+            let codes = std::fs::read_to_string(home.path().join("codes")).unwrap();
+            assert_eq!(codes, "123456-789\n".repeat(opened));
+            assert!(!tui.output.contains("type: new glob"), "{:?}", tui.output);
+            // Again from the screen that the bucket is left for.
+            if opened == 1 {
+                terminal.master.write_all(CTRL_O).unwrap();
+                tui.read_until(&mut terminal, ON_START);
+            }
+        }
         // The line that both screens end with is drawn on the second too.
         let foot = format!("└{}┘", "─".repeat(78));
         assert!(tui.output.contains(&foot), "{:?}", tui.output);

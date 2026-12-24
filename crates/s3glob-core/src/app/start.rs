@@ -55,6 +55,62 @@ pub struct StartConfig {
     pub first: Option<String>,
 }
 
+/// What the program was given for its start screens.
+#[derive(Clone)]
+struct Given {
+    /// As the flags and variables have them. A bucket's own have the fields'
+    /// settings over them.
+    opts: GlobalOpts,
+    retrier: Retrier,
+    log: Option<PathBuf>,
+    keymap: Keymap,
+}
+
+/// What a start screen is made again from, once its bucket is left
+/// ([`Start::again`]). It is never made of a bucket's own options or settings: an
+/// endpoint that a row brought would look like the person's own.
+pub struct Kept {
+    given: Given,
+    access: Access,
+    chosen: Access,
+    /// Whole, so that a store which was offered is still no more than that, and
+    /// one that was agreed to still is.
+    fields: Fields,
+}
+
+impl Kept {
+    /// Of a bucket that was opened with no start screen, as the program was
+    /// started.
+    pub fn of(config: StartConfig) -> Self {
+        let StartConfig {
+            opts,
+            retrier,
+            log,
+            keymap,
+            // It is open.
+            first: _,
+        } = config;
+        let access = Access::of(&opts);
+        Kept {
+            fields: Fields::of(&opts),
+            chosen: access.clone(),
+            access,
+            given: Given {
+                opts,
+                retrier,
+                log,
+                keymap,
+            },
+        }
+    }
+}
+
+/// A bucket that answered, and what the screen after it is made of.
+pub struct Opened {
+    pub connected: Connected,
+    pub kept: Kept,
+}
+
 /// How much of the list an app shows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StartViewport {
@@ -201,7 +257,7 @@ pub enum Flow {
     /// [`Start::is_connecting`], the app neither reads nor draws.
     LendTerminal,
     /// The bucket answered: the screen is done.
-    Open(Box<Connected>),
+    Open(Box<Opened>),
     /// End with this error: a program that was given up still has the terminal.
     Fail(String),
     Quit,
@@ -538,9 +594,7 @@ pub(crate) enum Searches<'a> {
 
 /// The start screen.
 pub struct Start {
-    keymap: Keymap,
-    /// Whether the options allow no credentials at all.
-    unsigned_only: bool,
+    given: Given,
     text: LineBox,
     /// What the control shows.
     access: Access,
@@ -570,14 +624,37 @@ pub struct Start {
 
 impl Start {
     /// Must be called inside a tokio runtime.
-    pub fn new(config: StartConfig, viewport: StartViewport) -> Self {
-        let StartConfig {
+    pub fn new(mut config: StartConfig, viewport: StartViewport) -> Self {
+        let first = config.first.take();
+        let mut start = Self::reading(Kept::of(config), viewport);
+        if let Some(first) = first {
+            start.open_first(first);
+        }
+        start
+    }
+
+    /// The screen after an open bucket, with `text` in its box and the sign-in and
+    /// the options that the bucket was opened with. The bucket has been closed
+    /// (`Driver::close`), so that the list has its last search. Must be called
+    /// inside a tokio runtime.
+    pub fn again(kept: Kept, text: String, viewport: StartViewport) -> Self {
+        Self::reading(kept, viewport).with_text(text)
+    }
+
+    /// With `text` in the box, which has the keys, and the cursor at its end.
+    pub(crate) fn with_text(mut self, text: String) -> Self {
+        self.text = LineBox::new(text);
+        self
+    }
+
+    /// One that begins to read the query log and the profiles.
+    fn reading(kept: Kept, viewport: StartViewport) -> Self {
+        let Given {
             opts,
             retrier,
             log,
-            keymap,
-            first,
-        } = config;
+            keymap: _,
+        } = kept.given.clone();
         let tasks = Tasks::new();
         let saved = log.clone().map(|log| query_log::read_saved(log, &tasks.0));
         let (read, profiles) = oneshot::channel();
@@ -586,9 +663,8 @@ impl Start {
             let _ = read.send(connect::profile_names().await);
         };
         let _task = spawn_until_cancelled(tasks.0.root_token(), Lost::Query, names);
-        let asks = opts.clone();
         let connect = move |wanted, gate: HelperGate| -> Attempt {
-            let (opts, log, retrier) = (asks.clone(), log.clone(), retrier.clone());
+            let (opts, log, retrier) = (opts.clone(), log.clone(), retrier.clone());
             Box::pin(connect::checked(opts, wanted, log, retrier, gate.pass()))
         };
         let sources = Sources {
@@ -597,15 +673,10 @@ impl Start {
             usual_profile: connect::usual_profile(),
             connect: Box::new(connect),
         };
-        let start = Self::over(sources, &opts, keymap, viewport);
-        let mut start = Start {
+        Start {
             _readings: Some(tasks),
-            ..start
-        };
-        if let Some(first) = first {
-            start.open_first(first);
+            ..Self::over(sources, kept, viewport)
         }
-        start
     }
 
     /// Open `text` as if it had been typed and entered. Must be called inside a
@@ -615,23 +686,22 @@ impl Start {
         self.open();
     }
 
-    pub(crate) fn over(
-        sources: Sources,
-        opts: &GlobalOpts,
-        keymap: Keymap,
-        viewport: StartViewport,
-    ) -> Self {
-        let access = Access::of(opts);
+    pub(crate) fn over(sources: Sources, kept: Kept, viewport: StartViewport) -> Self {
+        let Kept {
+            given,
+            access,
+            chosen,
+            fields,
+        } = kept;
         let mut tick = tokio::time::interval_at(Instant::now() + TICK, TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         Start {
-            keymap,
-            unsigned_only: opts.no_sign_request,
+            given,
             text: LineBox::default(),
-            chosen: access.clone(),
+            chosen,
             access,
             profiles: Vec::new(),
-            fields: Fields::of(opts),
+            fields,
             shown: false,
             focus: StartFocus::Box,
             saved: None,
@@ -678,7 +748,12 @@ impl Start {
 
     /// Whether the control has more than one choice.
     pub fn sign_in_changes(&self) -> bool {
-        !self.unsigned_only
+        !self.unsigned_only()
+    }
+
+    /// Whether the options allow no credentials at all.
+    fn unsigned_only(&self) -> bool {
+        self.given.opts.no_sign_request
     }
 
     pub fn focus(&self) -> StartFocus {
@@ -698,7 +773,7 @@ impl Start {
     /// Whether `key` types its character into the box that has the keys, so that
     /// an app may let its platform compose it: the one decider.
     pub fn types_in_box(&self, key: &Key) -> bool {
-        let types = matches!(request(key, self.keymap), Some(Edit::Insert(_)));
+        let types = matches!(request(key, self.given.keymap), Some(Edit::Insert(_)));
         types && self.box_with_keys().is_some()
     }
 
@@ -728,7 +803,7 @@ impl Start {
 
     /// Whether the app is in a terminal, which a helper can ask in.
     pub(crate) fn has_terminal(&self) -> bool {
-        self.keymap == Keymap::Terminal
+        self.given.keymap == Keymap::Terminal
     }
 
     /// Whether earlier searches are kept, and so whether there is a list.
@@ -812,7 +887,7 @@ impl Start {
                     self.usual_profile(),
                     &self.profiles,
                     &self.access,
-                    self.unsigned_only,
+                    self.unsigned_only(),
                 );
                 let all = all.into_iter().map(Chosen::SignIn).collect();
                 (all, Chosen::SignIn(self.access.clone()))
@@ -986,7 +1061,7 @@ impl Start {
             fields: &mut self.fields,
             shown: self.shown,
         };
-        let outcome = handle_key(&mut self.focus, board, self.keymap, key);
+        let outcome = handle_key(&mut self.focus, board, self.given.keymap, key);
         self.on_outcome(outcome)
     }
 
@@ -1148,7 +1223,7 @@ impl Start {
         // One that doesn't say must not get what an earlier row put there.
         let access = row.access.clone().unwrap_or_else(|| self.chosen.clone());
         self.text.replace(text);
-        self.access = if self.unsigned_only {
+        self.access = if self.unsigned_only() {
             Access::Unsigned
         } else {
             access
@@ -1241,7 +1316,17 @@ impl Start {
             return Flow::Continue;
         }
         match answered {
-            Ok(connected) => Flow::Open(Box::new(connected)),
+            Ok(connected) => {
+                // This screen is done, and has no more use for its own.
+                let fields = std::mem::replace(&mut self.fields, Fields::of(&self.given.opts));
+                let kept = Kept {
+                    given: self.given.clone(),
+                    access: self.access.clone(),
+                    chosen: self.chosen.clone(),
+                    fields,
+                };
+                Flow::Open(Box::new(Opened { connected, kept }))
+            }
             Err(refusal) => {
                 if self.has_terminal() && refusal.helper_still_runs() {
                     return Flow::Fail(super::status::refusal_line(

@@ -2,7 +2,7 @@
 //! the driver change it.
 
 use super::downloads::DownloadOf;
-use super::driver::{HistoryItem, QueryView, Question};
+use super::driver::{HistoryItem, QueryView};
 use super::input::{StoredFocus, answers};
 use super::key::Key;
 use super::limit::LimitBox;
@@ -199,10 +199,8 @@ impl App {
             Some(BoxId::Limit) | None => false,
         };
         // It answers the question, and types nothing.
-        let answers = match self.view.asked() {
-            Some(Question::Quit(by)) => answers(by, key).is_some(),
-            Some(Question::ClearMarks) | None => false,
-        };
+        let asked = self.view.asked();
+        let answers = asked.is_some_and(|question| answers(question, key).is_some());
         let types = matches!(request(key, self.keymap), Some(Edit::Insert(_)));
         takes_text && types && !answers
     }

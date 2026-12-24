@@ -45,7 +45,7 @@ async fn past_queries_show_below_this_runs_and_run_again() {
     first.search("foo/*").await;
     first.search("bar/*").await;
     first.search("none/*").await;
-    first.driver_mut().stop_downloads().await;
+    first.driver_mut().close().await;
     drop(first);
 
     for kind in PHASES {
@@ -112,7 +112,7 @@ async fn past_queries_show_below_this_runs_and_run_again() {
         assert_eq!(h.history()[0], ("bar/*", RunState::Complete));
         assert_eq!(h.row_keys(), ["bar/x"]);
         // Put the log back as the first app left it.
-        h.driver_mut().stop_downloads().await;
+        h.driver_mut().close().await;
         let kept = lines(&log)[..2].join("\n");
         std::fs::write(&log, kept).unwrap();
     }
@@ -130,8 +130,8 @@ async fn ending_logs_the_query_still_listing() {
     h.issue("p/**").await;
     h.step_until(|h| h.row_keys().len() == PARK_AT).await;
     assert_eq!(phase(&h), "Running");
-    let first = h.driver_mut().stop_downloads();
-    let second = h.driver_mut().stop_downloads();
+    let first = h.driver_mut().close();
+    let second = h.driver_mut().close();
     second.await;
     let written = lines(&log);
     assert_eq!(written.len(), 1, "{written:?}");
@@ -172,12 +172,12 @@ async fn a_log_that_hangs_delays_nothing() {
     assert_eq!(h.row_keys(), ["foo/a", "foo/b", "foo/c"]);
     assert!(h.driver.reads_log());
     let start = Instant::now();
-    h.driver_mut().stop_downloads().await;
+    h.driver_mut().close().await;
     assert!(start.elapsed() >= LOG_WAIT);
     assert!(start.elapsed() < STOP_WAIT, "{:?}", start.elapsed());
 
     drop(fifo);
-    h.driver_mut().stop_downloads().await;
+    h.driver_mut().close().await;
     let written = lines(&log);
     assert_eq!(written.len(), 1, "{written:?}");
     assert!(written[0].contains(r#""glob":"foo/*""#), "{written:?}");

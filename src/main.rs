@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use humansize::{FormatSizeOptions, SizeFormatter};
 use num_format::{Locale, ToFormattedString};
 use s3glob::app::line_edit::Keymap;
-use s3glob::app::start::StartConfig;
+use s3glob::app::start::{Kept, StartConfig};
 use s3glob::columns::{MatchColumns, decimal_format, match_columns};
 use s3glob::connect::{connect, connect_bucket, new_retrier};
 use s3glob::glob_matcher::{
@@ -499,20 +499,22 @@ async fn run_tui(
     let log = s3glob::query_log::path(&opts.global);
     let clock: std::sync::Arc<dyn session::Clock> = std::sync::Arc::new(session::WallClock);
     let opts = opts.global.clone();
+    let start = StartConfig {
+        // The terminal prints why an argument can't be opened.
+        first: None,
+        opts: opts.clone(),
+        retrier: retrier.clone(),
+        log: log.clone(),
+        keymap: Keymap::Terminal,
+    };
     let opens = match arg {
         Some(arg) => {
             let connected = connect(opts, arg, log, retrier).await?;
             let clock = std::sync::Arc::clone(&clock);
-            tui::Opens::Bucket(connected.into_config(clock, Keymap::Terminal))
+            let config = connected.into_config(clock, Keymap::Terminal);
+            tui::Opens::Bucket(Box::new((config, Kept::of(start))))
         }
-        None => tui::Opens::Start(StartConfig {
-            // The terminal prints why an argument can't be opened.
-            first: None,
-            opts,
-            retrier: retrier.clone(),
-            log,
-            keymap: Keymap::Terminal,
-        }),
+        None => tui::Opens::Start(start),
     };
     tui::run(opens, tui::ClipboardEnv::read(), clock).await
 }

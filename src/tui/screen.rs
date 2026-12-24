@@ -17,7 +17,7 @@ use tui_panel_select::ClipboardMode;
 
 use super::clipboard;
 use super::keys;
-use super::render::{self, Shown, TextSelection};
+use super::render::{self, Control, Shown, TextSelection};
 use super::select::{Act, Button, PaneText, Selection};
 use super::stop::Stop;
 use crate::listing::PageSource;
@@ -51,6 +51,8 @@ pub(crate) enum Flow {
         text: String,
         mode: ClipboardMode,
     },
+    /// Leave the bucket for the start screen, with this in its box.
+    Back(String),
     Quit,
 }
 
@@ -93,9 +95,9 @@ impl<S: PageSource> Screen<S> {
         render::draw(frame, self.app(), text, now);
     }
 
-    /// As [`Driver::stop_downloads`].
-    pub(crate) fn stop_downloads(&mut self) -> impl Future<Output = ()> + use<S> {
-        self.driver.stop_downloads()
+    /// As [`Driver::close`].
+    pub(crate) fn close(&mut self) -> impl Future<Output = ()> + Send + use<S> {
+        self.driver.close()
     }
 
     /// Wait for the next input. A stop comes first: it must not wait behind
@@ -135,6 +137,7 @@ impl<S: PageSource> Screen<S> {
     fn send(&mut self, input: driver::Input) -> Flow {
         match self.driver.apply(input) {
             driver::Flow::Continue => Flow::Continue,
+            driver::Flow::Back(text) => Flow::Back(text),
             driver::Flow::Quit => Flow::Quit,
             // None of a terminal's keys gives it.
             driver::Flow::Copy(text) => Flow::Copy {
@@ -199,11 +202,14 @@ impl<S: PageSource> Screen<S> {
         let limit = LimitShown::of(self.app().limit_box());
         // A control that takes no drag acts on the press.
         let (pane, control) = match areas(self.size, limit).control_at(at) {
-            Some(Focus::Results) => (Some(Pane::Results), None),
-            Some(Focus::History) => (Some(Pane::History), None),
-            Some(Focus::Pattern) => (None, Some(Target::Pattern)),
-            Some(Focus::Limit) => (None, Some(Target::Limit)),
-            Some(Focus::Download) => (None, Some(Target::Download)),
+            Some(Control::Focus(focus)) => match focus {
+                Focus::Results => (Some(Pane::Results), None),
+                Focus::History => (Some(Pane::History), None),
+                Focus::Pattern => (None, Some(Target::Pattern)),
+                Focus::Limit => (None, Some(Target::Limit)),
+                Focus::Download => (None, Some(Target::Download)),
+            },
+            Some(Control::Back) => (None, Some(Target::Back)),
             None => (None, None),
         };
         match kind {

@@ -7,10 +7,10 @@ use clap::Parser as _;
 use tokio::sync::{mpsc, oneshot};
 
 use super::super::line_edit::Keymap;
-use super::super::start::{HelperGate, Input, Sources, Start, StartViewport};
+use super::super::start::{HelperGate, Input, Kept, Sources, Start, StartConfig, StartViewport};
 #[cfg(test)]
 use crate::connect::Access;
-use crate::connect::{BadEndpoint, Connected, Refusal, Wanted};
+use crate::connect::{BadEndpoint, Connected, Refusal, Wanted, new_retrier};
 use crate::credential_process::HelperFailed;
 use crate::download::fake::FakeS3;
 use crate::listing::BucketIdentity;
@@ -64,6 +64,29 @@ pub fn start_with_flags(
     viewport: StartViewport,
 ) -> (Start, StartProbe) {
     let opts = GuiOpts::parse_from(["s3glob-gui"].iter().chain(flags)).global;
+    let kept = Kept::of(StartConfig {
+        retrier: new_retrier(&opts).unwrap(),
+        opts,
+        log: None,
+        keymap,
+        first: None,
+    });
+    over(kept, history, viewport)
+}
+
+/// The screen after an open bucket, `Start::again`, whose readings the test
+/// answers too.
+pub fn start_again(
+    kept: Kept,
+    text: String,
+    history: bool,
+    viewport: StartViewport,
+) -> (Start, StartProbe) {
+    let (start, probe) = over(kept, history, viewport);
+    (start.with_text(text), probe)
+}
+
+fn over(kept: Kept, history: bool, viewport: StartViewport) -> (Start, StartProbe) {
     let (log, saved) = oneshot::channel();
     let (names, profiles) = oneshot::channel();
     let (begun, attempts) = mpsc::unbounded_channel();
@@ -87,8 +110,7 @@ pub fn start_with_flags(
         saved: history.then_some(log),
         profiles: Some(names),
     };
-    let start = Start::over(sources, &opts, keymap, viewport);
-    (start, probe)
+    (Start::over(sources, kept, viewport), probe)
 }
 
 /// One that opens `argument`, with no history.

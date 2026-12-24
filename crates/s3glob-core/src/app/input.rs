@@ -6,7 +6,7 @@
 use std::num::NonZeroUsize;
 
 use super::downloads::EntryDownload;
-use super::driver::QuitBy;
+use super::driver::{Question, QuitBy};
 use super::key::{Key, KeyCode, Modifiers};
 use super::limit::LimitBox;
 use super::line_edit::{Applied, Keymap, LineBox};
@@ -132,6 +132,8 @@ pub(crate) enum KeyOutcome {
     Mark(Marking),
     /// Esc in the results: `QueryView::esc_does` says what it takes away.
     Back,
+    /// Ctrl-O: go back to the start screen.
+    Leave,
     /// Enter on the history's Marked entry: show the marked files in the
     /// results.
     ShowMarked,
@@ -174,6 +176,7 @@ impl KeyOutcome {
             // Whoever gives this has the row on screen, as a click does.
             | KeyOutcome::Mark(Marking::Toggle)
             | KeyOutcome::Back
+            | KeyOutcome::Leave
             // Whoever gives these two has the Marked entry on screen:
             // `HistoryAt::Marked` says so.
             | KeyOutcome::ShowMarked
@@ -234,7 +237,8 @@ impl Panes {
 /// Apply `key` to the focus and the pattern (ARCHITECTURE.md § TUI § Focus
 /// and keys has the table).
 ///
-/// Ctrl-C quits from anywhere. `q` quits only while focus is outside the
+/// Ctrl-C quits from anywhere, and [`goes_back`] has the key that goes back to
+/// the start screen from anywhere. `q` quits only while focus is outside the
 /// pattern box: in it, `q` is part of a glob. On the Download button `q` is
 /// the only command that is a printable character, so a glob can be typed
 /// there. Shift-Tab moves to the previous control everywhere; Tab to the
@@ -276,6 +280,9 @@ fn key_outcome(
 ) -> KeyOutcome {
     if key.is_ctrl_c() {
         return KeyOutcome::Quit(Quit::Now);
+    }
+    if goes_back(key, keymap) {
+        return KeyOutcome::Leave;
     }
     let Panes {
         results_at,
@@ -417,6 +424,16 @@ fn key_outcome(
     KeyOutcome::Nothing
 }
 
+/// Whether `key` goes back to the start screen, from every control. In the open
+/// sheet, which Esc closes first, no key does. A Mac's menu has a key for it, so
+/// with those keys this is none.
+fn goes_back(key: Key, keymap: Keymap) -> bool {
+    match keymap {
+        Keymap::Terminal | Keymap::Linux | Keymap::Windows => key.is_ctrl_o(),
+        Keymap::Mac => false,
+    }
+}
+
 /// Apply `key` to the open download sheet, and close it when the key does
 /// that. Its opener kept the focus, so closing alone gives it back.
 pub(crate) fn handle_sheet_key(
@@ -460,24 +477,33 @@ pub(super) fn selection_move(code: KeyCode) -> Option<Move> {
     }
 }
 
-/// What a key says to the question before quitting.
+/// What a key says to a question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Answer {
     Quit,
+    GoBack,
     Stay,
 }
 
-/// What `key` answers to the question that `by` asked, if it is an answer
-/// wherever the focus is. `q` is one only where it is a command. As text, `n`
-/// would become part of the glob, and the search that this starts ends a
-/// download's later matches; Esc would close an open sheet.
-pub(super) fn answers(by: QuitBy, key: &Key) -> Option<Answer> {
-    let plain = key.modifiers.at_most_shift();
-    match (by, key.code) {
-        (_, KeyCode::Esc) => Some(Answer::Stay),
-        (_, KeyCode::Char('n' | 'N')) if plain => Some(Answer::Stay),
+/// What `key` answers to `question`, if it is an answer wherever the focus is.
+/// `q` is one only where it is a command, and Esc clears the marks only in the
+/// results. As text, `n` would become part of the glob, and the search that this
+/// starts ends a download's later matches; Esc would close an open sheet.
+///
+/// Ctrl-O doesn't answer the question that it asked: a terminal can't tell that
+/// it is held.
+pub(super) fn answers(question: Question, key: &Key) -> Option<Answer> {
+    let yes = match question {
+        Question::ClearMarks => return None,
+        Question::Quit(QuitBy::Key) => None,
         // `q` can't be typed in a text box, where the window can be closed.
-        (QuitBy::Window, KeyCode::Char('y' | 'Y')) if plain => Some(Answer::Quit),
+        Question::Quit(QuitBy::Window) => Some(Answer::Quit),
+        Question::Leave => Some(Answer::GoBack),
+    };
+    match key.code {
+        KeyCode::Esc => Some(Answer::Stay),
+        KeyCode::Char('n' | 'N') if key.modifiers.at_most_shift() => Some(Answer::Stay),
+        KeyCode::Char('y' | 'Y') if key.modifiers.at_most_shift() => yes,
         _ => None,
     }
 }
@@ -581,6 +607,7 @@ macro_rules! key_classes {
 
 key_classes!(
     CtrlC,
+    CtrlO,
     Tab,
     BackTab,
     Right,
@@ -630,6 +657,7 @@ impl KeyClass {
         let ctrl = |code| Key::new(code, Modifiers::CTRL);
         match self {
             KeyClass::CtrlC => ctrl(KeyCode::Char('c')),
+            KeyClass::CtrlO => ctrl(KeyCode::Char('o')),
             KeyClass::ShiftChar => Key::new(KeyCode::Char('X'), Modifiers::SHIFT),
             KeyClass::CtrlChar => ctrl(KeyCode::Char('x')),
             KeyClass::AltChar => Key::new(KeyCode::Char('x'), Modifiers::ALT),

@@ -123,7 +123,7 @@ impl StartScreen {
         match flow {
             Flow::Continue => {}
             Flow::Copy(text) => clipboard::write(text, cx),
-            Flow::Open(connected) => (self.open)(*connected, window, cx),
+            Flow::Open(opened) => (self.open)(opened.connected, window, cx),
             // At once: there is nothing to wait for.
             Flow::Quit => self.host.exit(Exit::Quit, cx),
             Flow::LendTerminal | Flow::Fail(_) => {

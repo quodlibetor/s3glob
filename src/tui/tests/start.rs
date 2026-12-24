@@ -16,6 +16,7 @@ use s3glob::app::driver::DOUBLE_CLICK;
 use s3glob::app::line_edit::Keymap;
 use s3glob::app::start::{self, Action, Field, Flow, StartBox, StartFocus, StartViewport};
 use s3glob::app::testing::{start as begin, start_with_flags, wrong_region};
+use s3glob::bucket::Bucket;
 use s3glob::options::GuiOpts;
 use s3glob::session::WallClock;
 
@@ -198,9 +199,31 @@ async fn nothing_that_starts_lies_under_the_button() {
         let button = Rect::new(open.start, 0, open.end - open.start, 3);
         for limit in [LimitShown::No, LimitShown::Yes] {
             let next = render::layout(Rect::from((Position::ORIGIN, size)), limit);
+            assert!(!next.back.intersects(button), "{width} {limit:?}");
             assert!(!next.download.intersects(button), "{width} {limit:?}");
             let covered = next.pattern.union(next.limit);
             assert_eq!(covered.intersection(button), button, "{width} {limit:?}");
+        }
+    }
+}
+
+/// Nor is the second click of two on Back on anything of the start screen's.
+#[tokio::test(start_paused = true)]
+async fn nothing_that_starts_lies_under_back() {
+    let (mut screen, mut probe) = screen(80, 24).await;
+    for height in 10..=40 {
+        for width in [52, 80, 100, 200] {
+            let size = Size::new(width, height);
+            screen.resized(size);
+            let whole = Rect::from((Position::ORIGIN, size));
+            let back = render::layout(whole, LimitShown::No).back;
+            assert_eq!(back.height, 1);
+            for at in back.positions() {
+                mouse(&mut screen, LEFT_DOWN, at.x, at.y);
+                mouse(&mut screen, LEFT_UP, at.x, at.y);
+                assert!(probe.attempted().is_none(), "{size} {at}");
+                assert_eq!(screen.state().focus(), StartFocus::Box, "{size} {at}");
+            }
         }
     }
 }
@@ -547,10 +570,29 @@ async fn what_has_the_keys_is_drawn_on_a_low_terminal() {
     }
 }
 
+/// The bucket `text` that an app with these flags has opened.
+pub(super) async fn opened(flags: &[&str], text: &str) -> Driver<Bucket> {
+    let viewport = StartViewport::default();
+    let (mut start, mut probe) = start_with_flags(flags, false, Keymap::Terminal, viewport);
+    for code in text.chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
+        let (key, held) = (Key::new(code, Modifiers::NONE), driver::Held::No);
+        start.apply(start::Input::Key { key, held });
+    }
+    let opts = GuiOpts::parse_from(["s3glob-gui"]).global;
+    probe.attempted().unwrap().answer(opts);
+    let answered = start.next_input().await;
+    let Flow::Open(opened) = start.apply(answered) else {
+        panic!("it opens");
+    };
+    let clock = Arc::new(WallClock);
+    let config = opened.connected.into_config(clock, Keymap::Terminal);
+    Driver::new(config, driver::Viewport::default())
+}
+
 /// An open bucket's name has what it was opened with after it, inside its frame.
 #[tokio::test(start_paused = true)]
 async fn an_open_bucket_says_its_settings() {
-    let size = Size::new(80, 24);
+    let size = Size::new(100, 24);
     let flags = ["--region=garage", "--force-path-style", "--delimiter=\t"];
     for (flags, frame) in [
         (&[][..], "┌ s3://bkt ───"),
@@ -559,26 +601,16 @@ async fn an_open_bucket_says_its_settings() {
             "┌ s3://bkt · region garage · bucket in the path · delimiter “\u{FFFD}” ───",
         ),
     ] {
-        let viewport = StartViewport::default();
-        let (mut start, mut probe) = start_with_flags(flags, false, Keymap::Terminal, viewport);
-        for code in "bkt".chars().map(KeyCode::Char).chain([KeyCode::Enter]) {
-            let (key, held) = (Key::new(code, Modifiers::NONE), driver::Held::No);
-            start.apply(start::Input::Key { key, held });
-        }
-        let opts = GuiOpts::parse_from(["s3glob-gui"]).global;
-        probe.attempted().unwrap().answer(opts);
-        let answered = start.next_input().await;
-        let Flow::Open(connected) = start.apply(answered) else {
-            panic!("it opens");
-        };
-        let config = connected.into_config(Arc::new(WallClock), Keymap::Terminal);
-        let driver = Driver::new(config, driver::Viewport::default());
+        let driver = opened(flags, "bkt").await;
         let mut terminal = Terminal::new(TestBackend::new(size.width, size.height)).unwrap();
         let (app, text) = (driver.app(), TextSelection::default());
         terminal
             .draw(|frame| draw(frame, app, text, at(0)))
             .unwrap();
         let line = row(terminal.backend().buffer(), size.height - 4);
-        assert!(line.starts_with(frame) && line.ends_with("─┐"), "{line}");
+        assert!(
+            line.starts_with(frame) && line.ends_with("─ ◂ Back: Ctrl-O ┐"),
+            "{line}"
+        );
     }
 }

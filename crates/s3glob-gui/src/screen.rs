@@ -166,7 +166,7 @@ impl<S: PageSource + 'static> Screen<S> {
         let at_quit = cx.on_app_quit(|this, _| {
             // Here and not in the future, which gpui drops after 200 ms. No
             // platform bounds the hook itself in less than `STOP_WAIT`.
-            let stopped = this.driver.stop_downloads();
+            let stopped = this.driver.close();
             this.host.runtime.block_on(stopped);
             std::future::ready(())
         });
@@ -202,6 +202,9 @@ impl<S: PageSource + 'static> Screen<S> {
             Flow::Continue => {}
             Flow::Copy(text) => clipboard::write(text, cx),
             Flow::Quit => self.end(Exit::Quit, window, cx),
+            Flow::Back(_) => {
+                debug_assert!(false, "no control goes back, and `page` keeps the key");
+            }
         }
     }
 
@@ -234,7 +237,7 @@ impl<S: PageSource + 'static> Screen<S> {
         if self.ending.is_some() {
             return;
         }
-        let stopped = Entered::new(self.host.runtime.clone(), self.driver.stop_downloads());
+        let stopped = Entered::new(self.host.runtime.clone(), self.driver.close());
         let host = self.host.clone();
         self.ending = Some(cx.spawn_in(window, async move |_, cx| {
             stopped.await;

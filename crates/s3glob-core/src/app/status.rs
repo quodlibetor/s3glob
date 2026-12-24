@@ -14,7 +14,7 @@ use std::time::Duration;
 use humansize::{DECIMAL, FixedAt, SizeFormatter};
 
 use super::downloads::{self, DownloadEnd, DownloadOutcome, EntryDownload, News, SetOf};
-use super::driver::{Matched, Outcome, PhaseView, Question, QuitBy, RowsState};
+use super::driver::{AtStake, Matched, Outcome, PhaseView, Question, QuitBy, RowsState};
 use super::input::{self, HasMarks, LiveDownload, ResultsShow};
 use super::limit::{LimitBox, NotALimit};
 use super::marks::MarkRefusal;
@@ -106,6 +106,8 @@ pub(crate) enum QueryState {
     ClearAsked {
         marks: usize,
     },
+    /// The person was to go back to the start screen, which loses this.
+    LeaveAsked(AtStake),
     /// The history has focus, on an entry with a download.
     Download(EntryDownload),
     /// The pattern is empty.
@@ -167,6 +169,7 @@ pub fn line(app: &App, now: ListedAt) -> StatusLine {
         (Some(Question::ClearMarks), _) => QueryState::ClearAsked {
             marks: view.marks().total().objects,
         },
+        (Some(Question::Leave), _) => QueryState::LeaveAsked(view.at_stake()),
         (None, Some(download)) => QueryState::Download(download),
         (None, None) => query_state(app),
     };
@@ -656,6 +659,10 @@ pub fn words(line: &StatusLine, fit: &dyn Fit, width: usize) -> StatusWords {
             let words = format!("clear {}? · Esc again: clear", plural(*marks, "mark"));
             return StatusWords::alone(words, Tone::Question);
         }
+        QueryState::LeaveAsked(at_stake) => {
+            let words = leave_words(*at_stake);
+            return StatusWords::alone(words, Tone::Question);
+        }
         QueryState::Download(download) => {
             let words = download_words(download, fit, width);
             return StatusWords::alone(words, entry_tone(Some(download)));
@@ -952,6 +959,15 @@ pub fn current_hints(app: &App) -> &'static [input::Hint] {
     }
 }
 
+/// The question before going back, which names only what is lost.
+fn leave_words(AtStake { downloads, marks }: AtStake) -> String {
+    let stops = (downloads > 0).then(|| format!("stops {}", plural(downloads, "download")));
+    let clears = (marks > 0).then(|| format!("clears {}", plural(marks, "mark")));
+    let lost: Vec<String> = stops.into_iter().chain(clears).collect();
+    let lost = lost.join(", ");
+    format!("go back? {lost} · y: go back · Esc or n: stay")
+}
+
 /// How a query of an earlier app ended, and when.
 fn past_words(ended: Ended, ran_at: RanAt, now: ListedAt) -> String {
     let ran = ago(ran_at.ago(now));
@@ -1118,13 +1134,20 @@ mod tests {
     }
 
     #[test]
-    fn the_question_before_quitting_fits_80_columns() {
+    fn the_questions_before_leaving_fit_80_columns() {
         let asked = QueryState::QuitAsked {
             downloads: 42,
             by: QuitBy::Key,
         };
         let (asked, _) = said(asked, Age::NotListed);
         assert!(asked.contains("q again: stop them and quit"), "{asked}");
+        assert!(asked.ends_with(" · Esc or n: stay"), "{asked}");
+        assert!(Chars(1).width(&asked) <= 78, "{asked}");
+        let at_stake = AtStake {
+            downloads: 42,
+            marks: 9999,
+        };
+        let (asked, _) = said(QueryState::LeaveAsked(at_stake), Age::NotListed);
         assert!(asked.ends_with(" · Esc or n: stay"), "{asked}");
         assert!(Chars(1).width(&asked) <= 78, "{asked}");
     }

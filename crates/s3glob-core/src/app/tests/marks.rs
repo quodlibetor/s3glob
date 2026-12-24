@@ -183,7 +183,7 @@ fn esc_cell(there: There, show: ResultsShow, marks: HasMarks) -> Option<EscDoes>
             Some(EscDoes::Clear)
         }
         (
-            There::Asked(Question::Quit(QuitBy::Key | QuitBy::Window))
+            There::Asked(Question::Quit(QuitBy::Key | QuitBy::Window) | Question::Leave)
             | There::Text
             | There::Refused,
             ResultsShow::Search | ResultsShow::MarkedList,
@@ -202,6 +202,7 @@ async fn esc_table_is_exhaustive() {
         There::Asked(Question::Quit(QuitBy::Key)),
         There::Asked(Question::Quit(QuitBy::Window)),
         There::Asked(Question::ClearMarks),
+        There::Asked(Question::Leave),
         There::Text,
         There::Refused,
         There::Nothing,
@@ -215,7 +216,7 @@ async fn esc_table_is_exhaustive() {
                 let mut h =
                     Harness::sheet_on(&["d/held-1", "d/held-2", "d/p/x"], "d/*", dir.path()).await;
                 h.press(KeyCode::Esc).await;
-                if matches!(there, There::Asked(Question::Quit(_))) {
+                if matches!(there, There::Asked(Question::Quit(_) | Question::Leave)) {
                     h.press(KeyCode::Enter).await;
                     h.start().await;
                 }
@@ -241,6 +242,9 @@ async fn esc_table_is_exhaustive() {
                     }
                     There::Asked(Question::ClearMarks) => {
                         h.press(KeyCode::Esc).await;
+                    }
+                    There::Asked(Question::Leave) => {
+                        h.class(KeyClass::CtrlO).await;
                     }
                     There::Refused => {
                         h.select_row("d/p/").await;

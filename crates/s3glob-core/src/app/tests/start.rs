@@ -206,6 +206,7 @@ fn key_row(
             | K::Home
             | K::End
             | K::Esc
+            | K::CtrlO
             | K::CtrlChar
             | K::AltChar
             | K::SuperChar
@@ -222,6 +223,7 @@ fn key_row(
             | K::PageDown
             | K::Home
             | K::End
+            | K::CtrlO
             | K::CtrlChar
             | K::AltChar
             | K::Backspace
@@ -235,6 +237,7 @@ fn key_row(
             | K::Right
             | K::RightNotAtEnd
             | K::CtrlRight
+            | K::CtrlO
             | K::CtrlChar
             | K::AltChar
             | K::Backspace
@@ -777,11 +780,11 @@ async fn what_is_picked_is_what_opens() {
             check!(was_at.endpoint() == endpoint, "{text}");
             attempt.answer(opts(&[]));
             let answered = start.next_input().await;
-            let Flow::Open(connected) = start.apply(answered) else {
+            let Flow::Open(opened) = start.apply(answered) else {
                 panic!("it opens");
             };
             let clock = std::sync::Arc::new(crate::session::WallClock);
-            let config = connected.into_config(clock, Keymap::Terminal);
+            let config = opened.connected.into_config(clock, Keymap::Terminal);
             let named = split_pattern(text).unwrap();
             check!(config.bucket() == named.bucket);
             check!(Some(config.glob) == named.glob && config.access == signs);

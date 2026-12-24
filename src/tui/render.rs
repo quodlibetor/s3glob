@@ -7,7 +7,7 @@
 //! ┌ Results ─────────────────────────┐┌ History ─────────────┐
 //! │                                  ││ No queries yet       │
 //! └──────────────────────────────────┘└──────────────────────┘
-//! ┌ s3://bucket · settings ────────────────────────────────────┐
+//! ┌ s3://bucket · settings ──────────────────── ◂ Back: Ctrl-O ┐
 //! │ type a glob                    cache 0 B · not listed yet  │
 //! │ key hints                                                  │
 //! └────────────────────────────────────────────────────────────┘
@@ -48,6 +48,18 @@ const HISTORY_WIDTH: u16 = 40;
 const MARK_WIDTH: u16 = 2;
 /// The status block: a border, the status line, the key hints, a border.
 const STATUS_HEIGHT: u16 = 4;
+/// Goes back to the start screen, in the status block's top border.
+const BACK: &str = " ◂ Back: Ctrl-O ";
+/// What the bucket's name has at the least, beside [`BACK`].
+const LEAST_NAME: u16 = 12;
+
+/// What a cell can be a part of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Control {
+    Focus(Focus),
+    /// It never has the keys.
+    Back,
+}
 
 /// Where each control is drawn.
 pub(crate) struct Areas {
@@ -58,12 +70,15 @@ pub(crate) struct Areas {
     pub(crate) results: Rect,
     pub(crate) history: Rect,
     pub(crate) status: Rect,
+    /// [`BACK`], in the status block's border: empty on a terminal so narrow
+    /// that the bucket's name has no room beside it.
+    pub(crate) back: Rect,
 }
 
 impl Areas {
     /// The control whose area, border included, `at` is in; `None` on the
-    /// status block. A hidden limit control has no cell.
-    pub(crate) fn control_at(&self, at: Position) -> Option<Focus> {
+    /// rest of the status block. A hidden limit control has no cell.
+    pub(crate) fn control_at(&self, at: Position) -> Option<Control> {
         let Areas {
             pattern,
             limit,
@@ -71,13 +86,15 @@ impl Areas {
             results,
             history,
             status: _,
+            back,
         } = *self;
         [
-            (pattern, Focus::Pattern),
-            (limit, Focus::Limit),
-            (download, Focus::Download),
-            (results, Focus::Results),
-            (history, Focus::History),
+            (pattern, Control::Focus(Focus::Pattern)),
+            (limit, Control::Focus(Focus::Limit)),
+            (download, Control::Focus(Focus::Download)),
+            (results, Control::Focus(Focus::Results)),
+            (history, Control::Focus(Focus::History)),
+            (back, Control::Back),
         ]
         .into_iter()
         .find_map(|(area, control)| area.contains(at).then_some(control))
@@ -119,6 +136,22 @@ pub(crate) fn layout(area: Rect, limit: LimitShown) -> Areas {
         results,
         history,
         status,
+        back: back_in(status),
+    }
+}
+
+/// Where [`BACK`] is in the status block's top border: before its right corner.
+fn back_in(status: Rect) -> Rect {
+    let width = u16::try_from(columns(BACK)).unwrap_or(u16::MAX);
+    // The corners, and the space on either side of the name.
+    if status.height == 0 || status.width < width + LEAST_NAME + 4 {
+        return Rect::ZERO;
+    }
+    Rect {
+        x: status.right() - 1 - width,
+        y: status.y,
+        width,
+        height: 1,
     }
 }
 
@@ -279,6 +312,7 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, text: TextSelection, now: Liste
         results,
         history,
         status: bottom,
+        back,
     } = layout(frame.area(), LimitShown::of(limit_box));
 
     draw_pattern(frame, app, pattern);
@@ -291,7 +325,9 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, text: TextSelection, now: Liste
         None => draw_results(frame, app, text, results),
     }
     draw_history(frame, app, text, now, history);
-    draw_status(frame, app, text, now, bottom);
+    // Esc closes the sheet first.
+    let back = app.sheet().is_none().then_some(back);
+    draw_status(frame, app, text, now, bottom, back.unwrap_or_default());
 }
 
 /// A control's frame in the results' place, with the marks counted on its
@@ -636,14 +672,24 @@ pub(super) fn wrapped(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn draw_status(frame: &mut Frame, app: &App, text: TextSelection, now: ListedAt, area: Rect) {
+/// The status block, with [`BACK`] in the part `back` of its border, which has
+/// its room before the bucket's words have theirs.
+fn draw_status(
+    frame: &mut Frame,
+    app: &App,
+    text: TextSelection,
+    now: ListedAt,
+    area: Rect,
+    back: Rect,
+) {
     // Inside the corners, with a space on either side.
-    let room = usize::from(area.width).saturating_sub(4);
+    let room = usize::from((area.width - back.width).saturating_sub(4));
     let name = status::bucket_words(app, &Columns, room);
     let name: String = graphemes(&name).into_iter().map(|g| g.symbol).collect();
     let block = Block::bordered().title(format!(" {name} "));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    frame.render_widget(BACK, back);
     let [status, hints] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
     let StatusWords { left, right } =

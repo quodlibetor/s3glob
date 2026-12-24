@@ -470,6 +470,22 @@ impl<C: SessionCache> Session<C> {
         self.history.lock().close();
     }
 
+    /// Cancel every query, the superseded ones too, and return those that may
+    /// still do something, to wait for.
+    pub(crate) fn cancel_all(&self) -> Vec<RunControl> {
+        let queries = self.queries.lock();
+        for query in queries.iter() {
+            query.cancel();
+        }
+        queries.iter().filter(|q| !q.is_over()).cloned().collect()
+    }
+
+    /// Every query that is registered.
+    #[cfg(test)]
+    pub(crate) fn runs(&self) -> Vec<RunControl> {
+        self.queries.lock().clone()
+    }
+
     /// Let a superseded run write over its entry's newer run: the session
     /// oracle's negative control.
     #[cfg(test)]

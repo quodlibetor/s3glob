@@ -7,7 +7,8 @@
 //! is a bucket; [`reader`] reads the terminal for both; [`render`] draws the core's state
 //! ([`line_view`] decides what a text box shows); [`select`] holds the text selected with the mouse
 //! and [`clipboard`] sends it; [`stop`] says when a signal or the end of the
-//! input must end the TUI; this module owns the terminal and the event loop.
+//! input must end the TUI; this module owns the terminal and the event loops, and
+//! goes from the start screen to an open bucket and back.
 
 mod clipboard;
 mod keys;
@@ -21,6 +22,7 @@ mod stop;
 #[cfg(test)]
 mod tests;
 
+use std::convert::Infallible;
 use std::io::{self, Stdout, Write, stdout};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +30,7 @@ use std::thread::{self, ThreadId};
 
 use anyhow::{Result, anyhow};
 use futures_util::FutureExt as _;
+use futures_util::future::BoxFuture;
 use futures_util::stream::{Stream, StreamExt as _};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -45,8 +48,7 @@ use ratatui::crossterm::terminal::{
 
 use s3glob::app::driver::Config;
 use s3glob::app::line_edit::Keymap;
-use s3glob::app::start::{Flow as StartFlow, StartConfig};
-use s3glob::connect::Connected;
+use s3glob::app::start::{Flow as StartFlow, Kept, Opened, Start, StartConfig, StartViewport};
 use s3glob::message_err;
 use tui_panel_select::ClipboardMode;
 
@@ -62,7 +64,8 @@ use s3glob::bucket::Bucket;
 
 /// What the TUI opens on.
 pub(crate) enum Opens {
-    Bucket(Config<Bucket>),
+    /// One, and what the start screen after it is made of.
+    Bucket(Box<(Config<Bucket>, Kept)>),
     /// The screen to choose one on.
     Start(StartConfig),
 }
@@ -87,36 +90,89 @@ pub(crate) async fn run(
         screen: Terminal::new(CrosstermBackend::new(stdout()))?,
         guard: &guard,
     };
-    let (config, reader) = match opens {
-        Opens::Bucket(config) => (config, Reader::start()),
+    // It goes before `held`, whatever comes: from the restore on, what is typed is
+    // the shell's.
+    let mut reader = Reader::start();
+    let round = go_round(
+        &mut held,
+        &mut stops,
+        &mut reader,
+        opens,
+        &clock,
+        &clipboard,
+    );
+    let Err(ending) = round.await;
+    ending.finish(held.screen, || guard.restore(), reader).await
+}
+
+/// Choose a bucket, open it, leave it, and choose again, until the TUI ends.
+async fn go_round(
+    held: &mut HeldTerminal<'_>,
+    stops: &mut Stops,
+    reader: &mut Reader,
+    opens: Opens,
+    clock: &Arc<dyn Clock>,
+    clipboard: &ClipboardEnv,
+) -> Result<Infallible, Ending> {
+    let viewport = StartViewport::default();
+    let (mut config, mut kept) = match opens {
+        Opens::Bucket(bucket) => *bucket,
         Opens::Start(config) => {
-            let chosen = choose(&mut held, &mut stops, config, &*clock, &clipboard).await;
-            match chosen {
-                Ok(Some((connected, reader))) => {
-                    let clock = Arc::clone(&clock);
-                    (connected.into_config(clock, Keymap::Terminal), reader)
-                }
-                Ok(None) => return held.leave(Ok(())),
-                Err(e) => return held.leave(Err(e)),
-            }
+            let start = Start::new(config, viewport);
+            choose(held, stops, reader, start, clock, clipboard).await?
         }
     };
-    let HeldTerminal {
-        screen: terminal,
-        guard,
-    } = held;
-    let screen = Screen::new(config, clipboard, terminal.size()?);
-    let restore = || guard.restore();
-    run_on(
-        terminal,
-        restore,
-        screen,
-        reader,
-        stops,
-        &*clock,
-        clipboard::copy,
-    )
-    .await
+    loop {
+        let text = open(held, stops, reader, config, &**clock, clipboard).await?;
+        let start = Start::again(kept, text, viewport);
+        (config, kept) = choose(held, stops, reader, start, clock, clipboard).await?;
+    }
+}
+
+/// How the TUI ends, and the bucket that is being closed, if one was open.
+struct Ending {
+    ended: Result<()>,
+    closing: Option<BoxFuture<'static, ()>>,
+}
+
+impl Ending {
+    /// Let go of `events`, restore the terminal and wait for the bucket. An error
+    /// returned before that would end the process with temporary files left behind.
+    async fn finish<B: Backend, E>(
+        self,
+        terminal: Terminal<B>,
+        restore: impl FnOnce() -> io::Result<()>,
+        events: E,
+    ) -> Result<()> {
+        let Ending { ended, closing } = self;
+        // From the restore on, what is typed is the shell's, and closing the
+        // bucket can take a while. The reader isn't waited for: it ends by itself
+        // within a look, or never, if the terminal has closed.
+        drop(events);
+        let restored = give_back(terminal, restore);
+        if let Some(closing) = closing {
+            closing.await;
+        }
+        ended?;
+        restored?;
+        Ok(())
+    }
+}
+
+/// With no bucket open.
+impl From<Result<()>> for Ending {
+    fn from(ended: Result<()>) -> Self {
+        Ending {
+            ended,
+            closing: None,
+        }
+    }
+}
+
+impl From<io::Error> for Ending {
+    fn from(error: io::Error) -> Self {
+        Err(error.into()).into()
+    }
 }
 
 /// The terminal while the TUI has it.
@@ -125,51 +181,58 @@ struct HeldTerminal<'a> {
     guard: &'a TerminalGuard,
 }
 
-impl HeldTerminal<'_> {
-    /// Give it up for good, `ended` as the TUI has.
-    fn leave(self, ended: Result<()>) -> Result<()> {
-        let restored = give_back(self.screen, || self.guard.restore());
-        ended?;
-        restored?;
-        Ok(())
-    }
-}
-
-/// The bucket that answered, and the reader, which still has what was typed
+/// Show the start screen until a bucket answers. `reader` still has what was typed
 /// that the start screen didn't take.
-type Chosen = (Box<Connected>, Reader);
-
-/// Show the start screen until a bucket answers, or `None` when the person
-/// quits.
 async fn choose(
     held: &mut HeldTerminal<'_>,
     stops: &mut Stops,
-    config: StartConfig,
-    clock: &dyn Clock,
+    reader: &mut Reader,
+    start: Start,
+    clock: &Arc<dyn Clock>,
     clipboard: &ClipboardEnv,
-) -> Result<Option<Chosen>> {
-    let mut reader = Reader::start();
-    let mut screen = StartScreen::new(config, held.screen.size()?);
+) -> Result<(Config<Bucket>, Kept), Ending> {
+    let mut screen = StartScreen::over(start, held.screen.size()?);
     loop {
         held.screen.draw(|frame| screen.draw(frame, clock.now()))?;
-        let input = screen.next_input(&mut reader, stops).await;
+        let input = screen.next_input(reader, stops).await;
         let mut flow = screen.apply(input)?;
         if let StartFlow::LendTerminal = flow {
-            flow = lend(held, stops, &mut screen, &mut reader).await?;
+            flow = lend(held, stops, &mut screen, reader).await?;
         }
         match flow {
             StartFlow::Continue | StartFlow::LendTerminal => {}
             StartFlow::Copy(text) => clipboard::copy(&text, clipboard::mode(clipboard, &text)),
-            StartFlow::Quit => return Ok(None),
-            StartFlow::Open(connected) => return Ok(Some((connected, reader))),
-            StartFlow::Fail(words) => return Err(anyhow!(words)),
+            StartFlow::Quit => return Err(Ok(()).into()),
+            StartFlow::Open(opened) => {
+                let Opened { connected, kept } = *opened;
+                let config = connected.into_config(Arc::clone(clock), Keymap::Terminal);
+                return Ok((config, kept));
+            }
+            StartFlow::Fail(words) => return Err(Err(anyhow!(words)).into()),
         }
     }
 }
 
+/// Show an open bucket until it has been left, and return the text for the start
+/// screen's box. `reader` then has only what came after the bucket closed.
+async fn open(
+    held: &mut HeldTerminal<'_>,
+    stops: &mut Stops,
+    reader: &mut Reader,
+    config: Config<Bucket>,
+    clock: &dyn Clock,
+    clipboard: &ClipboardEnv,
+) -> Result<String, Ending> {
+    let screen = Screen::new(config, clipboard.clone(), held.screen.size()?);
+    let terminal = &mut held.screen;
+    let text = show(terminal, screen, reader, stops, clock, clipboard::copy).await?;
+    stops.drop_left_by_reader();
+    Ok(text)
+}
+
 /// Have nothing read the terminal: wait until `reader` has ended, or a stop
-/// comes, then `give_back` the terminal, then drop what nobody has read. What
-/// the reader read and nobody took is returned.
+/// comes, then `give_back` the terminal, then drop what nobody has read, or has
+/// taken from the reader: it was typed before the terminal was given back.
 ///
 /// [`Stops::drop_unread`] comes last because it may read the terminal itself,
 /// and so that it drops what came until the terminal was given back, a drag of
@@ -178,15 +241,15 @@ async fn stop_reading(
     reader: &mut Reader,
     stops: &mut Stops,
     give_back: impl FnOnce() -> io::Result<()>,
-) -> io::Result<Vec<io::Result<Event>>> {
-    let typed = tokio::select! {
+) -> io::Result<()> {
+    let _typed = tokio::select! {
         biased;
         Some(stop) = stops.next() => return Err(io::Error::other(stop)),
         typed = reader.stop() => typed,
     };
     give_back()?;
     stops.drop_unread();
-    Ok(typed)
+    Ok(())
 }
 
 /// Give the terminal to the profile's `credential_process`, which may ask the
@@ -197,9 +260,8 @@ async fn lend(
     stops: &mut Stops,
     screen: &mut StartScreen,
     reader: &mut Reader,
-) -> Result<StartFlow> {
-    // Dropped: it was typed before the program asked for anything.
-    let _typed = stop_reading(reader, stops, || {
+) -> io::Result<StartFlow> {
+    stop_reading(reader, stops, || {
         held.screen.show_cursor()?;
         held.guard.restore()
     })
@@ -214,7 +276,7 @@ async fn lend(
     // As at the start, but a SIGHUP may have come before this.
     stops.entering();
     if let Some(Some(stop)) = stops.next().now_or_never() {
-        return Err(io::Error::other(stop).into());
+        return Err(io::Error::other(stop));
     }
     held.guard.enter()?;
     stops.entered();
@@ -239,44 +301,92 @@ fn give_back<B: Backend>(
     restore()
 }
 
-/// Run the loop on `terminal`, then, however the loop ended, let go of
-/// `events`, restore the terminal and stop the downloads. An error returned
-/// before that would end the process with temporary files left behind.
-async fn run_on<B, S, E, T>(
-    mut terminal: Terminal<B>,
-    restore: impl FnOnce() -> io::Result<()>,
+/// Run the loop of an open bucket on `terminal`, then close the bucket. The person
+/// goes back once it has closed, with the text for the start screen's box; an end of
+/// the TUI doesn't wait here.
+async fn show<B, S, E, T>(
+    terminal: &mut Terminal<B>,
     mut screen: Screen<S>,
-    mut events: E,
-    mut stops: T,
+    events: &mut E,
+    stops: &mut T,
     clock: &dyn Clock,
     copy: impl FnMut(&str, ClipboardMode),
-) -> Result<()>
+) -> Result<String, Ending>
 where
     B: Backend<Error: Send + Sync + 'static>,
     S: PageSource,
     E: Stream<Item = io::Result<Event>> + Unpin,
     T: Stream<Item = Stop> + Unpin,
 {
-    let ended = event_loop(
-        &mut terminal,
-        &mut screen,
-        &mut events,
-        &mut stops,
-        clock,
-        copy,
-    )
-    .await;
-    // From the restore on, what is typed is the shell's, and stopping the
-    // downloads can take a while. The reader isn't waited for: it ends by
-    // itself within a look, or never, if the terminal has closed.
-    drop(events);
-    let restored = give_back(terminal, restore);
-    screen.stop_downloads().await;
-    ended?;
-    restored?;
-    Ok(())
+    let looped = event_loop(terminal, &mut screen, events, stops, clock, copy).await;
+    // Before anything that can wait, a draw too.
+    let mut closing = screen.close().boxed();
+    let ended = match looped {
+        Ok(Some(text)) => {
+            match leave(terminal, &screen, events, stops, clock, &mut closing).await {
+                None => return Ok(text),
+                Some(ended) => ended,
+            }
+        }
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    };
+    Err(Ending {
+        ended,
+        closing: Some(closing),
+    })
 }
 
+/// Wait until the bucket is closed, or say how the TUI ends meanwhile. Else what
+/// comes from the terminal is dropped, all that `events` has by the end too, so
+/// that none of it reaches the start screen. The last frame stays, but for the
+/// question that was answered.
+async fn leave<B, S, E, T>(
+    terminal: &mut Terminal<B>,
+    screen: &Screen<S>,
+    events: &mut E,
+    stops: &mut T,
+    clock: &dyn Clock,
+    closing: &mut BoxFuture<'static, ()>,
+) -> Option<Result<()>>
+where
+    B: Backend<Error: Send + Sync + 'static>,
+    S: PageSource,
+    E: Stream<Item = io::Result<Event>> + Unpin,
+    T: Stream<Item = Stop> + Unpin,
+{
+    if let Err(e) = terminal.draw(|frame| screen.draw(frame, clock.now())) {
+        return Some(Err(e.into()));
+    }
+    loop {
+        let ended = tokio::select! {
+            biased;
+            Some(stop) = stops.next() => Some(Err(io::Error::other(stop).into())),
+            // Before `closing`, which is asked only when this has nothing.
+            event = events.next() => end_of(event),
+            () = &mut *closing => return None,
+        };
+        if ended.is_some() {
+            return ended;
+        }
+    }
+}
+
+/// How the TUI ends by what came from the terminal while a bucket is left, if it
+/// does: by what ends it anywhere.
+fn end_of(event: Option<io::Result<Event>>) -> Option<Result<()>> {
+    match event {
+        Some(Ok(Event::Key(event))) => {
+            let key = keys::key(&event)?;
+            key.is_ctrl_c().then_some(Ok(()))
+        }
+        Some(Ok(_)) => None,
+        Some(Err(e)) => Some(Err(e.into())),
+        None => Some(Ok(())),
+    }
+}
+
+/// Until the person quits, or goes back, with the text for the start screen's box.
 async fn event_loop<B, S, E, T>(
     terminal: &mut Terminal<B>,
     screen: &mut Screen<S>,
@@ -284,7 +394,7 @@ async fn event_loop<B, S, E, T>(
     stops: &mut T,
     clock: &dyn Clock,
     mut copy: impl FnMut(&str, ClipboardMode),
-) -> Result<()>
+) -> Result<Option<String>>
 where
     B: Backend<Error: Send + Sync + 'static>,
     S: PageSource,
@@ -299,7 +409,8 @@ where
             // Between frames: the sequence it may write to stdout can't land
             // inside one.
             Flow::Copy { text, mode } => copy(&text, mode),
-            Flow::Quit => return Ok(()),
+            Flow::Back(text) => return Ok(Some(text)),
+            Flow::Quit => return Ok(None),
         }
     }
 }

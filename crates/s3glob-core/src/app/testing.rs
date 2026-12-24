@@ -645,6 +645,12 @@ pub trait Drive: Sized {
         &self.app().view().downloads()[i]
     }
 
+    /// A task of the live download at `i` that no cancel ends, until this is
+    /// dropped: a disk that doesn't answer has one.
+    fn hold_download(&self, i: usize) -> tokio_util::task::task_tracker::TaskTrackerToken {
+        self.download(i).live_run().unwrap().hold_task()
+    }
+
     /// Every finish has been applied: none is pending and the current
     /// query, if any, has ended.
     fn settled(&self) -> bool {

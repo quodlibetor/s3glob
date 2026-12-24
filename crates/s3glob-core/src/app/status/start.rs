@@ -101,7 +101,7 @@ pub fn bucket_words(app: &App, fit: &dyn Fit, width: usize) -> String {
     let endpoint = endpoint.map(|it| ("at", it));
     let left = left.max(width / 2);
     let Some(words) = settings_words(endpoint, &app.settings, None, fit, left) else {
-        return name;
+        return middle_cut(&name, fit, width);
     };
     let after = format!(" · {words}");
     let left = width.saturating_sub(fit.width(&after));

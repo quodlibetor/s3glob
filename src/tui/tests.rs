@@ -2,10 +2,11 @@
 //! and what the loop does with each input of the terminal's. The query state
 //! machine and the keys are tested in `s3glob::app::tests`, which has their
 //! tables. Each test here drives a `Screen` and its `Driver` through the real
-//! `next_input` and `apply`. The mouse's are in [`mouse`], what the wheel
-//! leaves behind in [`wheel`], the downloads' in [`download`] and the marked
-//! files' in [`marks`].
+//! `next_input` and `apply`. The way back's are in [`back`], the mouse's in
+//! [`mouse`], what the wheel leaves behind in [`wheel`], the downloads' in
+//! [`download`] and the marked files' in [`marks`].
 
+mod back;
 mod download;
 mod marks;
 mod mouse;

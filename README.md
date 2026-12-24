@@ -61,6 +61,11 @@ bucket. "Options" has the rest: the endpoint of an S3-compatible store, the regi
 delimiter. A search you pick brings back the sign-in and the options it was run with, but
 s3glob asks before it sends anything to an endpoint that you haven't chosen yourself.
 
+In an open bucket, Ctrl-O or a click on "Back" at the bottom right returns to that screen,
+filled in with what was open, so that you can change an option or open another bucket. It asks
+first if that would stop a download or clear marked files. Opening the bucket again lists it
+afresh. In the desktop app you start the app again for this.
+
 ![s3glob tui in action](./static/s3glob-tui.gif)
 
 To download what matched, press Tab then Enter in the pattern box, `d` in the

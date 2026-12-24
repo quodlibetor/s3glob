@@ -406,11 +406,11 @@ async fn opened(start: &mut Start, probe: &mut StartProbe) -> Driver<Bucket> {
     enter("bkt", start);
     probe.attempted().unwrap().answer(opts(&[]));
     let answered = answer(start).await;
-    let Flow::Open(connected) = start.apply(answered) else {
+    let Flow::Open(opened) = start.apply(answered) else {
         panic!("it opens");
     };
     let clock = std::sync::Arc::new(crate::session::WallClock);
-    let config = connected.into_config(clock, Keymap::Linux);
+    let config = opened.connected.into_config(clock, Keymap::Linux);
     Driver::new(config, Viewport::default())
 }
 

@@ -21,6 +21,9 @@ pub(super) const LEFT_UP: MouseEventKind = MouseEventKind::Up(MouseButton::Left)
 /// date and the size.
 const KEY_LEFT: u16 = 32;
 
+/// A cell of Back, in the status block's top border.
+const BACK_AT: (u16, u16) = (WIDTH - 5, HEIGHT - 4);
+
 impl<S: PageSource> Harness<S> {
     pub(super) async fn mouse(&mut self, kind: MouseEventKind, (column, row): (u16, u16)) -> Flow {
         self.send(Event::Mouse(MouseEvent {
@@ -865,6 +868,33 @@ async fn a_click_on_the_button_opens_the_sheet() {
     assert_eq!(h.app().focus(), Focus::Pattern);
 }
 
+/// M21: from any focus, and with any text selected, a press on it is Ctrl-O, and
+/// moves nothing. With a question it asks the same again.
+#[tokio::test(start_paused = true)]
+async fn a_click_on_back_goes_back() {
+    let (mut h, _fake) = everything().await;
+    for focus in Focus::ALL {
+        for held in HELD {
+            h.focus_on(focus).await;
+            h.hold(held).await;
+            let scrolls = h.scrolls();
+            let flow = h.mouse(LEFT_DOWN, BACK_AT).await;
+            assert_eq!(flow, Flow::Back("bkt/k/??".to_owned()));
+            let after = (h.app().focus(), h.scrolls(), h.held());
+            assert_eq!(after, (focus, scrolls, "None"), "{focus:?} {held:?}");
+            assert_eq!(h.mouse(LEFT_UP, BACK_AT).await, Flow::Continue);
+        }
+    }
+    h.mark("k/00").await;
+    for _ in 0..2 {
+        h.click(BACK_AT).await;
+        assert!(h.status().starts_with("│go back? clears 1 mark · y: "));
+    }
+    // A press elsewhere takes the question away.
+    h.click((3, 1)).await;
+    assert_eq!(h.app().view().asked(), None);
+}
+
 /// M19: every event, on every control.
 #[tokio::test(start_paused = true)]
 async fn the_open_sheet_ignores_the_mouse() {
@@ -883,6 +913,7 @@ async fn the_open_sheet_ignores_the_mouse() {
         (KEY_LEFT, RESULTS_TOP + 2),
         (HISTORY_LEFT, RESULTS_TOP + 2),
         (5, HEIGHT - 2),
+        BACK_AT,
     ] {
         for kind in &kinds {
             assert_eq!(h.mouse(*kind, at).await, Flow::Continue);
@@ -1117,6 +1148,7 @@ enum Place {
     Elsewhere,
     TextBox,
     DownloadButton,
+    BackButton,
     /// Anywhere, with the download sheet open. A text selection can't be:
     /// what opens the sheet drops it.
     UnderSheet,
@@ -1135,6 +1167,7 @@ fn places(kind: MouseEventKind) -> &'static [Place] {
             Place::Elsewhere,
             Place::TextBox,
             Place::DownloadButton,
+            Place::BackButton,
             Place::UnderSheet,
         ],
         K::Drag(MouseButton::Left) | K::Up(MouseButton::Left) => &[
@@ -1168,6 +1201,7 @@ fn mouse_row(kind: MouseEventKind, place: Place, held: Held) -> (Held, &'static 
         (K::Down(MouseButton::Left), P::DownloadButton, _) => {
             (H::Nothing, "a_click_on_the_button_opens_the_sheet")
         }
+        (K::Down(MouseButton::Left), P::BackButton, _) => (H::Nothing, "a_click_on_back_goes_back"),
         (K::Up(MouseButton::Left), P::PressedMark, H::Pressed) => {
             (H::Nothing, "a_click_in_the_mark_column_marks_the_row")
         }
@@ -1269,12 +1303,18 @@ async fn mouse_table_is_exhaustive() {
                     Place::Elsewhere | Place::NotAPane => (5, HEIGHT - 2),
                     Place::TextBox => (5, 1),
                     Place::DownloadButton => (WIDTH - 5, 1),
+                    Place::BackButton => BACK_AT,
                 };
                 let flow = h.mouse(kind, at).await;
                 let (want, test) = mouse_row(kind, place, held);
                 assert_eq!(h.held(), want.name(), "{case}");
                 let copies = want == Held::Copied && held != Held::Copied;
-                assert_eq!(flow != Flow::Continue, copies, "{case}");
+                match flow {
+                    Flow::Continue => assert!(!copies && place != Place::BackButton, "{case}"),
+                    Flow::Copy { .. } => assert!(copies, "{case}"),
+                    Flow::Back(_) => assert_eq!(place, Place::BackButton, "{case}"),
+                    Flow::Quit => panic!("{case}"),
+                }
                 let tests = [include_str!("mouse.rs"), include_str!("marks.rs")];
                 assert!(
                     tests

@@ -413,6 +413,7 @@ async fn closing_the_window_asks_what_q_asks() {
     for (asked, q, closing) in [
         (None, Some(BY_Q), Some(BY_CLOSING)),
         (Some(Question::ClearMarks), Some(BY_Q), Some(BY_CLOSING)),
+        (Some(Question::Leave), Some(BY_Q), Some(BY_CLOSING)),
         (Some(BY_Q), None, None),
         (Some(BY_CLOSING), None, None),
     ] {
@@ -425,6 +426,9 @@ async fn closing_the_window_asks_what_q_asks() {
                 None => {}
                 Some(Question::ClearMarks) => {
                     h.press(KeyCode::Esc).await;
+                }
+                Some(Question::Leave) => {
+                    h.class(KeyClass::CtrlO).await;
                 }
                 Some(BY_Q) => {
                     h.press(KeyCode::Char('q')).await;
@@ -715,7 +719,7 @@ async fn a_disk_that_hangs_blocks_neither_the_timers_nor_the_stop() {
     h.list("d/a/*").await;
     assert_eq!(h.row_keys(), ["d/a/whole"]);
 
-    h.driver_mut().stop_downloads().await;
+    h.driver_mut().close().await;
     faults[3].reached().await;
     assert!(held(&faults), "the stop waited past its bound");
 
@@ -735,9 +739,9 @@ async fn a_stop_that_cannot_drain_returns_after_the_bound() {
     let mut h = Harness::half_saved(dir.path()).await;
     h.press(KeyCode::Char('d')).await;
     h.start().await;
-    let stuck = [0, 1].map(|i| h.download(i).live_run().unwrap().hold_task());
+    let stuck = [0, 1].map(|i| h.hold_download(i));
     let start = Instant::now();
-    h.driver_mut().stop_downloads().await;
+    h.driver_mut().close().await;
     assert_eq!(start.elapsed(), STOP_WAIT);
     drop(stuck);
 }
@@ -748,7 +752,7 @@ async fn a_stop_cancels_at_once_and_needs_no_driver() {
     let dir = TempDir::new().unwrap();
     let mut h = Harness::half_saved(dir.path()).await;
     let run = h.download(0).live_run().unwrap().clone();
-    let stopped = h.driver_mut().stop_downloads();
+    let stopped = h.driver_mut().close();
     tokio::time::timeout(STOP_WAIT, run.drained())
         .await
         .expect("cancelled before the future is polled");
@@ -1549,9 +1553,16 @@ fn sheet_row(field: Field, class: KeyClass, startable: bool, choices: &[What]) -
             K::R | K::D | K::X | K::J | K::K | K::Space | K::Char | K::E | K::Digit | K::ShiftChar,
         ) => D::Types,
         (F::What | F::Paths | F::Flatten, K::Home | K::End | K::Backspace)
-        | (_, K::PageUp | K::PageDown | K::CtrlChar | K::AltChar | K::SuperChar | K::Unused) => {
-            D::Nothing
-        }
+        | (
+            _,
+            K::PageUp
+            | K::PageDown
+            | K::CtrlO
+            | K::CtrlChar
+            | K::AltChar
+            | K::SuperChar
+            | K::Unused,
+        ) => D::Nothing,
     }
 }
 

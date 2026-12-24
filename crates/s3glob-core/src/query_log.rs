@@ -29,7 +29,7 @@ use url::Url;
 use crate::connect::Access;
 use crate::credential_process;
 use crate::listing::BucketIdentity;
-use crate::options::{GlobalOpts, PatternArg, split_pattern};
+use crate::options::{GlobalOpts, PatternArg, pattern_text, split_pattern};
 use crate::run_control::{ErrorPolicy, Lost, RunControl};
 use crate::session::Clock;
 use crate::session::history::{Ended, Log, Partial, Past, RanAt};
@@ -278,7 +278,7 @@ impl LogLine {
             region: None,
             endpoint: endpoint.clone(),
         });
-        let text = text_of(&self.place, &self.glob);
+        let text = pattern_text(bucket, &self.glob);
         of_itself.as_ref() == Some(&self.place)
             && split_pattern(&text).is_ok_and(|named| {
                 let PatternArg { bucket, glob } = named;
@@ -341,12 +341,8 @@ pub(crate) struct Saved {
 impl Saved {
     /// The text that names it, as a person would type it.
     pub(crate) fn text(&self) -> String {
-        text_of(&self.place, &self.past.glob)
+        pattern_text(&self.place.bucket, &self.past.glob)
     }
-}
-
-fn text_of(place: &Place, glob: &str) -> String {
-    format!("{}/{glob}", place.bucket)
 }
 
 /// What the log says of every place: the last line of each search, the newest

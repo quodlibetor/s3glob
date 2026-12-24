@@ -465,6 +465,18 @@ pub fn split_pattern(arg: &str) -> Result<PatternArg> {
     })
 }
 
+/// The text of a glob in a bucket, with no `s3://` where it can do without: the
+/// inverse of [`split_pattern`].
+pub(crate) fn pattern_text(bucket: &str, glob: &str) -> String {
+    let text = format!("{bucket}/{glob}");
+    // The scheme that `split_pattern` takes off would else be the bucket's.
+    if text.starts_with("s3://") {
+        format!("s3://{text}")
+    } else {
+        text
+    }
+}
+
 /// `--page-size`: 1 to [`bucket::S3_MAX_KEYS`].
 fn parse_page_size(arg: &str) -> std::result::Result<NonZeroU16, String> {
     let n: NonZeroU16 = arg
@@ -482,6 +494,7 @@ fn parse_page_size(arg: &str) -> std::result::Result<NonZeroU16, String> {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use proptest::prelude::*;
     use rstest::rstest;
 
     use super::*;
@@ -491,6 +504,21 @@ mod tests {
         #[clap(flatten)]
         global: GlobalOpts,
         bucket: Option<String>,
+    }
+
+    proptest! {
+        #![proptest_config(crate::proptest_support::config(256))]
+
+        /// What a search is written as opens that search, whatever its bucket and
+        /// its glob look like.
+        #[test]
+        fn prop_a_pattern_text_splits_back(
+            bucket in "(s3:)?[a-s3:.]{1,3}|s3:",
+            glob in "/{0,2}(s3://)?[/a*é]{0,3}",
+        ) {
+            let split = split_pattern(&pattern_text(&bucket, &glob)).unwrap();
+            prop_assert_eq!(split, PatternArg { bucket, glob: Some(glob) });
+        }
     }
 
     /// A flag wins over the variable, the later flag over the earlier one, and
