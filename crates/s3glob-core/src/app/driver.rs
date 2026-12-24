@@ -530,8 +530,8 @@ pub struct QueryView {
     marked_list: Option<MarkedList>,
     /// The next showing's.
     next_list: ListId,
-    /// Why the last key or click marked nothing, until the next press.
-    mark_refused: Option<MarkRefusal>,
+    /// Why the last key, click or paste did nothing, until the next press.
+    refused: Option<Refused>,
     debounce: Debounce,
     /// A query finished since the cache size was read.
     size_stale: bool,
@@ -540,6 +540,15 @@ pub struct QueryView {
     /// its entry.
     downloads: Vec<Download>,
     asked: Option<Asked>,
+}
+
+/// Why what the person did did nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The selected row can't be marked.
+    Mark(MarkRefusal),
+    /// A text would have become longer than `line_edit::MAX_BYTES`.
+    TooLong,
 }
 
 impl Default for QueryView {
@@ -553,7 +562,7 @@ impl Default for QueryView {
             marks: Marks::default(),
             marked_list: None,
             next_list: ListId(0),
-            mark_refused: None,
+            refused: None,
             debounce: Debounce::default(),
             size_stale: false,
             viewport: Viewport::default(),
@@ -577,8 +586,8 @@ impl QueryView {
         &self.marks
     }
 
-    pub fn mark_refused(&self) -> Option<MarkRefusal> {
-        self.mark_refused
+    pub fn refused(&self) -> Option<Refused> {
+        self.refused
     }
 
     pub fn results_show(&self) -> ResultsShow {
@@ -898,10 +907,10 @@ impl QueryView {
     /// is.
     fn move_window(&mut self, pane: Pane, change: impl Fn(Scroll, usize, Height) -> Scroll) {
         self.scroll_pane(pane, change);
-        // The refusal is about the selected row, and Tab, which its words
+        // A mark's refusal is about the selected row, and Tab, which its words
         // name, would now only show that.
-        if self.results_scroll().off_screen() {
-            self.mark_refused = None;
+        if self.results_scroll().off_screen() && matches!(self.refused, Some(Refused::Mark(_))) {
+            self.refused = None;
         }
     }
 
@@ -940,16 +949,21 @@ impl QueryView {
     fn mark(&mut self, marking: Marking) {
         match marking {
             Marking::ToggleAndDown => {
-                self.mark_refused = self.mark_row(IfMarked::Unmark).err();
+                self.refused = self.toggle_mark();
                 // A refused row stays selected: the words are about it.
-                if self.mark_refused.is_none() {
+                if self.refused.is_none() {
                     self.move_in(Pane::Results, Move::Down);
                 }
             }
-            Marking::Toggle => self.mark_refused = self.mark_row(IfMarked::Unmark).err(),
+            Marking::Toggle => self.refused = self.toggle_mark(),
             Marking::RunDown => self.mark_run(Move::Down),
             Marking::RunUp => self.mark_run(Move::Up),
         }
+    }
+
+    /// Mark the selected row or unmark it, or say why not.
+    fn toggle_mark(&mut self) -> Option<Refused> {
+        self.mark_row(IfMarked::Unmark).err().map(Refused::Mark)
     }
 
     /// Mark the selected row and the one `step` leads to. What can't be
@@ -989,9 +1003,7 @@ impl QueryView {
         match self.asked() {
             Some(Question::ClearMarks) => EscDoes::Clear,
             Some(Question::Quit(_) | Question::Leave) => EscDoes::TakeAway,
-            None if selected == Selected::InPane || self.mark_refused.is_some() => {
-                EscDoes::TakeAway
-            }
+            None if selected == Selected::InPane || self.refused.is_some() => EscDoes::TakeAway,
             None if self.marked_list.is_some() => EscDoes::LeaveList,
             None if !self.marks.is_empty() => EscDoes::Ask,
             None => EscDoes::Nothing,
@@ -1104,8 +1116,11 @@ pub enum Input {
         text_box: BoxId,
         act: TextAct,
     },
-    /// The left button went down, anywhere. It withdraws a question and a
-    /// refused mark's words, so an app sends it before the press's `Click`.
+    /// A text was pasted, for the box that has the keys. Without one it does
+    /// nothing.
+    Paste(String),
+    /// The left button went down, anywhere. It withdraws a question and the
+    /// words of a refusal, so an app sends it before the press's `Click`.
     Press,
     /// The press was on `Target`. `Press` comes before it.
     Click(Target),
@@ -1439,7 +1454,7 @@ impl<S: PageSource> Driver<S> {
                     self.answered = false;
                 }
                 self.app.view.asked = None;
-                self.app.view.mark_refused = None;
+                self.app.view.refused = None;
                 match before.asked.and_then(|asked| answers(asked.question, &key)) {
                     Some(Answer::Quit) => return Flow::Quit,
                     Some(Answer::GoBack) => return self.back(),
@@ -1472,10 +1487,15 @@ impl<S: PageSource> Driver<S> {
                 return self.apply_outcome(outcome, before);
             }
             Input::Text { text_box, act } => return self.on_text(text_box, act),
+            Input::Paste(text) => {
+                if let Some(text_box) = self.app.box_with_keys() {
+                    return self.on_text(text_box, TextAct::Paste(text));
+                }
+            }
             Input::Press => {
                 if self.app.takes_mouse() {
                     self.app.view.asked = None;
-                    self.app.view.mark_refused = None;
+                    self.app.view.refused = None;
                 }
             }
             Input::Click(target) => return self.on_click(target),
@@ -1639,6 +1659,7 @@ impl<S: PageSource> Driver<S> {
                 return Flow::Copy(text);
             }
             KeyOutcome::Copy(text) => return Flow::Copy(text),
+            KeyOutcome::TooLong => self.app.view.refused = Some(Refused::TooLong),
             KeyOutcome::OpenSheet => self.open_sheet(Opener::Box),
             KeyOutcome::OpenMarkedSheet => self.open_sheet(Opener::Marks),
             // Rows 41 and 42.
@@ -1700,7 +1721,11 @@ impl<S: PageSource> Driver<S> {
             // As a key does. A press that only selects has done it already.
             Applied::Changed | Applied::Killed(_) => {
                 view.asked = None;
-                view.mark_refused = None;
+                view.refused = None;
+            }
+            Applied::TooLong => {
+                view.refused = Some(Refused::TooLong);
+                return Flow::Continue;
             }
             Applied::Unchanged | Applied::Unbound => return Flow::Continue,
         }
@@ -1912,7 +1937,7 @@ impl<S: PageSource> Driver<S> {
             marks: _,
             marked_list: _,
             next_list: _,
-            mark_refused: _,
+            refused: _,
             debounce: _,
             size_stale: _,
             viewport: _,

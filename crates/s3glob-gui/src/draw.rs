@@ -1079,8 +1079,7 @@ fn sheet_field(app: &App, sheet: &Sheet, field: Field, look: &Look) -> Stateful<
     row.child(value)
 }
 
-/// The status line, and the hints for where the keys go or why a row could not
-/// be marked.
+/// The status line, and the hints for where the keys go or why nothing was done.
 fn status_lines(app: &App, now: ListedAt, look: &Look) -> impl gpui::IntoElement {
     let view = app.view();
     let line = status::line(app, now);
@@ -1100,10 +1099,10 @@ fn status_lines(app: &App, now: ListedAt, look: &Look) -> impl gpui::IntoElement
             .aside(("beside", i), said.words)
             .text_color(color)
     });
-    let hints = match view.mark_refused() {
-        Some(refusal) => look
+    let hints = match view.refused() {
+        Some(refused) => look
             .paint
-            .line("hints", status::mark_refusal_words(refusal))
+            .line("hints", status::refused_words(refused))
             .text_size(SMALL_SIZE)
             .text_color(look.paint.colors.alert),
         None => {

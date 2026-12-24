@@ -151,11 +151,7 @@ async fn mark_table_is_exhaustive() {
                 let keys: Vec<&str> = (0..3).filter(|i| marked(*i)).map(|i| KEYS[i]).collect();
                 assert_eq!(h.marked(), keys, "{case}");
                 assert_eq!(h.selected_file(), want.selected, "{case}");
-                assert_eq!(
-                    h.app().view().mark_refused().is_some(),
-                    want.refused,
-                    "{case}"
-                );
+                assert_eq!(h.app().view().refused().is_some(), want.refused, "{case}");
                 assert_eq!(h.app().focus(), Focus::Results, "{case}");
             }
         }
@@ -249,7 +245,7 @@ async fn esc_table_is_exhaustive() {
                     There::Refused => {
                         h.select_row("d/p/").await;
                         h.press(SPACE).await;
-                        assert!(h.app().view().mark_refused().is_some());
+                        assert!(h.app().view().refused().is_some());
                     }
                     There::Text | There::Nothing => {}
                 }
@@ -265,7 +261,7 @@ async fn esc_table_is_exhaustive() {
                     selected,
                 });
                 let view = h.app().view();
-                assert_eq!(view.mark_refused(), None, "{case}");
+                assert_eq!(view.refused(), None, "{case}");
                 let asked = (want == EscDoes::Ask).then_some(Question::ClearMarks);
                 assert_eq!(view.asked(), asked, "{case}");
                 let shows = if want == EscDoes::LeaveList {

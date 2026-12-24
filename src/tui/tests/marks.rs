@@ -121,7 +121,7 @@ async fn shift_arrows_mark_a_run_and_never_unmark() {
             (marked, selected)
         );
         assert_eq!(h.app().focus(), Focus::Results);
-        assert_eq!(h.app().view().mark_refused(), None);
+        assert_eq!(h.app().view().refused(), None);
     }
 }
 
@@ -166,7 +166,7 @@ async fn a_prefix_cannot_be_marked_and_says_so() {
         "{}",
         h.hint_line()
     );
-    assert_eq!(h.app().view().mark_refused(), None);
+    assert_eq!(h.app().view().refused(), None);
 }
 
 /// M20.

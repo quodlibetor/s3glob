@@ -332,11 +332,10 @@ async fn typing_a_glob_issues_one_query_after_the_debounce_and_lists_its_keys() 
 // The other rows
 // ---------------------------------------------------------------------
 
-fn other_events() -> [(Event, &'static str); 5] {
+fn other_events() -> [(Event, &'static str); 4] {
     [
         (Event::FocusGained, "terminal"),
         (Event::FocusLost, "terminal"),
-        (Event::Paste("bar/*".to_owned()), "terminal"),
         (released(KeyCode::Char('a')), "key"),
         (released(KeyCode::Tab), "key"),
     ]
@@ -367,6 +366,30 @@ async fn other_terminal_events_change_nothing() {
     }
 }
 
+/// What it then does is the core's to test. Here it goes to the box, and what it says
+/// comes in the place of what was said of a copy.
+#[tokio::test(start_paused = true)]
+async fn a_paste_is_an_input_and_ends_the_notice_of_a_copy() {
+    let (mut h, _fake) = Harness::fake(&KEYS, 100);
+    h.list("foo/*").await;
+    for (focus, long) in [(Focus::Results, false), (Focus::Pattern, true)] {
+        h.focus_on(focus).await;
+        h.drag((32, 4), (33, 4)).await;
+        assert!(
+            h.hint_line().starts_with("sent 1 line"),
+            "{}",
+            h.hint_line()
+        );
+        h.send(Event::Paste("a".repeat(5000)));
+        let input = "terminal";
+        let flow = Flow::Continue;
+        assert_eq!(h.step().await, Step { input, flow });
+        assert_eq!(h.app().pattern().value(), "foo/*");
+        let says = if long { "Too long: " } else { "sent 1 line" };
+        assert!(h.hint_line().starts_with(says), "{}", h.hint_line());
+    }
+}
+
 /// The test of what the loop does with `input` in every phase, for the inputs
 /// that aren't the driver's own, whose table is `query_table_is_exhaustive`.
 fn test_of(input: &Input) -> Option<&'static str> {
@@ -376,9 +399,8 @@ fn test_of(input: &Input) -> Option<&'static str> {
         Input::TerminalError(_) => Some("an_input_error_ends_the_loop_with_it"),
         Input::Terminal(event) => match event {
             Event::Resize(..) => Some("a_resize_keeps_the_selection_in_view"),
-            Event::FocusGained | Event::FocusLost | Event::Paste(_) => {
-                Some("other_terminal_events_change_nothing")
-            }
+            Event::FocusGained | Event::FocusLost => Some("other_terminal_events_change_nothing"),
+            Event::Paste(_) => Some("a_paste_is_an_input_and_ends_the_notice_of_a_copy"),
             Event::Key(_) | Event::Mouse(_) => None,
         },
         Input::Driver(_) => None,

@@ -1604,6 +1604,7 @@ async fn sheet_key_table_is_exhaustive() {
         };
         match sheet::handle_key(&mut sheet, choices, plan, Keymap::Terminal, class.example()) {
             SheetOutcome::Copy(text) => panic!("a terminal copied {text:?}"),
+            SheetOutcome::TooLong => panic!("a short text is too long"),
             SheetOutcome::Quit => SheetDid::Quits,
             SheetOutcome::Close => SheetDid::Closes,
             SheetOutcome::Start(_) => SheetDid::Starts,

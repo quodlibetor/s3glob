@@ -223,6 +223,9 @@ pub enum Input {
     },
     /// What the app's own text box did to its text.
     Text(StartBox, TextAct),
+    /// A text was pasted, for the box that has the keys. Without one it does
+    /// nothing.
+    Paste(String),
     Viewport(StartViewport),
     /// The answer to [`Flow::LendTerminal`]: the terminal is as it was before
     /// the app, and nothing of the app reads it.
@@ -270,6 +273,8 @@ pub(crate) enum KeyOutcome {
     Nothing,
     /// The text changed, and this may have gone out of it for the clipboard.
     Edited(Option<String>),
+    /// It would have become too long, so it is as it was.
+    TooLong,
     /// S1: open what the box has.
     Open,
     /// S2: open the selected row.
@@ -490,6 +495,7 @@ fn edited(applied: Applied) -> KeyOutcome {
     match applied {
         Applied::Changed => KeyOutcome::Edited(None),
         Applied::Killed(text) => KeyOutcome::Edited(Some(text)),
+        Applied::TooLong => KeyOutcome::TooLong,
         Applied::Unchanged | Applied::Unbound => KeyOutcome::Nothing,
     }
 }
@@ -566,16 +572,25 @@ enum HelperStage {
 }
 
 enum State {
-    /// With why the last attempt was refused, until the text, the sign-in or a
-    /// field changes.
-    Choosing(Option<Refusal>),
+    Choosing(Line),
     Connecting(Connecting),
+}
+
+/// What the line says while nothing connects.
+enum Line {
+    Nothing,
+    /// Why the last attempt was refused, until the text, the sign-in or a field
+    /// changes.
+    Refused(Refusal),
+    /// That an edit was refused, until the next key, click or change.
+    TooLong,
 }
 
 /// What the message lines say.
 pub(crate) enum Message<'a> {
     Nothing,
     Refused(&'a Refusal),
+    TooLong,
     Connecting {
         bucket: &'a str,
         elapsed: Duration,
@@ -707,7 +722,7 @@ impl Start {
             saved: None,
             scroll: Scroll::TOP,
             viewport,
-            state: State::Choosing(None),
+            state: State::Choosing(Line::Nothing),
             acts_since: None,
             keeps_history: sources.saved.is_some(),
             sources,
@@ -839,8 +854,9 @@ impl Start {
 
     pub(crate) fn message(&self) -> Message<'_> {
         match &self.state {
-            State::Choosing(None) => Message::Nothing,
-            State::Choosing(Some(refusal)) => Message::Refused(refusal),
+            State::Choosing(Line::Nothing) => Message::Nothing,
+            State::Choosing(Line::Refused(refusal)) => Message::Refused(refusal),
+            State::Choosing(Line::TooLong) => Message::TooLong,
             State::Connecting(connecting) => Message::Connecting {
                 bucket: &connecting.bucket,
                 elapsed: connecting.since.elapsed(),
@@ -852,8 +868,10 @@ impl Start {
     /// The control that the refusal which is shown leads to, if one is and does.
     pub fn remedy(&self) -> Option<Remedy> {
         match &self.state {
-            State::Choosing(Some(refusal)) => refusal.remedy(self.sign_in_changes()).map(Remedy),
-            State::Choosing(None) | State::Connecting(_) => None,
+            State::Choosing(Line::Refused(refusal)) => {
+                refusal.remedy(self.sign_in_changes()).map(Remedy)
+            }
+            State::Choosing(Line::Nothing | Line::TooLong) | State::Connecting(_) => None,
         }
     }
 
@@ -1001,16 +1019,10 @@ impl Start {
         match input {
             Input::Key { key, held } => return self.on_key(key, held),
             Input::Click(target) => self.on_click(target),
-            Input::Text(text_box, act) => {
-                if !self.is_connecting() && self.has(text_box.focus()) {
-                    self.focus = text_box.focus();
-                    let applied = match text_box {
-                        StartBox::Bucket => self.text.act(act),
-                        StartBox::Endpoint => self.fields.act(Field::Endpoint, act),
-                        StartBox::Region => self.fields.act(Field::Region, act),
-                        StartBox::Delimiter => self.fields.act(Field::Delimiter, act),
-                    };
-                    return self.on_outcome(edited(applied));
+            Input::Text(text_box, act) => return self.on_text(text_box, act),
+            Input::Paste(text) => {
+                if let Some(text_box) = self.box_with_keys() {
+                    return self.on_text(text_box, TextAct::Paste(text));
                 }
             }
             Input::Wheel(wheel) => {
@@ -1039,13 +1051,34 @@ impl Start {
         Flow::Continue
     }
 
+    fn on_text(&mut self, text_box: StartBox, act: TextAct) -> Flow {
+        if self.is_connecting() || !self.has(text_box.focus()) {
+            return Flow::Continue;
+        }
+        self.focus = text_box.focus();
+        let applied = match text_box {
+            StartBox::Bucket => self.text.act(act),
+            StartBox::Endpoint => self.fields.act(Field::Endpoint, act),
+            StartBox::Region => self.fields.act(Field::Region, act),
+            StartBox::Delimiter => self.fields.act(Field::Delimiter, act),
+        };
+        self.on_outcome(edited(applied))
+    }
+
+    /// The person has done something else since an edit was refused.
+    fn end_too_long(&mut self) {
+        if let State::Choosing(Line::TooLong) = self.state {
+            self.state = State::Choosing(Line::Nothing);
+        }
+    }
+
     fn on_key(&mut self, key: Key, held: Held) -> Flow {
         if self.is_connecting() {
             match key.code {
                 _ if key.is_ctrl_c() => return Flow::Quit,
                 KeyCode::Esc => self.stop(),
-                // Pasted into a box, after a line end that opened the bucket, it
-                // is text that comes too late.
+                // From a terminal that sends a paste as keys, it is text that comes
+                // too late, after a line end that opened the bucket.
                 KeyCode::Char('q') if self.focus.text_box().is_none() => return Flow::Quit,
                 _ => {}
             }
@@ -1054,6 +1087,7 @@ impl Start {
         if key.code == KeyCode::Enter && held == Held::Yes {
             return Flow::Continue;
         }
+        self.end_too_long();
         let board = Board {
             list: self.list_at(),
             has_remedy: self.remedy().is_some(),
@@ -1074,11 +1108,12 @@ impl Start {
         match outcome {
             KeyOutcome::Nothing => {}
             KeyOutcome::Edited(killed) => {
-                self.state = State::Choosing(None);
+                self.state = State::Choosing(Line::Nothing);
                 if let Some(text) = killed {
                     return Flow::Copy(text);
                 }
             }
+            KeyOutcome::TooLong => self.state = State::Choosing(Line::TooLong),
             KeyOutcome::Open => self.open(),
             KeyOutcome::OpenRow => {
                 if self.take_row() {
@@ -1108,6 +1143,7 @@ impl Start {
     }
 
     fn on_click(&mut self, target: Target) {
+        self.end_too_long();
         match target {
             Target::Button(action) => self.on_button(action),
             _ if self.is_connecting() => {}
@@ -1154,7 +1190,7 @@ impl Start {
             connect::Remedy::Delimiter => Field::Delimiter,
             connect::Remedy::UsePlace(place) => {
                 self.fields.offer(&place);
-                self.state = State::Choosing(None);
+                self.state = State::Choosing(Line::Nothing);
                 Field::Endpoint
             }
         };
@@ -1188,7 +1224,7 @@ impl Start {
             Chosen::BucketIn(addressing) => self.fields.set_addressing(addressing),
             Chosen::CrossDelim(cross_delim) => self.fields.set_cross_delim(cross_delim),
         }
-        self.state = State::Choosing(None);
+        self.state = State::Choosing(Line::Nothing);
     }
 
     /// Do what Enter in the box or Esc does. But a click that was for the other
@@ -1210,7 +1246,7 @@ impl Start {
 
     /// Stop the attempt.
     fn stop(&mut self) {
-        self.state = State::Choosing(None);
+        self.state = State::Choosing(Line::Nothing);
     }
 
     /// Put the selected row's text, sign-in and settings in place, and expect
@@ -1229,7 +1265,7 @@ impl Start {
             access
         };
         self.fields.take_row(place, settings, &self.access);
-        self.state = State::Choosing(None);
+        self.state = State::Choosing(Line::Nothing);
         true
     }
 
@@ -1250,7 +1286,7 @@ impl Start {
             Ok(wanted) => wanted,
             Err(refusal) => {
                 self.focus = StartFocus::Box;
-                self.state = State::Choosing(Some(refusal));
+                self.state = State::Choosing(Line::Refused(refusal));
                 return;
             }
         };
@@ -1335,7 +1371,7 @@ impl Start {
                     ));
                 }
                 self.focus = StartFocus::Box;
-                self.state = State::Choosing(Some(refusal));
+                self.state = State::Choosing(Line::Refused(refusal));
                 Flow::Continue
             }
         }

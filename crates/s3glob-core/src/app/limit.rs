@@ -66,10 +66,14 @@ impl LimitBox {
         self.text.apply(key, keymap)
     }
 
-    /// Do what an app's box did, keeping only digits. A text with none does
-    /// nothing, and leaves what it would have replaced.
+    /// Do what an app's box did, or a paste, keeping only digits. A text with
+    /// none does nothing, and leaves what it would have replaced.
     pub(crate) fn act(&mut self, act: TextAct) -> Applied {
         let act = match act {
+            TextAct::Paste(mut text) => {
+                text.retain(|c| c.is_ascii_digit());
+                TextAct::Paste(text)
+            }
             TextAct::Replace { range, text } => {
                 let digits: String = text.chars().filter(char::is_ascii_digit).collect();
                 if digits.is_empty() && !text.is_empty() {

@@ -3865,6 +3865,7 @@ with the same options while the app runs.
 
 ```text
 Input = Key { key: Key, selected: Selected }       a key press
+      | Paste(String)                              text pasted, for the box that has the keys
       | Press                                      the left button went down anywhere
       | Click(Target)                              a control or a row was clicked
       | Wheel { pane, wheel }                      the window moves by items, the selection stays
@@ -3882,7 +3883,7 @@ Key      = { code: KeyCode, modifiers: Modifiers }
 ```
 
 An app sends `Press` before the press's `Click`: `Press` is what withdraws a
-question and a refused mark's words. A history entry has no mark, so `Mark` on
+question and a refusal's words. A history entry has no mark, so `Mark` on
 one is `Row`.
 
 **The input is a key, not an intent.** What a key means depends on the
@@ -3904,7 +3905,7 @@ among its arguments.
 - `Selected::InPane` says that the app holds a selection of a pane's text (in the
   TUI, a `Selection`), a press or a drag still in progress included, which Esc
   takes away first (E2). The app owns that selection, and drops it itself.
-- `Press` ends a question and a refused mark, wherever the left button went down
+- `Press` ends a question and a refusal's words, wherever the left button went down
   (*The mouse*). The other buttons send nothing.
 - `Click`, `Wheel`, `ScrolledTo` and `Press` do nothing while the sheet is open.
   `App::takes_mouse()` is that rule: `apply` asks it, and so does an app before it
@@ -3974,10 +3975,57 @@ clears. `input::leaves_box` is the one decider for which key may leave a box or 
 in place of editing it: in a terminal the crossing keys with any modifiers, and
 in a window only alone.
 
+#### A paste, and how long a text is
+
+**A paste is one input, `Input::Paste(String)`, of the start screen and of the
+driver**: the whole text as the app got it, from the terminal's `Event::Paste` or from
+the clipboard. It is text and never a key, so no line end in it is an Enter, no tab a
+Tab and no letter a command. It can't open a bucket, agree to an endpoint, answer a
+question, start a download or quit. What a terminal sends as keys, though it was pasted,
+is not one (below). The core decides the rest:
+
+| Where the keys are | A paste |
+| --- | --- |
+| a box | takes the selection's place, or goes in at the cursor, as one undo step |
+| the limit | the same with its ASCII digits alone |
+| To, with the text that it opened with untouched | takes that text's place, as the first character typed does |
+| no box; or a bucket is being opened | nothing at all: a question stays, and so does what a line says |
+
+- **A box is one line, so every line end of a paste, `\r` and `\n`, is dropped**, inside
+  it and at its end. A key that was wrapped over two lines is whole again. Nothing else is
+  dropped: a tab stays, drawn with its mark. A paste with nothing left does nothing, and
+  the selection stays.
+- A question that is up stays unless the text changes. It then goes unanswered, as when a
+  character is typed in a box.
+
+**A box takes at most `line_edit::MAX_BYTES`, 4,096 bytes of UTF-8.** S3's keys have at
+most 1,024. `LineBox` is the one decider, for a character typed, a paste, a `C-y` and
+what an app's own box puts in. The search field in a window's list of profiles is the
+toolkit's own and no box of the core's, and has no such limit:
+
+- An edit that would leave a text over the limit, and longer than it was, is refused
+  whole: text, cursor, selection and undo stay as they were. `Applied::TooLong` says so,
+  and `status::TOO_LONG` is said in both apps until the next key, press or change: in the
+  place of the key hints in an open bucket, the sheet open too, and on the start screen's
+  line, in the place of a refusal.
+- What the program itself puts in has no limit: an argument, a row of the history or of the
+  start screen, a picked key, undo and redo. Such a text runs as any other, and can be made
+  shorter, but not longer.
+
+**A terminal without bracketed paste sends a paste as keys**, which can't be told from
+typing: the Windows console, and what doesn't know mode 2004. There a line end is Enter and
+a letter over a list a command, so the rules that a pasted text must not get far as keys
+are for it (*Downloading § Keys in the sheet*, `q` while a bucket is being opened).
+
+**A paste that itself holds `ESC[201~`, the sequence that ends one, ends there, and the
+rest acts as keys**: a line end is Enter. Most terminals take the sequence out of what they
+paste. With one that doesn't, the rest can't be told from typing either, so the same rules
+are for it.
+
 ### Words
 
 Which thing is said is the core's, as closed enums: `StatusLine`,
-`QueryState`, `Why`, `Age`, `NotALimit`, `StartRefusal`, `MarkRefusal`,
+`QueryState`, `Why`, `Age`, `NotALimit`, `StartRefusal`, `Refused`,
 `SetOf`, `DownloadOutcome`, `RunState`, `Question`, `Hint` and `MatchColumns`.
 So is its wording: the maps from those enums to
 text are in `status` and `sheet`, and `status::current_hints` says which hints
@@ -4014,7 +4062,7 @@ it looks like. The GUI has a colour for each, and the TUI draws them alike.
 | the limit control's text refused | `status::limit_words` |
 
 `Question` is for `q`'s and Esc's. The sheet's refusals are an `Err` of
-`sheet::plan`, and a refused mark has words of its own, so neither needs a tone.
+`sheet::plan`, and `Refused` has words of its own, so neither needs a tone.
 
 **Fitting stays one rule over the app's measure.** What a line gives up
 first when it is too long (`Part`, `fitted`, `joined`) is a rule, so it is
@@ -4104,7 +4152,7 @@ after it: the box, the list, the attempt to connect, the focus and the words. It
 ```text
 Start::new(StartConfig { opts, retrier, log, keymap, first }, StartViewport) -> Start
 start::Input  = Key { key, held } | Click(start::Target) | Wheel | ScrolledTo
-              | Text(StartBox, TextAct) | Viewport | TerminalLent | Close | Other
+              | Text(StartBox, TextAct) | Paste(String) | Viewport | TerminalLent | Close | Other
               | HelperNext | Answered | Saved | Profiles | Tick     only poll_input makes these
 start::Target = Box | Button(Action) | SignIn | Change(Previous | Next) | Row(SavedRef)
               | Options | Field(Field) | Turn(Field, Previous | Next) | Remedy(Remedy)
@@ -4143,7 +4191,8 @@ refused, or **Connecting**. Once a bucket is open the screen is gone.
 | --- | --- | --- |
 | Enter in the box, on the button, on the sign-in control or in a field; a click on Open | S1: opens what is typed: `options::split_pattern` splits it. No bucket in it: the line says so. Else Connecting | nothing |
 | Enter on a row, a click on one | S2: the box takes the row's text, and the control and the fields its sign-in and settings, or, for what the log doesn't say, by *The options*' rules. Then Connecting | nothing |
-| the box's text changes | S3: the line goes | nothing: the box only shows |
+| the box's text changes, typed or pasted | S3: the line goes | nothing: the box only shows |
+| an edit would make the text of a box too long (*A paste, and how long a text is*) | S3: the line says that, until the next key or click | nothing |
 | `e` on a row | S4: as S2, but the keys go to the box and nothing connects. The line goes | nothing |
 | the sign-in control changes | S5: the line goes | nothing |
 | Tab, the arrows and the other moving keys; a click on the box or the control | S6: *The keys and the mouse* | nothing |
@@ -4185,8 +4234,8 @@ refused, or **Connecting**. Once a bucket is open the screen is gone.
   keyboard's repeat rate, and a letter would clear the refusal unread. A terminal can't tell, and nor can gpui under
   X11, where they act.
 - Keys typed while it connects are dropped, and not kept for the next screen, where
-  they would be commands. **`q` is dropped too when Enter was pressed in the box**: a
-  terminal pastes as keys, and `logs`, a line end and `my-queue` would connect and quit.
+  they would be commands. **`q` is dropped too when Enter was pressed in the box**: from a
+  terminal that sends a paste as keys, `logs`, a line end and `my-queue` would connect and quit.
 - In the GUI the box's `Content` then has `types` and `has_keys` false, or an input method
   would compose into a box that drops the text.
 - Quitting waits for nothing: no download, and no log to write.
@@ -5006,9 +5055,10 @@ brought back by itself:
 - **Else nothing is sent, and `OtherEndpoint` asks.** The person agrees with two different
   acts: Tab, or a click on the line, puts the endpoint in the field, where it is read, with the
   keys at its end; then Enter or Open. No single key or click, held or doubled, does both.
-  A paste in a terminal can: it arrives as keys, as for downloads, so once a picked row has been
-  refused, a pasted tab and line end agree to that row's host with the sign-in shown. The window
-  takes a paste as text.
+  Nor does a paste, which is text. Only a terminal without bracketed paste sends one as keys,
+  or the rest of one that holds the end of a paste (*A paste, and how long a text is*),
+  and there, once a picked row has been refused, a pasted tab and line end agree to that row's
+  host with the sign-in shown.
 - **The agreement is to the host with what signs the request**, which the control beside it
   shows. So the fields keep each store that a remedy put there, for as long as the app runs, with
   what was agreed to, and whose the endpoint is follows from what it names now:
@@ -5263,8 +5313,8 @@ dialog, and has a minute. So the attempt stops before the first request that cou
   A key typed in the moment after that is the helper's.
 - **The wait for the reader is awaited**, so that a signal still ends the app. It is over
   within `LOOK_FOR`, but for one case: crossterm, given the first half of a key, as Alt-O
-  is, blocks until there is another key. Then the wait lasts as long, with the screen as
-  it was.
+  is, or a bracketed paste whose end hasn't come, blocks until there is the rest. Then the
+  wait lasts as long, with the screen as it was.
 - **The bucket's own screen goes on with the same reader**, so no key typed while it connected is
   lost or changes its place.
 - An error of the reader's, a panic too, ends the app as a read error does.
@@ -5299,7 +5349,8 @@ dialog, and has a minute. So the attempt stops before the first request that cou
 | The next screen has nothing under the button that starts something | `nothing_that_starts_lies_under_the_button`: its area doesn't meet Download's, with and without the limit control: the TUI at every width from 52 to 200, a window at 400, 800 and 1600 | a button moved to the right edge, over Download |
 | In a window a double click ends with what it began on | `a_double_click_stays_with_the_page_it_began_on`: over the pattern box, where a first press then acts; and on Open, the second release coming after `DOUBLE_CLICK`: the attempt goes on. A key pressed between lets no second press through, nor a press a key's repeat | the glob's word selected by the second press, and replaced by the next letter; a slow second click that stops what the first began |
 | Stop can be clicked while the box and the control take nothing | `nothing_reaches_the_box_while_a_bucket_is_being_opened`, which then clicks Stop | a cover over the whole row |
-| Every key has an answer in every state | `start_key_table_is_exhaustive`: each focus, list and `KeyClass`; `nothing_else_acts_while_it_connects`: each key, click and text from each focus, but a click on Stop, once it has stood | an Enter that starts a second attempt; a pasted `q` that quits while it connects |
+| Every key has an answer in every state | `start_key_table_is_exhaustive`: each focus, list and `KeyClass`; `nothing_else_acts_while_it_connects`: each key, click, text and paste from each focus, but a click on Stop, once it has stood | an Enter that starts a second attempt; a `q` typed into the box that quits while it connects |
+| A paste opens nothing, moves no focus and quits nothing, and is the text of the box that has the keys | `a_paste_is_only_text`: from the box, the control, the options, a field and the list, with tabs, line ends and `q` in it | a paste that goes to the box from the list; a line end read as Enter |
 | A stopped attempt never opens a bucket, and sends nothing more | type: `Connecting` holds the attempt's run and its answer; `nothing_else_acts_while_it_connects`: Esc drops the attempt | an attempt that is detached and not cancelled |
 | A `Driver` starts only from a bucket that answered, with its own glob and listings. For an argument, one whose `HEAD` was refused but named a region has answered | type: `Connected`, and `Config` that only the core makes; `what_is_picked_is_what_opens` compares bucket, glob and access | a pick that opens with the text typed before it |
 | What the box does is what the argument does | `the_box_takes_what_the_argument_takes`: texts through both | a second parser |
@@ -5535,18 +5586,16 @@ same `STOP_WAIT` and `LOG_WAIT`. A second call cancels nothing more, and waits f
 - **In the TUI**, `go_round` goes round: `choose`, `open`, and `leave` within it, inside one
   `TerminalGuard`, with one `Stops` and one `Reader`. Each ends early only with an `Ending`, which
   holds a bucket that is still closing: `run` restores the terminal and then waits for that.
-- **What has come by the time the bucket has closed never reaches the start screen.** `leave`
-  takes all that the reader has before it asks whether the bucket has closed, and drops it, but
-  for what ends the app (B9). Then `open` has `Stops::drop_left_by_reader` drop what still lies in
-  the terminal. crossterm takes 1024 bytes of what comes at once, and the rest only when more
-  comes: the next key would bring it to the start screen, line ends and all. So a Ctrl-C that lies
-  behind more than that is lost. On Windows this does nothing: the reader takes all that the
-  console has, one event after another, and what it has not reached when the bucket has closed
-  counts as coming later.
+- **What has come whole by the time the bucket has closed never reaches the start screen.**
+  `leave` drops what comes, but for what ends the app (B9), until the bucket has closed and the terminal
+  has been quiet for `QUIET` (50 ms). Without that wait, the rest of a paste that a terminal sends
+  as keys would be typed in the box, and a line end in it would open a bucket. A key that is held
+  makes the wait longer, until it is let go.
+- **A bracketed paste comes when its end does.** One that has begun by then, and ends after the
+  quiet, goes whole into the start screen's box, as text: it opens nothing.
 - **What comes later is the start screen's**, as a key typed while a bucket connects is the
-  bucket's. That holds for the end of a paste that is still arriving when the bucket has closed:
-  it is typed in the box, and a line end in it opens what the box has. A resize may be among what
-  is dropped, so the start screen asks the terminal for its size.
+  bucket's. That holds for the end of a paste as keys that stops for longer than `QUIET` on its
+  way. A resize may be among what is dropped, so the start screen asks the terminal for its size.
 
 | Rule | Decider |
 | --- | --- |
@@ -5567,7 +5616,7 @@ same `STOP_WAIT` and `LOG_WAIT`. A second call cancels nothing more, and waits f
 | A row that doesn't say a setting gets it from where the flags put it, and not from the last bucket | `going_back_fills_the_screen_in`: a delimiter typed, opened, back, then a row that doesn't say one | `Kept` made from `Connected`'s options |
 | The list has the search just run | `the_search_just_run_is_the_first_row`, the built program on a real file and terminal, over a listing that never ends | a list read while the bucket is still open |
 | An end during Leaving ends the app, once | `an_end_while_leaving_ends_the_app`, in each app: every way out of B9, over a download that is held; on a real terminal `each_key_goes_to_the_screen_it_was_typed_on`: Ctrl-C a moment after Ctrl-O | a signal that is lost, and a start screen after it |
-| What has come by the time the bucket has closed is not for the start screen, and what comes later is | `what_is_typed_for_a_bucket_is_not_for_the_start_screen`, with a thousand keys read before the bucket has closed; `each_key_goes_to_the_screen_it_was_typed_on`: text sent with Ctrl-O, and once the start screen is there; `a_long_paste_behind_ctrl_o_opens_nothing`: four kilobytes of lines, then a key | keys for the closed bucket in the start screen's box, or a bucket that they open; one lost there |
+| What has come whole by the time the bucket has closed is not for the start screen, and what comes later is | `what_is_typed_for_a_bucket_is_not_for_the_start_screen`, with a thousand keys read before the bucket has closed; `each_key_goes_to_the_screen_it_was_typed_on`: text sent with Ctrl-O, and once the start screen is there; `a_long_paste_behind_ctrl_o_opens_nothing`: four kilobytes of lines as keys, then a key | keys for the closed bucket in the start screen's box, or a bucket that they open; one lost there |
 | At most one thing reads the terminal | *What holds it*, and `a_program_that_asks_has_the_terminal`, run after a way back too | a second reader for the bucket or the screen after it, which takes the helper's keys |
 | Back is where it is drawn, and lies over nothing that starts | `back_is_always_shown`; `a_click_on_back_goes_back`; `nothing_that_starts_lies_under_the_button`, for Back under Open; `nothing_that_starts_lies_under_back`, for what the start screen has there; the window's first has both | a double click on Open that goes back |
 | It is on the screen in every state but under the sheet, at every width that has the bucket's name | `back_is_always_shown`, in each app | settings' words that push it out |
@@ -5842,7 +5891,8 @@ Target  += To                                       the sheet's box
 Flow    += Copy(String)                             put this on the clipboard
 Config  += keymap: Keymap                           Terminal | Mac | Windows | Linux
 BoxId    = Pattern | Limit | To
-TextAct  = Replace { range, text }                  put `text` in the place of a range
+TextAct  = Paste(String)                            a paste, which `Input::Paste` makes of itself
+         | Replace { range, text }                  put `text` in the place of a range
          | Select { anchor, head }                  the selection, or the cursor when they are equal
          | Undo | Redo                              from the menu; the keys are `Key`s
 ```
@@ -6038,9 +6088,8 @@ that selects or undoes, so nothing changes there.
 stretch of Delete, or any one other change: a word or line deletion, a cut, a paste,
 a composition, a `C-y`, a picked key, a recalled glob. A move, a selection or any
 other change ends a stretch. So does undo itself. A new change drops what could be
-redone. `LineBox` keeps the last 100 steps. The core doesn't know what an app's box
-typed from what it pasted or composed, so a single character put in by any of them
-joins a stretch of typing. Undo is an edit like any other: it arms
+redone. `LineBox` keeps the last 100 steps. A single character that is pasted or
+composed counts as typed, and joins a stretch of typing. Undo is an edit like any other: it arms
 the debounce, and an emptied pattern clears.
 
 **A box starts with its first text and no history**: `LineBox::new(text)`, for the
@@ -6062,14 +6111,16 @@ row of the terminal's makes one.
 | --- | --- | --- |
 | Pattern | no sheet open | acts; a changed text arms the debounce, or clears when it is empty |
 | Pattern | a sheet open | nothing: the sheet is about the text in the box |
-| Limit | shown | keeps the digits of `Replace`. A paste of `1,000` gives `1000`, as in the TUI |
+| Limit | shown | keeps the digits of `Replace` and of `Paste`: `1,000` gives `1000` |
 | Limit | hidden | nothing |
 | To | the sheet open | acts |
 | To | no sheet | nothing |
-| any that acts | the text changed | a question and a refused mark end, as for a key |
+| any that acts | the text changed | a question and a refusal's words end, as for a key |
+| any that acts | the text would be too long | nothing, and the hints' line says so |
 | any | what it holds is a selection only | a question stays; the press that made it has ended one already |
 
-A range past the end is cut at the end.
+A range past the end is cut at the end. `Input::Paste` does what `Text` with a `Paste`
+does to the box that has the keys.
 
 **To opens with its text selected** in the GUI, so typing replaces it and Left goes
 to its start. In the TUI, which can't show a selection, it stays the untouched
@@ -6316,8 +6367,7 @@ behind. The TUI matches any, as its *Focus and keys* says.
 | Copy | anywhere else | nothing |
 | Cut | a box with a selection | copies it, then deletes it |
 | Cut | anywhere else | nothing |
-| Paste | a box, and the clipboard's text less its line ends, `\r` and `\n`, is not empty | `Replace` the selection with that. Nothing else is dropped: a tab stays, with its mark |
-| Paste | anywhere else, or with no such text | nothing: the selection stays |
+| Paste | anywhere | sends the clipboard's text as `Input::Paste` (*A paste, and how long a text is*) |
 | `C-k` | a box | *Selection, undo and the kill buffer* |
 
 `App::copied` decides what is copied, for the key and the menu. Ctrl-C copies on
@@ -6358,6 +6408,8 @@ X11, whether a composition that a key ended is typed twice.
 | Where a keystroke goes | `page::route`, a closed enum |
 | Whether a key is the platform's to type | `App::types_in_box` |
 | What a word is, and where a move by word stops | `line_edit::word_at`, `line_edit::word_stop` |
+| What of a paste goes in, and how long a text may get | `LineBox::act`, for `Paste`, and `LineBox::edit` |
+| Which box a paste goes to | `App::box_with_keys` and `Start::box_with_keys` |
 | What goes to the clipboard | `App::copied` for a copy or a cut, `Applied::Killed` for `C-k` |
 | What an act does to a text, its selection and its history | `LineBox::apply`, `act` and `replace` |
 | Which box an act reaches | `Driver::apply`, by the table above |
@@ -6371,7 +6423,9 @@ X11, whether a composition that a key ended is typed twice.
 | No character is lost, moved or changed but by an edit that names it | `a_box_is_its_model`, below | a wrong UTF-16 position; a selection that outlives its text |
 | What is being composed never reaches the core before it is done, reaches it once, and cancelling leaves no trace | the same test asks the core after each step, with a listing's inputs between | a debounce that lists half a word; text given twice |
 | The clipboard changes only by a copy, a cut or `C-k` that has something to copy | the same test compares it after each step | an empty cut; an undo that copies |
-| Undo to the first step gives the oldest text kept, and redo the last | the same test, at its end | a change that `changing` didn't see |
+| Undo to the first step gives the oldest text kept, and redo the last | the same test, at its end | a change that `keep` didn't see |
+| No text gets longer than 4,096 bytes by an edit, a refused edit changes nothing and is said, and a longer text of the program's can be shortened | `an_edit_past_the_limit_is_refused_whole`: a key, a paste, `C-y` and a `Replace`; `a_longer_text_of_the_programs_can_be_shortened`; `a_text_that_is_too_long_is_refused_with_words`, in the driver's boxes; `a_text_that_is_too_long_is_said_so`, on the start screen | an edit that goes past `LineBox::edit`; characters counted for bytes; an argument that is cut |
+| A paste, as the app gets it, is only text: no line end, tab or letter of it is a key | type: it is an input of its own, and no `Key`. `a_paste_is_put_on_one_line`; `a_paste_is_text_for_the_box_with_the_keys`, with a question up too; `a_paste_in_the_sheet_is_tos`; `a_long_paste_is_read_to_its_end`, on a real terminal | an app that takes a paste apart into keys |
 | A box that has just opened has nothing to undo | `a_new_box_has_no_history`: To, the limit and the startup pattern | a box made empty and then filled |
 | The cursor is in view, and a press on a drawn character puts it beside that character; a double press on either half selects the word it is in | `the_cursor_is_where_it_is_drawn`, for every place in the texts below | gpui's rounding at the last character; a word taken from the nearest gap |
 | The platform knows the caret's place, and that a composition was ended | `the_platform_hears_of_the_box`: the box asks gpui once for each move, and accepts no text from `settle` until two platform frames have begun | candidates at an old place; an Ending that a draw cuts short |
@@ -6454,7 +6508,7 @@ needs no row and no reason. The wheel is no difference: in both it leaves the se
 | The second press of a double click that opened a bucket | focuses what it is on | dropped |
 | Selecting result text with the mouse | drag, copied on release | none at first; the copy key copies the selected row's key |
 | A click in a text box | focuses it | also puts the cursor there; dragging, double and triple click select |
-| Pasting | arrives as keys, line ends included | goes whole into the text box with the keys, line ends dropped, and is no Enter or Tab; with the keys elsewhere it does nothing |
+| Pasting, in a terminal without bracketed paste | arrives as keys, line ends included | is text, as in any other terminal |
 | Keys only a terminal has (Meta apart from Alt) | bound | absent |
 | More rows than fit | "… and N more" | a scrollbar |
 | A key too long for its pane | cut at a column with `…` | cut at a pixel with `…` |
@@ -6942,8 +6996,8 @@ line_edit::request(&Key, Keymap) -> Option<Edit>              EDITS, else Shift 
 
 LineBox                                                       a text box's text; owns a tui_input::Input, private
   LineBox::new(text), selected(text)                          cursor at the end, or all selected; nothing to undo
-  LineBox::apply(&mut self, &Key, Keymap) -> Applied          Changed | Killed(String) | Unchanged | Unbound
-  LineBox::act(&mut self, TextAct) -> Applied                 what an app's own box did
+  LineBox::apply(&mut self, &Key, Keymap) -> Applied          Changed | Killed(String) | Unchanged | Unbound | TooLong
+  LineBox::act(&mut self, TextAct) -> Applied                 what an app's own box did, and a paste
   LineBox::replace(&mut self, text: String)                   the whole text; cursor at the end; kill buffer kept
   LineBox::go_to_end(&mut self)                               cursor to the end; text unchanged
   LineBox::value(&self) -> &str, cursor(&self) -> usize
@@ -6953,8 +7007,8 @@ LineBox                                                       a text box's text;
 **Every text box is a `LineBox`**: `App::pattern` is one, and so are the
 limit control's number and the download sheet's To. Its `Input` is
 private to `line_edit`, so outside that module there are exactly four
-ways to change a box's text or cursor: a key through `apply`, what an
-app's own text box did through `act` (the GUI's, *What the GUI adds*), a
+ways to change a box's text or cursor: a key through `apply`, a paste and what
+an app's own text box did through `act` (the GUI's, *What the GUI adds*), a
 whole new text through `replace`, and `go_to_end`.
 
 This section has the terminal's keys, `Keymap::Terminal`. The table has the
@@ -7226,8 +7280,9 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 23 | `Idle`, `Running`, `Ended` | the current `Finished` | — | unreachable: only `Ending` has a current finish; a finish that resolves after its query was replaced is another's | — | — |
 | 24 | any | tick | — | if the cache size is stale, reads `Cache::stats()` and clears the mark; redraw | unchanged | `a_tick_refreshes_a_stale_cache_size_and_nothing_else` |
 | 25 | any | terminal resize | — | `Screen` records the size, drops the text selection when it changed (*The mouse § The selection's states*) and sends the pane heights as `Viewport`, which re-follows both scrolls; redraw | unchanged | `a_resize_keeps_the_selection_in_view`, `a_selection_lasts_while_its_lines_stay_put` |
-| 26 | any | any other terminal event (`Paste`, `FocusGained`, `FocusLost`), the sheet open or not | — | nothing; redraw | unchanged | `other_terminal_events_change_nothing` |
+| 26 | any | any other terminal event (`FocusGained`, `FocusLost`), the sheet open or not | — | nothing; redraw | unchanged | `other_terminal_events_change_nothing` |
 | 26a | any | a mouse event | — | *The mouse*'s table decides. No query effect, but for a press on the Download button: its outcome `OpenSheet` is row 39 or 40. A click in the mark column is row 45 | unchanged, or as row 39 | `mouse_table_is_exhaustive` and the tests it names |
+| 26b | any | a paste | — | as an edit of the box that has the keys, rows 1 to 4; with none, nothing (*The shared app core § A paste, and how long a text is*). In the TUI it drops the text selected with the mouse when a box has the keys, as a key does | as for the edit | `a_paste_is_text_for_the_box_with_the_keys`, `a_paste_is_an_input_and_ends_the_notice_of_a_copy` |
 | 27 | any | `Quit(Now)`, or `Quit(Ask)` | no download is live, or `Quit(Now)`, or the question is already asked | returns; `Driver::close` then stops the live downloads (D11) and every query | — | `ctrl_c_quits_from_the_download_button`, `quitting_cancels_the_running_query`, and 011's `q_is_text_in_the_pattern_and_quits_elsewhere_and_ctrl_c_always_quits` |
 | 28 | any | the terminal's event stream ends | — | returns, as Quit | — | `the_input_ending_quits` |
 | 29 | any | the terminal's event stream errors | — | ends the loop with the error; the bucket is closed (D11), and `tui::run` restores the terminal, waits for that, then returns it | — | `an_input_error_ends_the_loop_with_it`, `an_input_or_draw_error_stops_downloads_and_leaves_no_partial_file` |
@@ -7317,7 +7372,7 @@ NotALimit = Empty | TooLarge | NotAbove(NonZeroUsize)
   source of the number in `KeyOutcome::Raise`, so an unusable limit can't
   reach the driver. The text is digits only (`LimitBox::apply` asks
   `line_edit::request` whether the key inserts a character, and ignores
-  one that isn't an ASCII digit; paste is ignored everywhere, row 26), so
+  one that isn't an ASCII digit, and `LimitBox::act` keeps a paste's digits), so
   "not a number" can only be the empty text. `0` and anything up to the
   limit in force are `NotAbove`: such a run would stop at the same place
   or sooner. Text that doesn't fit a `usize` is `TooLarge`.
@@ -8187,8 +8242,8 @@ can't be marked by mistake. The rows of an earlier search, still on screen
 and dim, can be marked like any others: `Rows` hold their search's
 `Arc<Source>`, so the mark belongs to the glob that found it.
 
-A refusal is `QueryView::mark_refused`, worded by
-`status::mark_refusal_words` on the status block's second line in place of
+A refusal is `QueryView::refused`, worded by
+`status::refused_words` on the status block's second line in place of
 the key hints: "only files can be marked · Tab: list what is under this
 prefix". The next key press or press of the left button takes it away, and so
 does the wheel when it leaves the refused row off screen: the words are about
@@ -8873,9 +8928,10 @@ Space in the results is such a command.
   entry or its moves reach it, as `kd` does from the newest entry. A glob that
   is only such characters can't be told from those commands, and is accepted:
   the alternative is a second confirmation on every download.
-- **Pasted text arrives as keys**, since the TUI doesn't turn on
-  bracketed paste. So it follows the same rule: a pasted glob with a line
-  end starts nothing unless it is one of those strings. Two exceptions are
+- **A paste is text and starts nothing** (*The shared app core § A paste, and
+  how long a text is*). But a terminal without bracketed paste sends it as
+  keys, and so comes the rest of one that holds the end of a paste, so there
+  it follows the same rule: a pasted glob with a line end starts nothing unless it is one of those strings. Two exceptions are
   accepted, since each is the documented keys and can't be told from them:
   a pasted tab and line ends are Tab and Enter, so a tab and two line ends
   in the pattern box, or two line ends on the button, follow the short
@@ -9309,8 +9365,7 @@ Marking a prefix, or all of a search's matches at once; marks that outlive
 the TUI; downloading a prefix's subtree; keeping a replaced query's listing
 alive for its download; pause, resume and retry of failed files only (start
 again); skipping existing files; speed and time left; clicks and text
-selection in the sheet; detecting two keys that map to one path; bracketed
-paste, which would let a paste be told from typing.
+selection in the sheet; detecting two keys that map to one path.
 
 ### Results and history scrolling
 
@@ -9831,7 +9886,7 @@ protocol.
 
 `restore_once` writes to an `impl Write` it is given, stdout in
 production, so `the_terminal_is_restored_in_order_and_once` can assert
-that the mouse modes go off, then the keyboard protocol, then the
+that the mouse modes and bracketed paste go off, then the keyboard protocol, then the
 alternate screen, and that a second call writes nothing.
 
 While the mouse is captured, a middle click no longer pastes; Shift with
@@ -9914,6 +9969,14 @@ blocking work in a run of its own (`spawn::StoppableWork`): it looks for an
 event for `LOOK_FOR` (100 ms) at a time, which a key ends at once, and sends
 what it read to the loop.
 
+- **It reads all that lies in the terminal.** crossterm's feature `use-dev-tty`
+  has it wait with `poll(2)`, or `select(2)` on macOS, which report what is still
+  there. Its default waits for an edge, and leaves what is over 1,024 bytes until
+  more comes, a Ctrl-C behind a long paste too. A dependency of the TUI's own turns
+  the feature on, on Unix, for the crossterm that ratatui uses.
+  `a_long_paste_is_read_to_its_end`.
+- **A look with no time finds nothing**, whatever crossterm has read already, so
+  the last one before the end has `LAST_LOOK`.
 - **It can be waited for.** `Reader::stop` returns once its thread has ended,
   with what was read and not taken. crossterm's own `EventStream` can't be: its
   thread is woken once, a wake that any other `event::poll` can take, and
@@ -9929,7 +9992,9 @@ what it read to the loop.
   wait. From then on what is typed is the shell's, though the downloads, the searches and the
   query log may take up to `STOP_WAIT` to end. Only the look it is at goes on, for up
   to `LOOK_FOR`. It takes a line whose Enter comes within it, and no less: the
-  terminal is in line mode again by then.
+  terminal is in line mode again by then. A look that has the beginning of a key or a
+  paste goes on until the rest has come, or the process has ended, and takes the lines
+  typed until then. That is why nothing waits for it.
   `a_tui_that_is_slow_to_end_leaves_the_keys_to_the_shell` types while the log
   hangs.
 - An error of the terminal's is the last thing it sends, and a panic of its
@@ -9986,14 +10051,22 @@ draws it.
 `tui::run` enters raw mode and the alternate screen, pushes the kitty
 keyboard protocol's disambiguation flag where the terminal has it
 (*Focus and keys § Line editing*), captures the mouse (*The mouse §
-Capturing the mouse*), and restores all four on every way
-out: on return, on a stop signal, on error (the guard's drop) and on a
+Capturing the mouse*), turns bracketed paste on (mode 2004), and restores all five on
+every way out: on return, on a stop signal, on error (the guard's drop) and on a
 panic.
 The panic hook it installs chains onto `main`'s, so `PANICKED` is still
 set, and it restores the terminal before the panic message prints. It
 restores only for a panic on the TUI's own thread: a task's panic on a
 runtime worker is caught and recorded by `crate::spawn`, and the TUI
 keeps running.
+
+**Bracketed paste** brings a paste as one `Event::Paste`, which is `Input::Paste`. A
+program that the terminal is lent to has it off. A terminal that doesn't know the mode
+ignores the sequence. On Windows it isn't asked for: crossterm makes no `Event::Paste`
+there. crossterm collects a paste until its end has come, and what is typed before that
+is part of it, a Ctrl-C too, so a terminal that never sends the end takes a signal to
+stop. The first `ESC[201~` is the end, one within the text pasted too: what follows it is
+keys (*The shared app core § A paste, and how long a text is*).
 
 #### Ending without a key
 
@@ -10030,21 +10103,19 @@ Windows it never yields.
   the kernel each send one, so counting it would cut short the removal of
   the temporary files each time. A closed terminal blocks no write.
 - **SIGHUP keeps its default while the terminal is entered.** crossterm's
-  keyboard query never returns once its terminal has closed, so a SIGHUP
-  that was kept would leave a process that uses a whole core. A closed
+  keyboard query reads a terminal that has closed again and again, on a whole core,
+  for the two seconds that it waits for an answer, and nothing acts on a SIGHUP
+  that was kept meanwhile. A closed
   terminal needs no restoring; one that lives, sent a SIGHUP by hand in
   that moment, is left as it is.
-- **The end of the input is polled for**, since crossterm 0.29 never
-  reports it: it reads the ended input again and again, on a whole core.
+- **The end of the input is polled for**, since crossterm doesn't
+  report it: it reads the ended input again and again, on a whole core.
   `Stops` asks `poll(2)` whether the descriptor crossterm reads (stdin if it
   is a terminal, else `/dev/tty`) has hung up, asking for `POLLHUP` by
   name because macOS reports it only then, each time the loop polls it
-  and at least once a second. It reads nothing, which would take keys. The
-  reader's thread never returns from such a read, but it isn't the TUI's own,
-  and nothing waits for it: the loop ends, and then the process. An input that
-  ends during `enter`, whose query is read on the TUI's own thread, does hold
-  it. If the controlling terminal closed, its SIGHUP ends that process at once;
-  if that terminal lives, the process runs until a signal is sent.
+  and at least once a second. It reads nothing, which would take keys. An input
+  that ends during `enter` holds the TUI for as long as the query waits; if it was
+  the controlling terminal's, the SIGHUP ends the process at once.
 - **After a terminal closes every write fails**, so `give_back` shows the
   cursor itself and forgets a ratatui `Terminal` that couldn't: its drop
   reports the failure with `eprintln!`, which panics when stderr is that
@@ -10113,7 +10184,7 @@ process-global; its tests rely on nextest's one process per test.
 | `EntryId`s are never reused, and an entry's id is stable across its runs | the history's counter, taken under its lock; H2 keeps the id. `the_history_records_runs_newest_first_and_a_rerun_moves_to_the_top` |
 | Shift-Tab visits every control, and `prev` undoes `next`; Tab follows `next` everywhere but the results, where it picks | exhaustive `match`es in `next` and `prev`; `focus_cycle_visits_every_control_and_shift_tab_reverses_it` over `Focus::ALL`, whose completeness its own exhaustive `match` checks; `key_table_is_exhaustive` pins Tab's row per focus |
 | A picked match's pattern matches exactly that key (a key ending in the delimiter: exactly its children one level down) | `glob_matcher::pattern_for_match` is the only producer of picked text, and `escape_literal` escapes every member of `GLOB_CHARS`; `pattern_for_match_matches_exactly_its_key` over generated keys that each hold a glob character, against near keys, for both `cross_delim` values and for delimiters that are glob characters; `tab_in_the_results_runs_the_match_and_drills_down` through the real engine |
-| Every text box is a `LineBox`: keys change it only through `LineBox::apply`, so every box has the same keys, an app's own box only through `LineBox::act`, and the core puts another text in only through `LineBox::replace`, which keeps the kill buffer | `LineBox`'s `Input` is private to `line_edit`; clippy `disallowed-methods` on `tui-input`'s `Input::handle`, `Input::new`, `Input::with_value`, `Input::with_cursor`, `Input::reset` and `Input::value_and_reset`, with `expect`s only inside `line_edit`; `line_editing_keys_do_what_they_say` |
+| Every text box is a `LineBox`: keys change it only through `LineBox::apply`, so every box has the same keys, a paste and an app's own box only through `LineBox::act`, and the core puts another text in only through `LineBox::replace`, which keeps the kill buffer | `LineBox`'s `Input` is private to `line_edit`; clippy `disallowed-methods` on `tui-input`'s `Input::handle`, `Input::new`, `Input::with_value`, `Input::with_cursor`, `Input::reset` and `Input::value_and_reset`, with `expect`s only inside `line_edit`; `line_editing_keys_do_what_they_say` |
 | An edit changes the pattern's text only if `apply` or `act` says `Changed` or `Killed`, and only those arm the debounce; Tab and Enter in the results and Enter and `r` in the history change it through `replace` (rows 31, 33, 35, 36), as `d` in the history does (row 41) | `LineBox::apply` compares the text before and after; `the_kill_buffer_is_the_librarys_and_replace_keeps_it` includes `C-k` at the end of the text, which `tui-input` reports as a change |
 | The keyboard protocol the TUI pushes is popped on every way out | `TerminalGuard` records the push and `restore_once` pops it, on return, on drop and in the panic hook; the protocol's per-screen stack drops it with the alternate screen anyway. `a_signal_ends_the_tui_and_restores_the_terminal` |
 | Once the TUI holds the terminal, the first stop signal, and the end of the terminal's input, end it as an error does, unless its thread is blocked: the terminal restored, the downloads stopped, exit 1 | `Stops`, first in `next_input`'s select, and row 29a; the tests in `tests/tui_pty.rs`, `a_stop_during_a_download_leaves_no_partial_file` |
@@ -10145,7 +10216,7 @@ process-global; its tests rely on nextest's one process per test.
 | "Saved all" is said only when the listing completed and every matched object was queued; the prefixes left out are counted beside it. Of several downloads shown as one, each has to be so, and a file that two of them saved counts twice | only `SetOf::Whole` is worded so, and `of_rows` and `of_outcome` give it only for a completed listing; a growing set that stops for another reason gets another `SetOf` (D6, D7, D15). `every_download_has_words`, `an_incomplete_listing_never_reports_all`, `a_new_glob_ends_the_later_matches_and_the_result_says_so` |
 | Only a download asked for with later matches gets any, and only from the query it started on | type: only `Feed::Growing` holds a queue. Convention: `issue` and `clear` replace the phase only through `Driver::retire_current`, which fixes every growing feed; D15's test, with one case per way of replacing the query, catches a way that doesn't. `matches_so_far_are_the_matches_at_enter`, `a_new_glob_ends_the_later_matches_and_the_result_says_so` |
 | No query, re-run or fold cancels or hides a download; replacing the query only ends its later matches | it has its own `RunControl`; the TUI finds its entry by glob, and a kept entry never folds; `a_new_query_leaves_the_download_running`, `an_entry_with_a_download_survives_a_rerun_that_matches_nothing` |
-| A typed or pasted string of printable characters, then Enter, starts a download only when every character is a command where it lands and the last is `d` (text typed into To aside; a pasted tab or second line end acts as its key, *Downloading § Keys in the sheet*) | on the button and on every sheet field but To, a printable key that is not a command goes to the pattern box; `only_the_listed_strings_start_a_download` |
+| A typed string of printable characters, then Enter, starts a download only when every character is a command where it lands and the last is `d` (text typed into To aside; so does a paste from a terminal that sends it as keys, *Downloading § Keys in the sheet*) | on the button and on every sheet field but To, a printable key that is not a command goes to the pattern box; `only_the_listed_strings_start_a_download` |
 | The sheet's count and preview are of what it would download: the current query's, or the marks | keys go to the sheet and the deadline is clear while it is open, so nothing issues; `sheet::plan` reads the rows only when the current query owns them; `opening_the_sheet_issues_the_pattern_in_the_box` |
 | While the sheet is open no text is selected and no mouse event does anything | each way to open it is a key press or a press on the button, and both drop the selection; `App::takes_mouse` is asked by `Screen::on_mouse` before `Selection::on_mouse`, and by `Driver::apply` for `Press`, `Click` and `Wheel`. `the_open_sheet_ignores_the_mouse`, `a_click_on_a_row_that_is_gone_does_nothing` |
 | Text from a key, in the sheet or a download's words, shows every character | the sheet's boxes, keys and paths go through `LineView`, the words through `Fit::symbols`, which is `line_view::graphemes`; `keys_in_the_sheet_and_the_words_are_marked` |
@@ -10176,7 +10247,7 @@ process-global; its tests rely on nextest's one process per test.
 | The limit the control offers | `limit::suggested` | `LimitBox::new` |
 | What a key does in the sheet | `sheet::handle_key`, called by `input::handle_sheet_key` | `Driver::apply` |
 | What a download would take, and why it can't start | `sheet::plan`, worded by `sheet::refusal_words` | the sheet's drawing, Enter in it (whose `StartRequest` D1 runs), and its hints |
-| Whether a row can be marked, and why not | `marks::can_mark`, worded by `status::mark_refusal_words` | `QueryView::mark`, for every key and click that marks |
+| Whether a row can be marked, and why not | `marks::can_mark`, worded by `status::refused_words` | `QueryView::mark`, for every key and click that marks |
 | What marking does | `QueryView::mark` | `Driver::apply` (row 45) |
 | What Esc in the results does | `QueryView::esc_does` | `Driver::apply` (row 47) |
 | Whether the history has the Marked entry | `QueryView::marked_entry` | the history's drawing, its scroll and its selection |
@@ -10250,8 +10321,8 @@ test `Clock` shared by the cache and the driver.
 - `tests/tui_pty.rs` runs the built program on a real pseudo-terminal, for
   what only that shows (*The terminal § Ending without a key*):
   - `a_signal_ends_the_tui_and_restores_the_terminal`: SIGTERM, SIGHUP and
-    SIGINT each give exit 1, the mouse modes, the keyboard flags and the
-    alternate screen turned off once, the error on the normal screen, and
+    SIGINT each give exit 1, the mouse modes, bracketed paste, the keyboard flags
+    and the alternate screen turned off once, the error on the normal screen, and
     the terminal's settings as before.
   - `input_that_ends_ends_the_tui_while_its_terminal_lives`: stdin is
     another pseudo-terminal, which closes.
@@ -10263,6 +10334,9 @@ test `Clock` shared by the cache and the driver.
   - `a_second_signal_ends_a_tui_that_is_blocked`, on a stopped terminal,
     and a second SIGHUP doesn't.
   - `a_tui_that_is_slow_to_end_leaves_the_keys_to_the_shell` (*The event loop*).
+  - `a_long_paste_is_read_to_its_end`, on both screens: as keys, as a bracketed
+    paste of 4 KB with line ends in it, and one of a megabyte, each with Ctrl-C after
+    it.
   - `the_search_just_run_is_the_first_row`, `each_key_goes_to_the_screen_it_was_typed_on`,
     `a_long_paste_behind_ctrl_o_opens_nothing` and `a_program_that_asks_has_the_terminal`
     (*Back from an open bucket*).

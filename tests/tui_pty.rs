@@ -36,13 +36,15 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const KEYBOARD_REPLY: &[u8] = b"\x1b[?0u\x1b[?62c";
 /// The query it answers.
 const KEYBOARD_QUERY: &str = "\x1b[?u\x1b[c";
-/// The last of what the TUI turns on.
-const CAPTURED: &str = "\x1b[?1006h";
+/// The last of what the TUI turns on: bracketed paste.
+const TAKEN: &str = "\x1b[?2004h";
 const CTRL_O: &[u8] = b"\x0f";
 /// What only the start screen has, where an open bucket has nothing alike.
 const ON_START: &str = "Sign in with";
-/// The mouse modes, the keyboard flags and the alternate screen, turned off.
-const UNDONE: [&str; 5] = [
+/// The mouse modes, bracketed paste, the keyboard flags and the alternate screen,
+/// turned off.
+const UNDONE: [&str; 6] = [
+    "\x1b[?2004l",
     "\x1b[?1000l",
     "\x1b[?1002l",
     "\x1b[?1006l",
@@ -306,7 +308,7 @@ impl Tui {
         let mut tui = Self::spawn(terminal, stdin, home, endpoint, args);
         tui.read_until(terminal, KEYBOARD_QUERY);
         terminal.master.write_all(KEYBOARD_REPLY).unwrap();
-        tui.read_until(terminal, CAPTURED);
+        tui.read_until(terminal, TAKEN);
         tui
     }
 
@@ -319,7 +321,7 @@ impl Tui {
         let mut tui = Self::start_unanswered(terminal, stdin);
         let keys = input.unwrap_or(terminal);
         keys.master.write_all(KEYBOARD_REPLY).unwrap();
-        tui.read_until(terminal, CAPTURED);
+        tui.read_until(terminal, TAKEN);
         tui.read_until(terminal, "Pattern");
         assert!(tui.output.contains("\x1b[>1u"), "{:?}", tui.output);
         tui
@@ -456,8 +458,7 @@ fn no_sign_request_sends_no_credentials() {
     }
 }
 
-/// crossterm never reports the end of its input; it reads it again and
-/// again, on a whole core.
+/// crossterm doesn't report it: it reads the ended input again and again.
 #[test]
 fn input_that_ends_ends_the_tui_while_its_terminal_lives() {
     let mut terminal = Pty::open();
@@ -487,8 +488,7 @@ fn a_terminal_that_closes_ends_the_tui_without_a_panic() {
     }
     drop(terminal);
     let status = tui.end(None, DEADLINE);
-    // Not by the clock, though crossterm's read never returns: the TUI's own
-    // thread reads nothing.
+    // Not by the clock.
     assert_eq!(status.code(), Some(1), "{status:?}");
 }
 
@@ -513,6 +513,48 @@ fn a_tui_that_is_slow_to_end_leaves_the_keys_to_the_shell() {
             left = left.max(rustix::io::ioctl_fionread(&terminal.slave).unwrap() / 3);
         }
         assert!(left >= 3, "{left} of {typed} lines are left");
+    });
+}
+
+/// What a terminal sends for a paste of `text`: `bracketed`, or as keys.
+fn paste(text: &[u8], bracketed: bool) -> Vec<u8> {
+    if bracketed {
+        [b"\x1b[200~", text, b"\x1b[201~"].concat()
+    } else {
+        text.to_vec()
+    }
+}
+
+/// All of a long paste is there with no other key, on both screens and however the
+/// terminal sends it; none of a bracketed one is a key; and Ctrl-C after it, of a
+/// megabyte too, ends the TUI.
+#[test]
+fn a_long_paste_is_read_to_its_end() {
+    let home = TempDir::new().unwrap();
+    // More than crossterm reads at once. `C-u` keeps the text short: it is drawn
+    // after each key.
+    let as_keys = [&b"0123456789\x15".repeat(150)[..], b"!"].concat();
+    let as_text = [&b"0123456789".repeat(400)[..], b"E\r\nN\rD\r\r"].concat();
+    let too_long = b"y\r\t\n".repeat(1 << 18);
+    with_bucket(|endpoint| {
+        for (args, there) in [(&[][..], "bucket/glob"), (&["bucket"], "Pattern")] {
+            for (text, bracketed, shows) in [
+                (&as_keys, false, "!"),
+                (&as_text, true, "789END"),
+                (&too_long, true, "4,096"),
+            ] {
+                let mut terminal = Pty::open();
+                let mut tui = Tui::at_home(&mut terminal, home.path(), endpoint, args);
+                tui.read_until(&mut terminal, there);
+                let pasted = paste(text, bracketed);
+                terminal.master.write_all(&pasted).unwrap();
+                tui.read_until(&mut terminal, shows);
+                terminal.master.write_all(b"\x03").unwrap();
+                let status = tui.end(Some(&mut terminal), DEADLINE);
+                assert_eq!(status.code(), Some(0), "{:?}", tui.output);
+                assert!(!tui.output.contains("Connecting"), "{:?}", tui.output);
+            }
+        }
     });
 }
 
@@ -543,12 +585,10 @@ fn each_key_goes_to_the_screen_it_was_typed_on() {
     });
 }
 
-/// Nor does more than crossterm reads at once, whose rest would come with the next
-/// key.
+/// Nor does more than comes in one read, from a terminal that sends a paste as keys.
 #[test]
 fn a_long_paste_behind_ctrl_o_opens_nothing() {
     let home = TempDir::new().unwrap();
-    with_silent_log(home.path());
     let s3 = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", s3.local_addr().unwrap());
     let mut terminal = Pty::open();
@@ -575,8 +615,8 @@ fn a_long_paste_behind_ctrl_o_opens_nothing() {
     assert!(matches!(asked, Err(ErrorKind::WouldBlock)), "{asked:?}");
 }
 
-/// crossterm reads the ended input for ever there too, on the TUI's own
-/// thread, so nothing could act on a SIGHUP that was caught.
+/// crossterm waits for the answer there, on the TUI's own thread, so nothing could
+/// act on a SIGHUP that was caught.
 #[test]
 fn a_terminal_that_closes_under_the_keyboard_query_ends_the_tui() {
     let mut terminal = Pty::open();
@@ -741,7 +781,7 @@ fn no_argument_opens_what_is_picked() {
         terminal.master.write_all(b"\x03").unwrap();
         let status = tui.end(Some(&mut terminal), DEADLINE);
         assert_eq!(status.code(), Some(0), "{:?}", tui.output);
-        let entered = tui.output.matches(CAPTURED).count();
+        let entered = tui.output.matches(TAKEN).count();
         assert_eq!(entered, 1, "{:?}", tui.output);
     });
 }
@@ -807,7 +847,7 @@ fn the_search_just_run_is_the_first_row() {
         is_dropped(held);
         // It says how a search ended once it has read the list.
         tui.read_until(&mut terminal, "incomplete");
-        assert!(!tui.output.contains(CAPTURED), "{:?}", tui.output);
+        assert!(!tui.output.contains(TAKEN), "{:?}", tui.output);
         tui.output.clear();
         terminal.master.write_all(opens).unwrap();
     }

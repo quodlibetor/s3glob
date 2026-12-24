@@ -96,6 +96,9 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 bytes.workspace = true
+# For its feature, so of the version that ratatui uses. Without it crossterm reads
+# 1024 bytes of what lies in the terminal, and the rest only once more comes.
+crossterm = { version = "0.29", default-features = false, features = ["use-dev-tty"] }
 rustix = { version = "1", features = ["event", "fs", "process", "termios"] }
 signal-hook.workspace = true
 

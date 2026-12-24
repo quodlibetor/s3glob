@@ -5,7 +5,8 @@
 //! `LineBox`'s `Input` is private here, and clippy's `disallowed-methods`
 //! bans the `tui-input` calls that change an `Input`, so a box's text changes
 //! only through `LineBox::apply` (a key), `LineBox::act` (what an app's own box
-//! did), `LineBox::replace` (a whole new text) and `LineBox::go_to_end`.
+//! did, and a paste), `LineBox::replace` (a whole new text) and
+//! `LineBox::go_to_end`.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -273,9 +274,16 @@ pub fn is_edit_key(key: &Key, keymap: Keymap) -> bool {
     }
 }
 
+/// How long an edit can make a text, in bytes of UTF-8: ARCHITECTURE.md § The
+/// shared app core § A paste, and how long a text is.
+pub const MAX_BYTES: usize = 4096;
+
 /// What an app's own text box did to a text. Positions count characters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextAct {
+    /// Put a pasted text in the selection's place, without its line ends: a box
+    /// is one line. With nothing left of it, do nothing.
+    Paste(String),
     /// Put `text` in the place of `range`.
     Replace {
         range: Range<usize>,
@@ -340,6 +348,8 @@ pub(crate) enum Applied {
     Unchanged,
     /// The key is no line edit.
     Unbound,
+    /// The text would have become too long, so the box is as it was.
+    TooLong,
 }
 
 /// A box as undo brings it back.
@@ -434,7 +444,7 @@ impl LineBox {
             }),
             Edit::Undo => self.act(TextAct::Undo),
             Edit::Redo => self.act(TextAct::Redo),
-            Edit::Insert(c) => self.changing(Run::Typing, |line| {
+            Edit::Insert(c) => self.edit(Run::Typing, |line| {
                 if selected.is_empty() {
                     line.handle(InputRequest::InsertChar(c));
                 } else {
@@ -447,7 +457,7 @@ impl LineBox {
                     To::NextChar => Run::DeletingForward,
                     To::PrevWord | To::NextWord | To::Start | To::End => Run::Alone,
                 };
-                self.changing(run, |line| {
+                self.edit(run, |line| {
                     if selected.is_empty() {
                         line.delete(to, keymap);
                     } else {
@@ -462,7 +472,7 @@ impl LineBox {
                     selected
                 };
                 let text = part(self.value(), killed.clone());
-                match self.changing(Run::Alone, |line| line.kill(killed)) {
+                match self.edit(Run::Alone, |line| line.kill(killed)) {
                     Applied::Changed => Applied::Killed(text),
                     other => other,
                 }
@@ -473,7 +483,7 @@ impl LineBox {
                     self.handle(InputRequest::Yank);
                     return Applied::Unchanged;
                 }
-                self.changing(Run::Alone, |line| {
+                self.edit(Run::Alone, |line| {
                     if !selected.is_empty() {
                         line.put(selected, "");
                     }
@@ -496,7 +506,15 @@ impl LineBox {
                 } else {
                     Run::Alone
                 };
-                self.changing(run, |line| line.put(range, &text))
+                self.edit(run, |line| line.put(range, &text))
+            }
+            TextAct::Paste(mut text) => {
+                text.retain(|c| !matches!(c, '\r' | '\n'));
+                if text.is_empty() {
+                    return Applied::Unchanged;
+                }
+                let range = self.selection();
+                self.act(TextAct::Replace { range, text })
             }
             TextAct::Select { anchor, head } => {
                 self.run = Run::Alone;
@@ -517,14 +535,15 @@ impl LineBox {
 
     /// Replace the whole text, cursor at the end. The kill buffer is kept
     /// (`Input::new` would empty it), and a run of kills ends, so the next
-    /// kill does not join text that no longer sits beside it.
+    /// kill does not join text that no longer sits beside it. The program's own
+    /// texts can be of any length.
     pub(crate) fn replace(&mut self, text: String) {
+        let before = self.state();
         let end = text.chars().count();
-        self.changing(Run::Alone, |line| {
-            line.set(text, end);
-            line.go(end);
-            line.anchor = None;
-        });
+        self.set(text, end);
+        self.go(end);
+        self.anchor = None;
+        self.keep(before, Run::Alone);
     }
 
     /// Move the cursor to the end; the text is unchanged.
@@ -588,20 +607,13 @@ impl LineBox {
     /// Go back or on to `state`, if there is one, having kept what there is now.
     fn restore(&mut self, state: Option<State>, keep: impl FnOnce(&mut Self, State)) -> Applied {
         self.run = Run::Alone;
-        let Some(State {
-            text,
-            anchor,
-            cursor,
-        }) = state
-        else {
+        let Some(state) = state else {
             return Applied::Unchanged;
         };
         let now = self.state();
-        let same = now.text == text;
+        let same = now.text == state.text;
         keep(self, now);
-        self.set(text, cursor);
-        self.go(cursor);
-        self.select_from(anchor);
+        self.show(state);
         if same {
             Applied::Unchanged
         } else {
@@ -609,11 +621,35 @@ impl LineBox {
         }
     }
 
-    /// Do `act`, as an undo step or as part of the last one: the one way a text
-    /// changes but by undo and redo.
-    fn changing(&mut self, run: Run, act: impl FnOnce(&mut Self)) -> Applied {
+    /// Be as in `state`.
+    fn show(&mut self, state: State) {
+        let State {
+            text,
+            anchor,
+            cursor,
+        } = state;
+        self.set(text, cursor);
+        self.go(cursor);
+        self.select_from(anchor);
+    }
+
+    /// Do `act`, but not if the text would become too long: the one decider for
+    /// that. One that is too long already can be made shorter.
+    fn edit(&mut self, run: Run, act: impl FnOnce(&mut Self)) -> Applied {
         let before = self.state();
         act(self);
+        let len = self.value().len();
+        if len > MAX_BYTES && len > before.text.len() {
+            self.show(before);
+            self.run = Run::Alone;
+            return Applied::TooLong;
+        }
+        self.keep(before, run)
+    }
+
+    /// Keep what there was `before` a change, as an undo step or as part of the
+    /// last one: after every change of the text but undo and redo.
+    fn keep(&mut self, before: State, run: Run) -> Applied {
         if self.value() == before.text {
             self.run = Run::Alone;
             return Applied::Unchanged;

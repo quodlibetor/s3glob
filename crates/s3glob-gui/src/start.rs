@@ -277,6 +277,10 @@ impl Page for StartScreen {
         self.send(input, window, cx);
     }
 
+    fn on_paste(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.send(Input::Paste(text), window, cx);
+    }
+
     fn on_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.send(Input::Close, window, cx);
     }

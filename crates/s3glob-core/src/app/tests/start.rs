@@ -445,6 +445,7 @@ async fn nothing_else_acts_while_it_connects() {
             Input::Click(Target::Turn(Field::BucketIn, Turn::Next)),
             Input::Text(StartBox::Bucket, TextAct::Undo),
             Input::Text(StartBox::Region, TextAct::Undo),
+            Input::Paste("q\r".to_owned()),
             Input::Wheel(Wheel::Down(1)),
             Input::ScrolledTo { first: 1, whole: 3 },
             Input::Viewport(StartViewport::default()),
@@ -1263,4 +1264,61 @@ async fn the_box_types_and_copies_while_it_has_the_keys() {
     check!(start.copied().as_deref() == Some("us-east-1"));
     start.apply(Input::Click(Target::Field(Field::BucketIn)));
     check!(!start.types_in_box(&letter) && start.copied() == None);
+}
+
+/// A paste opens nothing, moves nothing and quits nothing, wherever the keys are;
+/// and it is the text of the box that has them.
+#[tokio::test(start_paused = true)]
+async fn a_paste_is_only_text() {
+    let paste = |text: &str| Input::Paste(text.to_owned());
+    for (to, has) in [
+        (&[][..], Some(StartBox::Bucket)),
+        (&[KeyClass::Tab], None),
+        (&[KeyClass::Down], None),
+        (&[KeyClass::Tab, KeyClass::Tab], None),
+        (
+            &[KeyClass::Tab, KeyClass::Tab, KeyClass::Enter, KeyClass::Tab],
+            Some(StartBox::Endpoint),
+        ),
+    ] {
+        let (mut start, mut probe) = screen(Keymap::Terminal).await;
+        for &class in to {
+            press(&mut start, class);
+        }
+        check!(start.box_with_keys() == has);
+        let before = seen(&start);
+        check!(name(&start.apply(paste("\r\n"))) == "Continue");
+        check!(seen(&start) == before);
+        check!(name(&start.apply(paste("a\tq\r\nb/*\r\r"))) == "Continue");
+        check!(start.focus() == before.focus && !start.is_connecting());
+        check!(probe.attempted().is_none());
+        if let Some(text_box) = has {
+            check!(start.text_of(text_box).value() == "a\tqb/*");
+        } else {
+            check!(seen(&start) == before);
+        }
+    }
+}
+
+/// A refusal's place is taken by the words of a text that is too long, which go
+/// with the next key or click; and the text stays.
+#[tokio::test(start_paused = true)]
+async fn a_text_that_is_too_long_is_said_so() {
+    let too_long = ["Too long: a text box takes at most 4,096 bytes. Nothing was put in."];
+    let (mut start, _probe) = screen(Keymap::Terminal).await;
+    press(&mut start, KeyClass::Enter);
+    check!(says(&start).len() == 1);
+    start.apply(Input::Paste("b".repeat(5000)));
+    check!(says(&start) == too_long);
+    check!(start.text().value() == "" && start.remedy().is_none());
+    press(&mut start, KeyClass::Tab);
+    check!(says(&start).is_empty());
+    press(&mut start, KeyClass::Esc);
+    let full = "b".repeat(4096);
+    start.apply(Input::Paste(full.clone()));
+    check!(says(&start).is_empty() && start.text().value() == full);
+    press(&mut start, KeyClass::Char);
+    check!(says(&start) == too_long && start.text().value() == full);
+    start.apply(Input::Click(Target::SignIn));
+    check!(says(&start).is_empty());
 }

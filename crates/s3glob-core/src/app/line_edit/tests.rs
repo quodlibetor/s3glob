@@ -3,7 +3,8 @@
 //! through a window's own events, in `s3glob-gui`.
 
 use super::{
-    Applied, EDITS, Key, KeyCode, Keymap, LineBox, Modifiers, TYPES, TextAct, request, word_at,
+    Applied, EDITS, Key, KeyCode, Keymap, LineBox, MAX_BYTES, Modifiers, TYPES, TextAct, request,
+    word_at,
 };
 
 /// The box every row starts from: the cursor sits inside `2026`, between
@@ -576,4 +577,78 @@ fn a_box_keeps_a_hundred_steps() {
     let undone = (0..150).take_while(|_| line.act(TextAct::Undo) == Applied::Changed);
     assert_eq!(undone.count(), 100);
     assert_eq!(line.value(), "49");
+}
+
+/// Every way to put text in is refused whole at the limit, and changes nothing.
+#[test]
+fn an_edit_past_the_limit_is_refused_whole() {
+    let typed = |line: &mut LineBox, ch| line.apply(&key(c(ch), NONE), TERMINAL);
+    let paste = |line: &mut LineBox, text: &str| line.act(TextAct::Paste(text.to_owned()));
+    // The last two bytes, which one `é` is.
+    let mut line = LineBox::new("k".repeat(MAX_BYTES - 2));
+    assert_eq!(paste(&mut line, "abc"), Applied::TooLong);
+    assert_eq!(typed(&mut line, 'é'), Applied::Changed);
+    assert_eq!(line.value().len(), MAX_BYTES);
+
+    // `C-u` fills the kill buffer with the one character.
+    let full = LineBox::new(format!("x{}", "k".repeat(MAX_BYTES - 1)));
+    let mut line = full;
+    line.act(TextAct::Select { anchor: 1, head: 1 });
+    line.apply(&key(c('u'), CTRL), TERMINAL);
+    typed(&mut line, 'y');
+    line.act(TextAct::Select { anchor: 5, head: 5 });
+    let before = line.state();
+    let steps = line.past.len();
+    let put = |text: &str| TextAct::Replace {
+        range: 0..1,
+        text: text.to_owned(),
+    };
+    for refused in [
+        typed(&mut line, 'z'),
+        paste(&mut line, "z"),
+        paste(&mut line, &"z".repeat(1 << 20)),
+        line.act(put("zz")),
+        line.apply(&key(c('y'), CTRL), TERMINAL),
+    ] {
+        assert_eq!(refused, Applied::TooLong);
+    }
+    assert_eq!((line.state(), line.past.len()), (before, steps));
+    // In the place of as much there is room, and of a selection.
+    assert_eq!(line.act(put("z")), Applied::Changed);
+    line.act(TextAct::Select { anchor: 0, head: 9 });
+    assert_eq!(paste(&mut line, "123456789"), Applied::Changed);
+}
+
+/// The program's own texts can be longer; an edit makes them shorter and never
+/// longer, and undo brings all of one back.
+#[test]
+fn a_longer_text_of_the_programs_can_be_shortened() {
+    let long = "k".repeat(2 * MAX_BYTES);
+    let mut replaced = LineBox::default();
+    replaced.replace(long.clone());
+    for mut line in [LineBox::new(long.clone()), replaced] {
+        assert_eq!(line.value(), long);
+        assert_eq!(line.apply(&key(c('z'), NONE), TERMINAL), Applied::TooLong);
+        let backspace = key(KeyCode::Backspace, NONE);
+        assert_eq!(line.apply(&backspace, TERMINAL), Applied::Changed);
+        assert_eq!(line.value().len(), long.len() - 1);
+        line.act(TextAct::Undo);
+        assert_eq!(line.value(), long);
+    }
+}
+
+/// No line end of a paste gets into a box, and what has nothing else leaves the
+/// selection.
+#[test]
+fn a_paste_is_put_on_one_line() {
+    let mut line = selecting("12345", 1, 3);
+    let paste = |line: &mut LineBox, text: &str| line.act(TextAct::Paste(text.to_owned()));
+    for nothing in ["", "\r", "\n\r\n"] {
+        assert_eq!(paste(&mut line, nothing), Applied::Unchanged);
+        assert_eq!(now(&line), ("12345", 1, 3));
+    }
+    assert_eq!(paste(&mut line, "\na\r\nb\tc\rd\n"), Applied::Changed);
+    assert_eq!(now(&line), ("1ab\tcd45", 6, 6));
+    line.act(TextAct::Undo);
+    assert_eq!(now(&line), ("12345", 1, 3));
 }

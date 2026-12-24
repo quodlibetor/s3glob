@@ -10,14 +10,11 @@ pub fn write(text: String, cx: &Gpui) {
     cx.write_to_clipboard(ClipboardItem::new_string(text));
 }
 
-/// The clipboard's text as a box takes it: on one line. `None` is that there is
-/// nothing to paste.
+/// The clipboard's text, if it has one.
 #[expect(
     clippy::disallowed_methods,
     reason = "it is the one place that reads the clipboard"
 )]
 pub fn read(cx: &Gpui) -> Option<String> {
-    let mut text = cx.read_from_clipboard()?.text()?;
-    text.retain(|c| !matches!(c, '\r' | '\n'));
-    Some(text).filter(|text| !text.is_empty())
+    cx.read_from_clipboard()?.text()
 }

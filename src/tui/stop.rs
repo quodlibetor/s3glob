@@ -75,9 +75,10 @@ mod sources {
         /// the clock and the second signal of [`StopSignals`] end the process,
         /// and a closed terminal leaves nobody to send that second one.
         ///
-        /// Until [`Self::entered`], and from [`Self::entering`] on, SIGHUP ends the process at once: when
-        /// the terminal closes under crossterm's keyboard query, the query
-        /// never returns, so nothing would read the signal here.
+        /// Until [`Self::entered`], and from [`Self::entering`] on, SIGHUP ends the
+        /// process at once: when the terminal closes under crossterm's keyboard
+        /// query, that goes on for as long as it waits for an answer, on a whole
+        /// core, and nothing reads the signal here.
         pub(crate) fn install() -> io::Result<Self> {
             let entering = Arc::new(AtomicBool::new(true));
             flag::register_conditional_default(SIGHUP, Arc::clone(&entering))?;
@@ -103,13 +104,6 @@ mod sources {
         /// which this yields.
         pub(crate) fn drop_unread(&self) {
             let _ = tcflush(&self.input, QueueSelector::IFlush);
-        }
-
-        /// Drop what a `Reader` that runs has left in the terminal: crossterm
-        /// takes 1024 bytes of what comes at once, and the rest only when more
-        /// comes. This reads nothing, so it takes no key from the reader's hands.
-        pub(crate) fn drop_left_by_reader(&self) {
-            self.drop_unread();
         }
 
         /// The TUI holds the terminal: from here SIGHUP is an item too.
@@ -197,11 +191,6 @@ mod sources {
         pub(crate) fn drop_unread(&self) {
             while event::poll(Duration::ZERO).unwrap_or(false) && event::read().is_ok() {}
         }
-
-        /// Nothing: a `Reader` goes on taking what the console has, one event at a
-        /// time, so none lies there until another key. Nor could this take them:
-        /// see [`Self::drop_unread`].
-        pub(crate) fn drop_left_by_reader(&self) {}
 
         pub(crate) fn entered(&self) {}
     }

@@ -5,6 +5,7 @@ use gpui::{ClipboardItem, MouseButton, Point, point};
 use super::text::{LEFT, LIMIT, Line, PATTERN, SYSTEMS, TO, boxes, line, struck};
 use super::*;
 use crate::keys::{Clip, clipboard, opens_menu, opens_palette};
+use s3glob::app::driver::Refused;
 
 const RIGHT: MouseButton = MouseButton::Right;
 
@@ -155,7 +156,8 @@ async fn the_clipboards_keys_do_as_on_their_system() {
     }
 }
 
-/// A pasted text goes in whole, but for its line ends: none of them is an Enter.
+/// A pasted text goes in whole, but for its line ends: none of them is an Enter. One
+/// that is too long doesn't go in, and the window says so.
 #[tokio::test(start_paused = true)]
 async fn a_paste_is_one_edit_on_one_line() {
     let dir = TempDir::new().unwrap();
@@ -168,6 +170,10 @@ async fn a_paste_is_one_edit_on_one_line() {
         assert_eq!(h.app().box_with_keys(), Some(id));
         h.strike("ctrl-z");
         assert_eq!(h.text(id), line("12", 1, 1), "{id:?}");
+        h.has_copied(&"3".repeat(5000));
+        h.strike("ctrl-v");
+        assert_eq!(h.text(id), line("12", 1, 1), "{id:?}");
+        assert_eq!(h.app().view().refused(), Some(Refused::TooLong), "{id:?}");
     }
 }
 

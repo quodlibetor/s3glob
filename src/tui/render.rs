@@ -706,8 +706,8 @@ fn draw_status(
         frame.render_widget(Paragraph::new(copy_words(notice)), hints);
         return;
     }
-    if let Some(refusal) = app.view().mark_refused() {
-        frame.render_widget(Paragraph::new(status::mark_refusal_words(refusal)), hints);
+    if let Some(refused) = app.view().refused() {
+        frame.render_widget(Paragraph::new(status::refused_words(refused)), hints);
         return;
     }
     let hint = status::current_hints(app)

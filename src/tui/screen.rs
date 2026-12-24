@@ -172,9 +172,15 @@ impl<S: PageSource> Screen<S> {
                 self.send(driver::Input::Viewport(viewport(size)))
             }
             Event::Mouse(event) => self.on_mouse(event),
-            Event::FocusGained | Event::FocusLost | Event::Paste(_) => {
-                self.send(driver::Input::Other)
+            Event::Paste(text) => {
+                // As a key in a box does. A notice of a copy would be in the place of
+                // the words that the text is too long.
+                if self.app().box_with_keys().is_some() {
+                    self.selection = None;
+                }
+                self.send(driver::Input::Paste(text))
             }
+            Event::FocusGained | Event::FocusLost => self.send(driver::Input::Other),
         }
     }
 

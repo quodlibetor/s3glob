@@ -16,9 +16,14 @@ use s3glob::spawn::StoppableWork;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 /// How long one look for a key lasts, and so at most the wait for the end of
-/// the thread, unless crossterm waits for the rest of a key. A key ends the look
-/// at once.
+/// the thread, unless crossterm waits for the rest of a key or of a paste. That
+/// holds up [`Reader::stop`], and so lending the terminal, for as long as the rest
+/// takes. A key ends the look at once.
 const LOOK_FOR: Duration = Duration::from_millis(100);
+
+/// How long a look for what crossterm has read already lasts. With no time at all
+/// it says that there is nothing, whatever it has.
+const LAST_LOOK: Duration = Duration::from_millis(20);
 
 /// How many events may lie read in crossterm, which reads as many bytes at once.
 const READ_AT_ONCE: usize = 1024;
@@ -75,7 +80,7 @@ impl Reader {
                 if read.is_closed() {
                     return;
                 }
-                let Some(last) = next(Duration::ZERO).transpose() else {
+                let Some(last) = next(LAST_LOOK).transpose() else {
                     return;
                 };
                 let failed = last.is_err();
@@ -138,11 +143,12 @@ mod tests {
             let n = looks.fetch_add(1, Ordering::SeqCst);
             // Two come at once, then the look is long; and at the stop two more
             // lie there.
-            if n >= 2 && !wait.is_zero() {
+            if n >= 2 && wait == LOOK_FOR {
                 std::thread::sleep(Duration::from_millis(50));
             }
             inside.store(false, Ordering::SeqCst);
-            Ok((n < 5).then(|| resize(n)))
+            // As crossterm, which in no time finds nothing.
+            Ok((n < 5 && !wait.is_zero()).then(|| resize(n)))
         });
         let first = reader.next().await.unwrap().unwrap();
         while looks.load(Ordering::SeqCst) < 3 {

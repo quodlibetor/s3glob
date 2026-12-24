@@ -79,6 +79,7 @@ pub trait Page: Render + Sized + 'static {
     fn on_press(&mut self, window: &mut Window, cx: &mut Context<Self>);
     fn on_key(&mut self, key: Key, held: Held, window: &mut Window, cx: &mut Context<Self>);
     fn on_box(&mut self, id: Self::Box, act: BoxAct, window: &mut Window, cx: &mut Context<Self>);
+    fn on_paste(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>);
     /// The person closes the window, which stays until the page ends the app.
     fn on_close(&mut self, window: &mut Window, cx: &mut Context<Self>);
 }
@@ -248,19 +249,18 @@ fn on_out<P: Page>(this: &mut P, id: P::Box, out: Out, window: &mut Window, cx: 
 
 /// Copy, cut or paste where the keys are.
 fn clip<P: Page>(this: &mut P, clip: Clip, window: &mut Window, cx: &mut Context<P>) {
-    let in_box = this
-        .box_with_keys()
-        .and_then(|id| Some((id, this.line(id)?.selection())));
-    let (text, (id, range)) = match clip {
+    match clip {
         Clip::Copy => {
             if let Some(copied) = this.copied() {
                 clipboard::write(copied, cx);
             }
-            return;
         }
         Clip::Cut => {
+            let in_box = this
+                .box_with_keys()
+                .and_then(|id| Some((id, this.line(id)?.selection())));
             // With nothing selected, nothing is copied.
-            let Some((in_box, copied)) = in_box.zip(this.copied()) else {
+            let Some(((id, range), copied)) = in_box.zip(this.copied()) else {
                 return;
             };
             // The cut would be refused, so nothing may be copied for it.
@@ -268,20 +268,16 @@ fn clip<P: Page>(this: &mut P, clip: Clip, window: &mut Window, cx: &mut Context
                 return;
             }
             clipboard::write(copied, cx);
-            (String::new(), in_box)
+            let text = String::new();
+            let act = TextAct::Replace { range, text };
+            this.on_box(id, BoxAct::Text(act), window, cx);
         }
         Clip::Paste => {
-            let Some(in_box) = in_box else {
-                return;
-            };
-            let Some(pasted) = clipboard::read(cx) else {
-                return;
-            };
-            (pasted, in_box)
+            if let Some(text) = clipboard::read(cx) {
+                this.on_paste(text, window, cx);
+            }
         }
-    };
-    let act = TextAct::Replace { range, text };
-    this.on_box(id, BoxAct::Text(act), window, cx);
+    }
 }
 
 /// End what is half done in the boxes: before a key, a press and the close, and

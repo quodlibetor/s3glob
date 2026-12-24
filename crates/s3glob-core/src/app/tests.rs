@@ -1487,12 +1487,13 @@ enum Case {
     Tick,
 }
 
-fn key_outcomes() -> [KeyOutcome; 25] {
+fn key_outcomes() -> [KeyOutcome; 26] {
     [
         KeyOutcome::Nothing,
         KeyOutcome::Edited,
         KeyOutcome::Killed(String::new()),
         KeyOutcome::Copy(String::new()),
+        KeyOutcome::TooLong,
         KeyOutcome::RunNow,
         KeyOutcome::Move(Pane::Results, Move::Up),
         KeyOutcome::Move(Pane::History, Move::Up),
@@ -1523,6 +1524,7 @@ fn key_cases(outcome: KeyOutcome) -> Vec<Case> {
         KeyOutcome::Edited | KeyOutcome::Killed(_) => vec![Case::EditNonEmpty, Case::EditEmpty],
         // The limit's or To's: nothing for the queries.
         KeyOutcome::Copy(_) => vec![Case::KeyNothing],
+        KeyOutcome::TooLong => vec![Case::KeyNothing],
         KeyOutcome::RunNow => vec![Case::EnterNonEmpty, Case::EnterEmpty],
         KeyOutcome::Move(Pane::Results, _) => vec![Case::MoveResults],
         KeyOutcome::Move(Pane::History, _) => vec![Case::MoveHistory],
@@ -1568,6 +1570,7 @@ fn input_cases(input: &Input) -> Vec<Case> {
         Input::Key { .. } => key_outcomes().into_iter().flat_map(key_cases).collect(),
         // As the key that does the same.
         Input::Text { .. } => vec![Case::KeyNothing, Case::EditNonEmpty, Case::EditEmpty],
+        Input::Paste(_) => vec![Case::KeyNothing, Case::EditNonEmpty],
         Input::Press | Input::Click(_) | Input::Wheel { .. } | Input::ScrolledTo { .. } => {
             vec![Case::Mouse]
         }
@@ -1605,6 +1608,7 @@ fn sample_inputs() -> Vec<Input> {
             text_box: BoxId::Pattern,
             act: TextAct::Undo,
         },
+        Input::Paste(String::new()),
         Input::Press,
         Input::Click(Target::Pattern),
         Input::Wheel {

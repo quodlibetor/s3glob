@@ -407,6 +407,10 @@ impl<S: PageSource + 'static> Page for Screen<S> {
         self.send_by_hand(input, window, cx);
     }
 
+    fn on_paste(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_by_hand(Input::Paste(text), window, cx);
+    }
+
     /// The core ends the app, or asks first, which has to be seen. A bucket that is
     /// being closed has nothing more to lose.
     fn on_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -111,6 +111,8 @@ pub(crate) enum KeyOutcome {
     Killed(String),
     /// This went out of another text for the clipboard.
     Copy(String),
+    /// A text would have become too long, so it is as it was.
+    TooLong,
     /// Enter in the pattern box: issue the pattern now.
     RunNow,
     /// Move a pane's selection.
@@ -169,6 +171,7 @@ impl KeyOutcome {
             | KeyOutcome::Edited
             | KeyOutcome::Killed(_)
             | KeyOutcome::Copy(_)
+            | KeyOutcome::TooLong
             | KeyOutcome::RunNow
             | KeyOutcome::Move(_, _)
             | KeyOutcome::Show(_)
@@ -451,6 +454,7 @@ pub(crate) fn handle_sheet_key(
     let outcome = match sheet::handle_key(sheet, choices, plan, keymap, key) {
         SheetOutcome::Stay => return KeyOutcome::Nothing,
         SheetOutcome::Copy(text) => return KeyOutcome::Copy(text),
+        SheetOutcome::TooLong => return KeyOutcome::TooLong,
         SheetOutcome::Quit => return KeyOutcome::Quit(Quit::Now),
         SheetOutcome::Close => KeyOutcome::Nothing,
         SheetOutcome::Start(request) => {
@@ -535,6 +539,7 @@ pub(super) fn pattern_outcome(applied: Applied) -> KeyOutcome {
     match applied {
         Applied::Changed => KeyOutcome::Edited,
         Applied::Killed(text) => KeyOutcome::Killed(text),
+        Applied::TooLong => KeyOutcome::TooLong,
         Applied::Unchanged | Applied::Unbound => KeyOutcome::Nothing,
     }
 }
@@ -542,6 +547,7 @@ pub(super) fn pattern_outcome(applied: Applied) -> KeyOutcome {
 fn edit_limit(limit: Option<&mut LimitBox>, key: &Key, keymap: Keymap) -> KeyOutcome {
     match limit.map(|limit| limit.apply(key, keymap)) {
         Some(Applied::Killed(text)) => KeyOutcome::Copy(text),
+        Some(Applied::TooLong) => KeyOutcome::TooLong,
         Some(Applied::Changed | Applied::Unchanged | Applied::Unbound) | None => {
             KeyOutcome::Nothing
         }

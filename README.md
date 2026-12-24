@@ -101,6 +101,14 @@ the file, and `queries.old.jsonl` beside it, to forget them. To neither show nor
 store any, use `--no-history` or set `S3GLOB_HISTORY=false`. `s3glob gui` shares
 this history.
 
+What you paste is text for the box you are in, and never a key: its line ends are
+dropped, and none of them is an Enter. There are two exceptions. A terminal without
+bracketed paste, such as the Windows console, sends a paste as if you typed it. And a text
+that itself holds the sequence that ends a paste, `ESC[201~`, ends there, and the rest acts
+as keys, unless your terminal takes the sequence out, as most do. s3glob can't tell. A text
+box takes at most 4,096 bytes, four times as long as an S3 key can be. An argument can be
+longer.
+
 In the results and the history, click a row to select it, turn the wheel to
 scroll, and drag to select text, which is copied when you let go. The wheel
 leaves the selected row selected, on screen or not: the arrows and the paging
@@ -233,7 +241,6 @@ to copy, cut and paste. The emacs and shell keys work beside them (`C-a`, `C-e`,
   it back, but on Windows, where it is redo.
 - A double click selects a word and a triple click everything; dragging selects,
   Shift-click extends, and the right button opens a menu.
-- Pasting drops line ends, so a line end in it is never an Enter.
 - Dead keys and input methods work under Wayland. Nobody has tried them on the
   other systems yet.
 

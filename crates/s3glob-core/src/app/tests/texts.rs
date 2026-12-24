@@ -115,11 +115,11 @@ async fn a_changed_text_ends_a_refused_marks_words() {
     h.until_quiet().await;
     h.focus_on(Focus::Results).await;
     h.press(KeyCode::Char(' ')).await;
-    assert!(h.app().view().mark_refused().is_some());
+    assert!(h.app().view().refused().is_some());
     h.select(PATTERN, 0, 1);
-    assert!(h.app().view().mark_refused().is_some());
+    assert!(h.app().view().refused().is_some());
     h.put(PATTERN, 0..1, "e");
-    assert!(h.app().view().mark_refused().is_none());
+    assert!(h.app().view().refused().is_none());
 }
 
 /// With the sheet open a press takes To, and nothing else.
@@ -298,5 +298,132 @@ async fn a_key_types_only_where_a_text_takes_it() {
         let pattern = focus == Focus::Pattern;
         assert_eq!(types(&h, 'n', Modifiers::NONE), pattern, "{focus:?}");
         assert!(!types(&h, 'a', Modifiers::CTRL), "{focus:?}");
+    }
+}
+
+/// The words in the place of the hints when an edit is refused.
+const TOO_LONG: &str = "Too long: a text box takes at most 4,096 bytes. Nothing was put in.";
+
+/// What the keys can't do is not done by their characters in a paste, and where no
+/// box has the keys it does nothing.
+#[tokio::test(start_paused = true)]
+async fn a_paste_is_text_for_the_box_with_the_keys() {
+    let paste = |text: &str| Input::Paste(text.to_owned());
+    // As keys they answer each question, quit, mark, run and download.
+    let commands = "yq\t \r\nyd\r\r\r";
+    let dir = TempDir::new().unwrap();
+    let mut h = Harness::half_saved(dir.path()).await;
+    for focus in [Focus::Results, Focus::History, Focus::Download] {
+        h.focus_on(focus).await;
+        for asks in [None, Some('q')] {
+            if let Some(c) = asks {
+                h.press(KeyCode::Char(c)).await;
+            }
+            let asked = h.app().view().asked();
+            assert_eq!(asked.is_some(), asks.is_some());
+            for text in [commands, &"y".repeat(5000)] {
+                assert_eq!(h.driver.apply(paste(text)), Flow::Continue);
+                assert_eq!(h.app().focus(), focus);
+                assert_eq!(h.text(PATTERN), "d/*");
+                assert_eq!(h.app().view().asked(), asked);
+                assert_eq!(h.app().view().refused(), None);
+                assert!(h.app().view().marks().is_empty() && h.app().sheet().is_none());
+            }
+        }
+    }
+    // In a box they are its text, and take the question away unanswered.
+    h.focus_on(Focus::Results).await;
+    h.press(KeyCode::Char('q')).await;
+    h.click(Target::Pattern);
+    h.feed(Input::Close);
+    assert!(h.app().view().asked().is_some());
+    h.feed(paste("\r\n"));
+    assert!(h.app().view().asked().is_some(), "nothing was pasted");
+    assert_eq!(h.driver.apply(paste(commands)), Flow::Continue);
+    assert_eq!(h.text(PATTERN), "d/*yq\t yd");
+    assert!(h.app().view().asked().is_none() && h.app().view().typing());
+    assert_eq!(h.app().focus(), Focus::Pattern);
+}
+
+/// In the sheet a paste is To's alone, starts nothing, and takes the place of the
+/// text that To opened with.
+#[tokio::test(start_paused = true)]
+async fn a_paste_in_the_sheet_is_tos() {
+    let (mut h, _fake) = Harness::fake(&["d/whole"], 100);
+    h.list("d/*").await;
+    h.destination(std::path::Path::new("out"));
+    h.open_sheet().await;
+    let paste = |text: &str| Input::Paste(text.to_owned());
+    h.feed(paste("x\r\n"));
+    let sheet = |h: &Harness<_>| format!("{:?}", h.app().sheet());
+    assert_eq!((h.text(TO), h.text(PATTERN)), ("out", "d/*"));
+    h.press(KeyCode::Down).await;
+    assert_eq!(h.app().box_with_keys(), Some(TO));
+    let opened = sheet(&h);
+    // One that is refused, or has nothing, leaves it untouched.
+    for text in ["\r\n", &"x".repeat(5000)] {
+        h.feed(paste(text));
+        assert_eq!(sheet(&h), opened);
+    }
+    assert_eq!(
+        status::refused_words(h.app().view().refused().unwrap()),
+        TOO_LONG
+    );
+    h.feed(paste("/a b\r\nq\r\r"));
+    assert_eq!(h.text(TO), "/a bq");
+    assert!(h.app().view().refused().is_none());
+    h.feed(paste("c"));
+    assert_eq!(h.text(TO), "/a bqc");
+    assert!(h.app().view().downloads().is_empty());
+
+    // One that is the very text it opened with has been put in as any other.
+    let (mut h, _fake) = Harness::fake(&["d/whole"], 100);
+    h.list("d/*").await;
+    h.destination(std::path::Path::new("out"));
+    h.open_sheet().await;
+    h.press(KeyCode::Down).await;
+    h.feed(paste("out"));
+    h.type_text("/zz").await;
+    assert_eq!(h.text(TO), "out/zz");
+}
+
+/// Typed or pasted, in each box; the next key takes the words away, and none of it
+/// answers the question that is up.
+#[tokio::test(start_paused = true)]
+async fn a_text_that_is_too_long_is_refused_with_words() {
+    let keys = five_dirs();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let mut h = windowed(&keys, "*/*", 2);
+    h.until_limit().await;
+    h.destination(std::path::Path::new("out"));
+    // The limit is there only while the pattern is as it ran.
+    for text_box in [LIMIT, TO, PATTERN] {
+        match text_box {
+            BoxId::Pattern => {
+                h.press(KeyCode::Esc).await;
+                h.click(Target::Pattern);
+            }
+            BoxId::Limit => h.click(Target::Limit),
+            BoxId::To => {
+                h.open_sheet().await;
+                h.click(Target::To);
+            }
+        }
+        assert_eq!(h.app().box_with_keys(), Some(text_box));
+        let full = "7".repeat(4096);
+        h.put(text_box, 0..usize::MAX, &full);
+        assert_eq!(h.text(text_box), full);
+        for pasted in [false, true] {
+            if pasted {
+                h.feed(Input::Paste("7".to_owned()));
+            } else {
+                h.press(KeyCode::Char('7')).await;
+            }
+            let refused = h.app().view().refused().map(status::refused_words);
+            assert_eq!(refused, Some(TOO_LONG), "{text_box:?}");
+            assert_eq!(h.text(text_box), full);
+            h.press(KeyCode::Left).await;
+            assert_eq!(h.app().view().refused(), None, "{text_box:?}");
+        }
     }
 }

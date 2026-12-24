@@ -1,7 +1,7 @@
 //! The start screen's words, and those of its options once a bucket is open.
 //! [`refusal_words`] has those for each reason that a bucket didn't open.
 
-use super::{Fit, HIDDEN, Said, count, first_line, middle_cut, past_words};
+use super::{Fit, HIDDEN, Said, TOO_LONG, count, first_line, middle_cut, past_words};
 use crate::app::input::{Hint, KeyClass as K};
 use crate::app::start::{
     Action, Addressing, Choice, Chosen, Field, ListAt, Message, Searches, Start, StartFocus,
@@ -316,6 +316,7 @@ pub fn start_message(start: &Start, fit: &dyn Fit, width: usize) -> Vec<Said> {
     let cut = |words: &str| first_line(words, fit, width);
     match start.message() {
         Message::Nothing => Vec::new(),
+        Message::TooLong => vec![Said::alert(cut(TOO_LONG))],
         Message::Connecting {
             bucket,
             elapsed,
@@ -387,7 +388,7 @@ pub fn remedy_line(start: &Start) -> Option<usize> {
                 detail: _,
             } => 1,
         }),
-        Message::Nothing | Message::Connecting { .. } => None,
+        Message::Nothing | Message::TooLong | Message::Connecting { .. } => None,
     }
 }
 
@@ -395,7 +396,7 @@ pub fn remedy_line(start: &Start) -> Option<usize> {
 pub fn lent_words(start: &Start) -> String {
     let bucket = match start.message() {
         Message::Connecting { bucket, .. } => bucket,
-        Message::Nothing | Message::Refused(_) => "",
+        Message::Nothing | Message::TooLong | Message::Refused(_) => "",
     };
     format!(
         "Connecting to s3://{bucket}: running the profile's credential_process, \
@@ -655,7 +656,7 @@ pub fn start_hints(start: &Start) -> Vec<Hint> {
         Message::Connecting { .. } => {
             return vec![Hint::acts(&[K::Esc], "Esc: stop"), quits];
         }
-        Message::Nothing => false,
+        Message::Nothing | Message::TooLong => false,
         Message::Refused(refusal) => again_can_help(refusal),
     };
     let recent = (list != ListAt::NoRows).then_some(Hint::acts(&[K::Down], "↓: recent"));

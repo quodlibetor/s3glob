@@ -4,8 +4,8 @@
 //! [`line`] is the one decider for the status line and [`words`] its one
 //! wording map; [`results_title`] shares the state words. [`history_state`]
 //! words a query's entry and [`marked_state`] the marked files' one,
-//! [`limit_words`] the limit control, [`mark_refusal_words`] a row that can't
-//! be marked and [`instead_of_rows`] a results pane with none, and [`age`] is
+//! [`limit_words`] the limit control, [`refused_words`] a row that can't be
+//! marked or a text that is too long and [`instead_of_rows`] a results pane with none, and [`age`] is
 //! the one rule from a listing's time to an [`Age`]. A line that must fit is
 //! measured by the app's [`Fit`]. [`Said`] is words with their [`Tone`].
 
@@ -14,9 +14,10 @@ use std::time::Duration;
 use humansize::{DECIMAL, FixedAt, SizeFormatter};
 
 use super::downloads::{self, DownloadEnd, DownloadOutcome, EntryDownload, News, SetOf};
-use super::driver::{AtStake, Matched, Outcome, PhaseView, Question, QuitBy, RowsState};
+use super::driver::{AtStake, Matched, Outcome, PhaseView, Question, QuitBy, Refused, RowsState};
 use super::input::{self, HasMarks, LiveDownload, ResultsShow};
 use super::limit::{LimitBox, NotALimit};
+use super::line_edit::MAX_BYTES;
 use super::marks::MarkRefusal;
 use super::sheet::{self, PlannedSet, set_words};
 use super::state::{App, LimitShown};
@@ -338,13 +339,19 @@ pub fn marks_words(total: Matched) -> Option<String> {
     (total.objects > 0).then(|| format!("{} marked · {size}", total.objects))
 }
 
-/// Why a row wasn't marked, and what to do about it, in place of the key
-/// hints.
-pub fn mark_refusal_words(refusal: MarkRefusal) -> &'static str {
-    match refusal {
-        MarkRefusal::Prefix => "only files can be marked · Tab: list what is under this prefix",
+/// Why nothing was done, in place of the key hints.
+pub fn refused_words(refused: Refused) -> &'static str {
+    match refused {
+        Refused::Mark(MarkRefusal::Prefix) => {
+            "only files can be marked · Tab: list what is under this prefix"
+        }
+        Refused::TooLong => TOO_LONG,
     }
 }
+
+/// That an edit was refused: `line_edit::MAX_BYTES` is what a box takes.
+const TOO_LONG: &str = "Too long: a text box takes at most 4,096 bytes. Nothing was put in.";
+const _: () = assert!(MAX_BYTES == 4096);
 
 fn plural(count: usize, noun: &str) -> String {
     let s = if count == 1 { "" } else { "s" };

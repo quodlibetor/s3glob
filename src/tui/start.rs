@@ -254,7 +254,8 @@ impl StartScreen {
             },
             &Event::Resize(width, height) => return self.resized(Size { width, height }),
             Event::Mouse(event) => self.on_mouse(event),
-            Event::FocusGained | Event::FocusLost | Event::Paste(_) => start::Input::Other,
+            Event::Paste(text) => start::Input::Paste(text.clone()),
+            Event::FocusGained | Event::FocusLost => start::Input::Other,
         };
         self.start.apply(input)
     }

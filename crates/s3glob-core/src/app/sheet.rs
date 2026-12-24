@@ -324,12 +324,31 @@ impl Sheet {
         self.untouched = false;
         match self.to.apply(key, keymap) {
             Applied::Killed(text) => SheetOutcome::Copy(text),
+            Applied::TooLong => SheetOutcome::TooLong,
             Applied::Changed | Applied::Unchanged | Applied::Unbound => SheetOutcome::Stay,
         }
     }
 
-    /// Do what an app's box did to To.
+    /// Do what an app's box did to To. A paste takes the place of the text the box
+    /// opened with, as the first character typed does.
     pub(super) fn act(&mut self, act: TextAct) -> Applied {
+        if self.untouched && matches!(act, TextAct::Paste(_)) {
+            let (anchor, head) = (self.to.anchor(), self.to.cursor());
+            let all = TextAct::Select {
+                anchor: 0,
+                head: usize::MAX,
+            };
+            self.to.act(all);
+            let applied = self.to.act(act);
+            // The whole is still selected only if nothing was put in. `applied`
+            // doesn't tell: a paste of the very same text changes nothing either.
+            if self.to.selection().is_empty() {
+                self.untouched = false;
+            } else {
+                self.to.act(TextAct::Select { anchor, head });
+            }
+            return applied;
+        }
         self.untouched = false;
         self.to.act(act)
     }
@@ -807,6 +826,8 @@ pub(crate) enum SheetOutcome {
     Stay,
     /// It does, and this went out of To for the clipboard.
     Copy(String),
+    /// It does, and To would have become too long.
+    TooLong,
     /// Close it.
     Close,
     /// Close it and start this.
