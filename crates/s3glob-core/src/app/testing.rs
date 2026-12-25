@@ -84,6 +84,26 @@ pub fn with_keymap<S>(config: Config<S>, keymap: Keymap) -> Config<S> {
     Config { keymap, ..config }
 }
 
+/// `config` of a bucket opened with this delimiter.
+pub fn with_delimiter<S>(config: Config<S>, delimiter: char) -> Config<S> {
+    let Config {
+        glob_options,
+        settings,
+        ..
+    } = config;
+    Config {
+        glob_options: GlobOptions {
+            delimiter,
+            ..glob_options
+        },
+        settings: Settings {
+            delimiter,
+            ..settings
+        },
+        ..config
+    }
+}
+
 /// Listing times the cache and the status line read.
 pub struct TestClock(AtomicU64);
 
@@ -144,7 +164,7 @@ pub const FIXTURE_NOW: u64 = 1000;
 
 impl<S: PageSource> Fixture<S> {
     /// One with the cache that `cache` makes with its clock.
-    pub(crate) fn over(cache: impl FnOnce(Arc<dyn Clock>) -> Cache<S>) -> Self {
+    pub fn over(cache: impl FnOnce(Arc<dyn Clock>) -> Cache<S>) -> Self {
         let clock = Arc::new(TestClock(AtomicU64::new(FIXTURE_NOW)));
         let cache = Arc::new(cache(Arc::clone(&clock) as Arc<dyn Clock>));
         Fixture {

@@ -23,6 +23,7 @@ use ratatui::style::{Color, Style, Stylize as _};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 
+use super::help::{self, Help};
 use super::line_view::{Columns, LineView, columns, graphemes};
 use super::look::{self, Scrolled};
 use super::select::{Selection, copy_words, runs};
@@ -110,7 +111,7 @@ impl Areas {
         }
     }
 
-    /// What an open preview takes: the place of both lists.
+    /// What an open preview or the help takes: the place of both lists.
     pub(crate) fn look(&self) -> Rect {
         self.results.union(self.history)
     }
@@ -364,12 +365,14 @@ pub(crate) struct TextSelection<'a> {
     pub(crate) selection: Option<&'a Selection>,
 }
 
-/// Draw `app`. `scrolled` is the text of the open preview, if it has one.
+/// Draw `app`. `scrolled` is the text of the open preview, if it has one, and `help` the
+/// open help.
 pub(crate) fn draw(
     frame: &mut Frame,
     app: &App,
     text: TextSelection,
     scrolled: Option<&Scrolled>,
+    help: Option<Help>,
     now: ListedAt,
 ) {
     let limit_box = app.limit_box();
@@ -398,8 +401,11 @@ pub(crate) fn draw(
             None => draw_results(frame, app, text, results),
         }
         draw_history(frame, app, text, now, history);
+        if let Some(help) = help {
+            help.draw(frame, lists);
+        }
     }
-    // Esc closes the sheet or the preview first.
+    // Esc closes the sheet, the preview or the help first.
     let back = app.takes_mouse().then_some(back);
     draw_status(
         frame,
@@ -534,11 +540,26 @@ pub(super) fn control_block(focused: bool) -> Block<'static> {
     }
 }
 
+/// The pattern box's title.
+const PATTERN: &str = " Pattern ";
+
+/// Where the words that open the help are, in the border of the pattern box in `area`:
+/// `None` under the sheet or a preview, where nothing opens it.
+pub(crate) fn help_in(app: &App, area: Rect) -> Option<Rect> {
+    let opens = app.takes_mouse() || app.help().is_some();
+    opens
+        .then(|| help::opener_in(app.help_key(), area, columns(PATTERN)))
+        .flatten()
+}
+
 fn draw_pattern(frame: &mut Frame, app: &App, area: Rect) {
     let focused = app.has_keys(Focus::Pattern);
-    let block = control_block(focused).title(" Pattern ");
+    let block = control_block(focused).title(PATTERN);
     let bucket = Some(app.bucket());
     draw_line_box(frame, block, bucket, app.pattern(), focused, area);
+    if let Some(place) = help_in(app, area) {
+        frame.render_widget(help::opener(app.help_key()), place);
+    }
 }
 
 fn draw_limit(frame: &mut Frame, app: &App, limit: &LimitBox, area: Rect) {

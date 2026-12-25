@@ -13,6 +13,7 @@ use ratatui::style::Stylize as _;
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Paragraph};
 
+use super::help::{self, Help};
 use super::keys;
 use super::line_view::{Columns, columns};
 use super::render::{control_block, draw_line_box, inside, wrapped};
@@ -20,6 +21,7 @@ use super::stop::Stop;
 use crate::session::ListedAt;
 use options::Options;
 use s3glob::app::driver::Held;
+use s3glob::app::help::{HelpClick, HelpOf};
 use s3glob::app::scroll::Wheel;
 use s3glob::app::start::{
     self, Action, Flow, PaneAct, Start, StartFocus, StartViewport, Target, Turn,
@@ -140,6 +142,32 @@ fn layout(start: &Start, area: Rect, message: u16) -> Areas {
     }
 }
 
+fn box_title() -> String {
+    format!(" {} ", status::START_BOX)
+}
+
+/// Where the words that open the help are, in the border of the box in `area`: `None`
+/// while something connects, when nothing opens it.
+fn help_in(start: &Start, area: Rect) -> Option<Rect> {
+    let opens = !start.is_connecting();
+    opens
+        .then(|| help::opener_in(start.help_key(), area, columns(&box_title())))
+        .flatten()
+}
+
+/// Where the open help is: from the box to the foot, or on a screen so low that this is
+/// next to nothing, to the end.
+fn help_area(areas: &Areas, size: Size) -> Rect {
+    let top = areas.text.bottom();
+    let to_foot = areas.foot.y.saturating_sub(top);
+    let height = if to_foot < LOW_LIST {
+        size.height.saturating_sub(top)
+    } else {
+        to_foot
+    };
+    Rect::new(0, top, size.width, height)
+}
+
 /// What the list's top border has at its right end.
 struct Label {
     words: String,
@@ -187,6 +215,8 @@ pub(super) struct StartScreen {
     size: Size,
     /// What a click on the row would be on that the left button went down on.
     pressed: Option<Target>,
+    /// The open help, checked after every input.
+    help: Option<Help>,
 }
 
 impl StartScreen {
@@ -196,6 +226,7 @@ impl StartScreen {
             start,
             size,
             pressed: None,
+            help: None,
         };
         let _shown = screen.resized(size);
         screen
@@ -245,8 +276,19 @@ impl StartScreen {
             Input::Start(input) => self.start.apply(input),
         };
         // A message may take rows from the list of a low screen.
-        if matches!(flow, Flow::Continue) {
-            return Ok(self.resized(self.size));
+        let flow = if matches!(flow, Flow::Continue) {
+            self.resized(self.size)
+        } else {
+            flow
+        };
+        let area = help_area(&self.areas(), self.size);
+        let (delimiter, tab) = (self.start.delimiter(), self.start.help());
+        self.help = Help::check(self.help, HelpOf::Start, delimiter, tab, area);
+        if let Flow::Scroll(step) = flow {
+            if let Some(help) = &mut self.help {
+                help.step(step, area);
+            }
+            return Ok(Flow::Continue);
         }
         Ok(flow)
     }
@@ -307,6 +349,25 @@ impl StartScreen {
         let at = Position::new(column, row);
         let click =
             |target: Option<Target>| target.map_or(start::Input::Other, start::Input::Click);
+        let areas = self.areas();
+        if kind == MouseEventKind::Down(MouseButton::Left)
+            && help_in(&self.start, areas.text).is_some_and(|opener| opener.contains(at))
+        {
+            return click(Some(Target::Help(HelpClick::Open)));
+        }
+        if let Some(open) = &mut self.help {
+            let area = help_area(&areas, self.size);
+            let within = area.contains(at);
+            match kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    return click(help::click_at(area, at).map(Target::Help));
+                }
+                MouseEventKind::ScrollUp if within => open.wheel(Wheel::Up(WHEEL_ROWS), area),
+                MouseEventKind::ScrollDown if within => open.wheel(Wheel::Down(WHEEL_ROWS), area),
+                _ => {}
+            }
+            return start::Input::Other;
+        }
         match kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.pressed = self.row_at(at);
@@ -317,10 +378,10 @@ impl StartScreen {
                 let clicked = self.pressed.take();
                 click(clicked.filter(|row| Some(row) == released.as_ref()))
             }
-            MouseEventKind::ScrollUp if self.areas().list.contains(at) => {
+            MouseEventKind::ScrollUp if areas.list.contains(at) => {
                 start::Input::Wheel(Wheel::Up(WHEEL_ROWS))
             }
-            MouseEventKind::ScrollDown if self.areas().list.contains(at) => {
+            MouseEventKind::ScrollDown if areas.list.contains(at) => {
                 start::Input::Wheel(Wheel::Down(WHEEL_ROWS))
             }
             MouseEventKind::Down(MouseButton::Right | MouseButton::Middle)
@@ -392,6 +453,8 @@ impl StartScreen {
     }
 
     pub(super) fn draw(&self, frame: &mut Frame, now: ListedAt) {
+        let areas = areas_in(&self.start, frame.area());
+        let help_area = help_area(&areas, frame.area().into());
         let Areas {
             text,
             button,
@@ -399,11 +462,14 @@ impl StartScreen {
             options,
             list,
             foot,
-        } = areas_in(&self.start, frame.area());
+        } = areas;
         let has_keys = |focus| self.start.has_keys(focus);
         let typing = has_keys(StartFocus::Box);
-        let block = control_block(typing).title(format!(" {} ", status::START_BOX));
+        let block = control_block(typing).title(box_title());
         draw_line_box(frame, block, None, self.start.text(), typing, text);
+        if let Some(place) = help_in(&self.start, text) {
+            frame.render_widget(help::opener(self.start.help_key()), place);
+        }
         let word = Paragraph::new(status::action_words(self.start.action()))
             .centered()
             .block(control_block(has_keys(StartFocus::Button)));
@@ -414,6 +480,9 @@ impl StartScreen {
             self.draw_list(frame, has_keys(StartFocus::List), now, list);
         }
         self.draw_foot(frame, foot);
+        if let Some(help) = self.help {
+            help.draw(frame, help_area);
+        }
     }
 
     fn draw_sign_in(&self, frame: &mut Frame, focused: bool, area: Rect) {

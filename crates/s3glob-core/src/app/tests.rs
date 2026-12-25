@@ -11,6 +11,7 @@ mod answers;
 mod back;
 mod download;
 mod held;
+mod help;
 mod look;
 mod marks;
 mod past;
@@ -34,6 +35,7 @@ use super::driver::{
     DEBOUNCE, Finished, Flow, Held, HistoryItem, Input, Matched, PhaseView, PressOn, Selected,
     Target, Viewport,
 };
+use super::help::{HelpDoes, HelpTab};
 use super::input::{
     Hint, HistoryAt, KEY_CLASSES, KeyClass, KeyOutcome, Pane, Panes, Quit, ResultsAt, ResultsShow,
     StoredFocus, Then, handle_key,
@@ -1058,6 +1060,8 @@ fn key_row(
         (_, K::CtrlC) => (focus, O::Quit(Quit::Now)),
         (_, K::CtrlO) => (focus, O::Leave),
         (_, K::CtrlL) => (focus, O::Nothing),
+        (_, K::F1) => (focus, O::OpenHelp(HelpTab::Patterns)),
+        (F::Download | F::Results | F::History, K::Question) => (focus, O::OpenHelp(HelpTab::Keys)),
         (F::Results, K::P) => (focus, O::Look),
         (F::Results, K::Tab) => (F::Results, O::Pick(Then::Run)),
         (F::Pattern, K::Tab) => (F::Download, O::Nothing),
@@ -1088,6 +1092,7 @@ fn key_row(
             | K::Space
             | K::Digit
             | K::ShiftChar
+            | K::Question
             | K::Backspace,
         ) => (F::Pattern, O::Edited),
         (
@@ -1136,6 +1141,7 @@ fn key_row(
             | K::E
             | K::Digit
             | K::ShiftChar
+            | K::Question
             | K::CtrlChar
             | K::CtrlR
             | K::AltChar
@@ -1304,6 +1310,8 @@ fn did(focus: Focus, class: KeyClass, panes: Panes, shown: LimitShown, limit_tex
         | KeyClass::AltChar
         | KeyClass::SuperChar
         | KeyClass::Backspace
+        | KeyClass::F1
+        | KeyClass::Question
         | KeyClass::Unused => 1,
     };
     let mut limit = match shown {
@@ -1498,6 +1506,8 @@ enum Case {
     CancelDownloads,
     /// One that opens a preview, or that it has while it is open.
     LookKey,
+    /// One that opens the help, or that it has while it is open.
+    HelpKey,
     Looked,
     Leave,
     LeaveAsks,
@@ -1526,7 +1536,7 @@ enum Case {
     Tick,
 }
 
-fn key_outcomes() -> [KeyOutcome; 31] {
+fn key_outcomes() -> [KeyOutcome; 33] {
     [
         KeyOutcome::Nothing,
         KeyOutcome::Edited,
@@ -1556,6 +1566,8 @@ fn key_outcomes() -> [KeyOutcome; 31] {
         KeyOutcome::ReadOn,
         KeyOutcome::OpenSheetForLook,
         KeyOutcome::Scroll(Move::Down),
+        KeyOutcome::OpenHelp(HelpTab::Keys),
+        KeyOutcome::InHelp(HelpDoes::Nothing),
         KeyOutcome::Leave,
         KeyOutcome::Quit(Quit::Now),
         KeyOutcome::Quit(Quit::Ask),
@@ -1591,6 +1603,7 @@ fn key_cases(outcome: KeyOutcome) -> Vec<Case> {
         | KeyOutcome::ReadOn
         | KeyOutcome::OpenSheetForLook
         | KeyOutcome::Scroll(_) => vec![Case::LookKey],
+        KeyOutcome::OpenHelp(_) | KeyOutcome::InHelp(_) => vec![Case::HelpKey],
         KeyOutcome::Leave => vec![Case::Leave, Case::LeaveAsks],
         KeyOutcome::Quit(Quit::Now) => vec![Case::Quit],
         KeyOutcome::Quit(Quit::Ask) => vec![Case::Quit, Case::QuitAsks],
@@ -1861,6 +1874,7 @@ fn classified() -> Vec<(PhaseKind, Case, &'static str)> {
         C::Past,
         "past_queries_show_below_this_runs_and_run_again",
     );
+    each(&all, C::HelpKey, "the_help_changes_nothing_behind_it");
     each(
         &all,
         C::Tick,

@@ -184,6 +184,8 @@ pub fn key(stroke: &Keystroke, os: OperatingSystem) -> Option<Key> {
         "backspace" => KeyCode::Backspace,
         "delete" => KeyCode::Delete,
         "space" => KeyCode::Char(' '),
+        // Before the next: a Mac keyboard gives it with fn.
+        "f1" => KeyCode::F1,
         // A shortcut of the Mac's own.
         _ if *function => KeyCode::Other,
         _ => return Some(character(key, key_char.as_deref(), modifiers, os)),
@@ -293,6 +295,7 @@ pub(crate) mod tests {
             KeyCode::PageDown => ("pagedown", None),
             KeyCode::Backspace => ("backspace", None),
             KeyCode::Delete => ("delete", None),
+            KeyCode::F1 => ("f1", None),
             KeyCode::Other => ("f5", None),
         })
     }
@@ -344,6 +347,7 @@ pub(crate) mod tests {
             K::PageDown,
             K::Backspace,
             K::Delete,
+            K::F1,
             K::Other,
         ];
         for code in codes {
@@ -368,7 +372,7 @@ pub(crate) mod tests {
                 for name in ["shift", "control", "alt", "platform", "function"] {
                     assert_eq!(key(&stroke(modifiers, name, None), os), None, "{name}");
                 }
-                for name in ["f1", "f12", "insert", "menu", "dead_acute", "", "\u{1b}"] {
+                for name in ["f2", "f12", "insert", "menu", "dead_acute", "", "\u{1b}"] {
                     let pressed = key(&stroke(modifiers, name, None), os).unwrap();
                     assert_eq!(pressed, Key::new(KeyCode::Other, held(modifiers)), "{name}");
                 }

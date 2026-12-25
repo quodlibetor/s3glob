@@ -19,6 +19,7 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 use super::driver::{DOUBLE_CLICK, Held};
+use super::help::{self, HelpClick, HelpDoes, HelpTab};
 use super::input::{at_end, at_start, leaves_box, selection_move};
 use super::key::{Key, KeyCode, Modifiers};
 use super::line_edit::{Applied, Edit, Keymap, LineBox, TextAct, request};
@@ -235,6 +236,8 @@ pub enum Target {
     Choose(StartFocus, Choice),
     /// The words of a refusal, and where they said that Tab leads.
     Remedy(Remedy),
+    /// The control that opens the help, or one of the open help's.
+    Help(HelpClick),
 }
 
 /// What the person did, or the screen waited for.
@@ -291,6 +294,8 @@ pub enum Flow {
     Continue,
     /// Put this on the clipboard.
     Copy(String),
+    /// Move the open help's text.
+    Scroll(Move),
     /// Only with `Keymap::Terminal`: give the terminal back to the person, who
     /// a program may ask for something, then apply [`Input::TerminalLent`].
     /// Until the next flow that isn't `Continue`, or the screen is no longer
@@ -329,6 +334,7 @@ pub(crate) enum KeyOutcome {
     Remedy,
     /// S24 and S25: what the list's pane offers, if it offers something.
     Pane,
+    Help(HelpTab),
     Quit,
 }
 
@@ -429,6 +435,9 @@ pub(crate) fn handle_key(
     }
     if key.is_ctrl_l() {
         return KeyOutcome::Pane;
+    }
+    if let Some(tab) = help::opened_by(&key, focus.text_box().is_some()) {
+        return KeyOutcome::Help(tab);
     }
     let code = match (*focus, focus.text_box()) {
         (_, None) => key.code,
@@ -695,6 +704,10 @@ pub struct Start {
     /// When Ctrl-L was last pressed, whatever it did, or could last have been
     /// without the app hearing of it.
     pane_key: Option<Instant>,
+    /// The tab that the help shows, while it is open. Nothing connects meanwhile.
+    help: Option<HelpTab>,
+    /// Esc closed the help, and may still be down.
+    help_esc: bool,
     sources: Sources,
     keeps_history: bool,
     /// `sources.profiles` has answered.
@@ -802,6 +815,8 @@ impl Start {
             acts_since: None,
             pane_since: None,
             pane_key: None,
+            help: None,
+            help_esc: false,
             keeps_history: sources.saved.is_some(),
             sources,
             profiles_read: false,
@@ -853,14 +868,40 @@ impl Start {
         self.focus
     }
 
-    /// Whether `at` has the keys: nothing has while a bucket is being opened.
+    /// The tab that the help shows, while it is open.
+    pub fn help(&self) -> Option<HelpTab> {
+        self.help
+    }
+
+    /// The key that opens the help now.
+    pub fn help_key(&self) -> &'static str {
+        help::opener(self.box_with_keys().is_some())
+    }
+
+    /// The delimiter that a pattern would be read with: `/` while the options say none
+    /// that can be used.
+    pub fn delimiter(&self) -> char {
+        self.fields.said().0.delimiter
+    }
+
+    pub fn keymap(&self) -> Keymap {
+        self.given.keymap
+    }
+
+    /// Whether what has the focus has the keys: not while a bucket is being opened,
+    /// nor under the help.
+    fn gives_keys(&self) -> bool {
+        !self.is_connecting() && self.help.is_none()
+    }
+
+    /// Whether `at` has the keys.
     pub fn has_keys(&self, at: StartFocus) -> bool {
-        !self.is_connecting() && self.focus == at
+        self.gives_keys() && self.focus == at
     }
 
     /// The text box that has the keys, if one has.
     pub fn box_with_keys(&self) -> Option<StartBox> {
-        self.focus.text_box().filter(|_| !self.is_connecting())
+        self.focus.text_box().filter(|_| self.gives_keys())
     }
 
     /// Whether `key` types its character into the box that has the keys, so that
@@ -1132,6 +1173,7 @@ impl Start {
                     return self.on_text(text_box, TextAct::Paste(text));
                 }
             }
+            Input::Wheel(_) | Input::ScrolledTo { .. } if self.help.is_some() => {}
             Input::Wheel(wheel) => {
                 self.scroll_list(|scroll, len, height| scroll.scrolled(wheel, len, height));
             }
@@ -1159,7 +1201,7 @@ impl Start {
     }
 
     fn on_text(&mut self, text_box: StartBox, act: TextAct) -> Flow {
-        if self.is_connecting() || !self.has(text_box.focus()) {
+        if !self.gives_keys() || !self.has(text_box.focus()) {
             return Flow::Continue;
         }
         self.focus = text_box.focus();
@@ -1216,7 +1258,30 @@ impl Start {
         }
     }
 
+    /// What `key` does to the open help.
+    fn on_help_key(&mut self, tab: HelpTab, key: Key) -> Flow {
+        match help::handle_key(tab, key) {
+            HelpDoes::Nothing => {}
+            HelpDoes::Close => {
+                self.help = None;
+                self.help_esc = true;
+            }
+            HelpDoes::Show(tab) => self.help = Some(tab),
+            HelpDoes::Scroll(step) => return Flow::Scroll(step),
+            HelpDoes::Quit => return Flow::Quit,
+        }
+        Flow::Continue
+    }
+
     fn on_key(&mut self, key: Key, held: Held) -> Flow {
+        if held != Held::Yes {
+            self.help_esc = false;
+        } else if self.help_esc && key.code == KeyCode::Esc {
+            return Flow::Continue;
+        }
+        if let Some(tab) = self.help {
+            return self.on_help_key(tab, key);
+        }
         // A terminal can't tell a held one, which would ask again and again.
         let again = key.is_ctrl_l()
             && self
@@ -1295,6 +1360,7 @@ impl Start {
                     self.on_pane(act);
                 }
             }
+            KeyOutcome::Help(tab) => self.help = Some(tab),
             KeyOutcome::Quit => return Flow::Quit,
         }
         Flow::Continue
@@ -1303,6 +1369,12 @@ impl Start {
     fn on_click(&mut self, target: Target) {
         self.end_too_long();
         match target {
+            Target::Help(click) => {
+                if !self.is_connecting() {
+                    self.help = help::on_click(self.help, click);
+                }
+            }
+            _ if self.help.is_some() => {}
             Target::Button(action) => self.on_button(action),
             _ if self.is_connecting() => {}
             Target::Box => self.focus = StartFocus::Box,

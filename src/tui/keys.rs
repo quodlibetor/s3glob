@@ -39,6 +39,7 @@ fn code_of(code: TerminalCode) -> KeyCode {
         TerminalCode::PageDown => KeyCode::PageDown,
         TerminalCode::Backspace => KeyCode::Backspace,
         TerminalCode::Delete => KeyCode::Delete,
+        TerminalCode::F(1) => KeyCode::F1,
         TerminalCode::Insert
         | TerminalCode::F(_)
         | TerminalCode::Null
@@ -88,6 +89,7 @@ pub(crate) mod tests {
             KeyCode::PageDown => TerminalCode::PageDown,
             KeyCode::Backspace => TerminalCode::Backspace,
             KeyCode::Delete => TerminalCode::Delete,
+            KeyCode::F1 => TerminalCode::F(1),
             KeyCode::Other => TerminalCode::F(5),
         };
         let Modifiers {
@@ -138,7 +140,8 @@ pub(crate) mod tests {
             (T::Backspace, K::Backspace),
             (T::Delete, K::Delete),
             (T::Insert, K::Other),
-            (T::F(1), K::Other),
+            (T::F(1), K::F1),
+            (T::F(2), K::Other),
             (T::Null, K::Other),
             (T::Media(MediaKeyCode::Play), K::Other),
             (T::Modifier(ModifierKeyCode::LeftShift), K::Other),

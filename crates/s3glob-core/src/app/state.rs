@@ -3,6 +3,7 @@
 
 use super::downloads::DownloadOf;
 use super::driver::{HistoryItem, QueryView};
+use super::help::{self, HelpTab};
 use super::input::{StoredFocus, answers};
 use super::key::Key;
 use super::limit::LimitBox;
@@ -104,6 +105,7 @@ pub(crate) enum Over {
     Nothing,
     Sheet(Box<Sheet>),
     Look(Box<Look>),
+    Help(HelpTab),
 }
 
 pub struct App {
@@ -166,7 +168,7 @@ impl App {
     pub fn sheet(&self) -> Option<&Sheet> {
         match &self.over {
             Over::Sheet(sheet) => Some(sheet),
-            Over::Nothing | Over::Look(_) => None,
+            Over::Nothing | Over::Look(_) | Over::Help(_) => None,
         }
     }
 
@@ -174,8 +176,30 @@ impl App {
     pub fn look(&self) -> Option<&Look> {
         match &self.over {
             Over::Look(look) => Some(look),
-            Over::Nothing | Over::Sheet(_) => None,
+            Over::Nothing | Over::Sheet(_) | Over::Help(_) => None,
         }
+    }
+
+    /// The tab that the help shows, while it is open.
+    pub fn help(&self) -> Option<HelpTab> {
+        match self.over {
+            Over::Help(tab) => Some(tab),
+            Over::Nothing | Over::Sheet(_) | Over::Look(_) => None,
+        }
+    }
+
+    /// The key that opens the help now.
+    pub fn help_key(&self) -> &'static str {
+        help::opener(self.box_with_keys().is_some())
+    }
+
+    /// The delimiter that the patterns are read with.
+    pub fn delimiter(&self) -> char {
+        self.settings.delimiter
+    }
+
+    pub fn keymap(&self) -> Keymap {
+        self.keymap
     }
 
     /// Whether the control that previews the selected row is there: the results
@@ -195,7 +219,7 @@ impl App {
     }
 
     /// Whether `control` has the keys, and so is drawn as focused. While the
-    /// sheet or a preview is open its opener keeps the focus, but the keys go to
+    /// sheet, a preview or the help is open its opener keeps the focus, but the keys go to
     /// what is open.
     pub fn has_keys(&self, control: Focus) -> bool {
         matches!(self.over, Over::Nothing) && self.focus() == control
@@ -214,7 +238,7 @@ impl App {
     pub fn box_with_keys(&self) -> Option<BoxId> {
         match (&self.over, self.focus()) {
             (Over::Sheet(sheet), _) => (sheet.field() == Field::To).then_some(BoxId::To),
-            (Over::Look(_), _) => None,
+            (Over::Look(_) | Over::Help(_), _) => None,
             (Over::Nothing, Focus::Pattern) => Some(BoxId::Pattern),
             (Over::Nothing, Focus::Limit) => Some(BoxId::Limit),
             (Over::Nothing, Focus::Download | Focus::Results | Focus::History) => None,
@@ -263,7 +287,7 @@ impl App {
     }
 
     /// Whether a press, a click or the wheel does anything to the lists and the
-    /// controls beside them. The open sheet or preview covers the rows, and a click
+    /// controls beside them. The open sheet, preview or help covers the rows, and a click
     /// elsewhere would move the focus from under it.
     pub fn takes_mouse(&self) -> bool {
         matches!(self.over, Over::Nothing)

@@ -8,6 +8,7 @@ use assert2::check;
 use clap::Parser as _;
 
 use super::super::driver::{DOUBLE_CLICK, Held};
+use super::super::help::HelpTab;
 use super::super::input::{KEY_CLASSES, KeyClass};
 use super::super::key::{Key, KeyCode, Modifiers};
 use super::super::line_edit::{Keymap, LineBox, TextAct};
@@ -26,6 +27,7 @@ use crate::session::ListedAt;
 use crate::settings::{Endpoint, RegionSaid, Settings};
 
 mod buckets;
+mod help;
 mod options;
 
 const VIEWPORT: StartViewport = StartViewport {
@@ -60,6 +62,7 @@ fn name(flow: &Flow) -> &'static str {
     match flow {
         Flow::Continue => "Continue",
         Flow::Copy(_) => "Copy",
+        Flow::Scroll(_) => "Scroll",
         Flow::LendTerminal => "LendTerminal",
         Flow::Open(_) => "Open",
         Flow::Fail(_) => "Fail",
@@ -106,6 +109,10 @@ fn key_row(
     match (focus, class) {
         (_, K::CtrlC) => (focus, O::Quit),
         (_, K::CtrlL) => (focus, O::Pane),
+        (_, K::F1) => (focus, O::Help(HelpTab::Patterns)),
+        (F::Box, K::Question) => (focus, O::Edited(None)),
+        (F::Field(field), K::Question) if field.text_box().is_some() => (focus, O::Edited(None)),
+        (_, K::Question) => (focus, O::Help(HelpTab::Keys)),
         (F::Options, class) => match class {
             K::Tab if shown => (F::Field(Field::Endpoint), O::Nothing),
             K::Tab => (F::Button, O::Nothing),

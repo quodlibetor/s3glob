@@ -7,13 +7,14 @@
 //! [`state::App`]. [`key`] is a key press in the core's own type, [`input`]
 //! what it and a click do, [`line_edit`] the text boxes, [`limit`] the limit
 //! control's number, [`sheet`] what a download will take, [`downloads`] the
-//! ones started, [`marks`] the marked files, [`look`] what a file holds, [`scroll`] a list's window, and
+//! ones started, [`marks`] the marked files, [`look`] what a file holds, [`help`] what a person can look up, [`scroll`] a list's window, and
 //! [`status`] the words. [`start`] is the screen before there is a bucket,
 //! which hands over what a driver starts from. Nothing here names a toolkit or counts in pixels or
 //! cells: an app says how wide a text is through [`status::Fit`].
 
 pub mod downloads;
 pub mod driver;
+pub mod help;
 pub mod input;
 pub mod key;
 pub mod limit;

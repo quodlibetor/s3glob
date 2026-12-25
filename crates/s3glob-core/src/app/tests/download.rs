@@ -1538,6 +1538,7 @@ fn sheet_row(field: Field, class: KeyClass, startable: bool, choices: &[What]) -
             | K::E
             | K::Digit
             | K::ShiftChar
+            | K::Question
             | K::Backspace
             | K::Left
             | K::LeftNotAtStart
@@ -1569,7 +1570,8 @@ fn sheet_row(field: Field, class: KeyClass, startable: bool, choices: &[What]) -
             | K::Char
             | K::E
             | K::Digit
-            | K::ShiftChar,
+            | K::ShiftChar
+            | K::Question,
         ) => D::Types,
         (F::What | F::Paths | F::Flatten, K::Home | K::End | K::Backspace)
         | (
@@ -1582,6 +1584,7 @@ fn sheet_row(field: Field, class: KeyClass, startable: bool, choices: &[What]) -
             | K::CtrlChar
             | K::AltChar
             | K::SuperChar
+            | K::F1
             | K::Unused,
         ) => D::Nothing,
     }
@@ -1738,7 +1741,7 @@ fn listed_start(focus: Focus, text: &str, rows: usize) -> bool {
                 At::List
             }
             (At::List, 'r' | 'x') if !in_results => At::List,
-            // Typed, or a `q` that quits.
+            // Typed, or a `q` that quits, or a `?`, which opens the help.
             _ => return false,
         };
     }
@@ -1753,6 +1756,7 @@ async fn only_the_listed_strings_start_a_download() {
     const ROWS: [&str; 3] = ["foo/missing-1", "foo/missing-2", "foo/missing-3"];
     let dir = TempDir::new().unwrap();
     let mut started = [0, 0];
+    let mut helped = 0;
     let on_screen = Focus::ALL.map(|from| (from, false));
     let off_screen = [(Focus::Results, true), (Focus::History, true)];
     for (from, off) in on_screen.into_iter().chain(off_screen) {
@@ -1761,6 +1765,9 @@ async fn only_the_listed_strings_start_a_download() {
         } else {
             listed_start
         };
+        // In a text box `?` opens nothing.
+        let opens_help = !matches!(from, Focus::Pattern | Focus::Limit);
+        let letters = || LETTERS.into_iter().chain(opens_help.then_some('?'));
         let mut texts = vec![String::new()];
         while let Some(text) = texts.pop() {
             let case = format!("{text:?} from {from:?}, off screen: {off}");
@@ -1831,13 +1838,18 @@ async fn only_the_listed_strings_start_a_download() {
                 started[usize::from(off)] += usize::from(starts);
             }
             let ends = quit || (typed && from != Focus::Pattern);
+            // What follows is `nothing_typed_over_the_help_starts_a_download`'s.
+            if h.app().help().is_some() {
+                helped += 1;
+                continue;
+            }
             if text.chars().count() == 3 {
                 continue;
             }
-            for c in LETTERS {
+            for c in letters() {
                 let longer = format!("{text}{c}");
                 if ends {
-                    for last in std::iter::once(String::new()).chain(LETTERS.map(String::from)) {
+                    for last in std::iter::once(String::new()).chain(letters().map(String::from)) {
                         let longer = format!("{longer}{last}");
                         assert!(!listed(from, &longer, ROWS.len()), "{longer:?}");
                     }
@@ -1848,6 +1860,7 @@ async fn only_the_listed_strings_start_a_download() {
         }
     }
     assert!(started.iter().all(|&n| n > 0), "{started:?}");
+    assert!(helped > 0);
 }
 
 /// The box keeps what was typed: the whole path is only said.

@@ -5,6 +5,7 @@ use assert_fs::TempDir;
 
 use super::*;
 use crate::app::driver::{DOUBLE_CLICK, Question, QuitBy, STOP_WAIT};
+use crate::app::help::HelpClick;
 use crate::app::input::Says;
 use crate::app::look::fake::{Reply, Then, cut_tar, tar_of};
 use crate::app::look::{
@@ -169,6 +170,7 @@ async fn only_p_and_its_click_fetch() {
         Target::Back,
         Target::Look,
         Target::CloseLook,
+        Target::Help(HelpClick::Open),
     ];
     let mut fetched = 0;
     for focus in Focus::ALL {
@@ -366,7 +368,7 @@ fn look_row(class: KeyClass, state: &str) -> Does {
         K::Home => Move::Home,
         K::End => Move::End,
         // V27.
-        K::R | K::E | K::X | K::Char | K::Digit | K::ShiftChar => {
+        K::R | K::E | K::X | K::Char | K::Digit | K::ShiftChar | K::Question => {
             return match state {
                 "asked list" => Does::Nothing,
                 _ => Does::Types,
@@ -389,6 +391,7 @@ fn look_row(class: KeyClass, state: &str) -> Does {
         | K::AltChar
         | K::SuperChar
         | K::Backspace
+        | K::F1
         | K::Unused => return Does::Nothing,
     };
     match state {

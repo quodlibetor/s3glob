@@ -11,6 +11,7 @@
 //! goes from the start screen to an open bucket and back.
 
 mod clipboard;
+mod help;
 mod keys;
 mod line_view;
 mod look;
@@ -207,7 +208,8 @@ async fn choose(
             flow = lend(held, stops, &mut screen, reader).await?;
         }
         match flow {
-            StartFlow::Continue | StartFlow::LendTerminal => {}
+            // `StartScreen::apply` has scrolled.
+            StartFlow::Continue | StartFlow::LendTerminal | StartFlow::Scroll(_) => {}
             StartFlow::Copy(text) => clipboard::copy(&text, clipboard::mode(clipboard, &text)),
             StartFlow::Quit => return Err(Ok(()).into()),
             StartFlow::Open(opened) => {

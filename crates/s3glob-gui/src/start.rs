@@ -123,7 +123,8 @@ impl StartScreen {
             self.wires.becomes_another();
         }
         match flow {
-            Flow::Continue => {}
+            // The window scrolls no help: it is whole.
+            Flow::Continue | Flow::Scroll(_) => {}
             Flow::Copy(text) => clipboard::write(text, cx),
             Flow::Open(opened) => (self.open)(*opened, window, cx),
             // At once: there is nothing to wait for.

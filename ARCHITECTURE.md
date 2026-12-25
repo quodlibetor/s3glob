@@ -4617,7 +4617,7 @@ refused, or **Connecting**. Once a bucket is open the screen is gone.
 Choosing, just started:
 
 ```text
-┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━ Help: F1 ┓┌──────┐┌ Sign in with ────────┐
 ┃▏                                             ┃│ Open ││◂     AWS default    ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▸ Options  endpoint, region, delimiter
@@ -4648,7 +4648,7 @@ The same screen in its other states, without the empty rows.
 Choosing, with a profile chosen and then Down, Down:
 
 ```text
-┌ Bucket, or bucket/glob ──────────────────────┐┌──────┐┌ Sign in with ────────┐
+┌ Bucket, or bucket/glob ───────────── Help: ? ┐┌──────┐┌ Sign in with ────────┐
 │nosuch/a                                      ││ Open ││◂ company-…nistrator ▸│
 └──────────────────────────────────────────────┘└──────┘└──────────────────────┘
   ▸ Options  endpoint, region, delimiter
@@ -4692,7 +4692,7 @@ Connecting, from the first of them:
 Refused, with what was typed kept:
 
 ```text
-┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━ Help: F1 ┓┌──────┐┌ Sign in with ────────┐
 ┃nosuch/a▏                                     ┃│ Open ││◂     AWS default    ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▸ Options  endpoint, region, delimiter
@@ -4714,7 +4714,7 @@ Refused, with what was typed kept:
 With `--no-history`, no searches, and with `--no-sign-request` too no pane:
 
 ```text
-┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━ Help: F1 ┓┌──────┐┌ Sign in with ────────┐
 ┃▏                                             ┃│ Open ││◂     AWS default    ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▸ Options  endpoint, region, delimiter
@@ -4897,6 +4897,7 @@ later for Tab than it is drawn. Left and Right go by what is drawn.
 | Key | Focus | Does |
 | --- | --- | --- |
 | Ctrl-L | any | lists the account's buckets, or brings the searches back (*The account's buckets*) |
+| F1; `?` where no text box has the keys | any | opens the help (*The help*). While it connects, neither |
 | Down, or Right at the end of the text | box | goes to the list, on its first row, and with no rows does nothing; goes to the button. With modifiers as in the pattern box |
 | Copy, and a key that types its character | box | `Start::copied` and `Start::types_in_box`, the deciders that `App` has for the screen after it: what is selected, and whether the platform may compose. While it connects, neither |
 | Left, Right | control | the previous or next choice, wrapping, as the sheet's fields do |
@@ -4975,7 +4976,7 @@ a `credential_process`, which may ask the person for something.
   signed. With `--no-history` as well there is no pane.
 
 ```text
-┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━ Help: F1 ┓┌──────┐┌ Sign in with ────────┐
 ┃logs▏                                         ┃│ Open ││◂        work        ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▸ Options  endpoint, region, delimiter
@@ -5305,7 +5306,7 @@ for each bucket; a region only if it checks the one that is signed for, and most
 **What it looks like.** Closed, just started:
 
 ```text
-┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━ Help: F1 ┓┌──────┐┌ Sign in with ────────┐
 ┃▏                                             ┃│ Open ││◂     AWS default    ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▸ Options  endpoint, region, delimiter
@@ -5324,7 +5325,7 @@ for each bucket; a region only if it checks the one that is signed for, and most
 Closed, with settings changed. Nothing that is changed is hidden:
 
 ```text
-┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━ Help: F1 ┓┌──────┐┌ Sign in with ────────┐
 ┃▏                                             ┃│ Open ││◂       minio        ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▸ Options  endpoint http://minio:9000 · region garage · delimiter “|”
@@ -5344,7 +5345,7 @@ Open, with nothing changed: two rows, which begin on the line's own. In the empt
 are dim:
 
 ```text
-┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━ Help: F1 ┓┌──────┐┌ Sign in with ────────┐
 ┃▏                                             ┃│ Open ││◂     AWS default    ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▾ Options  Endpoint [AWS, unless set elsewhere     ]  Region [us-east-1      ]
@@ -5364,7 +5365,7 @@ are dim:
 Refused, after a click on the last row, in an app that uses AWS. Nothing was sent:
 
 ```text
-┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━ Help: F1 ┓┌──────┐┌ Sign in with ────────┐
 ┃scratch/tmp/*▏                                ┃│ Open ││◂     AWS default    ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▸ Options  endpoint, region, delimiter
@@ -5383,7 +5384,7 @@ Refused, after a click on the last row, in an app that uses AWS. Nothing was sen
 Then Tab, which puts that endpoint in place and gives it the keys. Enter opens the search:
 
 ```text
-┌ Bucket, or bucket/glob ──────────────────────┐┌──────┐┌ Sign in with ────────┐
+┌ Bucket, or bucket/glob ──────────── Help: F1 ┐┌──────┐┌ Sign in with ────────┐
 │scratch/tmp/*                                 ││ Open ││◂     AWS default    ▸│
 └──────────────────────────────────────────────┘└──────┘└──────────────────────┘
   ▾ Options >Endpoint [http://minio:9000▏            ]  Region [us-east-1      ]
@@ -6278,7 +6279,7 @@ there is one bucket at a time, and no state in which two are half open.
   that first.
 
 ```text
-┏ Pattern ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌──────────┐
+┏ Pattern ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ Help: F1 ┓┌──────────┐
 ┃ s3://scratch/tmp/*▏                                              ┃│ Download │
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────┘
 ┌ Results: tmp/* · 3 ──────────────────┐┌ History ─────────────────────────────┐
@@ -6301,7 +6302,7 @@ With something to lose, the status line asks:
 Then the start screen, with the search that has just run as the first row:
 
 ```text
-┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━ Help: F1 ┓┌──────┐┌ Sign in with ────────┐
 ┃scratch/tmp/*▏                                ┃│ Open ││◂       minio        ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▸ Options  endpoint http://minio:9000
@@ -7452,7 +7453,7 @@ through the code `dl` runs on (*Downloading*).
 ### Layout
 
 ```text
-┏ Pattern ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌──────────┐
+┏ Pattern ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ Help: F1 ┓┌──────────┐
 ┃ s3://bucket/<glob>                                  ┃│ Download │
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────┘
 ┌ Results: <glob> · 42 ────────────────┐┌ History ────────────────┐
@@ -7559,8 +7560,9 @@ limit control shows), and Right finishes the trip.
 the one decider for what a key does. It moves the focus and returns a
 `KeyOutcome` for what the key asks of the driver. While the download sheet
 is open, every key goes to `input::handle_sheet_key` instead
-(*Downloading § Keys in the sheet*), and while a preview is, to `input::handle_look_key`
-(*Previewing a file*). These three and `input::handle_click`
+(*Downloading § Keys in the sheet*), while a preview is, to `input::handle_look_key`
+(*Previewing a file*), and while the help is, to `help::handle_key`, which moves no focus
+(*The help*). The first three and `input::handle_click`
 (*The mouse*) are all that can move the focus. `pattern` is the pattern box's
 `LineBox` (*Line editing*), and
 `limit` the limit control as an `Option<&mut LimitBox>`, `None` while
@@ -7583,6 +7585,8 @@ control*).
 | Ctrl-O, with no other modifier, except with a Mac's keymap | any | unchanged | `Leave`: goes back to the start screen, or asks first (*Back from an open bucket*) |
 | `n` or `N`, while `q`'s or Ctrl-O's question is asked | any | unchanged | none: the question goes, and `handle_key` isn't asked (*Downloading § Focus, `d`, `x` and `q`*) |
 | `y` or `Y`, while Ctrl-O's question is asked | any | unchanged | none: `Driver::apply` goes back, and `handle_key` isn't asked |
+| F1, with no modifier but Shift | any | unchanged | `OpenHelp(Patterns)` (*The help*) |
+| `?`, with no modifier but Shift | `Download`, `Results`, `History` | unchanged | `OpenHelp(Keys)`. In the pattern box it is text |
 | a key that acts on the selected row (below), that row off screen | `Results`, `History` | unchanged | `Show(pane)`, and nothing else: the rows below don't apply |
 | Tab | `Results` | unchanged | `Pick(Then::Run)` |
 | Tab | `Pattern`, `Limit`, `Download`, `History` | `next()` | `Nothing` |
@@ -7597,7 +7601,7 @@ control*).
 | any other key | `Limit` | unchanged | `Nothing` |
 | Enter | `Pattern` | unchanged | `RunNow` |
 | a key the line-editing keymap binds (*Line editing*) | `Pattern` | unchanged | `Edited` when the text changed, `Nothing` when only the cursor moved or the edit had nothing to act on |
-| any other key (Up, PgUp, PgDn, a function key, an unbound Ctrl or Alt chord) | `Pattern` | unchanged | `Nothing` |
+| any other key (Up, PgUp, PgDn, a function key but F1, an unbound Ctrl or Alt chord) | `Pattern` | unchanged | `Nothing` |
 | Left | `Download` | `prev()`: `Pattern` | `Nothing` |
 | Right, the limit control shown | `Download` | `next()`: `Limit` | `Nothing` |
 | `q` | `Download`, `Results`, `History` | unchanged | `Quit(Ask)` |
@@ -7738,6 +7742,7 @@ that names the wrong control for what is shown, fails. The words, with
 | `History`, no live download on the selected entry | "↑↓ j k: move" · "Enter: recall" · "r: rerun" · "d: download" · "←: results" ⇒ `Results` · "q quit" |
 | `History`, a live one | "↑↓ j k: move" · "Enter: recall" · "r: rerun" · "x: cancel download" · "q quit" |
 | a preview | "↑↓ PgUp PgDn: scroll", only over text or a list · "Esc: back", or "Esc: stop" while it fetches or does what was asked for (V21). What it offers is in the TUI's border, by key and size. What has no room there comes first here (`tui::look::hints`), without its size where that would leave no room for the rest: "Ctrl-R: list all" · "d: download". The window has all of it here, with the sizes. Both are `status::offer_hints` |
+| the help | "Tab or ←→: the other tab" · "Esc: close" (`help::HINTS`), on the start screen too |
 | the sheet, by field | "Enter: download", only when the plan is `Ok` · "↑↓: field" · "← →: change", except in To and in What with one choice · "type: new glob", except in To · "Esc: back" |
 
 The history's words depend on the selected entry and whether it has a live
@@ -7753,7 +7758,7 @@ the selection, so the hint would read as a move. "→" from the pattern box
 to the Download button isn't either: it needs the cursor at the end. PgUp,
 PgDn, Home and End move in both panes and aren't hinted. Nor, for want of
 room, are "→: history" and typing a new glob in the results, moving, Tab and
-Enter there with marks, Ctrl-C on the button, Ctrl-O and `p`, which the borders name, and `d` and
+Enter there with marks, Ctrl-C on the button, Ctrl-O, `p` and the help's keys, which the borders name, and `d` and
 "←: results" beside a live download; the keys work all the same. Every
 control's hints fit an 80-column terminal, which
 `every_controls_hints_fit_80_columns` checks, over every value of those enums
@@ -8234,7 +8239,7 @@ raises the limit and runs the same glob again at once; the cache serves
 what the stopped run received.
 
 ```text
-┏ Pattern ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌ Raise 100000 to ───┐┌──────────┐
+┏ Pattern ━━━━━━━━━━━━━━━━━━━━━━━━━ Help: F1 ┓┌ Raise 100000 to ───┐┌──────────┐
 ┃ s3://bucket/logs/*/x/*                     ┃│1000000             ││ Download │
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└ 100437+ found ─────┘└──────────┘
 ```
@@ -9816,7 +9821,9 @@ downloads that one.
   asked for does it go nowhere, and then `d` is no command in that preview any more (V28). So
   the first field is What and not the text box: `data/*` and Enter from
   the results opens the sheet with `d`, and the `a` closes it.
-- On the Download button only `q` is a command, so any glob typed there,
+- `?` opens the help, where no printable character does more than scroll the text. Only Esc or a click closes it
+  (*The help*, H4), so a glob that begins with `?` starts nothing.
+- On the Download button only `q` and `?` are commands, so any other glob typed there,
   `d` and `prod` included, goes to the pattern box. Only Enter and a click
   open the sheet from it.
 - `d`, Enter starts from the results and the history, and so do `jd`, `kd`,
@@ -10275,9 +10282,10 @@ a byte count) and never on elapsed time.
   80 columns.
 - `only_the_listed_strings_start_a_download`: from every focus, with
   matches to take and no download live, every string of up to three
-  characters over `d`, `j`, `k`, `p`, `q`, `r`, `x`, `a` and Space, then Enter,
+  characters over `d`, `j`, `k`, `p`, `q`, `r`, `x`, `a`, `?` and Space, then Enter,
   letting each query settle while a command key could act on it. A string
-  stops at a `q` that quits. Once a character leads to the pattern box the
+  stops at a `q` that quits, and at a `?` that opens the help. In the pattern box and the limit control `?` is
+  no command, so the strings from there have none. Once a character leads to the pattern box the
   rest is typed there, so its longer strings are the pattern box's. The
   permitted starts are written out in the test, not derived from
   the key tables: from the results `([jk ]|dq)*d`, less those whose `k` is
@@ -10365,7 +10373,7 @@ image shows in the window. Of anything else it says what it is, its size and its
 No pane follows the selection: each file looked at costs a request, so each is asked for.
 
 ```text
-┏ Pattern ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┌──────────┐
+┏ Pattern ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ Help: F1 ┓┌──────────┐
 ┃ s3://bucket/logs/*                                               ┃│ Download │
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────────┘
 ┌ Results: logs/* · 4 ─────────────────┐┌ History ─────────────────────────────┐
@@ -11024,6 +11032,93 @@ telling an image's pixels before its file is read; a zip's names in other code p
 decoder only logs and `image` doesn't pass on; an earlier version of the object;
 restoring an archived one.
 
+### The help
+
+A person can look up what a pattern finds and which key does what without leaving the app: `?` or F1
+shows a small box over the lists, with two tabs, **Patterns** and **Keys**. Both apps have it, with
+the same words, on the start screen and in an open bucket.
+
+```text
+┏ Patterns   Keys ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ Close: Esc ┓
+┃A * in a pattern stands for any characters, up to the next /.                 ┃
+┃                                                                              ┃
+┃logs/*              everything directly inside logs                           ┃
+┃logs/*.csv          the .csv files directly inside logs                       ┃
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+```
+
+**It is only read.** Opening, reading and closing it changes no pattern, search, selection or mark,
+and sends nothing to S3. What goes on goes on, as under a preview: a listing, a download, a question.
+
+```text
+HelpTab      = Patterns | Keys
+App::over   += Help(HelpTab)              so it is never over a sheet or a preview, nor under one
+Start::help  = Option<HelpTab>            `None` while something connects
+HelpKey      = F1 | Question | Tab | …    a key that the Keys tab names: its words and its press, by one `match`
+Act          = Help | Mark | …        what such a key does: its words, by one `match`
+Row          = { keys: &[HelpKey], act: Act }
+HelpClick    = Open | Close | Show(HelpTab)
+Target      += Help(HelpClick)            of both screens
+KeyOutcome  += OpenHelp(HelpTab) | InHelp(HelpDoes)      `Help(HelpTab)` on the start screen
+HelpDoes     = Nothing | Close | Show(HelpTab) | Scroll(Move) | Quit
+start::Flow += Scroll(Move)
+```
+
+| # | State | Event | Guard | Does | To |
+| --- | --- | --- | --- | --- | --- |
+| H1 | closed | F1, with no modifier but Shift | no sheet and no preview; on the start screen, nothing connects | the focus stays | open, Patterns |
+| H2 | closed | `?`, with no modifier but Shift | as H1, and the keys are in no text box | the focus stays | open, Keys |
+| H3 | closed | a click on Help | as H1 | the focus stays | open, Patterns |
+| H4 | open | Esc; a click on what closes it: "Close: Esc" in the TUI; in the window Help, or anywhere outside the popup | — | the control that had the keys has them again. This Esc's repeats do nothing where the app can tell that it is held | closed |
+| H5 | open | F1, `?`, pressed again or held; in the TUI a click on Help | — | nothing | open |
+| H6 | open | Tab, Shift-Tab, Left, Right; a click on a tab | — | shows the other tab, or the one clicked | open |
+| H7 | open | Up, `k`, Down, `j`, PgUp, PgDn, Space, Home, End | — | `Flow::Scroll`: the TUI moves the text where it is too low for it | open |
+| H8 | open | Ctrl-C in the TUI; a signal; the window's close | — | what it does with nothing open. A question that this asks shows over the help, and its keys answer it | — |
+| H9 | open | any other key, `q` included; text; a paste; any other press, click or wheel | — | nothing | open |
+| H10 | open | rows, answers, ticks, a download's progress, the start screen's readings | — | what they do with nothing open | open |
+
+- **`?` is text in a text box**, since it is part of a glob. F1 is no text anywhere. The limit control,
+  which takes digits, ignores `?` as it does the letters.
+- **Over the sheet and a preview neither opens it.** F1 does nothing there, and `?` is typed text, as any
+  character that is no command there is (V27).
+- **`?` opens on Keys, where someone who presses it in the results is; F1 and the button on Patterns**,
+  which are what someone in the pattern box needs.
+- **The keys that open it don't close it** (H5). A terminal can't tell a held key, which would open and close it in turn.
+  And a glob typed in the results can begin with `?` or `??`: the help reads what follows, and does nothing with it,
+  however slowly it is typed (*What typed text can start*).
+- **The examples and the words over them have the delimiter in use**: the open bucket's, or the one that the start
+  screen's options say, and `/` while they say none that can be used. One that a pattern gives a meaning to, `*`, `?`, `[`
+  or `{`, is in the examples as a pattern has to have it, `[*]`, and the words over them say so. The `/` between the
+  bucket and the pattern is always one.
+- `q` does nothing, as over a preview: held or pressed twice, it would go on to quit.
+
+| Rule | Decider |
+| --- | --- |
+| Which key opens it, and on which tab | `help::opened_by` |
+| What a key does while it is open | `help::handle_key`, for both screens |
+| What a click on Help, on what closes it and on a tab does | `help::on_click`, for both screens |
+| What is in it | `help::examples`, `help::lead` and `help::places` |
+| How a key is written on this system | `HelpKey::on` |
+| Where it is and how far it is scrolled, in the TUI | `tui::help` |
+
+| Invariant | Enforced by |
+| --- | --- |
+| Each example finds what its words say, with any delimiter that is not in the examples themselves | `each_example_finds_what_it_says`: through a real listing, with `/`, `\|` and each character that a pattern gives a meaning to. One added without its case doesn't compile. On the start screen, `the_examples_have_the_delimiter_of_the_options` |
+| Each key that is listed does what its words say, on each `Keymap` | `each_listed_key_does_what_it_says`, and `each_key_listed_for_the_start_screen_does_what_it_says`: each pressed in its place, and an `Act` added without its check doesn't compile |
+| It changes nothing behind it | `the_help_changes_nothing_behind_it`: every `KeyClass` from every control of the open bucket. `the_help_of_the_start_screen_changes_nothing_behind_it` |
+| A question shows over it, and its answer leaves it open | `a_question_is_answered_over_the_help` |
+| F1 or `?`, held down or pressed again, leaves it open | `a_held_key_leaves_the_help_open` and `a_held_key_leaves_the_help_of_the_start_screen_open`: whenever the first repeat comes, and with and without a terminal's word for it |
+| No typed text starts a download by way of it | `only_the_listed_strings_start_a_download` has `?` among its letters; `nothing_typed_over_the_help_starts_a_download`, at several speeds |
+
+**The Keys tab lists what the key hints and the buttons have**, by place, and no key that edits text.
+In the TUI both tabs are whole at 80 columns by 24 lines; where they are not, the bottom border says
+" ↑↓: more ", and the places of the Keys tab are in one column where two have no room.
+
+**In the TUI** ` Help: ? `, or ` Help: F1 ` while a text box has the keys, is at the right end of the
+pattern box's top border, and of the start screen's box, where there is room; a click on it is H3.
+The box covers both lists, as a preview does, and takes the mouse (M28 to M30). On the start screen it covers what is between the box and
+the foot.
+
 ### Results and history scrolling
 
 Both panes show a window onto a list: the results onto `Rows::items`,
@@ -11308,6 +11403,7 @@ cell is "under the open sheet", whatever it holds, and while a preview is, "unde
 | press | "◂ Back: Ctrl-O" in the status block's border | does what Ctrl-O does, and moves no focus (M21) | `None`, and as M21 | as M21 | as M21 |
 | press | an answer's words on the status line, under the open sheet or preview too | answers (M22) | `None`, and as M22 | as M22 | as M22 |
 | press | "Preview: p" in the results' border, while it is drawn | does what `p` does, and moves no focus (M23) | `None`, and as M23 | as M23 | as M23 |
+| press | "Help: ?", or "Help: F1", in the pattern box's border, while it is drawn | opens the help, does nothing while that is open, and moves no focus (M28) | `None`, and as M28 | as M28 | as M28 |
 | drag, same cell as the press | — | nothing (M5) | nothing (M6) | extends (M7) | nothing (M5) |
 | drag, in the pane or out of it | any | nothing (M5) | `Dragging`, extended to the nearest run (M7), or `None` when the press had no run (M17) | extends (M7) | nothing (M5) |
 | release, same cell as the press | — | nothing (M5) | **a click**: `None`, and the row is selected and its pane focused (M8); in the results' mark column, its mark also changes (M20) | as M9: a drag that came back is still a drag | nothing (M5) |
@@ -11321,6 +11417,9 @@ cell is "under the open sheet", whatever it holds, and while a preview is, "unde
 | press | "List all", or "Download: d", in an open preview's border | reads on, or opens the sheet for the file (M27) | unreachable | unreachable | unreachable |
 | wheel up or down | over an open preview | scrolls its text or list (M25) | unreachable | unreachable | unreachable |
 | any other | any but an answer, under an open preview | nothing (M26) | unreachable | unreachable | unreachable |
+| press | a tab, or "Close: Esc", in the open help's border | shows that tab; closes it (M29) | unreachable | unreachable | unreachable |
+| wheel up or down | over the open help | scrolls it, where it is too low (M29) | unreachable | unreachable | unreachable |
+| any other | any but an answer and Help, under the open help | nothing (M30) | unreachable | unreachable | unreachable |
 
 Modifiers are ignored: a terminal that uses Shift for itself never sends
 the event. No cell has a query effect but M18, whose `OpenSheet` can issue
@@ -11348,6 +11447,7 @@ the pattern (query rows 39 and 40), and M21 and M22, which can close the bucket 
 | M23, M24 | `a_click_previews_and_a_click_closes`: each of their cells and none beside it; with the row off screen it only shows the row, and from another focus Preview isn't there |
 | M25, M26 | `an_open_preview_takes_the_wheel_and_nothing_else` |
 | M27 | `a_click_on_an_offer_takes_it`: each cell of both, and none beside them. When a click is too early, `only_ctrl_r_and_a_late_click_read_on`; which file the sheet is of, `the_sheet_is_of_the_file_looked_at` |
+| M28, M29, M30 | `a_click_opens_turns_and_closes_the_help`, `the_help_is_whole_at_80_by_24_and_scrolls_in_less`, and in the core `the_help_changes_nothing_behind_it` |
 | M16 | `a_press_on_a_text_box_focuses_it`: the pattern box and the shown limit control, from every focus; the cursors and a half-typed limit are unchanged. With the control hidden, a press on the cells it would take focuses the pattern box, which covers them |
 
 `mouse_table_is_exhaustive` enumerates `MouseEventKind` × where × state
@@ -11362,7 +11462,7 @@ Position)` once a click is known, and sends `Target::Mark` or `Target::Row`. It 
 may start a drag, and a drag, which copies text, must leave the selected row
 and the focus alone. **A control that takes no drag acts on the press**: the
 pattern box and the limit control (M16), the Download button (M18), Back (M21), an answer (M22),
-Preview (M23) and its Close (M24).
+Preview (M23) and its Close (M24), Help and what is on its border (M28, M29).
 Without M16 a click into the results could not be undone with the mouse. It
 moves only the focus: the cursor stays where it was, and so does a
 half-typed limit.
@@ -11411,6 +11511,7 @@ drops the selection** itself (query row 25), whatever it shows.
 | the terminal changes size | dropped |
 | the download sheet opens | dropped: it opens by a key press or a press on the button (M18) |
 | a preview opens | dropped: by a key press or a press on Preview (M23) |
+| the help opens | dropped: by a key press or a press on Help (M28) |
 | the person goes back, or is asked | dropped: by a key press or a press on Back (M21) or on an answer (M22) |
 
 A **key press** also drops it (`Screen`, which tells the driver with
@@ -12334,6 +12435,8 @@ core*), here `app::…`, and its `stop`, the stop signals; what needs the termin
   `StartRequest`, `refusal_words`, `what_words`, `destination` and `hints`.
 - `app::look`: `Look`, its states, `fetch`, `kind`, `Passage` and `Wrapped`, `Picture` and `Decode`, `LookRefusal` with its words, and
   `hints`: a preview of a file. `look::zip` and `look::tar` list an archive, into `Entries`.
+- `app::help`: `HelpTab`, what opens the help and what its keys do, for both screens; its words: `examples`, `lead`,
+  and `places` over `HelpKey` and `Act`.
 - `app::downloads`: `Download`, `Feed`, `SetOf`, `DownloadOutcome` and
   `of_entry`.
 - `app::key`: `Key`, `KeyCode` and `Modifiers`, a key press in the app's own
@@ -12361,6 +12464,8 @@ screen to screen:
   which end the TUI.
 - `tui::look`: a preview's place, its Close button and its drawing, and
   `Scrolled`, its text as rows of the drawn width with the first one shown.
+- `tui::help`: `Help`, the open help's text, how far it is scrolled and its drawing; `opener`, the words that
+  open it; and `click_at`, what a click on a cell is.
 - `tui::render`: `layout`, the screen's geometry, `shown`, the panes'
   lines, and `draw`, which draws an `App` and the `TextSelection` over it into a
   frame. It reads state

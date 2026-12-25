@@ -18,6 +18,7 @@ use super::downloads::{self, DownloadEnd, DownloadOutcome, EntryDownload, News, 
 use super::driver::{
     AtStake, Matched, Outcome, PhaseView, QueryView, Question, QuitBy, Refused, RowsState, Target,
 };
+use super::help;
 use super::input::{self, HasMarks, LiveDownload, ResultsShow, Says};
 use super::limit::{LimitBox, NotALimit};
 use super::line_edit::MAX_BYTES;
@@ -1249,6 +1250,7 @@ pub fn current_hints(app: &App) -> &'static [input::Hint] {
     }
     match &app.over {
         Over::Look(look) => look::hints(look),
+        Over::Help(_) => help::HINTS,
         Over::Sheet(sheet) => sheet::hints(
             sheet.field(),
             sheet::plan(sheet, &app.view).is_ok(),

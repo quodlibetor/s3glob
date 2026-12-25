@@ -296,7 +296,7 @@ async fn the_start_screen_is_drawn() {
         .await;
     screen.apply(answered).unwrap();
     let expected = "\
-┏ Bucket, or bucket/glob ━━━━━━━━━━━━━━━━━━━━━━┓┌──────┐┌ Sign in with ────────┐
+┏ Bucket, or bucket/glob ━━━━━━━━━━━━ Help: F1 ┓┌──────┐┌ Sign in with ────────┐
 ┃…adC/2026/001/*/OR_ABI-L1b-RadC-M6C01_G16*.nc ┃│ Open ││◂   no credentials   ▸│
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛└──────┘└──────────────────────┘
   ▸ Options  endpoint, region, delimiter                                        
@@ -709,7 +709,7 @@ async fn an_open_bucket_says_its_settings() {
         let mut terminal = Terminal::new(TestBackend::new(size.width, size.height)).unwrap();
         let (app, text) = (driver.app(), TextSelection::default());
         terminal
-            .draw(|frame| draw(frame, app, text, None, at(0)))
+            .draw(|frame| draw(frame, app, text, None, None, at(0)))
             .unwrap();
         let line = row(terminal.backend().buffer(), size.height - 4);
         assert!(

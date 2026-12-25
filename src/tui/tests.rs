@@ -8,6 +8,7 @@
 
 mod back;
 mod download;
+mod help;
 mod look;
 mod marks;
 mod mouse;
@@ -78,7 +79,7 @@ fn every_tape_turns_the_history_off() {
 fn render_wide(app: &App, now: ListedAt, width: u16) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, HEIGHT)).unwrap();
     terminal
-        .draw(|frame| draw(frame, app, TextSelection::default(), None, now))
+        .draw(|frame| draw(frame, app, TextSelection::default(), None, None, now))
         .unwrap();
     terminal.backend().buffer().clone()
 }
@@ -165,7 +166,7 @@ async fn a_long_wide_pattern_keeps_the_cursor_inside_the_box() {
     let mut h = Harness::in_bucket("b", fake, "", glob_options(9), ErrorPolicy::KeepGoing);
     h.type_text("日本語のパターンはとても長いです").await;
     terminal
-        .draw(|frame| draw(frame, h.app(), TextSelection::default(), None, at(0)))
+        .draw(|frame| draw(frame, h.app(), TextSelection::default(), None, None, at(0)))
         .unwrap();
     let pattern_right = 30 - 12 - 1;
     let cursor = terminal.get_cursor_position().unwrap();

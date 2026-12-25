@@ -1,13 +1,14 @@
 //! Keys and clicks to state changes. [`handle_key`] is the one decider for
 //! what a key does, [`handle_sheet_key`] while the download sheet is open,
-//! [`handle_look_key`] while a preview is, [`look`] for the click that opens one,
-//! and [`handle_click`] for what a click on a control does. Nothing else
-//! writes the focus: [`StoredFocus::set`] is private to this module.
+//! [`handle_look_key`] while a preview is, [`help::handle_key`] while the help is,
+//! [`look`] for the click that opens a preview, and [`handle_click`] for what a click
+//! on a control does. Nothing else writes the focus: [`StoredFocus::set`] is private to this module.
 
 use std::num::NonZeroUsize;
 
 use super::downloads::EntryDownload;
 use super::driver::{Question, QuitBy};
+use super::help::{self, HelpDoes, HelpTab};
 use super::key::{Key, KeyCode, Modifiers};
 use super::limit::LimitBox;
 use super::line_edit::{Applied, Keymap, LineBox};
@@ -163,6 +164,9 @@ pub(crate) enum KeyOutcome {
     Scroll(Move),
     /// `x` in the history: stop the selected entry's downloads.
     CancelDownloads,
+    OpenHelp(HelpTab),
+    /// What a key does to the open help.
+    InHelp(HelpDoes),
     Quit(Quit),
 }
 
@@ -203,6 +207,8 @@ impl KeyOutcome {
             | KeyOutcome::ReadOn
             | KeyOutcome::OpenSheetForLook
             | KeyOutcome::Scroll(_)
+            | KeyOutcome::OpenHelp(_)
+            | KeyOutcome::InHelp(_)
             | KeyOutcome::Quit(_) => None,
         }
     }
@@ -266,7 +272,8 @@ impl Panes {
 /// and keys has the table).
 ///
 /// Ctrl-C quits from anywhere, and [`goes_back`] has the key that goes back to
-/// the start screen from anywhere. `q` quits only while focus is outside the
+/// the start screen from anywhere, and [`help::opened_by`] those that open the help.
+/// `q` quits only while focus is outside the
 /// pattern box: in it, `q` is part of a glob. On the Download button `q` is
 /// the only command that is a printable character, so a glob can be typed
 /// there. Shift-Tab moves to the previous control everywhere; Tab to the
@@ -325,6 +332,10 @@ fn key_outcome(
     // A control that went while it had focus doesn't get it back when it
     // comes again: the person has been typing in the pattern box.
     focus.set(at);
+    let in_text_box = matches!(at, Focus::Pattern | Focus::Limit);
+    if let Some(tab) = help::opened_by(&key, in_text_box) {
+        return KeyOutcome::OpenHelp(tab);
+    }
     let code = match at {
         Focus::Pattern => match leaves_box(&key, keymap) {
             Some(code) => code,
@@ -748,6 +759,8 @@ key_classes!(
     /// Super, which is Cmd, with a letter that is a command with any modifier.
     SuperChar,
     Backspace,
+    F1,
+    Question,
     Unused,
 );
 
@@ -796,6 +809,8 @@ impl KeyClass {
             KeyClass::Char => plain(KeyCode::Char('a')),
             KeyClass::Digit => plain(KeyCode::Char('7')),
             KeyClass::Backspace => plain(KeyCode::Backspace),
+            KeyClass::F1 => plain(KeyCode::F1),
+            KeyClass::Question => Key::new(KeyCode::Char('?'), Modifiers::SHIFT),
             KeyClass::Unused => plain(KeyCode::Other),
         }
     }

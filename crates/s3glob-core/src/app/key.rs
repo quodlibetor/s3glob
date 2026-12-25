@@ -29,6 +29,7 @@ pub enum KeyCode {
     Backspace,
     /// It deletes forwards.
     Delete,
+    F1,
     /// A key that means nothing here.
     Other,
 }

@@ -27,6 +27,16 @@ pub enum Keymap {
     Linux,
 }
 
+impl Keymap {
+    #[cfg(any(test, feature = "test-support"))]
+    pub const ALL: [Keymap; 4] = [
+        Keymap::Terminal,
+        Keymap::Mac,
+        Keymap::Windows,
+        Keymap::Linux,
+    ];
+}
+
 /// What a key does to a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Edit {

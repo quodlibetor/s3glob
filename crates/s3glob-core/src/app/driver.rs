@@ -21,6 +21,7 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 
 use super::downloads::{self, Download, DownloadOf, EntryDownload, SetOf};
+use super::help::{self, HelpClick, HelpDoes};
 use super::input::{
     Click, HistoryAt, KeyOutcome, Pane, Panes, Quit, ResultsAt, ResultsShow, Says, Then, answers,
     handle_click, handle_key, handle_look_key, handle_sheet_key, look, look_download,
@@ -559,6 +560,8 @@ pub enum Target {
     Mark(RowRef),
     /// The control that goes back to the start screen.
     Back,
+    /// The control that opens the help, or one of the open help's.
+    Help(HelpClick),
     /// The control that previews the selected row.
     Look,
     /// The one that closes the preview, or stops what was asked for in it.
@@ -1623,6 +1626,7 @@ impl<S: PageSource> Driver<S> {
                         handle_sheet_key(focus, pattern, over, choices, plan, *keymap, key)
                     }
                     Over::Look(_) => handle_look_key(focus, pattern, over, *keymap, key),
+                    Over::Help(tab) => KeyOutcome::InHelp(help::handle_key(*tab, key)),
                     Over::Nothing => {
                         let panes = view.panes();
                         let limit = view.limit_box_mut(pattern.value());
@@ -1904,7 +1908,19 @@ impl<S: PageSource> Driver<S> {
                 self.answered = true;
             }
             KeyOutcome::OpenSheetForLook => self.open_sheet_for_look(),
-            KeyOutcome::Scroll(step) => return Flow::Scroll(step),
+            KeyOutcome::Scroll(step) | KeyOutcome::InHelp(HelpDoes::Scroll(step)) => {
+                return Flow::Scroll(step);
+            }
+            KeyOutcome::InHelp(HelpDoes::Nothing) => {}
+            KeyOutcome::InHelp(HelpDoes::Quit) => return Flow::Quit,
+            KeyOutcome::OpenHelp(tab) | KeyOutcome::InHelp(HelpDoes::Show(tab)) => {
+                self.app.over = Over::Help(tab);
+            }
+            KeyOutcome::InHelp(HelpDoes::Close) => {
+                self.app.over = Over::Nothing;
+                // Its repeats would clear the marks, or ask to.
+                self.answered = true;
+            }
             // Rows D6 and D8.
             KeyOutcome::CancelDownloads => {
                 let view = &mut self.app.view;
@@ -1953,7 +1969,7 @@ impl<S: PageSource> Driver<S> {
             },
             (BoxId::To, Over::Nothing)
             | (BoxId::Pattern | BoxId::Limit, Over::Sheet(_))
-            | (_, Over::Look(_)) => return Flow::Continue,
+            | (_, Over::Look(_) | Over::Help(_)) => return Flow::Continue,
         };
         match applied {
             // As a key does. A press that only selects has done it already.
@@ -2159,7 +2175,15 @@ impl<S: PageSource> Driver<S> {
                 }
                 return Flow::Continue;
             }
-            (Over::Sheet(_) | Over::Look(_), _) => return Flow::Continue,
+            (over @ (Over::Nothing | Over::Help(_)), Target::Help(click)) => {
+                let open = match over {
+                    Over::Help(tab) => Some(*tab),
+                    Over::Nothing | Over::Sheet(_) | Over::Look(_) => None,
+                };
+                *over = help::on_click(open, click).map_or(Over::Nothing, Over::Help);
+                return Flow::Continue;
+            }
+            (Over::Sheet(_) | Over::Look(_) | Over::Help(_), _) => return Flow::Continue,
             (Over::Nothing, _) => {}
         }
         // A question that is up has its own targets, which are handled above: a click on
@@ -2202,6 +2226,7 @@ impl<S: PageSource> Driver<S> {
             | Target::CloseLook
             | Target::ReadOn
             | Target::DownloadLooked
+            | Target::Help(_)
             | Target::Answer(_) => {
                 return Flow::Continue;
             }

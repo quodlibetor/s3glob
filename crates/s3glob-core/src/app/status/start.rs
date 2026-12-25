@@ -3,6 +3,7 @@
 //! the account's buckets weren't listed.
 
 use super::{Fit, HIDDEN, Said, TOO_LONG, count, first_line, in_whole, middle_cut, past_words};
+use crate::app::help;
 use crate::app::input::{Hint, KeyClass as K};
 use crate::app::start::{
     Action, Addressing, Choice, Chosen, Field, ListAt, Message, Pane, PaneAct, Start, StartFocus,
@@ -1071,6 +1072,9 @@ pub fn start_hints(start: &Start) -> Vec<Hint> {
         StartFocus::Button | StartFocus::SignIn | StartFocus::Options | StartFocus::List => false,
     };
     let quits = if is_text { CTRL_C } else { Q_QUITS };
+    if start.help().is_some() {
+        return help::HINTS.to_vec();
+    }
     let again = match start.message() {
         Message::Connecting { .. } => {
             return vec![Hint::acts(&[K::Esc], "Esc: stop"), quits];

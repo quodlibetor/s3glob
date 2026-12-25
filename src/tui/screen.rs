@@ -16,6 +16,7 @@ use ratatui::layout::{Position, Rect, Size};
 use tui_panel_select::ClipboardMode;
 
 use super::clipboard;
+use super::help::{self, Help};
 use super::keys;
 use super::look::{self, Scrolled};
 use super::render::{self, Control, Shown, TextSelection};
@@ -24,6 +25,7 @@ use super::stop::Stop;
 use crate::listing::PageSource;
 use crate::session::ListedAt;
 use s3glob::app::driver::{self, AnswerRef, Config, Driver, PressOn, Selected, Target, Viewport};
+use s3glob::app::help::{HelpClick, HelpOf};
 use s3glob::app::input::Pane;
 use s3glob::app::scroll::Wheel;
 use s3glob::app::state::{App, Focus, LimitShown};
@@ -66,6 +68,8 @@ pub(crate) struct Screen<S: PageSource> {
     selection: Option<Selection>,
     /// The text of the open preview, checked after every input.
     scrolled: Option<Scrolled>,
+    /// The open help, checked after every input.
+    help: Option<Help>,
     /// What decides how a copy reaches the clipboard.
     clipboard: clipboard::Env,
 }
@@ -83,6 +87,7 @@ impl<S: PageSource> Screen<S> {
             size,
             selection: None,
             scrolled: None,
+            help: None,
             clipboard,
         }
     }
@@ -96,7 +101,8 @@ impl<S: PageSource> Screen<S> {
             size: self.size,
             selection: self.selection.as_ref(),
         };
-        render::draw(frame, self.app(), text, self.scrolled.as_ref(), now);
+        let scrolled = self.scrolled.as_ref();
+        render::draw(frame, self.app(), text, scrolled, self.help, now);
     }
 
     /// As [`Driver::close`].
@@ -138,6 +144,9 @@ impl<S: PageSource> Screen<S> {
         let area = self.look_area();
         let open = self.driver.app().look();
         self.scrolled = open.and_then(|open| Scrolled::check(self.scrolled.take(), open, area));
+        let app = self.driver.app();
+        let (delimiter, tab) = (app.delimiter(), app.help());
+        self.help = Help::check(self.help, HelpOf::Bucket, delimiter, tab, area);
         Ok(flow)
     }
 
@@ -147,6 +156,10 @@ impl<S: PageSource> Screen<S> {
             driver::Flow::Back(text) => Flow::Back(text),
             driver::Flow::Quit => Flow::Quit,
             driver::Flow::Scroll(step) => {
+                let area = self.look_area();
+                if let Some(help) = &mut self.help {
+                    help.step(step, area);
+                }
                 if let Some(scrolled) = &mut self.scrolled {
                     scrolled.step(step);
                 }
@@ -226,11 +239,20 @@ impl<S: PageSource> Screen<S> {
         if self.app().look().is_some() {
             return self.on_look_mouse(kind, at);
         }
+        let limit = LimitShown::of(self.app().limit_box());
+        let opener = render::help_in(self.app(), areas(self.size, limit).pattern);
+        let opener = opener.filter(|opener| opener.contains(at));
+        if opener.is_some() && kind == MouseEventKind::Down(MouseButton::Left) {
+            self.selection = None;
+            return self.send(driver::Input::Click(Target::Help(HelpClick::Open)));
+        }
+        if self.app().help().is_some() {
+            return self.on_help_mouse(kind, at);
+        }
         if !self.app().takes_mouse() {
             return self.send(driver::Input::Other);
         }
         let preview = render::preview_in(self.app(), pane_area(self.size, Pane::Results));
-        let limit = LimitShown::of(self.app().limit_box());
         // A control that takes no drag acts on the press.
         let (pane, control) = match areas(self.size, limit).control_at(at) {
             _ if preview.is_some_and(|preview| preview.contains(at)) => (None, Some(Target::Look)),
@@ -308,7 +330,34 @@ impl<S: PageSource> Screen<S> {
         self.send(input)
     }
 
-    /// Where an open preview is.
+    /// Apply a mouse event that is on no answer while the help is open.
+    fn on_help_mouse(&mut self, kind: MouseEventKind, at: Position) -> Flow {
+        let area = self.look_area();
+        let mut turn = |wheel: Wheel| {
+            if let Some(help) = self.help.as_mut().filter(|_| area.contains(at)) {
+                help.wheel(wheel, area);
+            }
+        };
+        let mut input = driver::Input::Other;
+        match kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(click) = help::click_at(area, at) {
+                    input = driver::Input::Click(Target::Help(click));
+                }
+            }
+            MouseEventKind::ScrollUp => turn(Wheel::Up(WHEEL_ROWS.into())),
+            MouseEventKind::ScrollDown => turn(Wheel::Down(WHEEL_ROWS.into())),
+            MouseEventKind::Down(MouseButton::Right | MouseButton::Middle)
+            | MouseEventKind::Drag(_)
+            | MouseEventKind::Up(_)
+            | MouseEventKind::Moved
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => {}
+        }
+        self.send(input)
+    }
+
+    /// Where an open preview or the help is.
     fn look_area(&self) -> Rect {
         areas(self.size, LimitShown::No).look()
     }

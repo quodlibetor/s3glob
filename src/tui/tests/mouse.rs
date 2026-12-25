@@ -1416,6 +1416,10 @@ enum Place {
     CloseButton,
     /// Over an open preview's text. No text selection can be, as under the sheet.
     UnderLook,
+    /// The words that open the help.
+    HelpButton,
+    /// Over the open help's text. No text selection can be, as under the sheet.
+    UnderHelp,
     /// Over a pane the wheel moves, or can't move further that way.
     PaneMoves,
     PaneAtEnd,
@@ -1437,6 +1441,8 @@ fn places(kind: MouseEventKind) -> &'static [Place] {
             Place::PreviewButton,
             Place::CloseButton,
             Place::UnderLook,
+            Place::HelpButton,
+            Place::UnderHelp,
         ],
         K::Drag(MouseButton::Left) | K::Up(MouseButton::Left) => &[
             Place::Pressed,
@@ -1444,6 +1450,7 @@ fn places(kind: MouseEventKind) -> &'static [Place] {
             Place::OtherCell,
             Place::UnderSheet,
             Place::UnderLook,
+            Place::UnderHelp,
         ],
         K::ScrollUp | K::ScrollDown => &[
             Place::PaneMoves,
@@ -1451,13 +1458,19 @@ fn places(kind: MouseEventKind) -> &'static [Place] {
             Place::NotAPane,
             Place::UnderSheet,
             Place::UnderLook,
+            Place::UnderHelp,
         ],
         K::Down(MouseButton::Right | MouseButton::Middle)
         | K::Drag(MouseButton::Right | MouseButton::Middle)
         | K::Up(MouseButton::Right | MouseButton::Middle)
         | K::Moved
         | K::ScrollLeft
-        | K::ScrollRight => &[Place::OtherCell, Place::UnderSheet, Place::UnderLook],
+        | K::ScrollRight => &[
+            Place::OtherCell,
+            Place::UnderSheet,
+            Place::UnderLook,
+            Place::UnderHelp,
+        ],
     }
 }
 
@@ -1472,6 +1485,9 @@ fn mouse_row(kind: MouseEventKind, place: Place, held: Held) -> (Held, &'static 
             H::Nothing,
             "an_open_preview_takes_the_wheel_and_nothing_else",
         ),
+        (_, P::UnderHelp, _) | (K::Down(MouseButton::Left), P::HelpButton, _) => {
+            (H::Nothing, "a_click_opens_turns_and_closes_the_help")
+        }
         (K::Down(MouseButton::Left), P::PreviewButton | P::CloseButton, _) => {
             (H::Nothing, "a_click_previews_and_a_click_closes")
         }
@@ -1550,7 +1566,12 @@ async fn mouse_table_is_exhaustive() {
     for kind in kinds {
         for &place in places(kind) {
             for held in HELD {
-                let covered = [Place::UnderSheet, Place::CloseButton, Place::UnderLook];
+                let covered = [
+                    Place::UnderSheet,
+                    Place::CloseButton,
+                    Place::UnderLook,
+                    Place::UnderHelp,
+                ];
                 if covered.contains(&place) && held != Held::Nothing {
                     continue;
                 }
@@ -1582,6 +1603,10 @@ async fn mouse_table_is_exhaustive() {
                     h.class(KeyClass::P).await;
                     assert!(h.app().look().is_some());
                 }
+                if place == Place::UnderHelp {
+                    h.class(KeyClass::F1).await;
+                    assert!(h.app().help().is_some());
+                }
                 let at = match place {
                     Place::Answer => {
                         h.feed(driver::Input::Click(Target::Back));
@@ -1590,9 +1615,10 @@ async fn mouse_table_is_exhaustive() {
                         let column = status[..before].chars().count();
                         (u16::try_from(column).unwrap(), HEIGHT - 3)
                     }
-                    Place::Pressed | Place::UnderSheet | Place::UnderLook => {
+                    Place::Pressed | Place::UnderSheet | Place::UnderLook | Place::UnderHelp => {
                         (KEY_LEFT, RESULTS_TOP)
                     }
+                    Place::HelpButton => (column_of(&h.screen(), 0, "Help: ?"), 0),
                     Place::PreviewButton => (PREVIEW.start, PREVIEW_ROW),
                     Place::CloseButton => (CLOSE.start, RESULTS_TOP - 1),
                     Place::PressedMark => mark,
@@ -1614,7 +1640,11 @@ async fn mouse_table_is_exhaustive() {
                     Flow::Back(_) => assert_eq!(place, Place::BackButton, "{case}"),
                     Flow::Quit => panic!("{case}"),
                 }
-                let tests = [include_str!("mouse.rs"), include_str!("marks.rs")];
+                let tests = [
+                    include_str!("mouse.rs"),
+                    include_str!("marks.rs"),
+                    include_str!("help.rs"),
+                ];
                 assert!(
                     tests
                         .iter()
@@ -1625,9 +1655,13 @@ async fn mouse_table_is_exhaustive() {
                 assert_eq!(h.app().sheet().is_some(), opens, "{case}");
                 let looks = matches!(place, Place::PreviewButton | Place::UnderLook);
                 assert_eq!(h.app().look().is_some(), looks, "{case}");
-                if opens || looks {
+                let helps = matches!(place, Place::HelpButton | Place::UnderHelp);
+                assert_eq!(h.app().help().is_some(), helps, "{case}");
+                if opens || looks || helps {
                     h.press(KeyCode::Esc).await;
                 }
+                // The next one is a press of its own.
+                tokio::time::advance(DOUBLE_CLICK).await;
                 if place == Place::Answer {
                     assert_eq!(h.app().view().asked(), None, "{case}");
                     h.focus_on(Focus::Results).await;
