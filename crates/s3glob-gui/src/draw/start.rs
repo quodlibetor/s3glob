@@ -31,11 +31,11 @@ mod options;
 
 /// The button's, with either word.
 const ACTION_WIDTH: Pixels = px(64.);
-/// The control's width: a part of the window's, for the long names that
-/// profiles have.
+/// The most of the window's width that the control has.
 const SIGN_IN_PART: f32 = 0.4;
-const LEAST_SIGN_IN: Pixels = px(200.);
-const MOST_SIGN_IN: Pixels = px(440.);
+/// The control is as wide as its longest choice, up to this. The open list has the long
+/// names that profiles have whole.
+const MOST_SIGN_IN: Pixels = px(200.);
 /// Wider than the control, for names that begin alike.
 const SIGN_IN_LIST: Pixels = px(480.);
 /// What is beside the button's words and the title's in their line.
@@ -293,32 +293,25 @@ fn bucket_box(start: &Start, look: &Look) -> Stateful<Div> {
         ))
 }
 
+/// What it says needs no label: only a screen reader is told its name.
 fn sign_in(start: &Start, look: &Look) -> Div {
-    let label = look.paint.aside("sign-in-label", status::SIGN_IN);
-    div()
-        .flex()
+    let open = SIGN_IN_LIST.min(look.window_width - WINDOW_INSET * 2.);
+    let (at, name) = (StartFocus::SignIn, status::SIGN_IN);
+    choices(start, at, "sign-in", name, BOX_HEIGHT, open.into(), look)
         .flex_none()
-        .items_center()
-        .gap(LABEL_GAP)
-        .w(gpui::relative(SIGN_IN_PART))
-        .min_w(LEAST_SIGN_IN)
-        .max_w(MOST_SIGN_IN)
-        .child(
-            label
-                .debug_selector(|| "sign-in-label".to_owned())
-                .flex_none(),
-        )
-        .child(choices(
-            start,
-            StartFocus::SignIn,
-            "sign-in",
-            status::SIGN_IN,
-            BOX_HEIGHT,
-            SIGN_IN_LIST
-                .min(look.window_width - WINDOW_INSET * 2.)
-                .into(),
-            look,
-        ))
+        .w(sign_in_width(start, look))
+        .max_w(gpui::relative(SIGN_IN_PART))
+}
+
+/// Not of the present choice alone: the row would move with each change.
+fn sign_in_width(start: &Start, look: &Look) -> Pixels {
+    let fit = look.paint.measure_of(&look.paint.words, WORDS_SIZE);
+    let choices = start.choices_at(StartFocus::SignIn);
+    let choices = choices.map_or_else(Vec::new, |(choices, _)| choices);
+    let widths = choices
+        .iter()
+        .map(|choice| options::around(fit.width(status::choice_words(start, choice))));
+    widths.fold(px(0.), Pixels::max).min(MOST_SIGN_IN)
 }
 
 /// The list of the choices that are `at`, as wide as there is room, and `open`

@@ -102,6 +102,11 @@ fn choice_width(field: Field, look: &Look) -> usize {
     widest + pixels(AROUND_CHOICE)
 }
 
+/// How wide the list is whose longest choice has words this wide.
+pub(super) fn around(words: usize) -> Pixels {
+    wide(words + pixels(AROUND_CHOICE))
+}
+
 fn wide(pixels: usize) -> Pixels {
     px(f32::from(u16::try_from(pixels).unwrap_or(u16::MAX)))
 }

@@ -4735,9 +4735,9 @@ The frame of the list has its title in it, as every pane of a window has.
 
 ```text
 ╭───────────────────────────────────── s3glob ─────────────────────────── – □ ✕ ─╮
-│ ╔════════════════════════════════╗ ╭──────╮              ╭───────────────────╮ │
-│ ║ bucket, or bucket/glob         ║ │ Open │ Sign in with │ AWS default     ⌄ │ │   choosing: the words
-│ ╚════════════════════════════════╝ ╰──────╯              ╰───────────────────╯ │   in the box are dim
+│ ╔══════════════════════════════════════════════╗ ╭──────╮ ╭──────────────────╮ │
+│ ║ bucket, or bucket/glob                       ║ │ Open │ │ AWS default    ⌄ │ │   choosing: the words
+│ ╚══════════════════════════════════════════════╝ ╰──────╯ ╰──────────────────╯ │   in the box are dim
 │ › Options   endpoint, region, delimiter                                        │   *The options*
 │ Recent searches · 5                                           [ List buckets ] │
 │ ╭────────────────────────────────────────────────────────────────────────────╮ │
@@ -5426,9 +5426,9 @@ list, as the sign-in control is:
 
 ```text
 ╭──────────────────────────────── s3glob ──────────────────────────────── – □ ✕ ─╮
-│ ╔════════════════════════════════╗ ╭──────╮              ╭───────────────────╮ │
-│ ║ bucket, or bucket/glob         ║ │ Open │ Sign in with │ AWS default     ⌄ │ │
-│ ╚════════════════════════════════╝ ╰──────╯              ╰───────────────────╯ │
+│ ╔══════════════════════════════════════════════╗ ╭──────╮ ╭──────────────────╮ │
+│ ║ bucket, or bucket/glob                       ║ │ Open │ │ AWS default    ⌄ │ │
+│ ╚══════════════════════════════════════════════╝ ╰──────╯ ╰──────────────────╯ │
 │ › Options   endpoint, region, delimiter                                        │   closed
 │ Recent searches · 3                                           [ List buckets ] │
 │ ╭────────────────────────────────────────────────────────────────────────────╮ │
@@ -5597,7 +5597,8 @@ isn't told the rows, and no key means "the field below".
   list moves the core's focus there. While a bucket is being opened the lists are disabled.
 - The second press of a double click that picked or closed a list does nothing, since it is on
   what was under the list.
-- Sign in with has a search box, for `~/.aws` with many profiles. It is the widget's and not the
+- Sign in with has no words before it, which its choices make plain: its name is told to a screen reader. It is as wide as its longest choice, up to 200 pixels, so that the bucket's box has the row; the open list is
+  wider, for the names that are cut then. It has a search box, for `~/.aws` with many profiles. It is the widget's and not the
   app's text box: its keys and its clipboard are gpui-component's.
 - Their icons are `gpui-kit-assets`', which `main` gives the app. Without them gpui-component's
   widgets draw blanks.

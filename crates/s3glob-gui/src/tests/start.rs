@@ -299,7 +299,6 @@ async fn the_start_screen_is_drawn() {
             "(Help)",
             "[]",
             "(Open)",
-            "Sign in with",
             "AWS default",
             "(Options: endpoint, region, delimiter)",
             "Recent searches · 5",
@@ -326,7 +325,7 @@ async fn the_start_screen_is_drawn() {
     assert_eq!(Seen::of(&mut window.cx).focused(), "open");
     window.strike("tab down");
     assert_eq!(Seen::of(&mut window.cx).focused(), "searches");
-    assert!(window.lines()[10].starts_with(&format!("> {GOES}")));
+    assert!(window.lines()[9].starts_with(&format!("> {GOES}")));
     assert_eq!(
         window.foot(),
         ["↑↓ j k: move · Enter or click: open this search · e: edit · Esc: back · q quit"]
@@ -405,7 +404,7 @@ async fn a_list_with_no_rows_says_why_and_none_is_not_there() {
     let mut window = with(LINUX, Some(""), false, pending()).await;
     let lines = window.lines();
     assert_eq!(
-        lines[7..],
+        lines[6..],
         [
             "Recent searches · 0",
             "(List buckets)",
@@ -423,7 +422,6 @@ async fn a_list_with_no_rows_says_why_and_none_is_not_there() {
             "(Help)",
             "[]",
             "(Open)",
-            "Sign in with",
             "no credentials",
             "(Options: endpoint, region, delimiter)",
             "Enter: open what you type · Tab: sign in"
@@ -433,6 +431,33 @@ async fn a_list_with_no_rows_says_why_and_none_is_not_there() {
     let attempt = window.begun();
     window.refused(attempt, 2).await;
     assert_eq!(window.foot().len(), 3);
+}
+
+/// The sign-in control is as wide as its longest choice, whichever is picked and however
+/// wide the window is.
+#[tokio::test(start_paused = true)]
+async fn the_sign_in_control_is_as_wide_as_its_choices() {
+    let width_with = async |profiles: &[&str]| {
+        let (mut start, mut probe) = start(true, false, keymap(LINUX), StartViewport::default());
+        probe.read(&mut start, "", profiles).await;
+        let mut window = window_on(start, probe, LINUX, pending());
+        let mut widths = Vec::new();
+        for width in [900., 1600.] {
+            window.resize(width, 500.);
+            widths.push(window.cx.debug_bounds("sign-in").unwrap().size.width);
+            window.strike("tab right");
+            widths.push(window.cx.debug_bounds("sign-in").unwrap().size.width);
+        }
+        assert!(widths.iter().all(|width| *width == widths[0]), "{widths:?}");
+        widths[0]
+    };
+    let none = width_with(&[]).await;
+    let short = width_with(&["work"]).await;
+    let middling = width_with(&["staging-read-only"]).await;
+    let long = width_with(&["company-production-administrator-of-everything"]).await;
+    assert!(none > px(100.) && none < px(200.), "{none:?}");
+    assert!(none <= short && short <= middling, "{short:?} {middling:?}");
+    assert_eq!(long, px(200.));
 }
 
 /// A tiling system can make the window as small as it likes. The foot stays, and
@@ -472,9 +497,10 @@ async fn a_small_window_keeps_the_foot_and_the_box() {
             assert_eq!(part.size.height, px(32.));
         }
         let mut at = |part| window.cx.debug_bounds(part).unwrap();
-        let (label, control) = (at("sign-in-label"), at("sign-in"));
-        assert!(label.size.width > px(60.), "{label:?} in {width}");
-        assert!(label.right() <= control.left(), "{label:?} in {width}");
+        let (button, control) = (at("open"), at("sign-in"));
+        assert!(button.right() <= control.left(), "{button:?} in {width}");
+        // A long profile's name doesn't take the row from the bucket's box.
+        assert!(control.size.width <= px(200.), "{control:?} in {width}");
         let lines = window.lines();
         for line in &lines {
             assert!(!line.contains(char::is_control), "{line:?}");
@@ -528,7 +554,7 @@ async fn a_click_is_on_what_is_under_the_pointer_here() {
     assert_eq!(window.text(), GOES);
     assert_eq!(access(&mut window), "no credentials");
     // The row that was picked shows it, and nothing that is clicked now acts.
-    assert!(window.lines()[10].starts_with(&format!("> {GOES}")));
+    assert!(window.lines()[9].starts_with(&format!("> {GOES}")));
     for part in ["search-0", "sign-in", "bucket"] {
         window.click(part);
         assert!(window.attempted().is_none(), "{part}");
@@ -552,7 +578,7 @@ async fn the_panes_button_is_ctrl_l() {
         // It takes nothing now, and the pane has what it had.
         window.click("list-buckets");
         window.click("search-0");
-        assert_eq!(window.lines()[7], "Recent searches · 5");
+        assert_eq!(window.lines()[6], "Recent searches · 5");
         let asked = window.probe.asked_for_buckets().unwrap();
         asked.answer(&["team", "b\u{1b}[0m", "team/x", "logs"]);
         wait(&mut window.cx, |cx| {
@@ -560,7 +586,7 @@ async fn the_panes_button_is_ctrl_l() {
         })
         .await;
         assert_eq!(
-            window.lines()[7..],
+            window.lines()[6..],
             [
                 "Buckets · 3 · 1 can't be opened",
                 "(Recent searches)",
@@ -573,7 +599,7 @@ async fn the_panes_button_is_ctrl_l() {
         assert_eq!(Seen::of(&mut window.cx).focused(), "bucket");
         tokio::time::advance(DOUBLE_CLICK).await;
         change(&mut window, "show-searches");
-        assert_eq!(window.lines()[7], "Recent searches · 5");
+        assert_eq!(window.lines()[6], "Recent searches · 5");
         assert_eq!(Seen::of(&mut window.cx).focused(), "bucket");
         assert!(window.probe.asked_for_buckets().is_none());
     }
@@ -595,7 +621,7 @@ async fn a_press_on_a_bucket_is_no_click_on_another() {
     let first = window.place("search-0");
     window.down(first, MouseButton::Left);
     window.strike("b");
-    assert_eq!(window.lines()[7], "Buckets · 1 of 3");
+    assert_eq!(window.lines()[6], "Buckets · 1 of 3");
     let held = Some(MouseButton::Left);
     window
         .cx
@@ -1190,7 +1216,7 @@ fn the_start_screens_loop_is_woken() {
     let mut cx = VisualTestContext::from_window(window.into(), &cx);
     read_aloud(&mut cx);
     see(&mut cx, "Recent searches · 5");
-    assert_eq!(Seen::of(&mut cx).lines()[5], "no credentials");
+    assert_eq!(Seen::of(&mut cx).lines()[4], "no credentials");
     // The name is one that the SDK refuses, so nothing is sent.
     for stroke in "arn:aws:s3:::b".chars() {
         press(&mut cx, KeyCode::Char(stroke));

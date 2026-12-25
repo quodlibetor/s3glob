@@ -40,7 +40,7 @@ async fn the_options_are_drawn() {
     let mut window = choosing().await;
     window.click("options");
     assert_eq!(
-        window.lines()[6..17],
+        window.lines()[5..16],
         [
             "(Options)",
             "Endpoint",
@@ -74,7 +74,7 @@ async fn the_options_are_drawn() {
     window.click("options");
     let line = "(Options: endpoint http://minio:9000 · region garage · bucket in the host name \
                 · delimiter “|” · ? and [!a] don't match the delimiter)";
-    assert_eq!(window.lines()[6], line);
+    assert_eq!(window.lines()[5], line);
     assert_eq!(window.text(), "");
     // The bucket that opens has the same after its name.
     window.click("bucket");

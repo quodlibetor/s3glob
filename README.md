@@ -55,8 +55,8 @@ s3glob tui my-bucket
 `s3glob tui` alone opens on a box to type the bucket in, or the bucket and a glob, above
 the searches of earlier runs. Press Enter or click Open to open what you typed; while it
 connects, Esc or the same button, which then says Stop, gives up. To run an earlier search
-again, click it, or go to it with the arrows and press Enter. "Sign in with" (Tab, then ← and →)
-chooses the credentials: AWS's default ones, a profile of `~/.aws`, or none, for a public
+again, click it, or go to it with the arrows and press Enter. "Sign in with" (Tab, then ← and →),
+in the desktop app the list beside Open, chooses the credentials: AWS's default ones, a profile of `~/.aws`, or none, for a public
 bucket. "Options" has the rest: the endpoint of an S3-compatible store, the region, and the
 delimiter. A search you pick brings back the sign-in and the options it was run with, but
 s3glob asks before it sends anything to an endpoint that you haven't chosen yourself.
