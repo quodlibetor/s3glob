@@ -31,7 +31,7 @@ const TROUBLE_HEIGHT: Pixels = px(72.);
 
 /// The button that previews the selected row.
 pub(super) fn opener(app: &App, look: &Look) -> Button {
-    let tooltip = "Look inside the selected file (Ctrl-L)";
+    let tooltip = "Look inside the selected file (p)";
     button("look", "Preview", tooltip, Target::Look, look).disabled(!app.offers_look())
 }
 
@@ -116,8 +116,11 @@ fn offers(open: &look::Look, look: &Look) -> Option<Div> {
             .child(noted(&look.hooks.read_on))
             .child(button)
     });
-    let download = download.then(|| {
-        let tooltip = "Download this file (d)";
+    let download = download.map(|by| {
+        let tooltip = match by {
+            look::DownloadBy::KeyOrClick => "Download this file (d)",
+            look::DownloadBy::Click => "Download this file",
+        };
         button(
             "download-looked",
             "Download",

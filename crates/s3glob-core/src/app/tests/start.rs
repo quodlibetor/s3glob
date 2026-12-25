@@ -145,6 +145,7 @@ fn key_row(
                 (
                     Some(_),
                     K::R
+                    | K::P
                     | K::D
                     | K::E
                     | K::X
@@ -176,10 +177,22 @@ fn key_row(
         (F::Button, K::Right | K::RightNotAtEnd | K::CtrlRight) => (F::SignIn, O::Nothing),
         (
             F::Box | F::Button | F::SignIn,
-            K::R | K::D | K::E | K::X | K::J | K::K | K::Space | K::Char | K::Digit | K::ShiftChar,
+            K::R
+            | K::D
+            | K::P
+            | K::E
+            | K::X
+            | K::J
+            | K::K
+            | K::Space
+            | K::Char
+            | K::Digit
+            | K::ShiftChar,
         )
         | (F::Box, K::Q | K::Backspace)
-        | (F::List, K::R | K::D | K::X | K::Space | K::Char | K::Digit | K::ShiftChar) => edited,
+        | (F::List, K::R | K::D | K::P | K::X | K::Space | K::Char | K::Digit | K::ShiftChar) => {
+            edited
+        }
         (F::Button | F::SignIn | F::List, K::Q | K::SuperChar) => (focus, O::Quit),
         (F::Button | F::SignIn | F::List, K::Esc) => (F::Box, O::Nothing),
         (F::SignIn, K::Left | K::LeftNotAtStart | K::CtrlLeft) => {
@@ -263,9 +276,17 @@ fn beside_box(focus: StartFocus, class: KeyClass, rows: bool) -> (StartFocus, Ke
         K::Up | K::ShiftUp | K::Esc => (StartFocus::Box, O::Nothing),
         K::Down | K::CtrlDown | K::ShiftDown if rows => (StartFocus::List, O::Move(Move::Home)),
         K::Q | K::SuperChar => (focus, O::Quit),
-        K::R | K::D | K::E | K::X | K::J | K::K | K::Space | K::Char | K::Digit | K::ShiftChar => {
-            (StartFocus::Box, O::Edited(None))
-        }
+        K::R
+        | K::D
+        | K::P
+        | K::E
+        | K::X
+        | K::J
+        | K::K
+        | K::Space
+        | K::Char
+        | K::Digit
+        | K::ShiftChar => (StartFocus::Box, O::Edited(None)),
         _ => (focus, O::Nothing),
     }
 }
@@ -433,7 +454,9 @@ async fn nothing_else_acts_while_it_connects() {
                     ..before
                 };
                 check!(seen(&start) == stopped, "{case}");
-                tokio::task::yield_now().await;
+                // The paused clock goes on once no task has anything to do: how many
+                // turns the attempt needs to end depends on what ran before.
+                tokio::time::sleep(Duration::from_millis(1)).await;
                 check!(attempt.is_over(), "{case}");
             } else {
                 check!(seen(&start) == before, "{case}");

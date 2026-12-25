@@ -5148,7 +5148,7 @@ On a bucket's row the hint is "Enter or click: open this bucket".
 | Rule | Decider |
 | --- | --- |
 | What the label and Ctrl-L do now, and whether they are there | `Start::pane_act() -> Option<PaneAct>`, `ListBuckets` or `ShowSearches` |
-| Whether a key is Ctrl-L, here and in the results (*Previewing a file*) | `Key::is_ctrl_l`: Ctrl and nothing else, as `is_ctrl_o`. AltGr is Ctrl and Alt on Windows, and with L types `ł` |
+| Whether a key is Ctrl-L | `Key::is_ctrl_l`: Ctrl and nothing else, as `is_ctrl_o`. AltGr is Ctrl and Alt on Windows, and with L types `ł` |
 | Whether the pane is there | `Start::has_list`: a history is kept, or `pane_act` has something |
 | Whether a profile, a region and an endpoint can be used | `connect::prepared`, for a bucket and for the list |
 | When a request may be sent | `MayOpen::pass` for a bucket, `Prepared::pass_to_list` for the list |
@@ -7559,8 +7559,8 @@ limit control shows), and Right finishes the trip.
 the one decider for what a key does. It moves the focus and returns a
 `KeyOutcome` for what the key asks of the driver. While the download sheet
 is open, every key goes to `input::handle_sheet_key` instead
-(*Downloading § Keys in the sheet*), and while a preview is, to `input::handle_look_key`, which moves no
-focus (*Previewing a file*). The first two and `input::handle_click`
+(*Downloading § Keys in the sheet*), and while a preview is, to `input::handle_look_key`
+(*Previewing a file*). These three and `input::handle_click`
 (*The mouse*) are all that can move the focus. `pattern` is the pattern box's
 `LineBox` (*Line editing*), and
 `limit` the limit control as an `Option<&mut LimitBox>`, `None` while
@@ -7581,7 +7581,6 @@ control*).
 | --- | --- | --- | --- |
 | Ctrl-C | any | unchanged | `Quit(Now)` |
 | Ctrl-O, with no other modifier, except with a Mac's keymap | any | unchanged | `Leave`: goes back to the start screen, or asks first (*Back from an open bucket*) |
-| Ctrl-L, with no other modifier | `Results` | unchanged | `Look`; `Nothing` with no row (*Previewing a file*) |
 | `n` or `N`, while `q`'s or Ctrl-O's question is asked | any | unchanged | none: the question goes, and `handle_key` isn't asked (*Downloading § Focus, `d`, `x` and `q`*) |
 | `y` or `Y`, while Ctrl-O's question is asked | any | unchanged | none: `Driver::apply` goes back, and `handle_key` isn't asked |
 | a key that acts on the selected row (below), that row off screen | `Results`, `History` | unchanged | `Show(pane)`, and nothing else: the rows below don't apply |
@@ -7613,6 +7612,7 @@ control*).
 | any other Up, or `k`, with `results_at` `Below` or `OffScreen`, any other Down, `j`, PgUp, PgDn, Home, End | `Results` | unchanged | `Move(Pane::Results, m)` |
 | Enter | `Results` | `Pattern` | `Pick(Then::Edit)` |
 | Right | `Results` | `History` | `Nothing` |
+| `p`, with no modifier | `Results` | unchanged | `Look`; `Nothing` with no row (*Previewing a file*) |
 | `d`, `ResultsShow` is `MarkedList` | `Results` | unchanged | `OpenMarkedSheet` |
 | `d`, `Search`, the pattern non-empty | `Results` | unchanged | `OpenSheet` |
 | `d`, `Search`, the pattern empty | `Results` | `Pattern` | `Nothing` |
@@ -7645,7 +7645,7 @@ on: moving harms nothing. Any other key acts as ever.
 | Space | shows the row; marks nothing | text |
 | Shift+Down, Shift+Up | shows the row; marks nothing and doesn't move, since a run marks the row it starts on | moves, as without Shift |
 | Tab | shows the row; runs nothing | `next()` |
-| Ctrl-L | shows the row; fetches nothing | nothing |
+| `p` | shows the row; fetches nothing | text |
 | Enter | shows the row; the focus stays | shows the entry; the focus stays |
 | `r` | text | shows the entry |
 | `x` | text | shows the entry; cancels nothing |
@@ -7693,13 +7693,13 @@ match their modifiers exactly (*Line editing*).
 `Edited` means the pattern's text differs after the key from before it:
 `LineBox::apply` compares the two, so a key that only moves the cursor,
 or a delete with nothing to delete, never arms the debounce. In the
-pattern box `q`, `j`, `k`, `r`, `d` and `x` are part of a glob. Outside
+pattern box `q`, `j`, `k`, `r`, `d`, `p` and `x` are part of a glob. Outside
 it the characters that the focused control's table rows name are commands
 (Space is one in the results alone), and any other printable character moves
 focus to the pattern box and is typed there: typing starts a new ls. The
 limit control ignores it instead. On the Download button only `q` is a
 command. A glob that begins with a command character needs Shift-Tab or Up
-first. Ctrl and Alt chords in the results and the history do nothing, but for Ctrl-L in the results: they
+first. Ctrl and Alt chords in the results and the history do nothing: they
 are line edits only where there is a line.
 
 **Key hints.** The status block's second line, but for the notice of a
@@ -7753,7 +7753,7 @@ the selection, so the hint would read as a move. "→" from the pattern box
 to the Download button isn't either: it needs the cursor at the end. PgUp,
 PgDn, Home and End move in both panes and aren't hinted. Nor, for want of
 room, are "→: history" and typing a new glob in the results, moving, Tab and
-Enter there with marks, Ctrl-C on the button, Ctrl-O and Ctrl-L, which the borders name, and `d` and
+Enter there with marks, Ctrl-C on the button, Ctrl-O and `p`, which the borders name, and `d` and
 "←: results" beside a live download; the keys work all the same. Every
 control's hints fit an 80-column terminal, which
 `every_controls_hints_fit_80_columns` checks, over every value of those enums
@@ -8207,7 +8207,7 @@ Every row's test is named; the exhaustiveness guard is under *Tests*.
 | 49 | any | `Past(queries)`, at most once | — | `History::adopt` (H12); no query effect | unchanged | `past_queries_show_below_this_runs_and_run_again` |
 | 50 | any | `Leave`, or a click on Back | no download is live and nothing is marked | `Flow::Back` with the box's text; the app then calls `Driver::close`, which stops every query (B1) | — | `going_back_asks_about_what_it_loses`, `going_back_leaves_nothing_running` |
 | 51 | any | the same | a download is live or something is marked | asks `Question::Leave`, which `y` or a click on Yes answers as row 50. Any other key, a press that is not on an answer, a click on No, or the end of the last thing at stake withdraws it; no query effect (B2 to B6) | unchanged | `going_back_asks_about_what_it_loses` |
-| 52 | any | `Look`, a click on Preview, `Looked`, and every key while a preview is open | — | V1 to V10, V18 to V26, and V13 to V17 with a question (*Previewing a file*); no query effect. The deadline stays set, and what it issues runs under the preview | unchanged | `look_table_is_exhaustive`, `new_rows_leave_the_preview_alone` |
+| 52 | any | `Look`, a click on Preview, `Looked`, and every key while a preview is open | — | V1 to V10, V18 to V28, and V13 to V17 with a question (*Previewing a file*); no query effect. The deadline stays set, and what it issues runs under the preview | unchanged | `look_table_is_exhaustive`, `new_rows_leave_the_preview_alone` |
 
 Every row that issues a query or empties the pattern goes through
 `Driver::retire_current`, which leaves the marked list and keeps the marks.
@@ -9808,10 +9808,12 @@ the objects, so `KeyOutcome` can't be `Copy`.
 globs, and files are overwritten without asking, so this is a safety rule:
 *a string of printable characters, then Enter, starts a download only
 when every character is a command where it lands and the last one is `d`.*
-Space in the results is such a command.
+Space in the results is such a command, and `p` there, which previews a file: `pd`, Enter
+downloads that one.
 
 - Any other character reaches the pattern box, from the button, the
-  results, the history and the sheet, and Enter there runs a query. So
+  results, the history, the sheet and a preview, and Enter there runs a query. Only while a preview reads what was
+  asked for does it go nowhere, and then `d` is no command in that preview any more (V28). So
   the first field is What and not the text box: `data/*` and Enter from
   the results opens the sheet with `d`, and the `a` closes it.
 - On the Download button only `q` is a command, so any glob typed there,
@@ -9844,7 +9846,7 @@ Space in the results is such a command.
 #### Focus, `d`, `x` and `q`
 
 This settles what task 013 left open. In the history `j`, `k`, `q`, `r`,
-`d` and `x` are commands, in the results `j`, `k`, `q`, `d` and Space are, on
+`d` and `x` are commands, in the results `j`, `k`, `q`, `d`, `p` and Space are, on
 the Download button and the limit control `q` is, and every other
 printable character starts a new glob in the pattern box (the limit
 control, a number box, ignores it). A glob beginning with a command character
@@ -10273,18 +10275,19 @@ a byte count) and never on elapsed time.
   80 columns.
 - `only_the_listed_strings_start_a_download`: from every focus, with
   matches to take and no download live, every string of up to three
-  characters over `d`, `j`, `k`, `q`, `r`, `x`, `a` and Space, then Enter,
+  characters over `d`, `j`, `k`, `p`, `q`, `r`, `x`, `a` and Space, then Enter,
   letting each query settle while a command key could act on it. A string
   stops at a `q` that quits. Once a character leads to the pattern box the
   rest is typed there, so its longer strings are the pattern box's. The
-  permitted starts are written in the test as patterns, not derived from
+  permitted starts are written out in the test, not derived from
   the key tables: from the results `([jk ]|dq)*d`, less those whose `k` is
-  pressed on the first row, which leaves for the pattern box; from the
+  pressed on the first row, which leaves for the pattern box, and with a preview,
+  which `p` opens there, any of `j`, `k`, `p`, `q` and Space before its `d`; from the
   history `([jkrx]|dq)*d`; from the pattern box, the limit control and the
   button none. A start outside the list fails, and so does a listed string
   that starts nothing. The strings also run from the results and from the
   history with the wheel having left the selected row off screen. There a Space
-  in the results only shows the row, and so does the history's first `d`, `r`
+  or a `p` in the results only shows the row, and so does the history's first `d`, `r`
   or `x`, so `d`, Enter starts nothing there.
 - `opening_the_sheet_issues_the_pattern_in_the_box`: within the debounce,
   and after Enter picked a match; the sheet never counts the earlier rows.
@@ -10353,7 +10356,7 @@ selection in the sheet; detecting two keys that map to one path.
 
 ### Previewing a file
 
-A person can look inside the selected file before downloading it: Ctrl-L, or a click on "Preview",
+A person can look inside the selected file before downloading it: `p`, or a click on "Preview",
 fetches its beginning and shows it in the place of both lists. Text shows in both apps, and so does a list of
 what is in a zip or a tar; a common
 image shows in the window. Of anything else it says what it is, its size and its date.
@@ -10368,7 +10371,7 @@ No pane follows the selection: each file looked at costs a request, so each is a
 ┌ Results: logs/* · 4 ─────────────────┐┌ History ─────────────────────────────┐
 │* 2026-01-02T03:04:05Z   1.2MB logs/a…││logs/*                                │
 │  2026-01-02T03:04:06Z  11.2MB logs/b…││  4 matches · just now                │
-└ 1 marked · 1.24 MB ─ Preview: Ctrl-L ┘└──────────────────────────────────────┘
+└ 1 marked · 1.24 MB ────── Preview: p ┘└──────────────────────────────────────┘
 ```
 
 Then:
@@ -10390,15 +10393,15 @@ Then:
 
 #### Opening it
 
-**Ctrl-L in the results previews the selected row**, a search's or the marked list's, dim rows of
-an earlier search included. It is a chord because typing in the results starts a glob: a letter
-would be one more that no glob can begin with, and typed or pasted text could then fetch. No text
-box has Ctrl-L. A terminal's multiplexer may keep it; the click works there all the same.
+**`p` in the results previews the selected row**, a search's or the marked list's, dim rows of
+an earlier search included. It is a letter as `d` is, beside which it stands, so a glob typed there can't begin
+with it: such a glob opens a preview, at the cost of what that sends by itself, and its next character closes
+that and is typed (V27). From every other control where text can be typed `p` is text.
 
 | | To click | When |
 | --- | --- | --- |
-| TUI | "Preview: Ctrl-L", at the right end of the results' bottom border | the results have the keys and a row, and the border has room beside the marks' count |
-| Window | a gpui-component `Button`, "Preview", at the right end of the results' title. Its tooltip is "Look inside the selected file (Ctrl-L)", and the key hints have "Ctrl-L: preview" (`status::look_hint`) while the key does that | always there; it is off unless the results have the keys and a row |
+| TUI | "Preview: p", at the right end of the results' bottom border | the results have the keys and a row, and the border has room beside the marks' count |
+| Window | a gpui-component `Button`, "Preview", at the right end of the results' title. Its tooltip is "Look inside the selected file (p)", and the key hints have "p: preview" (`status::look_hint`) while the key does that | always there; it is off unless the results have the keys and a row |
 
 A click does what the key does. A click on a row selects it and gives the results the keys, so by
 mouse alone it is two clicks. The button takes no keys and is no stop for Tab.
@@ -10702,8 +10705,8 @@ often has no time zone, and is then shown without the `Z`.
 #### Past the limits, when asked
 
 **Where a limit cut something off, the preview offers to go on**, never by itself, and the size is said before.
-**Whatever was found, it offers to download the file**, so `d` does the same over each. `look::offers(&Look) -> Offers { read_on: Option<ReadOn>,
-download: bool }` is the one decider, for the keys, the clicks and what is drawn. While a preview
+**Whatever was found, it offers to download the file**, so `d` does the same over each, but after V28. `look::offers(&Look) -> Offers { read_on: Option<ReadOn>,
+download: Option<DownloadBy> }` is the one decider, for the keys, the clicks and what is drawn. While a preview
 fetches or reads, and where it was refused, there are none. Else:
 
 | What shows | Read on | Download |
@@ -10730,10 +10733,9 @@ In three colours, from 58 MB, it took 1.9 GB and 3 s; a usual JPEG of as many pi
   answer. Each request of an asked run sends that ETag as `If-Match`, and each answer's `Version` must equal
   it before any of the body is read, since a server may ignore the header, or have no ETag: then the
   size and the date decide. Else, as on a 412, it is `Replaced`: what shows stays, with the reason, and Esc then
-  Ctrl-L looks at the new one.
-- **The key is Ctrl-R, "read on"; the click is on what says it.** It is a chord, as Ctrl-L is, and
-  for the same reason: a glob typed over a preview must not cost gigabytes. It isn't Ctrl-L, which a
-  held key would then answer. It does nothing where nothing is offered, and its repeats do nothing,
+  `p` looks at the new one.
+- **The key is Ctrl-R, "read on"; the click is on what says it.** It is a chord, since a
+  glob typed over a preview must not cost gigabytes. It does nothing where nothing is offered, and its repeats do nothing,
   as those of a key that answered a question.
 - **It reads again from the start, by a run of its own, and adds to the list that shows.** One version gives the same
   entries, so the lister counts those that show already, and sends only what comes after them. There is one list in
@@ -10809,22 +10811,22 @@ Source: [`docs/diagrams/look.d2`](docs/diagrams/look.d2).
 
 | # | State | Event | Guard | Does | To |
 | --- | --- | --- | --- | --- | --- |
-| V1 | closed | Ctrl-L in the results, a click on Preview | the selected row is a file, on screen | starts its run; any request is that run's | `Fetching` |
+| V1 | closed | `p` in the results, a click on Preview | the selected row is a file, on screen | starts its run; any request is that run's | `Fetching` |
 | V2 | closed | the same | it is a common prefix | sends nothing | `Refused(Prefix)` |
 | V3 | closed | the same | it is off screen | shows the row (*Focus and keys*) | closed |
 | V4 | closed | the same | there is no row; or a click, and the results don't have the keys | nothing | closed |
-| V5 | closed | Ctrl-L anywhere but in the results | — | nothing | closed |
+| V5 | closed | `p` anywhere but in the results | — | text, or nothing on the limit control | closed |
 | V6 | `Fetching` | `Looked(First::Found)` | — | shows it, from the top | `Found` |
 | V6a | `Fetching` | `Looked(First::GoesOn)` | — | shows the list, which grows | `Reading` by itself |
 | V7 | `Fetching` | `Looked(First::Refused)`, or the run's task is lost | — | says why | `Refused` |
 | V8 | any open | Esc, no question up; a click on Close | neither V21 nor V24 | drops it, and with it the run. The keys are the results' again, and the closing Esc's repeats do nothing (`Driver`'s `answered`). A question that is up when Close is clicked stays | closed |
 | V9 | `Reading`, `Found`, with text or a list | a key that scrolls | — | `Flow::Scroll` | the same |
-| V10 | any open | any other key, Ctrl-L, Ctrl-O and `q` included; a paste; a press or a click on nothing that is a preview's or a question's | — | nothing | the same |
+| V10 | any open | any other key but those of V27 and V28, Ctrl-O, `p` and `q` included; a paste; a press or a click on nothing that is a preview's or a question's | — | nothing | the same |
 | V11 | any open | the app ends or is closed: Ctrl-C in the TUI, a signal, the window's close once it doesn't ask or has been answered | — | `Driver::close` cancels the run and waits for it | — |
 | V12 | any open | the deadline, a query's events, a download's progress, a tick, a resize | — | what they do with nothing open. The preview stays: it is of the file that it was opened on | the same |
 | V13 | any open | the window's close, while a download runs | — | asks, over the preview | the same |
 | V14 | any open | with that question up: an answer, by its key or a click on its button, which `takes_mouse` doesn't stop | — | what it answers. Esc and `n` only say no | the same, or V11 |
-| V15 | any open | with it up: a key that is no answer | — | withdraws the question, and does its own work here (V9, V10, V22, V23, V25, V26) | the same |
+| V15 | any open | with it up: a key that is no answer | — | withdraws the question, and does its own work here (V9, V10, V22, V23, V25 to V28) | the same, or that row's |
 | V16 | any open | with it up: a press that is not on an answer | — | withdraws nothing, since `takes_mouse` is false. A click on Close, Stop or an offer does what its row says (V8, V21, V22, V25), which is nothing in V23, V24 and V26, and the question stays | the same, or that row's |
 | V17 | closed, `Found`, `Refused` | `Looked` | — | nothing. No receiver is left that could give one | the same |
 | V18 | `Reading` | `Looked(More::Part)` | — | notes how far it is. Any entries go at the end of the list, which then has no `ended`; the scrolled place stays | the same |
@@ -10834,8 +10836,17 @@ Source: [`docs/diagrams/look.d2`](docs/diagrams/look.d2).
 | V22 | `Found` | Ctrl-R, a click on what says it | `offers` has it; the click's press was late enough | clears `stuck`, and starts a run with the limits for asking | `Reading`, asked |
 | V23 | any open | the same | nothing is offered, or the press was too early | nothing | the same |
 | V24 | `Found` | Esc, no question up; a click on Close | less than `STOPPED_GAP` since an asked read ended | nothing; `answered` is set | the same |
-| V25 | `Found` | `d`, a click on Download | `offers` has it | opens the sheet for this file | closed: `Over::Sheet` |
-| V26 | any open | the same | nothing is offered | nothing | the same |
+| V25 | `Found` | `d`, a click on Download | `offers` has it; for `d`, V28 has not been in this preview | opens the sheet for this file | closed: `Over::Sheet` |
+| V26 | any open | the same | nothing is offered, or V28 has been and it is `d` | nothing | the same |
+| V27 | any open | a character that is none of the above, with no modifier but Shift | no asked read runs | drops it, as V8, and types the character at the end of the pattern box, which gets the keys | closed |
+| V28 | `Reading`, asked | the same | — | nothing, but that `d` does nothing from then on (`Look::type_over`, `DownloadBy::Click`), and no hint names it: what was read can have taken minutes | the same |
+
+- **What is typed over a preview is typed in the pattern box**, as over the sheet. Else `prod` and Enter,
+  typed in the results, would open a preview by its `p`, the sheet by its `d`, and start a download
+  (*What typed text can start*). In V28 `d` does nothing, nor in that preview once
+  the read has ended, since it may be the rest of the text, however late. A click on Download still opens this file's
+  sheet, and by keys so do Esc, `p` and `d`. `p` does nothing here,
+  since it can still be down from the opening.
 
 - **A held Esc closes the preview and nothing more**, where the app can tell that a key is held.
   In an app that can't tell, as most terminals and gpui under X11, its repeats are Esc pressed again in the results, as after the sheet:
@@ -10857,8 +10868,9 @@ Source: [`docs/diagrams/look.d2`](docs/diagrams/look.d2).
 | Esc | closes it, or stops what was asked for (V21); just after that, nothing (V24). The focus is still the results', and the selected row the same unless the rows have changed | `CloseLook` |
 | Up, `k`, Down, `j`; PgUp, PgDn, Space; Home, End | moves the text by a row, by a page, to an end; Space is PgDn | `Scroll(Move)` |
 | Ctrl-R | reads on, where that is offered | `ReadOn` |
-| `d` | the sheet for this file, where that is offered | `OpenSheetForLook` |
-| any other, `q` included | nothing: typed text neither closes it nor reaches a box | `Nothing` |
+| `d` | the sheet for this file, where that is offered, and to the key too (`DownloadBy`): not once text was typed over an asked read (V28) | `OpenSheetForLook` |
+| any other character that is typed, but `p` and `q` | closes it, and is typed at the end of the pattern box, which gets the keys (V27); while what was asked for is read, nothing (V28) | `Edited`, or `Nothing` |
+| any other, `p` and `q` included | nothing | `Nothing` |
 
 **The app has where the text is scrolled to**, unlike a list's place: no key's meaning turns on
 it. The TUI's `Screen` keeps the place in the text that the last scroll put first, and finds its
@@ -10926,7 +10938,7 @@ makes the second click of a double click on Close do nothing to what was under i
 | `CustomerKey` | `InvalidRequest` whose message names server-side encryption | "encrypted with a key that its owner sends along, which s3glob can't" |
 | `Gone` | `NoSuchKey`, or a 404 | "gone: it has been deleted since it was listed" |
 | `Failed(brief)` | any other, a body that broke off included | "couldn't read it" |
-| `Replaced` | an answer to a later request is of another `Version`, or a 412; or an asked list ended before what shows | "replaced while it was being read · Esc, then Ctrl-L: look again" |
+| `Replaced` | an answer to a later request is of another `Version`, or a 412; or an asked list ended before what shows | "replaced while it was being read · Esc, then p: look again" |
 | `Lost` | the task panicked | "s3glob failed while reading it" |
 
 What S3 said (`RetryError::brief`), or `retry::silence` of a body that stopped, is on a line of
@@ -10965,7 +10977,7 @@ be read, and S3 knows.
 
 | Invariant | Enforced by |
 | --- | --- |
-| Nothing is fetched unless Ctrl-L or a click on Preview asked, and no more than the limits unless Ctrl-R or its click did | `only_ctrl_l_and_its_click_fetch`: every `KeyClass` from every focus, and the strings of `only_the_listed_strings_start_a_download`, against an S3 that counts GETs |
+| Nothing is fetched unless `p` in the results or a click on Preview asked, and no more than the limits unless Ctrl-R or its click did | `only_p_and_its_click_fetch`: every `KeyClass` from every focus, and the strings of `only_the_listed_strings_start_a_download`, against an S3 that counts GETs |
 | Unasked, at most `LOOK_BYTES` are read of the first answer, whatever the server sends; then nothing more, but of an image `PICTURE_BYTES`, of a tar `LIST_BYTES`, and of a zip `TAIL_BYTES` and `LIST_BYTES` | `a_preview_reads_no_more_than_it_says`: a server that ignores the range and never ends, an object that has grown since it was listed. `an_image_is_read_whole_or_only_described`: to the byte, one request for an image of at most 64 kB, for one that says it is too large, and in the TUI; else two. `an_unasked_tar_stops_at_its_limit`: a plain one and one in a gzip, a server that ignores the range, and a body without end; and one of at most 64 kB takes one request |
 | What shows is of one version of the object, as far as its ETag tells, or without one its size and date | type: a `Found` is made of one answer, or of answers whose `Version`s are equal. `a_zip_replaced_between_two_requests_is_refused`: with an ETag, without one, and by a server that ignores `If-Match`. `an_image_replaced_between_two_requests_is_the_second`: by another image, by 16 MB of text, which is a `Beginning` of at most 64,000 bytes, and by a server that ignores the range |
 | An answer shows only under the key it was asked for | type: the receiver is in the `Look`. `a_late_answer_is_never_shown`: an answer held, closed, another file opened, the first released |
@@ -10987,7 +10999,7 @@ be read, and S3 knows.
 | An asked read is of what was offered | type: `Version`. `an_asked_read_is_of_what_was_offered`: replaced by a larger tar, and by another kind, for each kind that is offered; with an ETag, without one, and by a server that ignores `If-Match`. It counts the bytes read, which are none of the new one's, and what shows is unchanged |
 | A list only grows | type: `More` has nothing that takes from it. `an_asked_list_goes_on_where_it_was`: the list after an asked read is the one that a single read gives, with each entry once; stopped before it has counted as far, it is unchanged. A list that was stopped just below `ENTRIES`, and one just below `NAMES_BYTES`, end at the same entry when they are read on as when read at once |
 | No raw byte of a name reaches a terminal or the window | type: `Entries`' names are private. `prop_an_entry_is_drawn_safe`: arbitrary bytes, in each format |
-| A click or a held key never reads on by accident | `only_ctrl_r_and_a_late_click_read_on`: Ctrl-L held over the preview's opening, a double click where the offer appears, typed text and a paste, against an S3 that counts bytes |
+| A click or a held key never reads on by accident | `only_ctrl_r_and_a_late_click_read_on`: `p` held over the preview's opening, a double click where the offer appears, typed text and a paste, against an S3 that counts bytes |
 | Esc stops a read that was asked for, and the list outlives it | `esc_stops_then_closes`: a tar and an image, with the body held; Esc held, as `Held::Yes` and as `Unknown`, with a first repeat after 200 and after 700 ms; and a read that ends just before Esc or a click on Close, for each `Held`. `a_read_that_breaks_off_keeps_the_list`: a body that breaks off, and a 403 for the second request, of a tar and of an image. A silent server breaks the body off (`a_server_that_falls_silent_is_given_up_on`) |
 | Download gets the file that was looked at | `the_sheet_is_of_the_file_looked_at`: with other rows since, from a search and from the marked list, in each path mode |
 | A closed preview leaves nothing in the window | `a_closed_preview_leaves_nothing_in_the_window`: a text and an image in turn, closed by the key and the button, by weak handles. Of a list the window has no entry |
@@ -11295,7 +11307,7 @@ cell is "under the open sheet", whatever it holds, and while a preview is, "unde
 | press | the Download button | does what Enter on it does (M18) | `None`, and as M18 | as M18 | as M18 |
 | press | "◂ Back: Ctrl-O" in the status block's border | does what Ctrl-O does, and moves no focus (M21) | `None`, and as M21 | as M21 | as M21 |
 | press | an answer's words on the status line, under the open sheet or preview too | answers (M22) | `None`, and as M22 | as M22 | as M22 |
-| press | "Preview: Ctrl-L" in the results' border, while it is drawn | does what Ctrl-L does, and moves no focus (M23) | `None`, and as M23 | as M23 | as M23 |
+| press | "Preview: p" in the results' border, while it is drawn | does what `p` does, and moves no focus (M23) | `None`, and as M23 | as M23 | as M23 |
 | drag, same cell as the press | — | nothing (M5) | nothing (M6) | extends (M7) | nothing (M5) |
 | drag, in the pane or out of it | any | nothing (M5) | `Dragging`, extended to the nearest run (M7), or `None` when the press had no run (M17) | extends (M7) | nothing (M5) |
 | release, same cell as the press | — | nothing (M5) | **a click**: `None`, and the row is selected and its pane focused (M8); in the results' mark column, its mark also changes (M20) | as M9: a drag that came back is still a drag | nothing (M5) |

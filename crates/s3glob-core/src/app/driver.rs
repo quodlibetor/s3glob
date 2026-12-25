@@ -1622,7 +1622,7 @@ impl<S: PageSource> Driver<S> {
                         let choices = sheet.choices(view);
                         handle_sheet_key(focus, pattern, over, choices, plan, *keymap, key)
                     }
-                    Over::Look(look) => handle_look_key(look, key),
+                    Over::Look(_) => handle_look_key(focus, pattern, over, *keymap, key),
                     Over::Nothing => {
                         let panes = view.panes();
                         let limit = view.limit_box_mut(pattern.value());

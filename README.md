@@ -73,7 +73,7 @@ afresh. In the desktop app "Back" is beside the pattern box, and on a Mac the ke
 
 ![s3glob tui in action](./static/s3glob-tui.gif)
 
-To look inside a file before you download it, select it in the results and press Ctrl-L,
+To look inside a file before you download it, select it in the results and press `p`,
 or click "Preview" beside the results. The first 64 kB of a text show, and of a
 gzip's text, unpacked; of any other file, what it is, its size and its date. The desktop app
 also shows a PNG, JPEG, GIF (its first frame) or WebP of up to 16 MB. Each look sends S3 one

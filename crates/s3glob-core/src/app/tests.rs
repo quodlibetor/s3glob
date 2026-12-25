@@ -1041,7 +1041,7 @@ fn key_row(
     };
     // A selected row that the wheel left off screen is only shown.
     match (focus, class) {
-        (F::Results, K::Tab | K::Enter | K::Space | K::ShiftUp | K::ShiftDown | K::CtrlL)
+        (F::Results, K::Tab | K::Enter | K::Space | K::ShiftUp | K::ShiftDown | K::P)
             if panes.results_at == ResultsAt::OffScreen =>
         {
             return (focus, O::Show(Pane::Results));
@@ -1057,8 +1057,8 @@ fn key_row(
     match (focus, class) {
         (_, K::CtrlC) => (focus, O::Quit(Quit::Now)),
         (_, K::CtrlO) => (focus, O::Leave),
-        (F::Results, K::CtrlL) => (focus, O::Look),
-        (F::Pattern | F::Limit | F::Download | F::History, K::CtrlL) => (focus, O::Nothing),
+        (_, K::CtrlL) => (focus, O::Nothing),
+        (F::Results, K::P) => (focus, O::Look),
         (F::Results, K::Tab) => (F::Results, O::Pick(Then::Run)),
         (F::Pattern, K::Tab) => (F::Download, O::Nothing),
         (F::Download, K::Tab) => (past_download, O::Nothing),
@@ -1079,6 +1079,7 @@ fn key_row(
             K::Q
             | K::R
             | K::D
+            | K::P
             | K::X
             | K::J
             | K::K
@@ -1119,6 +1120,7 @@ fn key_row(
             | K::LeftNotAtStart
             | K::R
             | K::D
+            | K::P
             | K::X
             | K::Esc
             | K::Space
@@ -1152,7 +1154,17 @@ fn key_row(
         (F::Download, K::Enter) => (F::Download, O::OpenSheet),
         (
             F::Download,
-            K::R | K::D | K::X | K::J | K::K | K::Char | K::E | K::Space | K::Digit | K::ShiftChar,
+            K::R
+            | K::D
+            | K::P
+            | K::X
+            | K::J
+            | K::K
+            | K::Char
+            | K::E
+            | K::Space
+            | K::Digit
+            | K::ShiftChar,
         ) => (F::Pattern, O::Edited),
         (
             F::Download,
@@ -1217,6 +1229,7 @@ fn key_row(
         },
         (F::History, K::X) => (F::History, O::CancelDownloads),
         (F::Results, K::R | K::X)
+        | (F::History, K::P)
         | (F::History, K::Space)
         | (F::Results | F::History, K::Char | K::E | K::Digit | K::ShiftChar) => {
             (F::Pattern, O::Edited)
@@ -1268,6 +1281,7 @@ fn did(focus: Focus, class: KeyClass, panes: Panes, shown: LimitShown, limit_tex
         | KeyClass::Q
         | KeyClass::R
         | KeyClass::D
+        | KeyClass::P
         | KeyClass::X
         | KeyClass::Esc
         | KeyClass::Space

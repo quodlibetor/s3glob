@@ -52,7 +52,7 @@ const STATUS_HEIGHT: u16 = 4;
 /// Goes back to the start screen, in the status block's top border.
 const BACK: &str = " ◂ Back: Ctrl-O ";
 /// Previews the selected row, in the results' bottom border.
-const PREVIEW: &str = " Preview: Ctrl-L ";
+const PREVIEW: &str = " Preview: p ";
 /// What the bucket's name has at the least, beside [`BACK`].
 const LEAST_NAME: u16 = 12;
 

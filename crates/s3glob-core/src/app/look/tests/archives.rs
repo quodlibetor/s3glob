@@ -1126,7 +1126,7 @@ impl Opened {
 
     fn offers(&self) -> (Option<String>, bool) {
         let Offers { read_on, download } = offers(&self.look);
-        (read_on.map(|what| what.to_string()), download)
+        (read_on.map(|what| what.to_string()), download.is_some())
     }
 
     /// The ranges asked for since the first `n` requests, each with its `If-Match`.
@@ -1387,7 +1387,7 @@ fn what_is_offered_goes_by_what_shows() {
         };
         let look = Look::new("k".to_owned(), None, LookState::Found(found));
         let Offers { read_on, download } = offers(&look);
-        (read_on.map(|what| what.to_string()), download)
+        (read_on.map(|what| what.to_string()), download.is_some())
     };
     let archive = |of, ended| Got::Archive {
         of,

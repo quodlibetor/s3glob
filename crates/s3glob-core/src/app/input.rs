@@ -11,7 +11,7 @@ use super::driver::{Question, QuitBy};
 use super::key::{Key, KeyCode, Modifiers};
 use super::limit::LimitBox;
 use super::line_edit::{Applied, Keymap, LineBox};
-use super::look::{Look, offers};
+use super::look::{DownloadBy, Look, offers};
 use super::marks::Marking;
 use super::scroll::Move;
 use super::sheet::{self, Plan, SheetOutcome, StartRefusal, StartRequest, What};
@@ -294,7 +294,7 @@ pub(crate) fn handle_key(
     outcome
 }
 
-/// Preview the selected row of the results: for Ctrl-L there, and for the click that
+/// Preview the selected row of the results: for `p` there, and for the click that
 /// does what it does.
 pub(super) fn look(panes: Panes) -> KeyOutcome {
     KeyOutcome::Look.on_screen(panes)
@@ -390,7 +390,6 @@ fn key_outcome(
             return KeyOutcome::Mark(Marking::RunUp);
         }
         (Focus::Results, KeyCode::Esc) => return KeyOutcome::Back,
-        (Focus::Results, _) if key.is_ctrl_l() => return look(panes),
         (Focus::Results, code) => {
             let up = matches!(code, KeyCode::Up | KeyCode::Char('k'));
             if up && results_at == ResultsAt::FirstRow {
@@ -408,6 +407,7 @@ fn key_outcome(
                     focus.set(Focus::Pattern);
                     return KeyOutcome::Pick(Then::Edit);
                 }
+                KeyCode::Char('p') if key.modifiers == Modifiers::NONE => return look(panes),
                 KeyCode::Char('d') if key.modifiers == Modifiers::NONE => match results {
                     ResultsShow::MarkedList => return KeyOutcome::OpenMarkedSheet,
                     ResultsShow::Search if pattern.value().is_empty() => {
@@ -497,9 +497,20 @@ pub(crate) fn handle_sheet_key(
     outcome
 }
 
-/// What `key` does while `look` is open: V8 to V10 and V21 to V26 of ARCHITECTURE.md §
-/// TUI § Previewing a file. It leaves the focus where it was.
-pub(crate) fn handle_look_key(look: &Look, key: Key) -> KeyOutcome {
+/// What `key` does while a preview is open: V8 to V10 and V21 to V28 of ARCHITECTURE.md §
+/// TUI § Previewing a file. A character that is no command closes it and is typed, as
+/// over the sheet: a glob typed in the results can begin with `p`, and a `d` further on
+/// would open the sheet, where Enter downloads. Any other key leaves the focus where it was.
+pub(crate) fn handle_look_key(
+    focus: &mut StoredFocus,
+    pattern: &mut LineBox,
+    over: &mut Over,
+    keymap: Keymap,
+    key: Key,
+) -> KeyOutcome {
+    let Over::Look(look) = over else {
+        return KeyOutcome::Nothing;
+    };
     if key.is_ctrl_c() {
         return KeyOutcome::Quit(Quit::Now);
     }
@@ -508,8 +519,24 @@ pub(crate) fn handle_look_key(look: &Look, key: Key) -> KeyOutcome {
     }
     let step = match key.code {
         KeyCode::Esc => return KeyOutcome::CloseLook,
-        KeyCode::Char('d') if key.modifiers == Modifiers::NONE => return look_download(look),
+        KeyCode::Char('d') if key.modifiers == Modifiers::NONE => {
+            return match offers(look).download {
+                Some(DownloadBy::KeyOrClick) => KeyOutcome::OpenSheetForLook,
+                Some(DownloadBy::Click) | None => KeyOutcome::Nothing,
+            };
+        }
         KeyCode::Char(' ') if key.modifiers.at_most_shift() => Some(Move::PageDown),
+        // `p` can still be down from the opening, and a held `q` would go on to quit.
+        KeyCode::Char('p' | 'q') => None,
+        KeyCode::Char(c) if key.modifiers.at_most_shift() && !matches!(c, 'j' | 'k') => {
+            // What it reads can have taken minutes, and `d` does nothing meanwhile.
+            if look.is_asked() {
+                look.type_over();
+                return KeyOutcome::Nothing;
+            }
+            *over = Over::Nothing;
+            return type_into_pattern(focus, pattern, key, keymap);
+        }
         code => selection_move(code),
     };
     match step {
@@ -528,10 +555,9 @@ pub(super) fn read_on(look: &Look) -> KeyOutcome {
 
 /// Download the file of `look`, by `d` or a click on what says it.
 pub(super) fn look_download(look: &Look) -> KeyOutcome {
-    if offers(look).download {
-        KeyOutcome::OpenSheetForLook
-    } else {
-        KeyOutcome::Nothing
+    match offers(look).download {
+        Some(DownloadBy::KeyOrClick | DownloadBy::Click) => KeyOutcome::OpenSheetForLook,
+        None => KeyOutcome::Nothing,
     }
 }
 
@@ -696,6 +722,8 @@ key_classes!(
     Q,
     R,
     D,
+    /// The preview's, in the results.
+    P,
     E,
     X,
     J,
@@ -752,6 +780,7 @@ impl KeyClass {
             KeyClass::Q => plain(KeyCode::Char('q')),
             KeyClass::R => plain(KeyCode::Char('r')),
             KeyClass::D => plain(KeyCode::Char('d')),
+            KeyClass::P => plain(KeyCode::Char('p')),
             KeyClass::E => plain(KeyCode::Char('e')),
             KeyClass::X => plain(KeyCode::Char('x')),
             KeyClass::J => plain(KeyCode::Char('j')),

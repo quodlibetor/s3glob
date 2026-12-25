@@ -1528,6 +1528,7 @@ fn sheet_row(field: Field, class: KeyClass, startable: bool, choices: &[What]) -
             F::To,
             K::Q
             | K::R
+            | K::P
             | K::D
             | K::X
             | K::J
@@ -1558,7 +1559,17 @@ fn sheet_row(field: Field, class: KeyClass, startable: bool, choices: &[What]) -
         (F::What | F::Paths | F::Flatten, K::Q) => D::Closes,
         (
             F::What | F::Paths | F::Flatten,
-            K::R | K::D | K::X | K::J | K::K | K::Space | K::Char | K::E | K::Digit | K::ShiftChar,
+            K::R
+            | K::D
+            | K::P
+            | K::X
+            | K::J
+            | K::K
+            | K::Space
+            | K::Char
+            | K::E
+            | K::Digit
+            | K::ShiftChar,
         ) => D::Types,
         (F::What | F::Paths | F::Flatten, K::Home | K::End | K::Backspace)
         | (
@@ -1682,7 +1693,7 @@ async fn sheet_key_table_is_exhaustive() {
 /// first, off screen: a key that acts on it only shows it.
 fn listed_start_off_screen(focus: Focus, text: &str, rows: usize) -> bool {
     match (focus, text.chars().next()) {
-        (Focus::Results, Some(' ' | 'k')) | (Focus::History, Some('d' | 'r' | 'x')) => {
+        (Focus::Results, Some(' ' | 'k' | 'p')) | (Focus::History, Some('d' | 'r' | 'x')) => {
             listed_start(focus, &text[1..], rows)
         }
         // The sheet opens over the window and leaves it where it was.
@@ -1694,44 +1705,51 @@ fn listed_start_off_screen(focus: Focus, text: &str, rows: usize) -> bool {
 }
 
 /// Whether the design lists `text` as typed text that a following Enter
-/// turns into a download, from `focus` with the first of `rows` selected:
-/// `([jk ]|dq)*d` from the results, less those whose `k` is on the first
-/// row, and `([jkrx]|dq)*d` from the history.
+/// turns into a download, from `focus` with the first of `rows` selected: every
+/// character is a command where it lands, and the last is the `d` that opens the
+/// sheet, over a list or a preview.
 fn listed_start(focus: Focus, text: &str, rows: usize) -> bool {
-    let moves = match focus {
-        Focus::Results => "jk ",
-        Focus::History => "jkrx",
+    #[derive(Clone, Copy, PartialEq)]
+    enum At {
+        List,
+        Preview,
+        Sheet,
+    }
+    let in_results = match focus {
+        Focus::Results => true,
+        Focus::History => false,
         Focus::Pattern | Focus::Limit | Focus::Download => return false,
     };
-    let Some(mut rest) = text.strip_suffix('d') else {
-        return false;
-    };
-    let mut selected = 0;
-    while let Some(c) = rest.chars().next() {
-        if let Some(after) = rest.strip_prefix("dq") {
-            rest = after;
-            continue;
-        }
-        if !moves.contains(c) {
-            return false;
-        }
-        if focus == Focus::Results {
-            match (c, selected) {
-                ('k', 0) => return false,
-                ('k', _) => selected -= 1,
-                _ => selected = (selected + 1).min(rows - 1),
+    let (mut at, mut selected) = (At::List, 0_usize);
+    for c in text.chars() {
+        at = match (at, c) {
+            (At::List | At::Preview, 'd') => At::Sheet,
+            (At::Sheet, 'q') => At::List,
+            (At::List, 'p') if in_results => At::Preview,
+            (At::Preview, 'j' | 'k' | 'p' | 'q' | ' ') => At::Preview,
+            (At::List, 'k') if in_results && selected == 0 => return false,
+            (At::List, 'k') => {
+                selected = selected.saturating_sub(1);
+                At::List
             }
-        }
-        rest = &rest[1..];
+            (At::List, ' ') if !in_results => return false,
+            (At::List, 'j' | ' ') => {
+                selected = (selected + 1).min(rows - 1);
+                At::List
+            }
+            (At::List, 'r' | 'x') if !in_results => At::List,
+            // Typed, or a `q` that quits.
+            _ => return false,
+        };
     }
-    true
+    at == At::Sheet
 }
 
 /// Files are overwritten without asking, so typed text must not start a
 /// download by accident.
 #[tokio::test(start_paused = true)]
 async fn only_the_listed_strings_start_a_download() {
-    const LETTERS: [char; 8] = ['d', 'j', 'k', 'q', 'r', 'x', 'a', ' '];
+    const LETTERS: [char; 9] = ['d', 'j', 'k', 'p', 'q', 'r', 'x', 'a', ' '];
     const ROWS: [&str; 3] = ["foo/missing-1", "foo/missing-2", "foo/missing-3"];
     let dir = TempDir::new().unwrap();
     let mut started = [0, 0];
@@ -1747,6 +1765,10 @@ async fn only_the_listed_strings_start_a_download() {
         while let Some(text) = texts.pop() {
             let case = format!("{text:?} from {from:?}, off screen: {off}");
             let (mut h, _fake) = Harness::fake(&ROWS, 100);
+            for key in ROWS {
+                // For a preview, whose `d` does nothing where there is no file.
+                h.fixture().s3.objects.put_bytes(key, "text");
+            }
             if off {
                 // An older entry, to turn the history to.
                 h.list("foo/m*").await;
@@ -1788,13 +1810,20 @@ async fn only_the_listed_strings_start_a_download() {
                 if h.app().sheet().is_some() || h.app().focus() != Focus::Pattern {
                     h.until_quiet().await;
                 }
+                h.step_until(|h| h.app().look().is_none_or(|look| !look.is_fetching()))
+                    .await;
             }
             // What follows a `q` that quits is never read. What follows a
             // character that led to the pattern box is typed there, which
             // the strings from the pattern box have.
             let typed = h.app().focus() == Focus::Pattern && h.app().sheet().is_none();
-            // Nor is a file looked into.
-            assert_eq!(h.fixture().s3.objects.gets(), [], "{case}");
+            // Nor is a file looked into but by `p`, once by each at most.
+            let looks = if from == Focus::Results {
+                text.matches('p').count()
+            } else {
+                0
+            };
+            assert!(h.fixture().s3.objects.gets().len() <= looks, "{case}");
             if !quit {
                 h.press(KeyCode::Enter).await;
                 let starts = !h.app().view().downloads().is_empty();

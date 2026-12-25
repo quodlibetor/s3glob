@@ -1268,14 +1268,14 @@ pub fn current_hints(app: &App) -> &'static [input::Hint] {
     }
 }
 
-/// The hint for Ctrl-L while it previews the selected row. Apart from
+/// The hint for `p` while it previews the selected row. Apart from
 /// [`current_hints`], which have no room for it at 80 columns: the terminal has the
 /// key on the results' border. Of a row off screen the key only shows the row.
 pub fn look_hint(app: &App) -> Option<&'static str> {
     let previews = app.offers_look()
         && app.view.asked().is_none()
         && !app.view.panes().off_screen(input::Pane::Results);
-    previews.then_some("Ctrl-L: preview")
+    previews.then_some("p: preview")
 }
 
 /// The hint for something that the open preview offers. In full it has the size.
@@ -1318,9 +1318,12 @@ pub fn offer_hints(app: &App) -> Vec<OfferHint> {
             size: Some(size),
         }
     });
-    let download = download.then_some(OfferHint {
+    let download = download.map(|by| OfferHint {
         target: Target::DownloadLooked,
-        short: "d: download",
+        short: match by {
+            look::DownloadBy::KeyOrClick => "d: download",
+            look::DownloadBy::Click => "download",
+        },
         size: None,
     });
     read_on.into_iter().chain(download).collect()

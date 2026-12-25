@@ -207,7 +207,13 @@ fn close_in(open: &Look, area: Rect) -> Option<Rect> {
 fn offers_in(open: &Look, area: Rect, beside: usize) -> Vec<(String, Rect, Target)> {
     let look::Offers { read_on, download } = look::offers(open);
     let read_on = read_on.map(|what| (format!(" {what}: Ctrl-R "), Target::ReadOn));
-    let download = download.then(|| (DOWNLOAD.to_owned(), Target::DownloadLooked));
+    let download = download.map(|by| {
+        let words = match by {
+            look::DownloadBy::KeyOrClick => DOWNLOAD,
+            look::DownloadBy::Click => " Download ",
+        };
+        (words.to_owned(), Target::DownloadLooked)
+    });
     let Some(mut border) = area.rows().next_back() else {
         return Vec::new();
     };

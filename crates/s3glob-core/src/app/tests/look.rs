@@ -12,7 +12,7 @@ use crate::app::look::{
 };
 use crate::cache::Cache;
 
-const LOOK: KeyClass = KeyClass::CtrlL;
+const LOOK: KeyClass = KeyClass::P;
 const ESC: KeyClass = KeyClass::Esc;
 const READ_ON: KeyClass = KeyClass::CtrlR;
 
@@ -147,7 +147,7 @@ const SENT: Duration = Duration::from_millis(1);
 /// The invariant's name in ARCHITECTURE.md. Typed text is
 /// `only_the_listed_strings_start_a_download`'s.
 #[tokio::test(start_paused = true)]
-async fn only_ctrl_l_and_its_click_fetch() {
+async fn only_p_and_its_click_fetch() {
     let at = async |focus| {
         let mut h = listed().await;
         let hit = PrefixLimit::at(small(2), "*", 5);
@@ -333,6 +333,8 @@ enum Does {
     Stops,
     ReadsOn,
     OpensSheet,
+    /// Closes it, and is typed in the pattern box.
+    Types,
     Scrolls(Move),
     Quits,
 }
@@ -363,6 +365,13 @@ fn look_row(class: KeyClass, state: &str) -> Does {
         K::PageDown | K::Space => Move::PageDown,
         K::Home => Move::Home,
         K::End => Move::End,
+        // V27.
+        K::R | K::E | K::X | K::Char | K::Digit | K::ShiftChar => {
+            return match state {
+                "asked list" => Does::Nothing,
+                _ => Does::Types,
+            };
+        }
         K::CtrlO
         | K::CtrlL
         | K::Tab
@@ -375,12 +384,7 @@ fn look_row(class: KeyClass, state: &str) -> Does {
         | K::CtrlLeft
         | K::Enter
         | K::Q
-        | K::R
-        | K::E
-        | K::X
-        | K::Char
-        | K::Digit
-        | K::ShiftChar
+        | K::P
         | K::CtrlChar
         | K::AltChar
         | K::SuperChar
@@ -393,7 +397,7 @@ fn look_row(class: KeyClass, state: &str) -> Does {
     }
 }
 
-/// The invariant's name in ARCHITECTURE.md: V6 to V10, V17, V21 to V23, V25 and V26.
+/// The invariant's name in ARCHITECTURE.md: V6 to V10, V17, V21 to V23 and V25 to V28.
 #[tokio::test(start_paused = true)]
 async fn look_table_is_exhaustive() {
     let goes_on = cut_tar(100_000, Then::Waits);
@@ -437,6 +441,8 @@ async fn look_table_is_exhaustive() {
             let is_asked = look.is_some_and(Look::is_asked);
             let does = if h.app().sheet().is_some() {
                 Some(Does::OpensSheet)
+            } else if look.is_none() && h.app().focus() == Focus::Pattern {
+                Some(Does::Types)
             } else if look.is_none() {
                 Some(Does::Closes)
             } else if was_asked && !is_asked {
@@ -447,6 +453,17 @@ async fn look_table_is_exhaustive() {
                 None
             };
             h.pass(SENT).await;
+            if does == Some(Does::Types) {
+                // The one more character is at the end. Back to what it was.
+                assert_eq!(h.app().pattern().value().len(), pattern.len() + 1);
+                assert!(h.app().pattern().value().starts_with(&pattern));
+                assert_eq!(h.gets(), gets);
+                h.press(KeyCode::Backspace).await;
+                h.run_to_end().await;
+                h.focus_on(Focus::Results).await;
+                open(&mut h).await;
+                return Does::Types;
+            }
             assert_eq!(h.app().focus(), Focus::Results);
             assert_eq!(h.app().pattern().value(), pattern);
             assert_eq!(h.gets(), gets + usize::from(does == Some(Does::ReadsOn)));
@@ -551,7 +568,7 @@ async fn a_question_is_answered_over_a_preview() {
     let asked = Some(Question::Quit(QuitBy::Window));
     for (input, flow) in [
         (press(ESC), Flow::Continue),
-        (press(KeyClass::Char), Flow::Continue),
+        (press(KeyClass::Q), Flow::Continue),
         (press(KeyClass::Down), Flow::Scroll(Move::Down)),
     ] {
         h.feed(Input::Close);
@@ -562,6 +579,14 @@ async fn a_question_is_answered_over_a_preview() {
         assert_eq!(h.asked(), None);
         assert!(h.app().look().is_some());
     }
+    // A letter withdraws it, and is typed.
+    h.feed(Input::Close);
+    h.press(KeyCode::Char('z')).await;
+    assert_eq!(h.asked(), None);
+    assert!(h.app().look().is_none());
+    assert!(h.app().pattern().value().ends_with('z'));
+    h.focus_on(Focus::Results).await;
+    h.look_at("d/whole-1").await;
     // Nor does the rest of an Esc that is held as it says no.
     h.feed(Input::Close);
     for held in [Held::No, Held::Yes] {
@@ -817,6 +842,38 @@ async fn asked_for(is_image: bool) -> Harness<FakeKeyspace> {
     h
 }
 
+/// Rows V25 and V28: text that is typed while what was asked for is read starts no
+/// download with a `d` that comes after the read's end, however late. A text of commands
+/// alone does, as in § What typed text can start.
+#[tokio::test(start_paused = true)]
+async fn text_typed_over_an_asked_read_starts_no_download() {
+    for late in [Duration::ZERO, Duration::from_secs(60)] {
+        for (typed, opens) in [("ro", false), ("Z", false), ("djkpq ", true), ("", true)] {
+            let mut h = asked_for(false).await;
+            for c in typed.chars() {
+                h.press(KeyCode::Char(c)).await;
+            }
+            assert!(h.app().look().unwrap().is_asked(), "{typed}");
+            h.feed(press(ESC));
+            assert!(!h.app().look().unwrap().is_asked(), "{typed}");
+            h.pass(late).await;
+            h.press(KeyCode::Char('d')).await;
+            assert_eq!(h.app().sheet().is_some(), opens, "{typed:?} {late:?}");
+            // Nor does the hint name a key that does nothing.
+            let named = crate::app::status::offer_hints(h.app());
+            assert!(named.iter().all(|hint| hint.short != "d: download"));
+            if !opens {
+                h.press(KeyCode::Enter).await;
+                assert!(h.app().look().is_some());
+                assert!(h.app().view().downloads().is_empty());
+                // A click is no text.
+                h.feed(Input::Click(Target::DownloadLooked));
+                assert!(h.app().sheet().is_some());
+            }
+        }
+    }
+}
+
 /// What [`offered`] is of, of which only the first `at` bytes come.
 fn kept(is_image: bool, at: usize, then: Then) -> Reply {
     let bytes = if is_image {
@@ -858,7 +915,7 @@ async fn only_ctrl_r_and_a_late_click_read_on() {
         h.feed(Input::Click(Target::ReadOn));
     };
 
-    // Ctrl-L that is held over the opening, then what is typed for a glob, and a paste.
+    // `p` that is held over the opening, and a paste.
     let mut h = cut().await;
     h.look_at("d/a").await;
     for held in [Held::Yes, Held::Unknown] {
@@ -869,16 +926,21 @@ async fn only_ctrl_r_and_a_late_click_read_on() {
     }
     let (gets, says) = (h.gets(), h.look_says());
     assert!(!offers(h.app().look().unwrap()).read_on.is_none());
-    for c in "list*/{a,r}?[0-9] ".chars().filter(|c| *c != 'd') {
+    h.feed(Input::Paste("\u{12}r\u{12}".to_owned()));
+    h.pass(SENT).await;
+    assert_eq!((h.gets(), h.look_says()), (gets, says));
+    // What is typed for a glob goes to the pattern box.
+    for c in "rod*/{a,r}?[0-9] ".chars() {
         h.feed(Input::Key {
             key: Key::new(KeyCode::Char(c), Modifiers::NONE),
             held: Held::Unknown,
             selected: Selected::Nothing,
         });
     }
-    h.feed(Input::Paste("\u{12}r\u{12}".to_owned()));
     h.pass(SENT).await;
-    assert_eq!((h.gets(), h.look_says()), (gets, says));
+    assert_eq!(h.gets(), gets);
+    assert!(h.app().look().is_none() && h.app().sheet().is_none());
+    assert!(h.app().pattern().value().ends_with("rod*/{a,r}?[0-9] "));
 
     // A click where the offer has just appeared, and each of a double one.
     let mut h = cut().await;

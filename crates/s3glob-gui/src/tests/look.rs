@@ -29,7 +29,7 @@ impl<S: PageSource + 'static> Harness<S> {
     async fn look_at(&mut self, key: &str) {
         self.focus_on(Focus::Results).await;
         self.select_row(key).await;
-        self.strike("ctrl-l");
+        self.strike("p");
         self.looked().await;
     }
 
@@ -75,7 +75,7 @@ async fn a_preview_takes_the_place_of_the_lists() {
         if by_mouse {
             h.click("look");
         } else {
-            h.strike("ctrl-l");
+            h.strike("p");
         }
         let reading = h.preview();
         assert_eq!(reading[..3], ["d/a", "1 marked · 0 B", "(Close)"]);
@@ -117,7 +117,7 @@ async fn a_preview_takes_the_place_of_the_lists() {
         assert_eq!(h.at("look"), at);
         assert_eq!(h.see().acts("look"), focus == Focus::Results);
         let hints = h.lines().pop().unwrap();
-        assert_eq!(hints.contains("Ctrl-L: preview"), focus == Focus::Results);
+        assert_eq!(hints.contains("p: preview"), focus == Focus::Results);
         h.click("look");
         assert_eq!(h.app().look().is_some(), focus == Focus::Results);
         h.strike("escape");
@@ -183,7 +183,7 @@ async fn a_preview_says_what_it_offers() {
         assert!(h.app().look().is_none() && h.app().sheet().is_some());
         h.strike("escape");
         h.look_at("d/a").await;
-        h.step_until(|h| offers(h.app().look().unwrap()).download)
+        h.step_until(|h| offers(h.app().look().unwrap()).download.is_some())
             .await;
     }
 }
@@ -222,7 +222,7 @@ async fn an_archive_shows_a_list_that_only_scrolls() {
 
     h.answers("d/b", tar_of(3000));
     h.look_at("d/b").await;
-    h.step_until(|h| offers(h.app().look().unwrap()).download)
+    h.step_until(|h| offers(h.app().look().unwrap()).download.is_some())
         .await;
     let names = |h: &mut Harness<_>| -> Vec<String> {
         let shown = h.preview().into_iter();
@@ -423,7 +423,7 @@ async fn a_double_click_on_close_does_nothing_more() {
 }
 
 /// A press in the text gives it the platform's focus, and still each key is the
-/// app's: none types, none opens the library's search, and Esc closes at once.
+/// app's: none edits, none opens the library's search, and Esc closes at once.
 #[tokio::test(start_paused = true)]
 async fn the_text_takes_no_key_and_no_edit() {
     let mut h = listed().await;
@@ -438,7 +438,7 @@ async fn the_text_takes_no_key_and_no_edit() {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string("pasted".to_owned()));
     });
     for stroke in [
-        "x",
+        "p",
         "q",
         "enter",
         "tab",
@@ -460,7 +460,7 @@ async fn the_text_takes_no_key_and_no_edit() {
         assert_eq!(h.preview(), before, "{stroke}");
     }
     h.act(|cx, _| {
-        cx.simulate_input("type");
+        cx.simulate_input("pq");
         cx.simulate_mouse_down(place(30.), MouseButton::Middle, Modifiers::none());
         cx.simulate_mouse_up(place(30.), MouseButton::Middle, Modifiers::none());
         cx.simulate_mouse_down(place(30.), MouseButton::Right, Modifiers::none());
@@ -468,6 +468,14 @@ async fn the_text_takes_no_key_and_no_edit() {
     });
     assert_eq!(h.preview(), before);
     assert!(!h.see().0.to_string().contains("MenuItem"));
+    // Any other letter goes to the pattern box, once.
+    let pattern = h.app().pattern().value().to_owned();
+    h.strike("z");
+    assert!(h.app().look().is_none());
+    assert_eq!(h.app().pattern().value(), format!("{pattern}z"));
+    h.strike("backspace");
+    h.look_at("d/a").await;
+    h.act(|cx, _| cx.simulate_click(place(30.), Modifiers::none()));
 
     // Nothing is selected: nothing is copied, not the selected row's key either.
     h.strike("ctrl-c");
@@ -522,7 +530,7 @@ async fn a_question_is_asked_and_answered_over_a_preview() {
     let close = |h: &mut Harness<_>| h.act(|cx, _| assert!(!cx.simulate_close()));
     let asked = |h: &Harness<_>| h.app().view().asked();
     let quit = Some(Question::Quit(s3glob::app::driver::QuitBy::Window));
-    for decline in ["n", "escape", "x"] {
+    for decline in ["n", "escape", "p"] {
         close(&mut h);
         assert_eq!(asked(&h), quit, "{decline}");
         // A press in the text answers nothing.

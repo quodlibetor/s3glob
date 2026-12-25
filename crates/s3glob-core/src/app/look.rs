@@ -178,6 +178,8 @@ pub struct Look {
     pressed_late: bool,
     /// When what was asked for last came to its end, whatever ended it.
     asked_ended: Option<Instant>,
+    /// Whether text was typed while what was asked for was read: [`DownloadBy::Click`].
+    typed_over: bool,
 }
 
 enum LookState {
@@ -275,6 +277,7 @@ impl Look {
             since: Instant::now(),
             pressed_late: false,
             asked_ended: None,
+            typed_over: false,
         }
     }
 
@@ -388,6 +391,11 @@ impl Look {
     /// What was asked for is being read: Esc stops it.
     pub fn is_asked(&self) -> bool {
         matches!(&self.state, LookState::Reading(reading) if reading.by == By::Asked)
+    }
+
+    /// Row V28: a character that is no command came, and goes nowhere.
+    pub(super) fn type_over(&mut self) {
+        self.typed_over = true;
     }
 
     /// The left button went down on what reads on.
@@ -565,7 +573,16 @@ impl Look {
 pub struct Offers {
     pub read_on: Option<ReadOn>,
     /// To open the sheet for the file.
-    pub download: bool,
+    pub download: Option<DownloadBy>,
+}
+
+/// What opens the sheet for the file of a preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadBy {
+    KeyOrClick,
+    /// Text was typed while what was asked for was read, and went nowhere: a `d` may be the
+    /// rest of it, however late it comes.
+    Click,
 }
 
 /// What reading on would show, and how many bytes it would read for that.
@@ -634,7 +651,11 @@ pub fn offers(look: &Look) -> Offers {
     Offers {
         // Another object has taken its place: what was offered isn't there.
         read_on: read_on.filter(|_| *stuck != Some(LookRefusal::Replaced)),
-        download: true,
+        download: Some(if look.typed_over {
+            DownloadBy::Click
+        } else {
+            DownloadBy::KeyOrClick
+        }),
     }
 }
 
@@ -1061,7 +1082,7 @@ pub fn refusal_words(refusal: &LookRefusal) -> &'static str {
         }
         LookRefusal::Gone(_) => "gone: it has been deleted since it was listed",
         LookRefusal::Failed(_) => "couldn't read it",
-        LookRefusal::Replaced => "replaced while it was being read · Esc, then Ctrl-L: look again",
+        LookRefusal::Replaced => "replaced while it was being read · Esc, then p: look again",
         LookRefusal::Lost => "s3glob failed while reading it",
     }
 }

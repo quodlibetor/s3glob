@@ -23,7 +23,7 @@ impl<S: PageSource> Harness<S> {
     fn border(&self) -> String {
         let line = row(&self.screen(), HEIGHT - 5);
         let results: String = line.chars().take(80).collect();
-        let results = results.replace("Preview: Ctrl-L", "");
+        let results = results.replace("Preview: p", "");
         results.trim_matches(|c| "┗━┛└─┘ ".contains(c)).to_owned()
     }
 

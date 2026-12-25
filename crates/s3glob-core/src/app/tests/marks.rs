@@ -554,7 +554,7 @@ fn takes_marks(from: From, text: &str) -> bool {
 /// typed or pasted with the focus elsewhere than the pattern box.
 #[tokio::test(start_paused = true)]
 async fn no_typed_text_clears_the_marks_or_takes_old_ones() {
-    const LETTERS: [char; 8] = ['d', 'j', 'k', 'q', 'r', 'x', 'a', ' '];
+    const LETTERS: [char; 9] = ['d', 'j', 'k', 'p', 'q', 'r', 'x', 'a', ' '];
     const OLD: [&str; 2] = ["bar/missing-1", "bar/missing-2"];
     let dir = TempDir::new().unwrap();
     let mut texts: Vec<String> = LETTERS.map(String::from).to_vec();

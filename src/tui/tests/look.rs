@@ -12,7 +12,7 @@ async fn opened(reply: Reply, width: u16, height: u16) -> Harness<FakeKeyspace> 
     h.fixture.s3.objects.put("d/log", reply);
     h.resize(width, height).await;
     h.focus_on(Focus::Results).await;
-    h.class(KeyClass::CtrlL).await;
+    h.class(KeyClass::P).await;
     h.step_until(|h| !h.app().look().unwrap().is_fetching())
         .await;
     h
@@ -151,7 +151,7 @@ async fn a_previews_text_scrolls_and_stays_where_it_is_after_a_resize() {
 
     // Another preview starts at the top.
     h.press(KeyCode::Esc).await;
-    h.class(KeyClass::CtrlL).await;
+    h.class(KeyClass::P).await;
     h.step_until(|h| h.app().look().unwrap().passage().is_some())
         .await;
     assert_eq!(first(&h), 0);
@@ -277,8 +277,8 @@ async fn the_borders_words_never_overlap() {
             }
             let bottom = row(&h.drawn(), 24 - 5);
             // The history has 40 columns of it.
-            let there = width >= 40 + 36;
-            assert_eq!(bottom.contains("━ Preview: Ctrl-L ┛"), there, "{bottom}");
+            let there = width >= 40 + 31;
+            assert_eq!(bottom.contains("━ Preview: p ┛"), there, "{bottom}");
             assert_eq!(
                 bottom.contains(" 1 marked · 0 B ━"),
                 width >= 40 + 19,
@@ -295,7 +295,7 @@ async fn the_borders_words_never_overlap() {
         if marked {
             h.press(KeyCode::Esc).await;
             h.mark("d/log").await;
-            h.class(KeyClass::CtrlL).await;
+            h.class(KeyClass::P).await;
             h.step_until(|h| {
                 let look = h.app().look().unwrap();
                 offers(look).read_on.is_some()
@@ -352,7 +352,7 @@ async fn what_a_narrow_border_leaves_out_is_in_the_hints() {
     h.press(KeyCode::Esc).await;
     h.mark("d/log").await;
     h.fixture.s3.objects.put("d/log", text("one"));
-    h.class(KeyClass::CtrlL).await;
+    h.class(KeyClass::P).await;
     h.step_until(|h| h.app().look().unwrap().passage().is_some())
         .await;
     h.resize(30, 24).await;

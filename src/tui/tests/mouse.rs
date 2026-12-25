@@ -901,7 +901,7 @@ async fn a_click_on_back_goes_back() {
 
 /// Preview's row, the results' bottom border, and its columns.
 const PREVIEW_ROW: u16 = HEIGHT - 5;
-const PREVIEW: std::ops::Range<u16> = WIDTH - 40 - 18..WIDTH - 40 - 1;
+const PREVIEW: std::ops::Range<u16> = WIDTH - 40 - 13..WIDTH - 40 - 1;
 /// Close's columns, on the row above [`RESULTS_TOP`].
 const CLOSE: std::ops::Range<u16> = WIDTH - 13..WIDTH - 1;
 
@@ -946,7 +946,7 @@ async fn a_click_previews_and_a_click_closes() {
     h.click(close(CLOSE.start)).await;
 
     // It is there only while the results have the keys.
-    let shows = |h: &Harness<_>| row(&h.drawn(), PREVIEW_ROW).contains(" Preview: Ctrl-L ┛");
+    let shows = |h: &Harness<_>| row(&h.drawn(), PREVIEW_ROW).contains(" Preview: p ┛");
     for focus in Focus::ALL {
         h.focus_on(focus).await;
         assert_eq!(shows(&h), focus == Focus::Results, "{focus:?}");
@@ -983,7 +983,7 @@ async fn a_click_on_an_offer_takes_it() {
             .s3
             .objects
             .put("k/00", cut_tar(100_000, Then::Breaks));
-        h.class(KeyClass::CtrlL).await;
+        h.class(KeyClass::P).await;
         h.step_until(|h| offers(h.app().look().unwrap()).read_on.is_some())
             .await;
         h.fixture
@@ -1027,7 +1027,7 @@ async fn an_open_preview_takes_the_wheel_and_nothing_else() {
     h.fixture.s3.objects.put_bytes("k/00", text);
     h.focus_on(Focus::Results).await;
     h.press(KeyCode::Home).await;
-    h.class(KeyClass::CtrlL).await;
+    h.class(KeyClass::P).await;
     h.step_until(|h| h.app().look().unwrap().passage().is_some())
         .await;
     let first = |h: &Harness<_>| {
@@ -1579,7 +1579,7 @@ async fn mouse_table_is_exhaustive() {
                     assert!(h.app().sheet().is_some());
                 }
                 if matches!(place, Place::CloseButton | Place::UnderLook) {
-                    h.class(KeyClass::CtrlL).await;
+                    h.class(KeyClass::P).await;
                     assert!(h.app().look().is_some());
                 }
                 let at = match place {
