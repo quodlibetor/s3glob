@@ -230,6 +230,8 @@ cargo install --git https://github.com/quodlibetor/s3glob s3glob --locked
 
 #### The desktop app
 
+![the s3glob desktop app in action](./static/s3glob-gui.gif)
+
 `s3glob-gui my-bucket`, or `s3glob gui my-bucket` if you have the command line too, shows what
 `s3glob tui` shows, in a window, and takes
 the same keys, clicks and wheel. Without a bucket, as when you open the app by a

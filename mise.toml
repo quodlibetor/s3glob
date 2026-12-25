@@ -16,21 +16,26 @@ ffmpeg = "latest"
 
 [tasks.demo]
 description = """
-Render the README demo gifs from the VHS tapes in demo/
+Render the README demo gifs from demo/
 
-Builds the release binary, puts it first on PATH, and renders
-`demo/<name>.tape` to `static/`. With no argument every tape is rendered;
-`mise run demo ls` or `mise run demo tui` renders one. The tapes record
-real S3 requests (public bucket, no credentials), so timings vary and a
-stalled network means re-running.
+Builds the release binaries and renders to `static/`: `ls` and `tui` from
+their VHS tapes, and `gui`, the window, by `demo/gui.py`, which needs Linux
+with sway, grim and wtype. With no argument the two tapes are rendered;
+`mise run demo gui` renders one. All record real S3 requests (public
+buckets, no credentials), so timings vary and a stalled network means
+re-running.
 """
 usage = '''
-arg "[tape]" help="Which tape to render: ls or tui (default: both)" {
-  choices "ls" "tui"
+arg "[tape]" help="Which to render: ls, tui or gui (default: ls and tui)" {
+  choices "ls" "tui" "gui"
 }
 '''
 run = '''
 set -eu
+if [ "${usage_tape:-}" = gui ]; then
+  cargo build --release -p s3glob-gui
+  exec python3 demo/gui.py target/release/s3glob-gui
+fi
 cargo build --release
 PATH="$PWD/target/release:$PATH"
 export PATH

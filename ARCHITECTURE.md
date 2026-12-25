@@ -10354,6 +10354,12 @@ finished state shows. After `q` it runs `find . -type f`, so the file is
 seen on disk, and a hidden last step runs `cd / && rm -r "$D"`. `Output`
 is relative to where `vhs` runs, so the `cd` does not move the gif.
 
+`demo/gui.py` records the window, which VHS can't: under a sway without a screen, with a home of
+its own that is removed at the end. It waits for what the frames show (the results have changed, a
+photo is there) and for the files on disk, never for a guessed time. Two buttons are clicked at fixed
+places, so a change to the first row of the window can need new ones; the recording then fails, or
+shows no help.
+
 #### Left out
 
 Marking a prefix, or all of a search's matches at once; marks that outlive
