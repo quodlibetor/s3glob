@@ -1,0 +1,90 @@
+# Submits the release's two installers for Windows to winget: a pull request to
+# microsoft/winget-pkgs for each. The release runs this when everything else is
+# published (`post-announce-jobs` in dist-workspace.toml), as winget downloads the
+# installers. It is off until the repository variable WINGET_RELEASES is `on`,
+# because it only updates packages that winget has already (RELEASING.md).
+name: winget
+
+on:
+  workflow_call:
+    inputs:
+      # dist gives it to every job of ours.
+      plan:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  # Only while the installers are signed. No prerelease, as for Homebrew.
+  signatures:
+    if: ${{ vars.WINGET_RELEASES == 'on' && contains(fromJSON('["windows", "all"]'), vars.SIGN_RELEASES) && !fromJSON(inputs.plan).announcement_is_prerelease }}
+    runs-on: windows-2022
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: artifacts-build-local-*windows*
+          path: built
+          merge-multiple: true
+
+      # The variable can have changed since the installers were made.
+      - name: Check that the installers are signed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in 's3glob', 's3glob-gui') {
+            $signature = Get-AuthenticodeSignature "built/$name-x86_64-pc-windows-msvc.msi"
+            if ($signature.Status -ne 'Valid') { throw "$name's installer has no valid signature: $($signature.StatusMessage)" }
+          }
+
+  submit:
+    needs: signatures
+    runs-on: ubuntu-latest
+    # It holds the token, and takes tags only.
+    environment: winget
+    strategy:
+      # Each package is a pull request of its own.
+      fail-fast: false
+      matrix:
+        program: [s3glob, s3glob-gui]
+    env:
+      PROGRAM: ${{ matrix.program }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Get komac
+        run: .github/scripts/fetch-komac.sh "$RUNNER_TEMP/komac"
+
+      # What winget has for the last version, with what this installer says. This
+      # step reads and downloads, and so gets a token that can only read.
+      - name: Make the manifests
+        id: manifests
+        env:
+          TAG: ${{ fromJSON(inputs.plan).announcement_tag }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          [[ $TAG == v* ]] || { echo "::error::winget's version needs a tag with a v, not '$TAG'"; exit 1; }
+          release=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases
+          "$RUNNER_TEMP/komac/komac" update "quodlibetor.$PROGRAM" --version "${TAG#v}" \
+            --urls "$release/download/$TAG/$PROGRAM-x86_64-pc-windows-msvc.msi" \
+            --release-notes-url "$release/tag/$TAG" \
+            --output "$RUNNER_TEMP/manifests" --exit
+          # komac succeeds and writes nothing if there is a pull request already.
+          if [[ -d $RUNNER_TEMP/manifests ]]; then
+            echo "made=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::winget has a pull request for $PROGRAM ${TAG#v} already, open or closed."
+          fi
+
+      # The token can write to every public repository of its account: no other
+      # step may get it, and no other program.
+      - name: Submit them
+        if: ${{ steps.manifests.outputs.made == 'true' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          [[ -n $GITHUB_TOKEN ]] || { echo "::error::the environment 'winget' has no secret WINGET_TOKEN"; exit 1; }
+          "$RUNNER_TEMP/komac/komac" submit "$RUNNER_TEMP/manifests" --yes

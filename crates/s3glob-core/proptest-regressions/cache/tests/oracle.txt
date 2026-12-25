@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc baac3032e9ec1b5a3d801ee08c4aff7950bd0943e73f679c6b7f8d0ab9b27f72 # shrinks to case = Case { keys: ["a", "ab", "b"], page_size: 1, ops: [Again { take: Some(1) }, Again { take: None }] }
+cc 6be504de805517d9a336d4573bea92debb05b295faca411ff82700a166998afc # shrinks to case = Case { keys: ["ab", "ab/a"], page_size: 2, ops: [List { prefix: 16926830061948407559, delimited: true, take: Some(1) }] }
+cc aef3d0329f33f0ad4d3548b3bdc619c7cc3bd0a290c3dfa486eca675361020da # shrinks to case = Case { keys: ["a", "b"], page_size: 1, ops: [FaultLast { page: 1 }, Again { take: Some(2) }] }

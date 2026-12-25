@@ -1,0 +1,70 @@
+# The session's query lifecycle and supersession.
+# ARCHITECTURE.md § Session cache › Session and supersession is the design.
+
+vars: {d2-config: {layout-engine: elk}}
+
+direction: right
+
+states: "Query lifecycle (states read off RunControl and the run's task tracker)" {
+  direction: down
+
+  start: "query / query_glob" {shape: circle; style.stroke-dash: 3}
+  planned: "Planned\nroot task waits for the drain set\n(≤ DRAIN_BOUND)"
+  streaming: "Streaming\nnext() yields Matches,\nListingFailed, LimitReached"
+  stopping: "Stopping\nlisting token fired;\ntasks dropping"
+  ended: "Ended\nsealed, no task live; finish not called;\noutcome fixed (a cancel records Ended)"
+  completed: Completed {style.double-border: true}
+  cancelled: Cancelled {style.double-border: true}
+  failed: "Failed\nInvalidGlob | Incomplete" {style.double-border: true}
+
+  start -> failed: "glob fails to parse\n(no task)"
+  start -> planned: parsed
+  planned -> streaming: "drained, or bound elapsed"
+  planned -> planned: "a task panics\n(Lost recorded)"
+  planned -> stopping: cancel
+  streaming -> streaming: "matches; error or limit\nunder KeepGoing; a task\npanics (Lost recorded)"
+  streaming -> stopping: "cancel; error or limit\nunder FailFast"
+  streaming -> ended: "every task gone"
+  stopping -> stopping: "a task panics\n(Lost recorded)"
+  stopping -> ended: "every task gone"
+  ended -> ended: "supersede, cancel:\nnothing fired"
+  ended -> completed: "finish: no error,\nno task panicked"
+  ended -> cancelled: "finish: StopCause Cancelled,\nno task panicked"
+  ended -> failed: "finish: a task panicked\n(cancelled or not),\nor an error forwarded"
+}
+
+supersede: "CancelPrevious: a refinement after a cancel mid-listing" {
+  shape: sequence-diagram
+
+  tui: TUI
+  session: Session
+  q1: "query 1 tasks"
+  q2: "query 2 root task"
+  cache: Cache
+
+  q1 -> cache: "lists a/ (holds a/'s lease)"
+  tui -> session: "query_glob(a/b*)"
+  session -> q1: "supersede: RunControl::cancel()"
+  session -> q2: "spawn with drain set {query 1}"
+  session -> tui: "QueryHandle (returns at once)"
+  q1 -> q1: "dropped at next poll;\nLease::drop releases a/"
+  q2 -> q1: "await drained() ≤ DRAIN_BOUND"
+  q2 -> cache: "plan a/ → Resume (lease free)"
+}
+
+panic: "A panicked task: recorded inside the tracked poll, before the task leaves the tracker" {
+  shape: sequence-diagram
+
+  task: "task (spawned by spawn_until_cancelled)"
+  wrapper: "catch wrapper (in the tracked future)"
+  control: RunControl
+  tracker: "run's task tracker"
+  reader: "reader (QueryHandle::finish, or main)"
+
+  task -> wrapper: "poll panics; the unwind drops its live state\n(MatchSender, leases) before the catch returns"
+  wrapper -> control: "RunToken::record_panic(lost):\npanicked cell, under the lock;\nno token fired, no StopCause"
+  wrapper -> task: "take() and drop what is left\n(under a second catch_unwind)"
+  wrapper -> tracker: "TrackedFuture dropped:\nslot released"
+  reader -> tracker: "await drained()\n(the stream's end is not enough)"
+  reader -> control: "end().into_parts(): (StopCause, lost)\n→ fails the run, naming lost"
+}

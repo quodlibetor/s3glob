@@ -1,0 +1,36 @@
+# Marked files: where a mark comes from, what reads it, and what the results
+# pane shows. ARCHITECTURE.md § TUI § Marking files is the design.
+
+vars: {d2-config: {layout-engine: elk}}
+
+direction: down
+
+flow: "Marks belong to the TUI, not to a search" {
+  direction: right
+  Rows: "Rows of any search\nobjects, glob, literal lead"
+  List: "Marked list\na copy, kept until it is left"
+  Marks: "Marks (by key)\nobject + the search it was marked in;\ntotal; count for each glob" {shape: cylinder}
+  Draw: "* in the mark column;\ncount and size on the results' border;\nMarked entry in the history"
+  Sheet: "sheet::plan, \"N marked\"\none strip for the whole set"
+  Download: "Download of Marked\nfollowed on the Marked entry"
+
+  Rows -> Marks: "Space, Shift+↑↓, click\n(can_mark: objects only)"
+  List -> Marks: "Space: unmark, mark again"
+  Marks -> List: "Enter on the Marked entry"
+  Marks -> Draw
+  Marks -> Sheet: "total, shared lead,\nshared directory"
+  Sheet -> Download: "Enter; the marks stay"
+}
+
+pane: "What the results pane shows, and Esc in it" {
+  direction: right
+  Search: "a search's rows"
+  Marked: "the marked list"
+  Asked: "a search's rows, and\n\"clear 3 marks?\""
+
+  Search -> Marked: "Enter on the Marked entry"
+  Marked -> Search: "Esc; any search; an emptied pattern;\na history entry's glob in the box"
+  Search -> Asked: "Esc, with marks and nothing\nelse for it to take away"
+  Asked -> Search: "Esc, or a click on the answer that\nsays so: all marks cleared"
+  Asked -> Search: "any other key, a left press beside\nthe answers, or in the window\n\"Keep marks\": the question goes"
+}

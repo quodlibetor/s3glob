@@ -131,6 +131,21 @@ jobs:
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
             echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           fi
+      - name: "Log in to Azure"
+        uses: "azure/login@v3"
+        if: "${{ contains(fromJSON('[\"windows\", \"all\"]'), vars.SIGN_RELEASES) && contains(join(matrix.targets, ','), 'windows') }}"
+        with:
+          "client-id": "${{ vars.AZURE_CLIENT_ID }}"
+          "subscription-id": "${{ vars.AZURE_SUBSCRIPTION_ID }}"
+          "tenant-id": "${{ vars.AZURE_TENANT_ID }}"
+      - name: "Turn on Windows signing"
+        if: "${{ contains(fromJSON('[\"windows\", \"all\"]'), vars.SIGN_RELEASES) && contains(join(matrix.targets, ','), 'windows') }}"
+        run: ".github/scripts/sign-windows.sh \"$AZURE_SIGNING_ENDPOINT\" \"$AZURE_SIGNING_ACCOUNT\" \"$AZURE_SIGNING_PROFILE\""
+        shell: "bash"
+        env:
+          "AZURE_SIGNING_ACCOUNT": "${{ vars.AZURE_SIGNING_ACCOUNT }}"
+          "AZURE_SIGNING_ENDPOINT": "${{ vars.AZURE_SIGNING_ENDPOINT }}"
+          "AZURE_SIGNING_PROFILE": "${{ vars.AZURE_SIGNING_PROFILE }}"
       - name: Install dist
         run: ${{ matrix.install_dist.run }}
       # Get the dist-manifest
@@ -173,11 +188,39 @@ jobs:
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
 
+  custom-package-macos:
+    needs:
+      - plan
+    if: ${{ needs.plan.outputs.publishing == 'true' || fromJson(needs.plan.outputs.val).ci.github.pr_run_mode == 'upload' }}
+    uses: $/.github/workflows/package-macos.yml
+    with:
+      plan: ${{ needs.plan.outputs.val }}
+    secrets: inherit
+    permissions:
+      "attestations": "write"
+      "contents": "read"
+      "id-token": "write"
+
+  custom-package-linux:
+    needs:
+      - plan
+    if: ${{ needs.plan.outputs.publishing == 'true' || fromJson(needs.plan.outputs.val).ci.github.pr_run_mode == 'upload' }}
+    uses: $/.github/workflows/package-linux.yml
+    with:
+      plan: ${{ needs.plan.outputs.val }}
+    secrets: inherit
+    permissions:
+      "attestations": "write"
+      "contents": "read"
+      "id-token": "write"
+
   # Build and package all the platform-agnostic(ish) things
   build-global-artifacts:
     needs:
       - plan
       - build-local-artifacts
+      - custom-package-macos
+      - custom-package-linux
     runs-on: "ubuntu-22.04"
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -219,14 +262,28 @@ jobs:
           path: |
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
+
+  custom-release-signatures:
+    needs:
+      - plan
+      - build-local-artifacts
+      - custom-package-macos
+      - custom-package-linux
+    uses: $/.github/workflows/release-signatures.yml
+    with:
+      plan: ${{ needs.plan.outputs.val }}
+    secrets: inherit
   # Determines if we should publish/announce
   host:
     needs:
       - plan
       - build-local-artifacts
+      - custom-package-macos
+      - custom-package-linux
       - build-global-artifacts
+      - custom-release-signatures
     # Only run if we're "publishing", and only if plan, local and global didn't fail (skipped is fine)
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.custom-release-signatures.result == 'skipped' || needs.custom-release-signatures.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') && (needs.custom-package-macos.result == 'skipped' || needs.custom-package-macos.result == 'success') && (needs.custom-package-linux.result == 'skipped' || needs.custom-package-linux.result == 'success') }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: "ubuntu-22.04"
@@ -349,3 +406,21 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+
+  custom-homebrew-cask:
+    needs:
+      - plan
+      - announce
+    uses: $/.github/workflows/homebrew-cask.yml
+    with:
+      plan: ${{ needs.plan.outputs.val }}
+    secrets: inherit
+
+  custom-winget:
+    needs:
+      - plan
+      - announce
+    uses: $/.github/workflows/winget.yml
+    with:
+      plan: ${{ needs.plan.outputs.val }}
+    secrets: inherit

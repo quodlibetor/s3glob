@@ -1,16 +1,68 @@
-[package]
-name = "s3glob"
+[workspace]
+members = ["crates/s3glob-core", "crates/s3glob-gui"]
+# What a command given no package covers: every package but the GUI, whose
+# toolkit a build of the command line must not need.
+default-members = [".", "crates/s3glob-core"]
+
+[workspace.package]
 version = "0.4.19"
 edition = "2024"
 authors = ["Brandon W Maister <quodlibetor@gmail.com>"]
 license = "MIT, APACHE-2.0"
 repository = "https://github.com/quodlibetor/s3glob"
+
+# What more than one package uses; the rest is in each package.
+[workspace.dependencies]
+anyhow = "1.0"
+aws-sdk-s3 = { version = "1.167", default-features = false, features = [
+  "default-https-client",
+  "rt-tokio",
+] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
+humansize = { version = "2.1.3", features = ["no_alloc"] }
+num-format = "0.4"
+regex = "1.13"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.55", features = ["full"] }
+tracing = "0.1"
+tokio-util = { version = "0.7", features = ["rt", "codec"] }
+parking_lot = "0.13"
+bytes = "1"
+assert_fs = { version = "1.1.4", features = ["color"] }
+assert2 = "0.4"
+proptest = "1.12"
+rstest = "0.29"
+futures = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+url = "2"
+# Its registry of handlers is the one that tokio and crossterm use, whatever
+# version of this crate they have.
+signal-hook = { version = "0.4", default-features = false }
+
+[workspace.lints.clippy]
+# A lock held across an await blocks every task that wants it until the
+# awaited future finishes; the cache's records lock is never held so.
+await_holding_lock = "deny"
+# `dbg!` writes to stderr around `stderr_capture`, over the TUI.
+dbg_macro = "deny"
+
+[package]
+name = "s3glob"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
 readme = "README.md"
 description = "A fast aws s3 ls and downloader that supports glob patterns"
 publish = false
 
 [package.metadata.dist]
 dist = true
+include = ["licences/s3glob/THIRD-PARTY-LICENSES.txt"]
 
 [package.metadata.wix]
 upgrade-guid = "52B953CD-E011-4E0F-B58F-C28AE9AD5A91"
@@ -19,52 +71,63 @@ license = false
 eula = false
 
 [dependencies]
-anyhow = "1.0"
-async-trait = "0.1.92"
-aws-config = { version = "1.14", default-features = false, features = [
-  "sso",
-  "default-https-client",
-  "rt-tokio",
-] }
-aws-runtime = "1.11"
-aws-sdk-s3 = { version = "1.165", default-features = false, features = [
-  "default-https-client",
-  "rt-tokio",
-] }
-aws-smithy-runtime-api = { version = "1.23", features = ["client", "http-1x"] }
-aws-smithy-types = { version = "1.10", features = ["http-body-1-x"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "tls12"] }
-hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
-rustls-platform-verifier = "0.7"
-tower = "0.5"
-clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
-fastrand = "2"
-humansize = { version = "2.1.3", features = ["no_alloc"] }
-indicatif = "0.18"
-itertools = "0.15.0"
-num-format = "0.4"
-regex = "1.13"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-tokio = { version = "1.54", features = ["full"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+s3glob-core = { path = "crates/s3glob-core" }
+anyhow.workspace = true
+# `s3glob self-update`. Its TLS is reqwest's default: rustls with aws-lc and the
+# system's verifier, which `platform_tls` uses too. `dist` refuses a release whose
+# axoupdater is too old for its installers.
+axoupdater = "0.10.3"
+# The one that axoupdater uses, with nothing more turned on.
+reqwest = { version = "0.13", default-features = false }
+clap.workspace = true
+humansize.workspace = true
+num-format.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tokio-util.workspace = true
+tempfile = "3"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
+# Exact: the crate is young, and an upgrade should be read before it is
+# taken. No default features: its `TerminalGuard` installs a panic hook of
+# its own.
+tui-panel-select = { version = "=0.2.0", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+bytes.workspace = true
+# For its feature, so of the version that ratatui uses. Without it crossterm reads
+# 1024 bytes of what lies in the terminal, and the rest only once more comes.
+crossterm = { version = "0.29", default-features = false, features = ["use-dev-tty"] }
+rustix = { version = "1", features = ["event", "fs", "process", "termios"] }
+signal-hook.workspace = true
 
 [dev-dependencies]
-assert_fs = { version = "1.1.4", features = ["color"] }
+s3glob-core = { path = "crates/s3glob-core", features = ["test-support"] }
+aws-sdk-s3.workspace = true
+assert_fs.workspace = true
 assert_cmd = "2.2"
 predicates = "3.1"
-assert2 = "0.4"
-proptest = "1.12"
-rstest = "0.29"
-testcontainers = "0.28"
-tokio = { version = "1.54", features = ["full", "test-util"] }
-bytes = "1"
-futures = "0.3"
-http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server", "client"] }
-url = "2"
+assert2.workspace = true
+proptest.workspace = true
+regex.workspace = true
+rstest.workspace = true
+testcontainers = "0.29"
+tokio = { workspace = true, features = ["test-util"] }
+bytes.workspace = true
+futures.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+parking_lot.workspace = true
+url.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["event", "process", "pty", "termios"] }
+
+[lints]
+workspace = true
 
 # The profile that 'dist' will build with
 [profile.dist]

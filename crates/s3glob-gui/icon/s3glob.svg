@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A path's slash and a glob's star. `mise run icon` makes the other files from this one. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3b3a8c"/>
+      <stop offset="1" stop-color="#1f1d55"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="224" fill="url(#tile)"/>
+  <g fill="none" stroke-linecap="round" stroke-width="120">
+    <path d="M216 800 L408 224" stroke="#a9b4ff"/>
+    <path d="M664 328 V696 M504.7 420 L823.3 604 M823.3 420 L504.7 604" stroke="#5ff0c0"/>
+  </g>
+</svg>

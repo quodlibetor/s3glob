@@ -1,0 +1,24 @@
+# The text selected with the mouse in the results or the history, decided by
+# Selection::on_mouse and Selection::check. ARCHITECTURE.md § TUI § The mouse
+# is the design; M1-M20 are its table's rows.
+
+vars: {d2-config: {layout-engine: elk}}
+
+direction: right
+
+None: "None\nnothing selected"
+Pressed: "Pressed\nthe button is down\non a row of a pane"
+Dragging: "Dragging\nhighlighted, inside that pane\nwherever the pointer goes"
+Copied: "Copied\nhighlighted; the notice replaces\nthe key hints"
+
+None -> Pressed: "press on a row (M1)"
+Pressed -> Dragging: "drag to another cell (M7)"
+Dragging -> Dragging: "drag (M7)"
+Pressed -> None: "release in the same cell: a click,\nselects the row, focuses its pane (M8);\nin the mark column, marks it too (M20)"
+Pressed -> None: "press elsewhere (M4) or on a text box (M16);\na key press; a resize; its line moved or\nchanged (M12); a drag with no text to\nselect (M17): the click is lost"
+Pressed -> Copied: "release in another cell with\nno drag reported (M7, M9)"
+Dragging -> Pressed: "press on a row (M2)"
+Dragging -> Copied: "release anywhere:\nFlow::Copy (M9)"
+Copied -> Pressed: "press on a row (M2)"
+Copied -> None: "press elsewhere (M4) or on a text box (M16);\na key press; a resize; its lines moved or\nchanged: the wheel (M12), a scroll, other rows"
+Dragging -> None: "press elsewhere (M4) or on a text box (M16);\na key press; a resize; its lines moved or\nchanged (M12); only spaces (M10):\nnothing is copied"

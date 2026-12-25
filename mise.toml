@@ -6,13 +6,59 @@ lockfile = true
 "cargo:cargo-nextest" = "latest"
 "cargo:cargo-release" = "latest"
 "github:axodotdev/cargo-dist" = { version = "0.34", exe = "dist" }
+"github:EmbarkStudios/cargo-about" = "0.9.3"
 gh = "latest"
 git-cliff = "latest"
+uv = "latest"
+vhs = "latest"
+ttyd = "latest"
+ffmpeg = "latest"
+
+[tasks.demo]
+description = """
+Render the README demo gifs from demo/
+
+Builds the release binaries and renders to `static/`: `ls` and `tui` from
+their VHS tapes, and `gui`, the window, by `demo/gui.py`, which needs Linux
+with sway, grim and wtype. With no argument the two tapes are rendered;
+`mise run demo gui` renders one. All record real S3 requests (public
+buckets, no credentials), so timings vary and a stalled network means
+re-running.
+"""
+usage = '''
+arg "[tape]" help="Which to render: ls, tui or gui (default: ls and tui)" {
+  choices "ls" "tui" "gui"
+}
+'''
+run = '''
+set -eu
+if [ "${usage_tape:-}" = gui ]; then
+  cargo build --release -p s3glob-gui
+  exec python3 demo/gui.py target/release/s3glob-gui
+fi
+cargo build --release
+PATH="$PWD/target/release:$PATH"
+export PATH
+tapes="${usage_tape:-ls tui}"
+for tape in $tapes; do
+  echo "rendering demo/$tape.tape"
+  vhs "demo/$tape.tape"
+done
+'''
 
 [tasks.test]
 description = "Run the full test suite (unit + integration)"
 env = { CLICOLOR = "1" }
-run = "cargo nextest run --no-fail-fast"
+run = '''
+# Bodies run under `sh` (dash on Linux), so no arrays. An empty $profile
+# expands to nothing because it is unquoted. mise appends any extra task
+# arguments to the last line, so they reach cargo.
+profile=
+if [ "$(uname)" = "Darwin" ]; then
+  profile=--profile=macos
+fi
+cargo nextest run $profile --no-fail-fast
+'''
 
 [tasks.test-unit]
 description = "Run unit tests only (excludes the integration binary)"
@@ -20,16 +66,66 @@ env = { CLICOLOR = "1" }
 run = "cargo nextest run --no-fail-fast -E 'not binary(integration)'"
 
 [tasks.test-int]
-description = "Run integration tests only (requires Docker for MinIO)"
+description = "Run integration tests only (requires Docker for versitygw)"
 env = { CLICOLOR = "1" }
-run = "cargo nextest run --no-fail-fast -E 'binary(integration)'"
+run = '''
+profile=
+if [ "$(uname)" = "Darwin" ]; then
+  profile=--profile=macos
+fi
+cargo nextest run $profile --no-fail-fast -E 'binary(integration)'
+'''
+
+[tasks.gui]
+description = """
+Lint, test and build the GUI, which the other tasks leave out
+
+Its toolkit takes minutes to build the first time. On Linux it needs the
+development files of wayland, xkbcommon and fontconfig.
+"""
+env = { CLICOLOR = "1" }
+run = """
+set -eu
+cargo clippy -p s3glob-gui --all-targets -- -D warnings
+cargo clippy -p s3glob-gui -- -D warnings
+cargo nextest run -p s3glob-gui --no-fail-fast
+cargo build -p s3glob-gui
+"""
+
+[tasks.licences]
+description = """
+Write the licences of all dependencies again after a change to them
+
+The files are committed, for the packages to use. Fails for a dependency
+whose licence isn't approved in licences/about.toml.
+"""
+run = "licences/generate.sh"
+
+[tasks.icon]
+description = """
+Make the icon files again after a change to s3glob.svg
+
+The png, ico and icns files are committed beside the drawing, in
+crates/s3glob-gui/icon, for the packages to use.
+"""
+run = "uv run --script --locked crates/s3glob-gui/icon/make.py"
+
+[tasks.proptest-deep]
+description = """
+Run every proptest (the prop_* and proptests tests) with 5000 cases each
+
+The normal suite runs a bounded number of cases per property; this is
+the deep run on demand.
+"""
+env = { CLICOLOR = "1", PROPTEST_CASES = "5000" }
+run = "cargo nextest run --profile deep --no-fail-fast -E 'binary(s3glob) and (test(/prop_/) or test(proptests::) or test(session_oracle::))'"
 
 [tasks.cov-proptest]
 description = """
 Coverage of the matcher under the proptest module (text + missing lines).
 """
 env = { CLICOLOR = "1" }
-run = "cargo llvm-cov nextest --no-fail-fast --show-missing-lines --ignore-filename-regex 'proptests\\.rs|tests/' -E 'binary(s3glob) and test(proptests)'"
+run = "cargo llvm-cov nextest -p s3glob -p s3glob-core --no-fail-fast --show-missing-lines --ignore-filename-regex 'proptests\\.rs|tests/' -E 'binary(s3glob) and test(proptests)'"
 
 [tasks.cov-unit]
 description = """
@@ -37,21 +133,25 @@ Coverage of all unit tests (no integration).
 """
 env = { CLICOLOR = "1" }
 run = """
-cargo llvm-cov nextest --no-fail-fast --ignore-filename-regex 'tests/' -E 'not binary(integration)'
-cargo llvm-cov report --color=always
-cargo llvm-cov report --html
+cargo llvm-cov nextest -p s3glob -p s3glob-core --no-fail-fast --ignore-filename-regex 'tests/' -E 'not binary(integration)'
+cargo llvm-cov report -p s3glob -p s3glob-core --color=always
+cargo llvm-cov report -p s3glob -p s3glob-core --html
 """
 
 [tasks.cov-all]
 description = """
-Coverage of unit + integration tests (requires Docker for MinIO).
+Coverage of unit + integration tests (requires Docker for versitygw).
 """
 env = { CLICOLOR = "1" }
-run = """
-cargo llvm-cov nextest --no-fail-fast --show-missing-lines --ignore-filename-regex 'tests/'
-cargo llvm-cov report --color=always
-cargo llvm-cov report --html
-"""
+run = '''
+profile=
+if [ "$(uname)" = "Darwin" ]; then
+  profile=--profile=macos
+fi
+cargo llvm-cov nextest -p s3glob -p s3glob-core $profile --no-fail-fast --show-missing-lines --ignore-filename-regex 'tests/'
+cargo llvm-cov report -p s3glob -p s3glob-core --color=always
+cargo llvm-cov report -p s3glob -p s3glob-core --html
+'''
 
 [tasks.proptest-fetch-seeds]
 description = """
@@ -60,8 +160,9 @@ Download proptest regression seeds from a failed CI run.
 Argument is either a bare GitHub Actions run ID or any URL containing
 `/runs/<id>` (e.g. the URL of a failed check on a PR — both the run
 URL and a deeper /runs/<id>/jobs/<jobid> URL work; the run ID is
-extracted, the job ID ignored). The artifact is extracted into
-`proptest-regressions/` so the next test run replays the seed.
+extracted, the job ID ignored). The artifact holds each package's
+`proptest-regressions/`, and is extracted over them so the next test run
+replays the seed.
 """
 env = { CLICOLOR = "1" }
 run = '''
@@ -78,7 +179,7 @@ if [ -z "$run_id" ]; then
 fi
 echo "Downloading proptest-regressions artifact from run $run_id..."
 gh run download "$run_id" -n proptest-regressions
-echo "Saved to proptest-regressions/"
+echo "Saved to each package's proptest-regressions/"
 '''
 
 [tasks.proptest-replay-ci]
@@ -86,10 +187,11 @@ description = """
 Fetch seeds from a CI run (same arg as proptest-fetch-seeds) and
 replay proptests locally.
 
-Proptest auto-loads seeds from `proptest-regressions/glob_matcher/proptests.txt`,
+Proptest auto-loads seeds from
+`crates/s3glob-core/proptest-regressions/glob_matcher/proptests.txt`,
 so the just-downloaded counter-example is replayed before any new
 cases. Once a maintainer confirms the seed reproduces the failure,
-commit `proptest-regressions/` so future runs always replay it.
+commit it so future runs always replay it.
 """
 env = { CLICOLOR = "1" }
 run = '''

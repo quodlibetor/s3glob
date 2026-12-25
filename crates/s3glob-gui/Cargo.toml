@@ -1,0 +1,91 @@
+[package]
+name = "s3glob-gui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "s3glob gui: explore a bucket in a window"
+publish = false
+
+# The root package's release tags it, with one changelog; this package still
+# gets the new version.
+[package.metadata.release]
+release = false
+
+# Windows only: the packages for macOS and Linux are made by jobs of our own
+# (local-artifacts-jobs in dist-workspace.toml).
+[package.metadata.dist]
+dist = true
+installers = ["msi"]
+targets = ["x86_64-pc-windows-msvc"]
+include = ["../../licences/s3glob-gui/THIRD-PARTY-LICENSES.txt"]
+
+[package.metadata.wix]
+upgrade-guid = "87C7FA93-F723-4BBF-9837-02F109FD2BF2"
+path-guid = "8863569A-842F-40B9-B467-A2BA5973DC3D"
+license = false
+eula = false
+
+[features]
+# Windows under X11 too, not under Wayland alone. Off by default: it needs
+# libxkbcommon-x11's development files to build.
+x11 = ["gpui_platform/x11"]
+
+[dependencies]
+s3glob-core = { path = "../s3glob-core" }
+anyhow.workspace = true
+clap.workspace = true
+# The system's Downloads folder, which can be moved.
+dirs = "7"
+# Exact, all three: the toolkit is young, and an upgrade should be read before
+# it is taken. They are released together.
+gpui = { version = "=0.3.0", default-features = false, features = [
+  "font-kit",
+  "wayland",
+  "windows-manifest",
+] }
+# `runtime_shaders` builds on a Mac that has no Xcode.
+gpui_platform = { version = "=0.3.0", default-features = false, features = [
+  "font-kit",
+  "runtime_shaders",
+  "wayland",
+] }
+gpui-component = "=1.1.0"
+# The action that Enter is to its widgets, which gpui-component keeps private.
+gpui-base = "=1.1.0"
+# The icons that its widgets draw, which are blank without this.
+gpui-kit-assets = "=1.1.0"
+# The version and the formats that gpui builds.
+image = { version = "0.25", default-features = false, features = [
+  "gif",
+  "jpeg",
+  "png",
+  "webp",
+] }
+tokio.workspace = true
+tracing.workspace = true
+unicode-segmentation = "1.13"
+unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+# gpui's manifest needs it too.
+embed-resource = "3.0"
+
+[dev-dependencies]
+s3glob-core = { path = "../s3glob-core", features = ["test-support"] }
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+assert_fs.workspace = true
+futures.workspace = true
+proptest.workspace = true
+serde_json = "1.0"
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["fs", "process", "pty", "termios"] }
+
+[lints]
+workspace = true

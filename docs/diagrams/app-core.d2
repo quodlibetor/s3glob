@@ -1,0 +1,33 @@
+# The shared app core: the crates, and what passes between an app and the
+# core. ARCHITECTURE.md § The shared app core is the design.
+
+vars: {d2-config: {layout-engine: elk}}
+
+direction: down
+
+cli: "s3glob (root package, binary)\nratatui, crossterm, tui-panel-select" {
+  commands: "ls, dl, daemon"
+  gui_cmd: "s3glob gui"
+  tui: "tui\nloop: Stops, terminal, next_input\nkeys: crossterm event to Key\nScreen: size, hit tests, text selection\nrender, LineView, clipboard"
+}
+
+gui: "s3glob-gui (binary)\ngpui, gpui-component" {
+  app: "gpui app\nshell: start, then screen, and back\npage: loop of poll_input, apply, yield;\nwhere a key goes\nstart: choose a bucket, over app::start\nscreen: an open bucket, how it is left,\nand the platform's quit hook\nkeys: keystroke to Key\ndraw: App to elements, and their room\ntext_box: typing, composing, the mouse\nclipboard: the one way to the system's"
+}
+
+core: "s3glob-core (library, crate name s3glob)\ntui-input without its terminal backend;\nno terminal and no GUI dependency" {
+  app: "app\nDriver::poll_input: deadline, finishing,\npast queries, progress, query, tick\nDriver::apply: every rule\nApp: focus, texts, scrolls in items,\nmarks, sheet, downloads, words"
+  engine: "engine\nsession, cache, matcher, bucket,\ndownload, GlobalOpts, connect"
+  stop: "stop\nStopSignals: SIGINT, SIGTERM, SIGHUP"
+  query_log: "query_log\nthe queries of earlier runs, in one file\nthat every app reads and appends to" {shape: cylinder}
+  app -> engine: "query_glob, history,\ndownloads"
+  app -> query_log: "start, with Config's path;\nthe past queries come back"
+  engine -> query_log: "each run that matched"
+}
+
+cli.gui_cmd -> gui: "starts the program\n(no crate edge)" {style.stroke-dash: 4}
+cli.commands -> core.engine
+cli.tui <-> core.app: "in: Key, Press, Click(Target),\nWheel, Viewport, Other\nout: &App, Flow"
+gui.app <-> core.app: "in: Key, Text, Press, Click(Target),\nScrolledTo, Viewport, Close\nout: &App, Flow"
+core.stop -> cli.tui: "the first ends it"
+core.stop -> gui.app: "the first ends it"

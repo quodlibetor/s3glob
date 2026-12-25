@@ -1,0 +1,23 @@
+# The TUI's query phases, decided by Driver::apply.
+# ARCHITECTURE.md § TUI § Queries is the design; the row numbers are its
+# transition table's. The debounce deadline is set by any edit that leaves
+# the pattern non-empty (row 1) and is not drawn.
+
+vars: {d2-config: {layout-engine: elk}}
+
+direction: right
+
+Idle
+Running
+Ending
+Ended: "Ended\nComplete | Incomplete |\nCancelled | ParseError"
+
+Idle -> Running: "deadline, or Enter (6, 10)"
+Running -> Running: "Matches, ListingFailed (12-14);\nLimitReached: shows the limit control (15);\nnew pattern, or a raised limit: issue,\nold to finishing (8, 10, 33a)"
+Running -> Ending: "stream end (16)"
+Ending -> Ended: "current Finished (17-20)"
+Ending -> Running: "new pattern, or a raised\nlimit: issue (8, 10, 33a)"
+Ended -> Running: "new pattern, Enter, or\na raised limit (9, 10, 33a)"
+Running -> Idle: "edit to empty: cancel, to finishing (3)"
+Ending -> Idle: "edit to empty (4)"
+Ended -> Idle: "edit to empty (2)"

@@ -1,0 +1,104 @@
+# The disk image with the Mac app, signed while the repository variable
+# SIGN_RELEASES is `macos` or `all`: see RELEASING.md. Push a tag `vtry-mac…` to try the
+# signing without a release: the image is then an artifact of the run. The release
+# calls it as `local-artifacts-jobs` in dist-workspace.toml says.
+name: Package for macOS
+
+on:
+  workflow_dispatch:
+  # Works from any branch, where a run by hand needs this file on the default one.
+  # Not a version, which would start a release.
+  push:
+    tags: ['vtry-mac*']
+  workflow_call:
+    inputs:
+      # dist gives it to every job of ours. packages.yml, which releases nothing, doesn't.
+      plan:
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  # This runs code of every dependency, so it is a job of its own: the machine
+  # that gets the secrets gets only the program.
+  build:
+    runs-on: macos-15
+    env:
+      # What gpui's own app, Zed, asks for. package-macos.sh names it too.
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build for both processors
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --locked --profile dist -p s3glob-gui \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+          lipo -create -output s3glob-gui \
+            target/aarch64-apple-darwin/dist/s3glob-gui target/x86_64-apple-darwin/dist/s3glob-gui
+          lipo s3glob-gui -verify_arch arm64 x86_64
+
+      # Not named `artifacts-`, or dist would put it in the release.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-program
+          path: s3glob-gui
+          if-no-files-found: error
+
+  dmg:
+    needs: build
+    runs-on: macos-15
+    # It holds Apple's secrets. Without signing the job doesn't enter it, and for a
+    # pull request (packages.yml) it never signs.
+    environment: ${{ github.event_name != 'pull_request' && contains(fromJSON('["macos", "all"]'), vars.SIGN_RELEASES) && 'Apple GUI Build' || '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-program
+
+      - name: Package
+        env:
+          SIGN: ${{ github.event_name != 'pull_request' && contains(fromJSON('["macos", "all"]'), vars.SIGN_RELEASES) && '1' || '' }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "s3glob-gui").version')
+          .github/scripts/package-macos.sh s3glob-gui "$version" out/s3glob-gui-macos.dmg
+
+      # dist puts every file of an `artifacts-` artifact in the release.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: artifacts-build-local-macos-app
+          path: out/
+          if-no-files-found: error
+
+  # Says that this repository's release built the files, as dist does for its own.
+  # A job of its own: with `id-token` a step can prove to others that it is this
+  # repository, so no code of a dependency runs beside it.
+  attest:
+    needs: dmg
+    if: ${{ inputs.plan }}
+    runs-on: ubuntu-latest
+    permissions:
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: artifacts-build-local-macos-app
+          path: app
+      - uses: actions/attest@v4
+        with:
+          subject-path: app/*

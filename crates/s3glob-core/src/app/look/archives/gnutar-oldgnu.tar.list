@@ -1,0 +1,11 @@
+2023-11-14T22:13:21	folder	d/
+2023-11-14T22:13:21	folder	d/sub/
+2023-11-14T22:13:21	6	d/plain.txt
+2023-11-14T22:13:21	link	d/same
+2023-11-14T22:13:21	0	d/empty
+2023-11-14T22:13:21	link	d/link
+2023-11-14T22:13:21	512	d/block
+2023-11-14T22:13:21	1	d/ünï-日本.txt
+2023-11-14T22:13:21	4	d/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+1969-12-30T23:59:59	1	old
+2023-11-14T22:13:21	1	after
