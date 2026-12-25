@@ -82,7 +82,14 @@ async fn a_preview_takes_the_place_of_the_lists() {
         assert!(reading[3].ends_with(" · reading"), "{reading:?}");
         h.looked().await;
         let shown = h.lines();
-        let mut want = vec!["(Back)", "Pattern", "[s3://bkt/d/*]", "(Download)", "d/a"];
+        let mut want = vec![
+            "(Back)",
+            "Pattern",
+            "(Help)",
+            "[s3://bkt/d/*]",
+            "(Download)",
+            "d/a",
+        ];
         let heading = format!("8 B · {SAID}");
         want.extend(["1 marked · 0 B", "(Close)", &heading]);
         want.extend(["(Download)", "one", "two"]);

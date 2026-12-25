@@ -6667,7 +6667,7 @@ the same by its action, and a page drops the rest of a double click that began o
 as its pane, and its mark takes clicks from the pane's edge. The
 left button sends `Press` first, wherever it goes down. While
 `App::takes_mouse()` is false, a cover over the controls and the panes takes what the mouse
-does there. It lies under the status area, where the answers are.
+does there. The start screen has one while the help is open. It lies under the status area, where the answers are.
 
 **A question is in the status area, with a button for each answer at its right**
 (`draw::answers`): gpui-component's `Button`, two of them. The question is in the status
@@ -11119,6 +11119,26 @@ pattern box's top border, and of the start screen's box, where there is room; a 
 The box covers both lists, as a preview does, and takes the mouse (M28 to M30). On the start screen it covers what is between the box and
 the foot.
 
+**In the window** a small gpui-component `Button`, "Help", is beside the label of the pattern box and of the
+start screen's box (`draw::help`). It is the trigger of the library's `Popover`, and a `TabBar` in that has the tabs.
+The popover is open while the core says so (`Popover::open`), and what it asks for by itself, at a press on the button
+or beside the popup, is `HelpClick::Open` or `Close`. So the core alone decides, and where it refuses, the next
+frame shows that: a press that comes after an Open and before the frame with the cover over the button.
+A `Dialog` would be open or not by the window's `Root`.
+
+- The button closes what it opened, and a double click on it is one click: a page drops the rest of a double click
+  that opened or closed the help (`Wires::uncovered`).
+- It fits a window of 800 by 500 whole, so `Flow::Scroll` does nothing there.
+- The cover lies under it, as under the sheet, so a press beside it closes it and does nothing else. That is so of a
+  press on a question's answer too, which then answers as well.
+- The popup's text has the window's focus while it is open (`Wires::help_focus`), so that a screen reader reads it.
+  gpui draws a popup outside the page's part of the accessibility tree, where the page can't name it as its active
+  descendant. It is still on the page's path for keys, which all go to the core. `Wires::follow_help` gives the focus
+  back, and to a list of choices that had it. It does so for a refused press too, since the popover takes the focus
+  before it asks.
+- `the_help_of_an_open_bucket_is_whole_and_takes_the_mouse`,
+  `the_help_of_the_start_screen_is_whole_and_gives_the_keys_back` and `a_refused_help_leaves_the_focus` pin these, from gpui's events.
+
 ### Results and history scrolling
 
 Both panes show a window onto a list: the results onto `Rows::items`,
@@ -12490,6 +12510,7 @@ In `s3glob-gui`, whose `main` starts the runtime and gpui:
 - `draw`: draws an `App`, and tells the room and what a click is on; `items_in`,
   `item_height`, `Columns` and `Colors`.
   It reads state only. `draw::start` does the same for a `Start`, with its own `Room`.
+  `draw::help` is the help and its button, for both screens.
   `draw::entries` is the table of an archive's entries, which reads them as it draws.
 - `preview`: `Preview`, the text, the image or the list of an open preview: its text area, with its scrolling
   and its selection, or its pixels, or the screen's table.

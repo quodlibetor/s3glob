@@ -104,7 +104,7 @@ async fn going_back_shows_the_start_screen_filled_in() {
             go_back(&mut window.cx, os, by);
             window.is_back().await;
             let seen = Seen::of(&mut window.cx);
-            assert_eq!(seen.lines()[0], "[bkt/ab名]", "{by:?} {os:?}");
+            assert_eq!(seen.lines()[2], "[bkt/ab名]", "{by:?} {os:?}");
             assert_eq!(seen.focused(), "bucket");
             assert_eq!(window.foot().len(), 1, "no message");
             assert_eq!(window.cx.window_title().as_deref(), Some("s3glob"));

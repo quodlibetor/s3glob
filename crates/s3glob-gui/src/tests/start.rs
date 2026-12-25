@@ -64,7 +64,7 @@ pub(super) fn given_the(os: OperatingSystem, argument: &str) -> Choosing {
 }
 
 /// One that has read this log, or keeps no history.
-async fn with(
+pub(super) async fn with(
     os: OperatingSystem,
     log: Option<&str>,
     unsigned_only: bool,
@@ -132,7 +132,7 @@ impl Choosing {
         screen.expect("the window is on the start screen")
     }
 
-    fn state<R>(&mut self, read: impl FnOnce(&Start) -> R) -> R {
+    pub(super) fn state<R>(&mut self, read: impl FnOnce(&Start) -> R) -> R {
         let screen = self.screen();
         screen.read_with(&self.cx, |screen, _| read(screen.start()))
     }
@@ -207,7 +207,7 @@ impl Choosing {
         self.up(at, MouseButton::Left);
     }
 
-    fn click(&mut self, selector: &'static str) {
+    pub(super) fn click(&mut self, selector: &'static str) {
         let at = self.place(selector);
         self.down(at, MouseButton::Left);
         self.up(at, MouseButton::Left);
@@ -295,6 +295,8 @@ async fn the_start_screen_is_drawn() {
     assert_eq!(
         window.lines(),
         [
+            "Bucket",
+            "(Help)",
             "[]",
             "(Open)",
             "Sign in with",
@@ -324,7 +326,7 @@ async fn the_start_screen_is_drawn() {
     assert_eq!(Seen::of(&mut window.cx).focused(), "open");
     window.strike("tab down");
     assert_eq!(Seen::of(&mut window.cx).focused(), "searches");
-    assert!(window.lines()[8].starts_with(&format!("> {GOES}")));
+    assert!(window.lines()[10].starts_with(&format!("> {GOES}")));
     assert_eq!(
         window.foot(),
         ["↑↓ j k: move · Enter or click: open this search · e: edit · Esc: back · q quit"]
@@ -363,7 +365,7 @@ async fn the_foot_says_what_happens() {
             "Enter: try again · ↓: recent · click: open one · Tab: sign in"
         ]
     );
-    assert_eq!(window.lines()[0], "[logs]");
+    assert_eq!(window.lines()[2], "[logs]");
     // Nothing moves as lines come and go.
     assert_eq!(window.place("status"), foot);
 
@@ -403,7 +405,7 @@ async fn a_list_with_no_rows_says_why_and_none_is_not_there() {
     let mut window = with(LINUX, Some(""), false, pending()).await;
     let lines = window.lines();
     assert_eq!(
-        lines[5..],
+        lines[7..],
         [
             "Recent searches · 0",
             "(List buckets)",
@@ -417,6 +419,8 @@ async fn a_list_with_no_rows_says_why_and_none_is_not_there() {
     assert_eq!(
         window.lines(),
         [
+            "Bucket",
+            "(Help)",
             "[]",
             "(Open)",
             "Sign in with",
@@ -524,7 +528,7 @@ async fn a_click_is_on_what_is_under_the_pointer_here() {
     assert_eq!(window.text(), GOES);
     assert_eq!(access(&mut window), "no credentials");
     // The row that was picked shows it, and nothing that is clicked now acts.
-    assert!(window.lines()[8].starts_with(&format!("> {GOES}")));
+    assert!(window.lines()[10].starts_with(&format!("> {GOES}")));
     for part in ["search-0", "sign-in", "bucket"] {
         window.click(part);
         assert!(window.attempted().is_none(), "{part}");
@@ -548,7 +552,7 @@ async fn the_panes_button_is_ctrl_l() {
         // It takes nothing now, and the pane has what it had.
         window.click("list-buckets");
         window.click("search-0");
-        assert_eq!(window.lines()[5], "Recent searches · 5");
+        assert_eq!(window.lines()[7], "Recent searches · 5");
         let asked = window.probe.asked_for_buckets().unwrap();
         asked.answer(&["team", "b\u{1b}[0m", "team/x", "logs"]);
         wait(&mut window.cx, |cx| {
@@ -556,7 +560,7 @@ async fn the_panes_button_is_ctrl_l() {
         })
         .await;
         assert_eq!(
-            window.lines()[5..],
+            window.lines()[7..],
             [
                 "Buckets · 3 · 1 can't be opened",
                 "(Recent searches)",
@@ -569,7 +573,7 @@ async fn the_panes_button_is_ctrl_l() {
         assert_eq!(Seen::of(&mut window.cx).focused(), "bucket");
         tokio::time::advance(DOUBLE_CLICK).await;
         change(&mut window, "show-searches");
-        assert_eq!(window.lines()[5], "Recent searches · 5");
+        assert_eq!(window.lines()[7], "Recent searches · 5");
         assert_eq!(Seen::of(&mut window.cx).focused(), "bucket");
         assert!(window.probe.asked_for_buckets().is_none());
     }
@@ -591,7 +595,7 @@ async fn a_press_on_a_bucket_is_no_click_on_another() {
     let first = window.place("search-0");
     window.down(first, MouseButton::Left);
     window.strike("b");
-    assert_eq!(window.lines()[5], "Buckets · 1 of 3");
+    assert_eq!(window.lines()[7], "Buckets · 1 of 3");
     let held = Some(MouseButton::Left);
     window
         .cx
@@ -620,7 +624,7 @@ async fn the_button_changes_only_its_word() {
     window.strike("enter");
     let attempt = window.begun();
     assert_eq!(parts(&mut window, "stop"), before);
-    assert_eq!(window.lines()[1], "(Stop)");
+    assert_eq!(window.lines()[3], "(Stop)");
     tokio::time::advance(DOUBLE_CLICK).await;
     // After a key gpui has nothing under the pointer until it moves, and a
     // release there would be no click on anything.
@@ -631,7 +635,7 @@ async fn the_button_changes_only_its_word() {
     assert!(window.state(Start::is_connecting));
     window.click("stop");
     assert!(!window.state(Start::is_connecting));
-    assert_eq!(window.lines()[1], "(Open)");
+    assert_eq!(window.lines()[3], "(Open)");
     drop(attempt);
 }
 
@@ -1186,7 +1190,7 @@ fn the_start_screens_loop_is_woken() {
     let mut cx = VisualTestContext::from_window(window.into(), &cx);
     read_aloud(&mut cx);
     see(&mut cx, "Recent searches · 5");
-    assert_eq!(Seen::of(&mut cx).lines()[3], "no credentials");
+    assert_eq!(Seen::of(&mut cx).lines()[5], "no credentials");
     // The name is one that the SDK refuses, so nothing is sent.
     for stroke in "arn:aws:s3:::b".chars() {
         press(&mut cx, KeyCode::Char(stroke));

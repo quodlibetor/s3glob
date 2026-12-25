@@ -12,6 +12,7 @@ use gpui::{
 use gpui_component::Disableable as _;
 use gpui_component::button::Button;
 use gpui_component::select::Select;
+use s3glob::app::help::HelpOf;
 use s3glob::app::scroll::Scroll;
 use s3glob::app::start::{Action, PaneAct, Start, StartBox, StartFocus, Target};
 use s3glob::app::status::{self, Fit as _, Said, Tone};
@@ -19,8 +20,8 @@ use s3glob::session::ListedAt;
 
 use super::{
     BAR_INSET, BOX_HEIGHT, INSET, KEY_SIZE, Paint, RESULT_HEIGHT, SMALL_SIZE, WINDOW_INSET,
-    WORDS_SIZE, cover, empty, has_keys, item_height_of, measured, on_click, pane, pixels, scrolled,
-    title_button, whole, whole_window,
+    WORDS_SIZE, cover, empty, has_keys, help, item_height_of, label, measured, on_click, pane,
+    pixels, scrolled, title_button, whole, whole_window,
 };
 use crate::choices;
 use crate::list::Shape;
@@ -143,6 +144,8 @@ pub struct Hooks {
     pub choices: [(StartFocus, Entity<choices::State>); 3],
     /// What has the window's keys.
     pub focus: FocusHandle,
+    /// What has them while the help is open.
+    pub help_focus: FocusHandle,
     /// Where the list is scrolled to.
     pub searches: UniformListScrollHandle,
 }
@@ -186,18 +189,49 @@ pub fn screen(start: &Start, now: ListedAt, look: &Rc<Look>) -> Div {
         .child(controls(start, look))
         .child(in_use(options::options(start, look), start))
         .children(start.has_list().then(|| searches(start, now, look)))
+        // The help lies over it, and nothing under that has a click.
+        .children(start.help().map(|_| cover()))
         .child(foot(start, look))
 }
 
 fn controls(start: &Start, look: &Look) -> Div {
-    let text = div().flex_1().min_w_0().child(bucket_box(start, look));
+    let text = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .gap(px(4.))
+        .child(label(
+            look.paint.aside("bucket-label", "Bucket"),
+            the_help(start, look),
+        ))
+        .child(bucket_box(start, look));
     div()
         .flex()
         .flex_none()
+        .items_end()
         .gap(px(10.))
         .child(in_use(text, start))
         .child(action(start, look))
         .child(in_use(sign_in(start, look), start))
+}
+
+fn the_help(start: &Start, look: &Look) -> impl gpui::IntoElement {
+    let it = help::Help {
+        of: HelpOf::Start,
+        delimiter: start.delimiter(),
+        tab: start.help(),
+        keymap: start.keymap(),
+    };
+    let clicked = Rc::clone(&look.hooks.clicked);
+    help::help(
+        it,
+        &look.paint,
+        &look.hooks.help_focus,
+        move |click, window, cx| {
+            clicked(Target::Help(click), window, cx);
+        },
+    )
 }
 
 /// `part`, which the core takes nothing for while a bucket is being opened, and

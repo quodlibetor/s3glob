@@ -235,6 +235,7 @@ impl<S: PageSource + 'static> Screen<S> {
     pub fn send(&mut self, input: Input, window: &mut Window, cx: &mut Context<Self>) {
         let had_keys = self.driver.app().box_with_keys();
         let had_look = self.driver.app().look().is_some();
+        let had_help = self.driver.app().help();
         let flow = {
             let _entered = self.host.runtime.enter();
             self.panes.apply(&mut self.driver, input)
@@ -245,6 +246,8 @@ impl<S: PageSource + 'static> Screen<S> {
             window.focus(&self.wires.focus, cx);
         }
         self.follow_look(had_look, window, cx);
+        self.wires
+            .follow_help(had_help, self.driver.app().help(), window, cx);
         match flow {
             Flow::Continue => {}
             Flow::Scroll(step) => {
@@ -526,6 +529,7 @@ impl<S: PageSource + 'static> Render for Screen<S> {
             read_on: Rc::clone(&self.read_on),
             text_boxes: self.text_boxes.clone(),
             focus: self.wires.focus.clone(),
+            help_focus: self.wires.help_focus.clone(),
             preview: self.preview.clone(),
             results: self.panes.handle(Pane::Results).clone(),
             history: self.panes.handle(Pane::History).clone(),

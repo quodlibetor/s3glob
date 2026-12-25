@@ -17,6 +17,7 @@ use gpui::{
 };
 use gpui_base::actions::Confirm;
 use s3glob::app::driver::Held;
+use s3glob::app::help::HelpTab;
 use s3glob::app::key::{Key, KeyCode};
 use s3glob::app::line_edit::{LineBox, TextAct};
 
@@ -101,6 +102,8 @@ pub fn content(line: &LineBox, has_keys: bool, types: bool) -> Content {
 pub struct Wires {
     /// Has the keys, so a screen reader follows the core's focus inside it.
     pub focus: FocusHandle,
+    /// The open help's, which is drawn inside the page.
+    pub help_focus: FocusHandle,
     /// Whether a key has been pressed since the page became what it is.
     pressed: Cell<bool>,
     /// Whether the left button has been pressed since then, but for the rest of
@@ -151,6 +154,7 @@ impl Wires {
         });
         Wires {
             focus,
+            help_focus: cx.focus_handle(),
             pressed: Cell::new(false),
             clicked: Cell::new(false),
             _loop: match feed {
@@ -171,10 +175,35 @@ impl Wires {
         self.clicked.set(false);
     }
 
-    /// What was over the page is gone: a press that continues a double click on
+    /// What was over the page is gone, or something is over it: a press that continues a double click on
     /// it is not for what was under it.
     pub fn uncovered(&self) {
         self.clicked.set(false);
+    }
+
+    /// Give the window's keys to the help or back, and end a double click that opened or
+    /// closed it. To be called after each click on the help, whatever the core made of
+    /// it: gpui-component's popover has taken the keys by then.
+    pub fn follow_help(
+        &self,
+        was: Option<HelpTab>,
+        is: Option<HelpTab>,
+        window: &mut Window,
+        cx: &mut Gpui,
+    ) {
+        let refused = is.is_none() && self.help_focus.is_focused(window);
+        if was == is && !refused {
+            return;
+        }
+        let focus = if is.is_some() {
+            &self.help_focus
+        } else {
+            &self.focus
+        };
+        window.focus(focus, cx);
+        if was.is_some() != is.is_some() {
+            self.uncovered();
+        }
     }
 
     /// Whether the left button's press, the `count`th of quick ones, is for the

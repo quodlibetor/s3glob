@@ -40,6 +40,7 @@ use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, Theme};
 use s3glob::app::downloads;
 use s3glob::app::driver::{HistoryItem, Matched, ResultsRow, RowRef, Target};
+use s3glob::app::help::HelpOf;
 use s3glob::app::input::{Pane, Says};
 use s3glob::app::line_edit::LineBox;
 use s3glob::app::sheet::{self, Field, Sheet};
@@ -49,6 +50,7 @@ use s3glob::columns::{decimal_format, match_columns, object_columns};
 use s3glob::session::ListedAt;
 
 pub mod entries;
+mod help;
 mod preview;
 pub mod start;
 
@@ -83,6 +85,8 @@ pub struct Hooks {
     pub text_boxes: TextBoxes,
     /// What has the window's keys.
     pub focus: FocusHandle,
+    /// What has them while the help is open.
+    pub help_focus: FocusHandle,
     /// An open preview's text, image or list, once there is one.
     pub preview: Option<Preview>,
     /// Where each pane's list is scrolled to.
@@ -235,6 +239,7 @@ impl Colors {
 }
 
 /// What a screen is drawn with, whichever it is: the theme's colours and fonts.
+#[derive(Clone)]
 pub struct Paint {
     /// The theme's, for a system that hides its scrollbars, or always shown.
     scrollbars: ScrollbarMode,
@@ -555,7 +560,10 @@ fn pattern(app: &App, look: &Look) -> impl gpui::IntoElement {
         .flex_1()
         .min_w(LEAST_PATTERN_WIDTH)
         .gap(px(4.))
-        .child(look.paint.aside("pattern-label", "Pattern"))
+        .child(label(
+            look.paint.aside("pattern-label", "Pattern"),
+            help(app, look),
+        ))
         .child(text_box(
             BoxId::Pattern,
             "Pattern",
@@ -564,6 +572,30 @@ fn pattern(app: &App, look: &Look) -> impl gpui::IntoElement {
             look,
             Some(bucket),
         ))
+}
+
+/// A box's label, and the button of the help beside it.
+fn label(words: Div, help: impl gpui::IntoElement) -> Div {
+    let line = div().flex().items_center().gap(px(8.));
+    line.child(words).child(help)
+}
+
+fn help(app: &App, look: &Look) -> impl gpui::IntoElement {
+    let it = help::Help {
+        of: HelpOf::Bucket,
+        delimiter: app.delimiter(),
+        tab: app.help(),
+        keymap: app.keymap(),
+    };
+    let clicked = Rc::clone(&look.hooks.clicked);
+    help::help(
+        it,
+        &look.paint,
+        &look.hooks.help_focus,
+        move |click, window, cx| {
+            clicked(Target::Help(click), window, cx);
+        },
+    )
 }
 
 /// The limit control, while the core shows it.

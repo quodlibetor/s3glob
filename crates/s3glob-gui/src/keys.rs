@@ -2,6 +2,7 @@
 //! are not the app's, and [`key`] for which key each other one is.
 
 use gpui::{Keystroke, OperatingSystem};
+use s3glob::app::help;
 use s3glob::app::key::{Key, KeyCode, Modifiers};
 use s3glob::app::line_edit::{Keymap, is_edit_key};
 
@@ -76,14 +77,9 @@ pub fn closes(stroke: &Keystroke, os: OperatingSystem) -> Option<Closer> {
     }
 }
 
-/// The chord that goes back from an open bucket, as a person reads it: on a Mac a
-/// menu item's, and elsewhere the core's own.
+/// The chord that goes back from an open bucket, as a person reads it.
 pub fn back_chord(os: OperatingSystem) -> &'static str {
-    if os == OperatingSystem::Mac {
-        "Cmd-O"
-    } else {
-        "Ctrl-O"
-    }
+    help::back_chord(keymap(os))
 }
 
 /// What a chord does with the clipboard.

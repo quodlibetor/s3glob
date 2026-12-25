@@ -100,6 +100,7 @@ impl StartScreen {
     /// Apply `input`, draw what it changed, and do what follows from it.
     pub fn send(&mut self, input: Input, window: &mut Window, cx: &mut Context<Self>) {
         let before = (self.start.focus(), self.start.is_connecting());
+        let had_help = self.start.help();
         let flow = {
             let _entered = self.host.runtime.enter();
             let (start, room) = (&mut self.start, self.room);
@@ -122,6 +123,8 @@ impl StartScreen {
         if self.start.is_connecting() != before.1 {
             self.wires.becomes_another();
         }
+        self.wires
+            .follow_help(had_help, self.start.help(), window, cx);
         match flow {
             // The window scrolls no help: it is whole.
             Flow::Continue | Flow::Scroll(_) => {}
@@ -327,6 +330,7 @@ impl Render for StartScreen {
                 text_boxes: self.text_boxes.clone(),
                 choices: self.choices.each_ref().map(|it| (it.at, it.state.clone())),
                 focus: self.wires.focus.clone(),
+                help_focus: self.wires.help_focus.clone(),
                 searches: self.list.handle().clone(),
             },
         });

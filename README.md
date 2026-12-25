@@ -61,8 +61,8 @@ bucket. "Options" has the rest: the endpoint of an S3-compatible store, the regi
 delimiter. A search you pick brings back the sign-in and the options it was run with, but
 s3glob asks before it sends anything to an endpoint that you haven't chosen yourself.
 
-F1, or `?` outside a text box, shows some example patterns and what the keys do; so does a click
-on "Help".
+F1, or `?` outside a text box, shows some example patterns and what the keys do, in both apps; so does
+a click on "Help".
 
 If you don't know the bucket's name, Ctrl-L lists the buckets of the account you sign in to, in
 place of the earlier searches; so does a click on "List buckets". Type part of a name to narrow the

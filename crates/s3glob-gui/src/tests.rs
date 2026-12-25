@@ -51,6 +51,7 @@ use crate::screen::{Back, Screen};
 use crate::shell::{Again, Asked, Close, Exit, Hide, Host, Minimize, OpenAnother, Quit, Shell};
 
 mod back;
+mod help;
 mod look;
 mod menu;
 mod model;
@@ -427,7 +428,7 @@ fn an_argument_that_cannot_be_opened_is_kept_with_the_reason() {
         read_aloud(&mut cx);
         see(&mut cx, reason);
         let seen = Seen::of(&mut cx);
-        assert_eq!(seen.lines()[0], format!("[{argument}]"));
+        assert_eq!(seen.lines()[2], format!("[{argument}]"));
         assert_eq!(seen.focused(), "bucket");
         assert_eq!(exits.all(), []);
     }
@@ -445,6 +446,7 @@ async fn the_empty_start_shows_every_control() {
         [
             "(Back)",
             "Pattern",
+            "(Help)",
             "[s3://bkt/]",
             "(Download)",
             "Results",
@@ -467,10 +469,10 @@ async fn a_search_shows_its_matches_as_they_arrive_and_that_it_ended() {
     let (mut h, release) = Harness::five_of_ten("x", dir.path(), ErrorPolicy::KeepGoing).await;
     let row = |i: usize| format!("1970-01-01T00:00:00Z  0B  p/x-{i}");
     let running = h.lines();
-    assert_eq!(running[2], "[s3://bkt/p/**]");
-    assert_eq!(running[6..11], [0, 1, 2, 3, 4].map(row));
+    assert_eq!(running[3], "[s3://bkt/p/**]");
+    assert_eq!(running[7..12], [0, 1, 2, 3, 4].map(row));
     assert_eq!(
-        running[11..15],
+        running[12..16],
         [
             "History",
             "p/**  5 matches · listing",
@@ -482,10 +484,10 @@ async fn a_search_shows_its_matches_as_they_arrive_and_that_it_ended() {
     release.cancel();
     h.run_to_end().await;
     let ended = h.lines();
-    assert_eq!(ended[4], "Results: p/** · 10");
-    assert_eq!(ended[6..16], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(row));
+    assert_eq!(ended[5], "Results: p/** · 10");
+    assert_eq!(ended[7..17], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(row));
     assert_eq!(
-        ended[16..20],
+        ended[17..21],
         [
             "History",
             "p/**  10 matches · just now",
@@ -650,7 +652,7 @@ async fn the_sheet_shows_its_fields_and_what_a_start_would_do() {
     };
     let mut h = Harness::sheet_on(&["d/a/1", "d/b/2"], "d/*/*", dir.path()).await;
     assert_eq!(
-        h.lines()[4..15],
+        h.lines()[5..16],
         [
             "Download".to_owned(),
             "> What  ‹  all matches  ›".to_owned(),
@@ -671,7 +673,7 @@ async fn the_sheet_shows_its_fields_and_what_a_start_would_do() {
     h.choose(Field::Paths, 1).await;
     h.choose(Field::Flatten, 1).await;
     assert_eq!(
-        h.lines()[5..13],
+        h.lines()[6..14],
         [
             "What  all matches".to_owned(),
             format!("To  [{to}]"),
@@ -692,18 +694,18 @@ async fn the_sheet_says_why_it_cannot_start() {
     let dir = TempDir::new().unwrap();
     let mut h = Harness::sheet_on(&["d/a"], "z/*", dir.path()).await;
     let refused = h.lines();
-    assert_eq!(refused[9], "no matches: Esc, then try another glob");
-    assert_eq!(refused[10], "History");
+    assert_eq!(refused[10], "no matches: Esc, then try another glob");
+    assert_eq!(refused[11], "History");
 
     let mut h = Harness::sheet_on(&["d/../a"], "d/**", dir.path()).await;
-    let path = h.lines()[11].clone();
+    let path = h.lines()[12].clone();
     assert!(path.starts_with("→ ") && path.contains(".."), "{path}");
     assert!(!path.contains(dir.path().to_str().unwrap()), "{path}");
 
     // The first key typed in To replaces what it named.
     h.choose(Field::To, 0).await;
     h.type_text(" ").await;
-    assert_eq!(h.lines()[9], "no directory: type one in To");
+    assert_eq!(h.lines()[10], "no directory: type one in To");
 }
 
 #[tokio::test(start_paused = true)]
@@ -726,7 +728,7 @@ async fn marks_show_on_their_rows_in_the_titles_and_in_the_history() {
     let mut h = Harness::listing(&["a/b", "a/c", "a/d/e"], "a/*").await;
     h.mark("a/c").await;
     assert_eq!(
-        h.lines()[4..13],
+        h.lines()[5..14],
         [
             "Results: a/* · 3",
             "1 marked · 0 B",
@@ -742,13 +744,13 @@ async fn marks_show_on_their_rows_in_the_titles_and_in_the_history() {
     // A prefix can't be marked, and the hints' line says so.
     h.press(KeyCode::Char(' ')).await;
     assert_eq!(
-        h.lines()[16],
+        h.lines()[17],
         "only files can be marked · Tab: list what is under this prefix"
     );
 
     h.show_marked().await;
     assert_eq!(
-        h.lines()[4..9],
+        h.lines()[5..10],
         [
             "Marked files",
             "1 marked · 0 B",
@@ -767,7 +769,7 @@ async fn whatever_has_a_line_break_is_one_line() {
     let to = dir.path().join("x\ny");
     let mut h = Harness::listing(&["a/b\nc"], "a/*").await;
     let mut seen = h.lines();
-    assert_eq!(seen[6], "1970-01-01T00:00:00Z  0B  a/b\u{FFFD}c");
+    assert_eq!(seen[7], "1970-01-01T00:00:00Z  0B  a/b\u{FFFD}c");
     // Tab on it makes it the glob.
     h.focus_on(Focus::Results).await;
     h.press(KeyCode::Tab).await;
@@ -810,15 +812,15 @@ async fn the_bucket_is_named_whole() {
 async fn the_limit_is_raised_from_its_box() {
     let (mut h, _fake) = Harness::limited();
     h.search("*/x").await;
-    assert_eq!(h.lines()[3..6], ["Raise 2 to", "5+ found", "[20]"]);
+    assert_eq!(h.lines()[4..7], ["Raise 2 to", "5+ found", "[20]"]);
     h.focus_on(Focus::Limit).await;
     h.press(KeyCode::Backspace).await;
-    assert_eq!(h.lines()[3..6], ["Raise 2 to", "not over 2", "[2]"]);
+    assert_eq!(h.lines()[4..7], ["Raise 2 to", "not over 2", "[2]"]);
     h.type_text("0").await;
     h.press(KeyCode::Enter).await;
     h.run_to_end().await;
     assert_eq!(h.said(), "5 matches · 0 B");
-    assert_eq!(h.lines()[3], "(Download)", "the control is gone");
+    assert_eq!(h.lines()[4], "(Download)", "the control is gone");
 }
 
 /// Keystrokes that no table row is for, from each system's keyboard.
@@ -952,9 +954,9 @@ async fn a_small_window_keeps_what_matters_most() {
         assert!(end < px(height - 80.), "{end:?} is over the status area");
     }
     h.press(KeyCode::Esc).await;
-    assert_eq!(h.lines()[6..8], ["0B  d/a", "0B  d/b"]);
+    assert_eq!(h.lines()[7..9], ["0B  d/a", "0B  d/b"]);
     h.act(|cx, _| cx.simulate_resize(size(px(800.), px(500.))));
-    assert_eq!(h.lines()[6], "1970-01-01T00:00:00Z  0B  d/a");
+    assert_eq!(h.lines()[7], "1970-01-01T00:00:00Z  0B  d/a");
 }
 
 // ---------------------------------------------------------------------
