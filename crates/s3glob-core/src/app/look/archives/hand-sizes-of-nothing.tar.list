@@ -1,0 +1,8 @@
+2023-11-14T22:13:21	6	file
+2023-11-14T22:13:21	folder	d/
+2023-11-14T22:13:21	link	hard
+2023-11-14T22:13:21	link	soft
+2023-11-14T22:13:21	special	char
+2023-11-14T22:13:21	special	block
+2023-11-14T22:13:21	special	fifo
+2023-11-14T22:13:21	0	after

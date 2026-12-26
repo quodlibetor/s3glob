@@ -1,0 +1,47 @@
+# The region that is asked first: where it comes from, and what it passes.
+# ARCHITECTURE.md § The shared app core § The region is the design.
+
+vars: {d2-config: {layout-engine: elk}}
+
+direction: down
+
+said: "said\n--region, or the text in the field" {shape: cylinder}
+row: "ran_in\nthe region that a picked row ran in,\nuntil the sign-in or the field is changed" {shape: cylinder}
+env: "AWS_REGION,\nthen AWS_DEFAULT_REGION" {shape: cylinder}
+file: "~/.aws, the profile in use:\nits region, or its source_profile's" {shape: cylinder}
+plain: "us-east-1" {shape: cylinder}
+
+found: "connect::found_region\nthe first that has one,\nand which that was"
+field: "the start screen\nthe empty field shows it, dim"
+
+load: "connect::load" {
+  label.near: bottom-left
+  style.font-size: 16
+  ask: "Asked\nthe name, and where it came from"
+  judge: "UsableRegion::of\nthe SDK's resolver, asked as for AWS:\none DNS label"
+  loader: "the SDK's loader\nits providers ask STS in this region;\nnothing is sent yet"
+  flags: "with FIPS on, the resolver again"
+  loaded: "Loaded\nthe settings, and what was asked"
+  ask -> judge
+  judge -> loader: "UsableRegion"
+  loader -> flags
+  flags -> loaded
+}
+
+refused: "BadRegion\nwhat says it, and nothing is sent"
+s3: "S3, and STS for a role\nHEAD: S3 answers there,\nor says where the bucket is"
+line: "the query log\nthe name, whatever it came from"
+
+env -> found: "1"
+file -> found: "2"
+plain -> found: "3"
+found -> field
+row -> field: "while it counts"
+said -> load.ask: "first"
+row -> load.ask: "second"
+found -> load.ask: "third"
+load.judge -> refused: "not a region"
+load.flags -> refused: "it has no FIPS endpoints"
+load.loaded -> s3: "client"
+s3 -> load.loaded: "client_in,\nif the region named is usable"
+load.loaded -> line: "asked,\nonce the bucket has opened"

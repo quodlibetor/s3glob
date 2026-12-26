@@ -1,0 +1,81 @@
+# The release runs this after its builds and before it publishes anything
+# (`global-artifacts-jobs` in dist-workspace.toml): a failure here means that
+# nothing is released.
+name: Release signatures
+
+on:
+  workflow_call:
+    inputs:
+      # dist gives it to every job of ours.
+      plan:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  switch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read SIGN_RELEASES
+        env:
+          SIGN_RELEASES: ${{ vars.SIGN_RELEASES }}
+        run: |
+          case "$SIGN_RELEASES" in
+            windows) say='Signing is on for Windows and off for macOS.' ;;
+            macos) say='Signing is on for macOS and off for Windows.' ;;
+            all) say='Signing is on for Windows and macOS.' ;;
+            '' | off) say='Signing is off.' ;;
+            *) echo "::error::SIGN_RELEASES is '$SIGN_RELEASES', not 'off', 'windows', 'macos' or 'all'"; exit 1 ;;
+          esac
+          echo "::notice::$say"
+          echo "$say" >> "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    needs: switch
+    if: ${{ contains(fromJSON('["windows", "all"]'), vars.SIGN_RELEASES) }}
+    runs-on: windows-2022
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: artifacts-build-local-*windows*
+          path: built
+          merge-multiple: true
+      - name: Check that every program and installer is signed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-ChildItem built -Filter *.zip | ForEach-Object {
+            Expand-Archive $_.FullName -DestinationPath (Join-Path built $_.BaseName)
+          }
+          $files = @(Get-ChildItem built -Recurse -Include *.exe, *.msi)
+          foreach ($name in 's3glob.exe', 's3glob-gui.exe', 's3glob-x86_64-pc-windows-msvc.msi', 's3glob-gui-x86_64-pc-windows-msvc.msi') {
+            if ($files.Name -notcontains $name) { throw "$name was not built" }
+          }
+          $signatures = @($files | Get-AuthenticodeSignature)
+          $signatures | Format-List Status, StatusMessage, Path, @{ n = 'By'; e = { $_.SignerCertificate.Subject } }
+          $bad = @($signatures | Where-Object Status -ne 'Valid')
+          if ($bad) { throw "$($bad.Count) of $($files.Count) files have no valid signature" }
+
+  # package-macos.sh has asked Apple the same, but only if it was told to sign.
+  macos:
+    needs: switch
+    if: ${{ contains(fromJSON('["macos", "all"]'), vars.SIGN_RELEASES) }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: artifacts-build-local-macos-app
+          path: built
+      - name: Check that the disk image and its app are signed and notarized
+        run: |
+          image=built/s3glob-gui-macos.dmg
+          codesign --verify --strict --verbose=2 "$image"
+          xcrun stapler validate "$image"
+          spctl --assess --type open --context context:primary-signature --verbose=2 "$image"
+          mkdir -p "$RUNNER_TEMP/image"
+          hdiutil attach "$image" -readonly -nobrowse -mountpoint "$RUNNER_TEMP/image"
+          codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/image/s3glob.app"
+          spctl --assess --type execute --verbose=2 "$RUNNER_TEMP/image/s3glob.app"
+          hdiutil detach "$RUNNER_TEMP/image"

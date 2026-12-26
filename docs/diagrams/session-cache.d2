@@ -1,0 +1,103 @@
+# Session cache: the listing seam, the record lifecycle, and a resumed listing.
+# Described in ARCHITECTURE.md § Session cache. Render:
+#   d2 docs/diagrams/session-cache.d2 docs/diagrams/session-cache.svg
+
+vars: {d2-config: {layout-engine: elk}}
+
+direction: down
+
+components: Components {
+  direction: down
+
+  main: "main (ls, dl)"
+  session: "Session<C: SessionCache>\n(holds Arc<C>, no S)"
+  runcontrol: "RunControl (one per run)\nonly holder of ErrorPolicy\nfires listing token or root\nrecords StopCause"
+  matchsender: "MatchSender\n(reports Listing failures)"
+  dlloop: "dl download notification loop\n(reports Download failures)"
+  matcher: "S3GlobMatcher\n(on the listing token)"
+  engine: "S3Engine<L: ListingSource>"
+  cached: "CachedSource<S>\n(per-query handle)"
+  direct: "Direct<S>\n(ls, dl, oracles)"
+  cache: "Cache<S> (owns S, keyed by BucketIdentity)" {
+    shape: cylinder
+    plan: "Cache::plan\nHit | Resume | Miss + Lease\n(one lock)"
+    apply: "cache::record::apply\n(only writer)"
+    answer: "ListingRecord::answer\n(knows, covers_run)"
+    plan -> answer
+  }
+  pages: "Pages<S>\nPageEnd: More | Done | Stuck"
+  bucket: "Bucket\n(Retrier, adaptive parallelism)"
+  fake: "FakeKeyspace\n(tests)"
+  s3: S3 {shape: cloud}
+
+  session -> matcher: "query(matcher)"
+  main -> matcher: "get_objects(MatchSender)"
+  main -> runcontrol: "builds (ErrorPolicy, root token)"
+  session -> runcontrol: "builds per query;\ncancel() on supersession"
+  main -> dlloop
+  matcher -> matchsender: "every producer sends"
+  matchsender -> runcontrol: "report(Listing)"
+  dlloop -> runcontrol: "report(Download)"
+  session -> cache: "Arc"
+  matcher -> engine
+  engine -> cached: "ListingSource\n(no tokens)"
+  engine -> direct: "ListingSource\n(no tokens)"
+  cached -> cache.plan
+  cached -> cache.apply: "each page, before forwarding"
+  cache -> pages: "live listings"
+  direct -> pages: "list_pages"
+  direct -> bucket: "PageSource: single pages and heads"
+  direct -> fake: "PageSource: single pages and heads"
+  pages -> bucket: "PageSource\n(one call, token or StartAfter)"
+  pages -> fake: "PageSource\n(one call, token or StartAfter)"
+  bucket -> s3
+}
+
+lifecycle: "ListingRecord lifecycle (cache::record::apply; numbers are event-table rows)" {
+  direction: down
+
+  absent: Absent {style.stroke-dash: 3}
+  open_token: "Open(Token)"
+  open_sa: "Open(StartAfter)\n(recursive only)"
+  stopped: Stopped
+  exhausted: Exhausted {style.double-border: true}
+
+  absent -> open_token: "fresh, More (1)"
+  absent -> exhausted: "fresh, Done (2)\nsingle, Done (18)"
+  absent -> stopped: "fresh, Stuck (3)\nsingle, truncated (19)"
+  stopped -> open_token: "new lineage, More (5)"
+  stopped -> exhausted: "new lineage, Done (6)\nsingle, Done (20)"
+  stopped -> stopped: "new lineage, Stuck (7)\nsingle, reaches further (21)"
+  open_token -> open_token: "More (9, 13)"
+  open_token -> exhausted: "Done (10, 14)\nsingle, Done (23)"
+  open_token -> stopped: "Stuck (11, 15)\ndelimited, first resume fails (16)"
+  open_token -> open_sa: "recursive, first resume fails (16)"
+  open_sa -> open_token: "More (13)"
+  open_sa -> exhausted: "Done (14, 23)"
+  open_sa -> stopped: "Stuck (15)"
+  stopped -> stopped: "own lineage, after Stuck: the error Pages makes (12a)"
+  any: "any state" {style.stroke-dash: 3}
+  any -> absent: "order check fails (26):\nrecord removed, cache becomes pass-through"
+}
+
+resume: A resumed listing (Cache::plan picks Resume) {
+  shape: sequence-diagram
+
+  engine: S3Engine
+  cs: CachedSource
+  cache: Cache
+  inner: "Pages / PageSource"
+
+  engine -> cs: "list_pages(P, d)"
+  cs -> cache: "plan(Listing P, d)"
+  cache -> cs: "Resume: stored pages through f, position, Lease::resumed"
+  cs -> engine: "replayed pages (stored page ends)"
+  cs -> inner: "list_page(P, d, token t or StartAfter f)"
+  inner -> cs: "page m, PageEnd"
+  cs -> cache: "apply(lease, Page(More t')) before forwarding"
+  cs -> engine: "page m"
+  engine -> cs: "drop stream (cap or cancel)"
+  cs -> cache: "drop Lease (record stays Open at t')"
+}
+
+components -> lifecycle: "records" {style.stroke-dash: 3}

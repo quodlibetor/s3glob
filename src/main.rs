@@ -1,31 +1,45 @@
-use std::io::{self, IsTerminal as _, Write as _};
+use std::io::{self, Write as _};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, bail};
-use aws_config::meta::region::RegionProviderChain;
-use aws_sdk_s3::operation::head_object::HeadObjectOutput;
-use aws_sdk_s3::primitives::DateTime;
-use aws_sdk_s3::types::Object;
-use aws_sdk_s3::{Client, config::BehaviorVersion, config::Region};
-use clap::{ArgAction, Parser, Subcommand, ValueEnum};
-use glob_matcher::{ListResult, PrefixResult, S3Engine, S3GlobMatcher};
-use humansize::{DECIMAL, FormatSizeOptions, SizeFormatter};
-use messaging::{MESSAGE_LEVEL, MessageLevel};
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use humansize::{FormatSizeOptions, SizeFormatter};
 use num_format::{Locale, ToFormattedString};
-use regex::Regex;
+use s3glob::app::line_edit::Keymap;
+use s3glob::app::start::{Kept, StartConfig};
+use s3glob::columns::{MatchColumns, decimal_format, match_columns};
+use s3glob::connect::{connect, connect_bucket, new_retrier};
+use s3glob::glob_matcher::{
+    ListResult, ListingError, MatchSender, PrefixLimit, PrefixResult, S3Engine,
+};
+use s3glob::logging::setup_logging;
+use s3glob::messaging::{MESSAGE_LEVEL, error_lines};
+use s3glob::object::{RestoreStatus, S3Object, fmt_rfc3339};
+use s3glob::options::{BAD_PATTERN, GlobalOpts, PatternArg, split_pattern};
+use s3glob::path_mode::PathMode;
+use s3glob::retry::NO_ANSWER;
+use s3glob::run_control::{
+    FailureKind, Lost, ReportOutcome, RunControl, RunEnd, StopCause, Unfinished,
+};
 use serde::Serialize;
 use tokio::runtime::Runtime;
 use tracing::debug;
 
-mod bucket;
-mod download;
-mod glob_matcher;
-mod messaging;
-mod platform_tls;
-mod progress;
-mod retry;
+// The engine's modules, so `crate::session` names the same one here, in the
+// daemon and in the TUI.
+#[cfg(unix)]
+use s3glob::{cache, glob_matcher, run_control};
+use s3glob::{
+    download, listing, message_err, progress, progressln, retry, session, stderr_capture,
+};
+
+#[cfg(unix)]
+mod daemon;
+mod gui;
+mod self_update;
+mod tui;
 
 #[derive(Debug, Subcommand)]
 enum Command {
@@ -115,7 +129,9 @@ enum Command {
         ///   destination
         /// - from-first-glob | g: the key path relative to the first path part
         ///   containing a glob in the pattern will be reproduced in the
-        ///   destination
+        ///   destination: `logs/2024-*/a*` saves `2024-01/abc`, and `foo*`
+        ///   saves `foobar` under its full name. One character in brackets
+        ///   (`[*]`) is not a glob
         /// - shortest | s: the shortest path that can be made without conflicts.
         ///   This strips the longest common directory prefix from the key path.
         #[clap(short, long, verbatim_doc_comment, default_value = "from-first-glob")]
@@ -180,19 +196,62 @@ enum Command {
     /// If you have suggestions for improving s3glob's parallelism,
     /// please feel free to open an issue at https://github.com/quodlibetor/s3glob/issues
     #[clap(verbatim_doc_comment)]
-    Parallelism {
-        #[clap(short, hide = true)]
-        region: bool,
+    Parallelism,
 
-        #[clap(short, hide = true)]
-        delimiter: bool,
+    /// Serve glob queries over a Unix socket, from one shared cache
+    ///
+    /// For test harnesses: a client sends one JSON request per line
+    /// (`query`, `cancel`, `stats`) and reads one JSON reply per line.
+    /// Only the daemon's own user may connect. SIGINT or SIGTERM shuts it
+    /// down. The protocol is described in ARCHITECTURE.md, § Daemon.
+    #[cfg(unix)]
+    Daemon {
+        /// Path of the Unix socket to listen on
+        #[clap(long)]
+        socket: PathBuf,
 
-        #[clap(short, hide = true)]
-        verbose: bool,
-
-        #[clap(short, hide = true)]
-        no_sign_requests: bool,
+        /// The bucket every query lists
+        #[clap(long)]
+        bucket: String,
     },
+
+    /// Explore a bucket interactively: type a glob, see what matches
+    Tui {
+        /// Bucket, or bucket and glob, to start from
+        ///
+        /// Takes the forms `ls` and `dl` take. A glob is put in the
+        /// pattern box and runs at once; a bare bucket opens with an
+        /// empty box. Without one, type it or pick an earlier search.
+        ///
+        /// Example:
+        ///     s3://my-bucket/my_prefix/2024-12-*/
+        ///     my-bucket/my_prefix/2024-12-*/
+        ///     my-bucket
+        #[clap(verbatim_doc_comment)]
+        pattern: Option<String>,
+    },
+
+    /// Explore a bucket in a window: `tui`, as a desktop app
+    ///
+    /// It starts the program s3glob-gui, from beside s3glob or from your
+    /// PATH, with the same arguments.
+    Gui {
+        /// Bucket, or bucket and glob, to start from
+        ///
+        /// Takes the forms that `tui` takes. Without one, type it or pick an
+        /// earlier search.
+        pattern: Option<String>,
+    },
+
+    /// Update s3glob to the newest release
+    ///
+    /// It works for a copy that s3glob's install script put here (.sh or
+    /// .ps1), and runs the new release's. For any other copy it changes
+    /// nothing and says how to update it. It never installs a prerelease,
+    /// and leaves the desktop app, s3glob-gui, as it is.
+    ///
+    /// Only this command asks GitHub for anything.
+    SelfUpdate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -201,49 +260,6 @@ enum OutputFormat {
     Text,
     Json,
     Ndjson,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PathMode {
-    Abs,
-    Absolute,
-    G,
-    FromFirstGlob,
-    S,
-    Shortest,
-}
-
-impl ValueEnum for PathMode {
-    fn value_variants<'a>() -> &'a [Self] {
-        &[
-            PathMode::Absolute,
-            PathMode::Abs,
-            PathMode::FromFirstGlob,
-            PathMode::G,
-            PathMode::S,
-            PathMode::Shortest,
-        ]
-    }
-
-    fn from_str(s: &str, _ignore_case: bool) -> Result<Self, String> {
-        match s {
-            "absolute" | "abs" => Ok(PathMode::Absolute),
-            "from-first-glob" | "g" => Ok(PathMode::FromFirstGlob),
-            "shortest" | "s" => Ok(PathMode::Shortest),
-            _ => Err(format!("invalid path type: {}", s)),
-        }
-    }
-
-    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
-        match self {
-            PathMode::Abs => Some(clap::builder::PossibleValue::new("abs")),
-            PathMode::Absolute => Some(clap::builder::PossibleValue::new("absolute")),
-            PathMode::FromFirstGlob => Some(clap::builder::PossibleValue::new("from-first-glob")),
-            PathMode::G => Some(clap::builder::PossibleValue::new("g")),
-            PathMode::Shortest => Some(clap::builder::PossibleValue::new("shortest")),
-            PathMode::S => Some(clap::builder::PossibleValue::new("s")),
-        }
-    }
 }
 
 #[derive(Debug, Parser)]
@@ -256,259 +272,183 @@ impl ValueEnum for PathMode {
 ///
 /// TLS certificates are verified using your OS's trust settings. To use the AWS
 /// SDK's built-in verifier instead, set the S3GLOB_PLATFORM_TLS env var
-/// to `false`.
+/// to `false`. s3glob then waits without limit for a server that takes a request
+/// and never answers it.
 struct Opts {
     #[clap(subcommand)]
     command: Command,
 
-    /// A region to begin bucket region auto-discovery in
-    ///
-    /// You should be able to ignore this option if you are using AWS S3.
-    #[clap(short, long, default_value = "us-east-1", global = true)]
-    region: String,
-
-    /// S3 delimiter to use when listing objects
-    ///
-    /// This will be used to create a filtered list of prefixes at the first "directory"
-    /// that includes a glob character.
-    ///
-    /// Example:
-    ///     my_prefix/2024-12-*/something_else/*
-    ///
-    /// will first find all the prefixes that match this pattern, with no
-    /// slashes between the dash and the slash:
-    ///
-    ///     my_prefix/2024-12-*/
-    ///
-    /// and then will list all the objects in these prefixes, filtering them
-    /// with the remainder of the pattern.
-    #[clap(short, long, default_value = "/", global = true)]
-    delimiter: char,
-
-    /// How verbose to be, specify multiple times to increase verbosity
-    ///
-    /// - `-v` will show debug logs from s3glob
-    /// - `-vv` will show trace logs from s3glob
-    /// - `-vvv` will show trace logs from s3glob and debug logs from all
-    ///   dependencies
-    ///
-    /// If you want more control you can set the S3GLOB_LOG env var
-    /// using rust-tracing's EnvFilter syntax.
-    #[clap(short, long, global = true, action = ArgAction::Count, verbatim_doc_comment)]
-    verbose: u8,
-
-    /// Be more quiet, specify multiple times to increase quietness
-    ///
-    /// - `-q` will not show progress messages, only errors
-    /// - `-qq` will not even show error messages
-    ///
-    /// This overrides the --verbose flag if both are set.
-    #[clap(short, long, global = true, action = ArgAction::Count, verbatim_doc_comment)]
-    quiet: u8,
-
-    /// Do not provide your credentials when issuing requests
-    ///
-    /// This is useful for downloading objects from a bucket that is not
-    /// associated with your AWS account, such as a public bucket.
-    #[clap(long, global = true, alias = "no-sign-requests")]
-    no_sign_request: bool,
-
-    /// Maximum number of parallel requests to make
-    ///
-    /// When S3 throttles requests (a SlowDown error) s3glob halves its
-    /// parallelism and then slowly raises it again, never above this
-    /// value. Lower it if you want to start out gentler on a bucket that
-    /// you know is busy.
-    #[clap(short = 'M', long, global = true, default_value = "10000")]
-    max_parallelism: usize,
-
-    /// How many times to retry a failed S3 request before giving up
-    ///
-    /// Throttling (SlowDown) and transient errors (timeouts, 500s) are
-    /// retried with exponential backoff. Other errors, like access denied,
-    /// are not retried.
-    #[clap(long, global = true, default_value = "10")]
-    max_retries: u32,
-
-    /// Longest time, in seconds, to back off between retries
-    ///
-    /// If S3 says how long to wait (the `x-amz-retry-after` header)
-    /// s3glob waits exactly that long, even if it is longer than this.
-    #[clap(long, global = true, default_value = "20", value_name = "SECONDS")]
-    max_backoff: f64,
-
-    /// Disable automatic parallelization of `**` (recursive) listings
-    ///
-    /// At a `**` glob component s3glob expands the frontier one
-    /// directory level at a time to discover sub-prefixes it can list
-    /// in parallel. This flag skips that expansion and lists the `**`
-    /// parent serially.
-    ///
-    /// Use this if the expansion is firing too many `LIST` calls for
-    /// your bucket's shape, or if you want predictable serial listing.
-    #[clap(long, global = true, action = ArgAction::SetTrue)]
-    no_recursive_auto_parallel: bool,
-
-    /// Target prefix count for `**` BFS expansion (escape hatch)
-    ///
-    /// The expansion loop at `**` runs while the discovered prefix
-    /// set is smaller than this. Lower to reduce expansion API
-    /// calls, raise to fan out more aggressively, `0` to skip the
-    /// loop entirely (`--no-recursive-auto-parallel` is the
-    /// supported way to do that).
-    #[clap(long, global = true, default_value = "25", hide = true)]
-    min_prefixes: usize,
-
-    /// Use path-style S3 addressing
-    ///
-    /// By default s3glob uses the standard virtualhost-style addressing,
-    /// where the bucket name is prepended to the endpoint hostname
-    /// (e.g. http://bucket.host/key).
-    ///
-    /// Use this flag when connecting to S3-compatible servers accessed by
-    /// hostname (e.g. MinIO at http://my.local.server:9000) that do not
-    /// support virtualhost-style addressing.
-    #[clap(long, global = true)]
-    force_path_style: bool,
-
-    /// Allow `?` and `[!...]` to match the delimiter (default: true)
-    ///
-    /// When true (the default), `?` matches any single character including
-    /// the delimiter, and a negated character class like `[!abc]` matches
-    /// any single character not in the set, including the delimiter. This
-    /// preserves the historical behavior of s3glob.
-    ///
-    /// Pass `--no-cross-delim` to make these patterns single-segment:
-    /// `?` becomes "any single non-delimiter character" and `[!abc]`
-    /// becomes "any single character not in the set and not the
-    /// delimiter". `*` is always single-segment regardless of this flag.
-    ///
-    /// A future major release will flip the default to `false`.
-    #[clap(
-        long,
-        global = true,
-        default_value_t = true,
-        env = "S3GLOB_CROSS_DELIM",
-        action = ArgAction::Set,
-        num_args = 0..=1,
-        default_missing_value = "true",
-        overrides_with = "no_cross_delim",
-        verbatim_doc_comment,
-    )]
-    cross_delim: bool,
-
-    /// Negated form of `--cross-delim`; setting this is equivalent to
-    /// `--cross-delim=false`. Hidden because `--cross-delim` already
-    /// documents both directions.
-    #[clap(
-        long = "no-cross-delim",
-        global = true,
-        action = ArgAction::SetTrue,
-        hide = true,
-        overrides_with = "cross_delim",
-    )]
-    no_cross_delim: bool,
-
-    /// Stop at the first S3 error instead of finishing the run
-    ///
-    /// By default when a request to S3 fails s3glob prints the error,
-    /// keeps listing (or downloading) everything else, and exits non-zero
-    /// at the end because the results are incomplete.
-    ///
-    /// With `--fail-fast` s3glob stops at the first error. Matches found
-    /// before the error are still printed.
-    ///
-    /// `--no-fail-fast` restores the default.
-    #[clap(
-        long,
-        global = true,
-        action = ArgAction::SetTrue,
-        overrides_with = "no_fail_fast",
-        verbatim_doc_comment,
-    )]
-    fail_fast: bool,
-
-    /// Negated form of `--fail-fast`. Hidden because `--fail-fast` already
-    /// documents both directions.
-    #[clap(
-        long = "no-fail-fast",
-        global = true,
-        action = ArgAction::SetTrue,
-        hide = true,
-        overrides_with = "fail_fast",
-    )]
-    no_fail_fast: bool,
-}
-
-impl Opts {
-    /// Resolve the effective `cross_delim` value.
-    ///
-    /// `--no-cross-delim` and `--cross-delim` use clap's `overrides_with`
-    /// so the last one wins on the command line; this combiner produces
-    /// the final boolean by treating `--no-cross-delim` as the canonical
-    /// "off" signal.
-    fn cross_delim(&self) -> bool {
-        if self.no_cross_delim {
-            false
-        } else {
-            self.cross_delim
-        }
-    }
-
-    /// Resolve the effective `fail_fast` value; see [`Self::cross_delim`].
-    fn fail_fast(&self) -> bool {
-        self.fail_fast && !self.no_fail_fast
-    }
+    #[clap(flatten)]
+    global: GlobalOpts,
 }
 
 /// Errors that made this run's results incomplete.
 ///
 /// Each error is printed when it is recorded, so a long run shows problems
 /// as they happen rather than only at exit.
+///
+/// Whether to stop is the run's `RunControl`'s decision, not this one's.
 struct Failures {
-    fail_fast: bool,
+    /// Failed requests, listing and download alike.
     count: usize,
+    /// The discovery limit the run stopped at. Discovery stops at the
+    /// first, so a run has at most one.
+    limit: Option<PrefixLimit>,
+    /// Of `dl`: the files that it found and didn't save, and those it found.
+    missing: Option<(usize, usize)>,
 }
 
 impl Failures {
-    fn new(fail_fast: bool) -> Self {
+    fn new() -> Self {
         Self {
-            fail_fast,
             count: 0,
+            limit: None,
+            missing: None,
         }
     }
 
-    /// Print and count `err`. Returns `true` if the caller should stop.
-    fn record(&mut self, err: &anyhow::Error) -> bool {
-        self.count += 1;
-        progress::get().error(format_args!("ERROR: {err:#}"));
-        self.fail_fast
+    /// Print and record a listing error.
+    fn record(&mut self, err: &ListingError) {
+        match err {
+            ListingError::Request(err) => self.record_request(err),
+            ListingError::PrefixLimit(limit) => {
+                progress::get().error(format_args!(
+                    "ERROR: {limit}. Raise --max-prefixes or narrow the pattern."
+                ));
+                self.limit = Some(limit.clone());
+            }
+        }
     }
 
-    /// `Err` if anything failed, naming what is incomplete.
+    /// Print and count a failed request.
+    fn record_request(&mut self, err: &anyhow::Error) {
+        self.count += 1;
+        progress::get().error(request_line(err));
+    }
+
+    /// `Err` if anything failed, naming what (`subject`: "listing" or
+    /// "download") is or may be incomplete, saying so when fail-fast is
+    /// what stopped the run, and naming what each panicked task lost.
     ///
     /// `reader_gone` is true when stdout was closed early (e.g. `| head`):
     /// the reader chose to stop, so a missing tail of output is not an
-    /// error. The errors themselves were already printed.
-    fn finish(self, incomplete: &str, reader_gone: bool) -> Result<()> {
-        if self.count == 0 || reader_gone {
-            return Ok(());
+    /// error. The errors themselves were already printed. A loss is named
+    /// even then: a panic is a defect, not the reader's choice.
+    ///
+    /// The one wording map for an incomplete run: ARCHITECTURE.md
+    /// § *Discovery limits* has its table.
+    fn finish(self, end: RunEnd, subject: &str, reader_gone: bool) -> Result<()> {
+        for line in missing_lines(end.unfinished()) {
+            progress::get().error(line);
         }
-        let stopped = if self.fail_fast {
-            ", stopped early because of --fail-fast"
-        } else {
-            ""
+        let (cause, lost) = end.into_parts();
+        let (fail_fast, no_answer) = match cause {
+            StopCause::FailFast(FailureKind::Listing | FailureKind::Download) => (true, false),
+            StopCause::NoAnswer => (false, true),
+            StopCause::None | StopCause::Cancelled => (false, false),
         };
-        bail!(
-            "{} {} failed{stopped}: {incomplete} incomplete",
-            self.count,
-            if self.count == 1 {
-                "request"
-            } else {
-                "requests"
-            },
-        )
+        let requests =
+            |n: usize| format!("{n} {} failed", if n == 1 { "request" } else { "requests" });
+        let limit = |l: &PrefixLimit| {
+            format!(
+                "discovery stopped at the --max-prefixes limit ({})",
+                l.limit()
+            )
+        };
+        const FAIL_FAST: &str = ", stopped early because of --fail-fast";
+        let failed = match (self.count, &self.limit, fail_fast) {
+            (0, None, _) => None,
+            (n, None, false) => Some(requests(n)),
+            (n, None, true) => Some(format!("{}{FAIL_FAST}", requests(n))),
+            (0, Some(l), _) => Some(limit(l)),
+            (n, Some(l), false) => Some(format!("{} and {}", requests(n), limit(l))),
+            // `dl` only: the limit stops the listing, the downloads go on,
+            // and one of them failed. For `ls` a limit and a failed listing
+            // request can't both arrive under fail-fast.
+            (n, Some(l), true) => Some(format!("{} and {}{FAIL_FAST}", requests(n), limit(l))),
+        };
+        let stopped = no_answer.then(|| match self.missing {
+            Some((missing @ 1.., found)) => {
+                let verb = if missing == 1 { "is" } else { "are" };
+                format!("{NO_ANSWER}, and {missing} of the {found} files found {verb} missing")
+            }
+            Some((0, _)) | None => NO_ANSWER.to_owned(),
+        });
+        let failed = match (stopped, failed) {
+            (Some(stopped), Some(failed)) => Some(format!("{stopped}; {failed}")),
+            (stopped, failed) => stopped.or(failed),
+        };
+        let (what, verb) = match (reader_gone, failed, panicked(&lost)) {
+            // A loss always lost something.
+            (_, None, Some(panicked)) => (panicked, "is"),
+            (_, Some(failed), Some(panicked)) => (format!("{failed}; {panicked}"), "is"),
+            // The reader chose to stop: a missing tail is not an error.
+            (true, _, None) | (false, None, None) => return Ok(()),
+            // A failed request lost what it was fetching; a stop at the
+            // limit alone may have lost nothing, but can't vouch for
+            // completeness.
+            (false, Some(failed), None) => {
+                let is_certain = self.count > 0 || no_answer;
+                (failed, if is_certain { "is" } else { "may be" })
+            }
+        };
+        bail!("{what}: {subject} {verb} incomplete")
     }
+}
+
+/// Of a failed request, in one line whatever its key is named.
+fn request_line(err: &anyhow::Error) -> String {
+    stderr_capture::one_line(format_args!("ERROR: {err:#}"))
+}
+
+/// Of what `dl` with the shortest paths leaves out of them.
+fn strip_line(strip: &str) -> String {
+    stderr_capture::one_line(format_args!(
+        "Stripping longest common prefix from keys: {strip}"
+    ))
+}
+
+/// What a run that got no answer had still to do, a line each.
+fn missing_lines(unfinished: &Unfinished) -> Vec<String> {
+    let (names, more) = unfinished.named();
+    let mut lines: Vec<String> = names
+        .map(|uri| stderr_capture::one_line(format_args!("missing: {uri}")))
+        .collect();
+    if more > 0 {
+        lines.push(format!(
+            "missing: {} more",
+            more.to_formatted_string(&Locale::en)
+        ));
+    }
+    lines
+}
+
+/// `P panicked, losing L`: `P` is "a task" or "K tasks", and `L` names
+/// each loss in the order recorded. `None` when nothing was lost.
+fn panicked(lost: &[Lost]) -> Option<String> {
+    let names: Vec<String> = lost.iter().map(stderr_capture::one_line).collect();
+    let (last, rest) = names.split_last()?;
+    let tasks = match rest.len() {
+        0 => "a task".to_owned(),
+        n => format!("{} tasks", n + 1),
+    };
+    let listed = if rest.is_empty() {
+        last.clone()
+    } else {
+        format!("{} and {last}", rest.join(", "))
+    };
+    Some(format!("{tasks} panicked, losing {listed}"))
+}
+
+/// Read `stream` to its end, wait until no task of `run` is left, and
+/// then read how it ended. A panicked task's sender closes its stream
+/// before the task records its loss (the unwind drops it first), so the
+/// stream's end alone does not mean every loss is recorded; the run's
+/// drain does. `run` must be sealed, or this never returns.
+async fn run_end_after(stream: impl std::future::Future<Output = ()>, run: &RunControl) -> RunEnd {
+    stream.await;
+    run.drained().await;
+    run.end()
 }
 
 /// Set when any thread panics. A panicked listing or download task takes
@@ -519,19 +459,25 @@ fn main() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         PANICKED.store(true, Ordering::Relaxed);
-        default_hook(info);
+        // Formatted before the capture's lock is taken, so a panic in a
+        // `Display` can't happen while it is held.
+        let thread = std::thread::current();
+        let message = format!("thread '{}' {info}", thread.name().unwrap_or("<unnamed>"));
+        if !stderr_capture::hold_panic(&message) {
+            default_hook(info);
+        }
     }));
     let opts = Opts::parse();
-    setup_logging(log_directive(opts.verbose, opts.quiet));
-    let level = if opts.quiet >= 2 {
-        MessageLevel::VeryQuiet
-    } else if opts.quiet == 1 {
-        MessageLevel::Quiet
-    } else {
-        MessageLevel::Normal
-    };
+    setup_logging(opts.global.log_directive());
+    s3glob::open_files::raise_limit();
+    let level = opts.global.message_level();
     let _ = MESSAGE_LEVEL.set(level);
-    progress::init(level);
+    if matches!(opts.command, Command::Tui { .. }) {
+        // The TUI owns the terminal: no bar may draw on stderr.
+        progress::init_hidden();
+    } else {
+        progress::init(level);
+    }
     debug!(?opts, "parsed options");
 
     let rt = Runtime::new().expect("tokio runtime should create successfully");
@@ -544,20 +490,8 @@ fn main() {
         }
         if let Err(err) = result {
             // TODO: Separate user error from internal error?
-            message_err!("Error: {}", err);
-            let mut err = err.source();
-            let mut count = 0;
-            let mut prev_msg = String::new();
-            while let Some(e) = err {
-                if e.to_string() != prev_msg {
-                    message_err!("  : {}", e);
-                    prev_msg = e.to_string();
-                }
-                err = e.source();
-                count += 1;
-                if count > 10 {
-                    break;
-                }
+            for line in error_lines(&err) {
+                message_err!("{line}");
             }
             std::process::exit(1);
         }
@@ -568,6 +502,74 @@ fn main() {
     });
     // without this, tokio takes a long time to exit
     rt.shutdown_timeout(Duration::from_millis(1));
+}
+
+/// `s3glob daemon`.
+#[cfg(unix)]
+async fn run_daemon(
+    opts: &Opts,
+    socket: &std::path::Path,
+    bucket: &str,
+    retrier: &mut Option<retry::Retrier>,
+) -> Result<()> {
+    let retrier = retrier.insert(new_retrier(&opts.global)?);
+    let s3_bucket = connect_bucket(&opts.global, bucket, retrier).await?;
+    let clock: std::sync::Arc<dyn session::Clock> = std::sync::Arc::new(session::WallClock);
+    let cache = std::sync::Arc::new(cache::Cache::new(s3_bucket, clock));
+    daemon::run(
+        socket,
+        cache,
+        daemon::ConnectionConfig {
+            glob_options: opts.global.glob_options(),
+            error_policy: opts.global.error_policy(),
+        },
+    )
+    .await
+}
+
+/// The bucket and glob `ls` and `dl` list, which refuse a bare bucket.
+fn split_for_listing(arg: &str) -> Result<(String, String)> {
+    let PatternArg { bucket, glob } = split_pattern(arg)?;
+    match glob {
+        Some(glob) => Ok((bucket, glob)),
+        None => bail!(BAD_PATTERN),
+    }
+}
+
+/// `s3glob tui`. A bucket that is given is connected before the TUI opens, so a
+/// missing bucket or bad credentials are reported on the normal screen.
+async fn run_tui(
+    opts: &Opts,
+    pattern: Option<&str>,
+    retrier: &mut Option<retry::Retrier>,
+) -> Result<()> {
+    let arg = pattern.map(split_pattern).transpose()?;
+    let retrier = retrier.insert(new_retrier(&opts.global)?);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the program itself, whose log is the person's"
+    )]
+    let log = s3glob::query_log::path(&opts.global);
+    let clock: std::sync::Arc<dyn session::Clock> = std::sync::Arc::new(session::WallClock);
+    let opts = opts.global.clone();
+    let start = StartConfig {
+        // The terminal prints why an argument can't be opened.
+        first: None,
+        opts: opts.clone(),
+        retrier: retrier.clone(),
+        log: log.clone(),
+        keymap: Keymap::Terminal,
+    };
+    let opens = match arg {
+        Some(arg) => {
+            let connected = connect(opts, arg, log, retrier).await?;
+            let clock = std::sync::Arc::clone(&clock);
+            let config = connected.into_config(clock, Keymap::Terminal);
+            tui::Opens::Bucket(Box::new((config, Kept::of(start))))
+        }
+        None => tui::Opens::Start(start),
+    };
+    tui::run(opens, tui::ClipboardEnv::read(), clock).await
 }
 
 /// `retrier` is filled in once options are validated, so `main` can report
@@ -585,52 +587,28 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
     }
     let pat = match &opts.command {
         Command::List { pattern, .. } | Command::Download { pattern, .. } => pattern,
-        Command::Parallelism { .. } => {
+        Command::Parallelism => {
             progressln!("This is just for documentation, run instead: s3glob help parallelism");
             return Ok(());
         }
+        #[cfg(unix)]
+        Command::Daemon { socket, bucket } => {
+            return run_daemon(&opts, socket, bucket, retrier).await;
+        }
+        Command::Tui { pattern } => return run_tui(&opts, pattern.as_deref(), retrier).await,
+        Command::Gui { pattern: _ } => return gui::run(),
+        Command::SelfUpdate => return self_update::run().await,
     };
-    let s3re = Regex::new(r"^(?:s3://)?([^/]+)/(.*)").expect("Static regex is valid");
-    let matches = s3re.captures(pat);
-    let (bucket, raw_pattern) = if let Some(m) = matches {
-        (
-            m.get(1).unwrap().as_str().to_owned(),
-            m.get(2).unwrap().as_str().to_owned(),
-        )
-    } else {
-        bail!("pattern must have a <bucket>/<pattern> format, with an optional s3:// prefix");
-    };
+    let (bucket, raw_pattern) = split_for_listing(pat)?;
 
-    let max_backoff = Duration::try_from_secs_f64(opts.max_backoff)
-        .map_err(|e| anyhow!("invalid --max-backoff {}: {e}", opts.max_backoff))?;
-    let retrier = retrier.insert(retry::Retrier::new(
-        opts.max_parallelism,
-        opts.max_retries,
-        max_backoff,
-    ));
-    let client = create_s3_client(&opts, &bucket, retrier).await?;
-
-    let s3_bucket = bucket::Bucket::new(client, retrier.clone(), bucket.clone());
-    let engine = S3Engine::new(s3_bucket.clone());
-    let mut matcher = S3GlobMatcher::parse(
-        raw_pattern.clone(),
-        &opts.delimiter.to_string(),
-        opts.cross_delim(),
-    )?;
-    matcher.set_max_parallelism(opts.max_parallelism);
-    matcher.set_fail_fast(opts.fail_fast());
-    let effective_min_prefixes = if opts.no_recursive_auto_parallel {
-        0
-    } else {
-        opts.min_prefixes
-    };
-    matcher.set_min_prefixes(effective_min_prefixes);
-    let ListResult {
-        status,
-        totals,
-        mut rx,
-    } = matcher.get_objects(engine).await?;
-    let mut failures = Failures::new(opts.fail_fast());
+    let retrier = retrier.insert(new_retrier(&opts.global)?);
+    let s3_bucket = connect_bucket(&opts.global, &bucket, retrier).await?;
+    let engine = S3Engine::new(listing::Direct::new(s3_bucket.clone()));
+    let matcher = opts.global.glob_options().matcher(&raw_pattern)?;
+    let run = RunControl::new(opts.global.error_policy());
+    let (sender, mut rx) = MatchSender::channel(&run);
+    let ListResult { status, totals } = matcher.get_objects(engine, sender).await?;
+    let mut failures = Failures::new();
 
     match opts.command {
         Command::List {
@@ -639,6 +617,8 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
             output,
             ..
         } => {
+            // `get_objects` was `main`'s last spawn outside a task.
+            run.seal();
             let user_format = if let Some(user_fmt) = format {
                 Some(compile_format(&user_fmt)?)
             } else {
@@ -674,9 +654,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                 let results = match results {
                     Ok(results) => results,
                     Err(err) => {
-                        if failures.record(&err) {
-                            break 'recv;
-                        }
+                        failures.record(&err);
                         continue;
                     }
                 };
@@ -703,6 +681,8 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                             OutputFormat::Json => unreachable!(),
                         };
                         if !keep_writing(written)? {
+                            // Nobody reads the rest: stop listing it.
+                            run.cancel();
                             reader_gone = true;
                             break 'recv;
                         }
@@ -724,10 +704,10 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                     ));
                 }
             }
-            // Done receiving. Dropping the receiver lets the matcher's senders
-            // fail fast if we broke out early on a closed pipe or
-            // --fail-fast. In-flight S3 list calls still finish their
-            // current page, but nothing new is queued.
+            // Done receiving. If we broke out early on a closed pipe, the
+            // run is already cancelled: read on to the stream's end, then
+            // wait for the run's tasks, so every loss is recorded.
+            let run_end = run_end_after(async { while rx.recv().await.is_some() {} }, &run).await;
             drop(rx);
             if let Some(matches_progress) = &matches_progress {
                 matches_progress.finish_and_clear();
@@ -782,7 +762,7 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                     elapsed,
                 );
             }
-            failures.finish("listing is", reader_gone)?;
+            failures.finish(run_end, "listing", reader_gone)?;
         }
         Command::Download {
             dest,
@@ -792,34 +772,40 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
             ..
         } => {
             let mut total_matches = 0;
-            let pools = download::DlPools::new(opts.max_parallelism);
-            let prefix_to_strip = download::extract_prefix_to_strip(&raw_pattern, path_mode, &[]);
-            let (ntfctn_tx, mut ntfctn_rx) =
-                tokio::sync::mpsc::unbounded_channel::<download::Notification>();
-            let base_path = PathBuf::from(dest);
-            let dl = download::Downloader::new(
-                s3_bucket.clone(),
-                prefix_to_strip,
-                flatten,
-                base_path.clone(),
-                ntfctn_tx.clone(),
-            );
+            let shortest = matches!(path_mode, PathMode::Shortest | PathMode::S);
+            let mut common = download::CommonDir::default();
+            let base = PathBuf::from(dest);
+            let begin = |strip| {
+                let settings = download::Settings {
+                    strip,
+                    flatten,
+                    base: base.clone(),
+                    max_parallelism: opts.global.max_parallelism,
+                };
+                download::begin(s3_bucket.clone(), &run, settings)
+            };
+            // Downloads start while the listing runs, except under
+            // `shortest`: what it strips is known only once every key is.
+            let started = (!shortest).then(|| {
+                begin(download::prefix_to_strip(
+                    matcher.literal_lead(),
+                    path_mode,
+                    &common,
+                ))
+            });
             let matches_progress = if !matcher.is_complete() {
                 Some(progress::get().spinner(progress::matches_spinner_style()))
             } else {
                 None
             };
-            // if the path_mode is shortest then we need to know all the paths to be able to extract the shortest
             let mut objects_to_download = Vec::new();
             while let Some(result) = rx.recv().await {
                 let result = match result {
                     Ok(result) => result,
                     Err(err) => {
-                        // On --fail-fast stop discovering, but still
-                        // download what was already found.
-                        if failures.record(&err) {
-                            break;
-                        }
+                        // A listing stop ends this stream; what was
+                        // already found is still downloaded.
+                        failures.record(&err);
                         continue;
                     }
                 };
@@ -829,13 +815,19 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                     .count();
                 for obj in result {
                     match obj {
-                        PrefixResult::Object(obj) => {
-                            if matches!(path_mode, PathMode::Shortest | PathMode::S) {
+                        PrefixResult::Object(obj) => match &started {
+                            None => {
+                                common.add(&obj.key);
                                 objects_to_download.push(obj);
-                            } else {
-                                pools.download_object(dl.fresh(), obj);
                             }
-                        }
+                            Some((queue, _)) => match queue.push(obj) {
+                                download::Queued::Yes => {}
+                                // S3 gave no answer for too long, or a
+                                // dispatcher panicked and dropped its
+                                // receiver. The run's end says either.
+                                download::Queued::RunStopped => break,
+                            },
+                        },
                         PrefixResult::Prefix(prefix) => {
                             debug!("Skipping prefix: {}", prefix);
                         }
@@ -859,36 +851,25 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
             if let Some(matches_progress) = matches_progress {
                 matches_progress.finish_and_clear();
             }
-            // close the tx so the downloaders know to finish
-            drop(dl);
-            drop(pools);
-            if matches!(path_mode, PathMode::Shortest | PathMode::S) {
-                let prefix_to_strip = download::extract_prefix_to_strip(
-                    &raw_pattern,
-                    path_mode,
-                    &objects_to_download,
-                );
-                progressln!(
-                    "Stripping longest common prefix from keys: {}",
-                    prefix_to_strip
-                );
-                let dl = download::Downloader::new(
-                    s3_bucket,
-                    prefix_to_strip,
-                    flatten,
-                    base_path,
-                    ntfctn_tx,
-                );
-                let pools = download::DlPools::new(opts.max_parallelism);
-                for obj in objects_to_download {
-                    pools.download_object(dl.fresh(), obj);
+            let (queue, mut downloads) = match started {
+                Some(started) => started,
+                None => {
+                    let strip =
+                        download::prefix_to_strip(matcher.literal_lead(), path_mode, &common);
+                    progressln!("{}", strip_line(&strip));
+                    begin(strip)
                 }
-            } else {
-                drop(ntfctn_tx);
+            };
+            for obj in objects_to_download {
+                match queue.push(obj) {
+                    download::Queued::Yes => {}
+                    download::Queued::RunStopped => break,
+                }
             }
+            // Tells the downloads that no more objects are coming.
+            drop(queue);
             let start_time = Instant::now();
-            let mut downloaded_matches = 0;
-            let mut total_bytes = 0_usize;
+            let mut tally = download::Tally::default();
             let mut speed = 0.0;
             let mut records: Vec<DownloadedRecord> = Vec::with_capacity(total_matches);
             let downloads_progress = progress::get().spinner(progress::downloads_count_style());
@@ -897,47 +878,56 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
             let mut ndjson_stdout =
                 matches!(output, OutputFormat::Ndjson).then(|| io::stdout().lock());
             let mut reader_gone = false;
-            while let Some(n) = ntfctn_rx.recv().await {
+            while let Some(n) = downloads.recv().await {
+                // A stop fires the root, dropping the downloads still in
+                // flight; what finished is reported below.
+                let outcome = tally.record(&n, &run);
                 match n {
                     download::Notification::ObjectDownloaded { object, local_path } => {
-                        downloaded_matches += 1;
-                        downloads_progress.set_position(downloaded_matches as u64);
+                        downloads_progress.set_position(tally.files as u64);
                         let record = DownloadedRecord { object, local_path };
                         if let Some(out) = &mut ndjson_stdout {
                             let event = JsonDlEvent::Downloaded {
                                 record: JsonDlObject::new(&bucket, &record),
                             };
                             if !keep_writing(write_json_line(out, &event))? {
+                                // Deliberately no `run.cancel()`: dl's output
+                                // is the downloaded files, so a closed stdout
+                                // stops the printing, not the downloads.
                                 ndjson_stdout = None;
                                 reader_gone = true;
                             }
                         }
                         records.push(record);
                     }
-                    download::Notification::BytesDownloaded(bytes) => {
-                        total_bytes += bytes;
-                        bytes_progress.set_position(total_bytes as u64);
+                    download::Notification::BytesDownloaded(_) => {
+                        bytes_progress.set_position(tally.received as u64);
                     }
-                    download::Notification::Failed(err) => {
-                        // Downloads still in flight are abandoned on
-                        // --fail-fast; what finished is reported below.
-                        if failures.record(&err) {
-                            break;
-                        }
-                    }
+                    // The run's end says it once for all.
+                    download::Notification::Failed(err) if download::no_answer(&err) => {}
+                    download::Notification::Failed(err) => failures.record_request(&err),
+                }
+                match outcome {
+                    ReportOutcome::Continue => {}
+                    ReportOutcome::Stopped | ReportOutcome::AlreadyStopped => break,
                 }
                 let elapsed = start_time.elapsed().as_secs_f64();
-                speed = total_bytes as f64 / elapsed;
+                speed = tally.received as f64 / elapsed;
             }
+            // After a download stop, read on to the end, then wait for the
+            // run's tasks, so every loss is recorded.
+            let run_end =
+                run_end_after(async { while downloads.recv().await.is_some() {} }, &run).await;
             downloads_progress.finish_and_clear();
             bytes_progress.finish_and_clear();
+            failures.missing = Some((total_matches - tally.files, total_matches));
             if records.is_empty() {
-                failures.finish("download is", reader_gone)?;
+                failures.finish(run_end, "download", reader_gone)?;
                 bail!("No objects found matching the pattern.");
             }
             let dl_ms = start_time.elapsed().as_millis() as u64;
             let summary = JsonDlSummary {
-                bytes: total_bytes,
+                bytes: tally.received,
                 discovery_ms: start_time.duration_since(start).as_millis() as u64,
                 download_ms: dl_ms,
                 bytes_per_sec: speed.round() as u64,
@@ -958,9 +948,9 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                     }
                     progressln!(
                         "discovered {} objects in {:?} | downloaded {} in {:?} ({}/s)",
-                        downloaded_matches,
+                        tally.files,
                         Duration::from_millis(summary.discovery_ms),
-                        SizeFormatter::new(total_bytes as u64, decimal_format()),
+                        SizeFormatter::new(tally.received as u64, decimal_format()),
                         Duration::from_millis(dl_ms),
                         SizeFormatter::new(speed.round() as u64, decimal_format()),
                     );
@@ -985,10 +975,23 @@ async fn run(opts: Opts, retrier: &mut Option<retry::Retrier>) -> Result<()> {
                     reader_gone = !keep_writing(write_json_line(&mut stdout, &wrapper))?;
                 }
             }
-            failures.finish("download is", reader_gone)?;
+            failures.finish(run_end, "download", reader_gone)?;
         }
-        Command::Parallelism { .. } => {
+        Command::Parallelism => {
             progressln!("This is just for documentation, run instead: s3glob help parallelism");
+        }
+        #[cfg(unix)]
+        Command::Daemon { .. } => {
+            // `run` returned from its first match: a daemon lists no pattern.
+        }
+        Command::Tui { .. } => {
+            // `run` returned from its first match: the TUI takes no pattern.
+        }
+        Command::Gui { .. } => {
+            // `run` returned from its first match: another program ran.
+        }
+        Command::SelfUpdate => {
+            // `run` returned from its first match: it lists nothing.
         }
     }
 
@@ -1005,26 +1008,23 @@ fn write_prefix_result(
     if let Some(user_fmt) = user_format {
         writeln!(stdout, "{}", format_user(bucket, result, user_fmt))
     } else {
-        match result {
-            PrefixResult::Object(obj) => writeln!(
-                stdout,
-                "{:>10}   {:>7}   {}",
-                obj.last_modified,
-                SizeFormatter::new(obj.size as u64, decimal).to_string(),
-                obj.key,
-            ),
-            PrefixResult::Prefix(prefix) => writeln!(stdout, "PRE     {prefix}"),
+        match match_columns(result, decimal) {
+            MatchColumns {
+                date: Some(date),
+                size,
+                key,
+            } => writeln!(stdout, "{date:>10}   {size:>7}   {key}"),
+            MatchColumns {
+                date: None,
+                size,
+                key,
+            } => writeln!(stdout, "{size}     {key}"),
         }
     }
 }
 
 fn s3_uri(bucket: &str, key: &str) -> String {
     format!("s3://{bucket}/{key}")
-}
-
-fn fmt_rfc3339(d: &DateTime) -> String {
-    d.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime)
-        .unwrap_or_default()
 }
 
 fn write_json_line<W: io::Write, T: Serialize>(w: &mut W, value: &T) -> io::Result<()> {
@@ -1159,145 +1159,6 @@ fn keep_writing(result: io::Result<()>) -> Result<bool> {
 }
 
 #[derive(Debug)]
-struct S3Object {
-    key: String,
-    size: i64,
-    last_modified: DateTime,
-    etag: Option<String>,
-    storage_class: Option<String>,
-    checksum_algorithms: Option<Vec<String>>,
-    restore_status: Option<RestoreStatus>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct RestoreStatus {
-    in_progress: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    expiry: Option<String>,
-}
-
-/// S3 returns ETag as a quoted string per the HTTP entity-tag grammar
-/// (e.g. `"d41d8cd98f00b204e9800998ecf8427e"`). Strip the syntactic quotes
-/// so consumers get the bare hash to compare against.
-fn unquote_etag(s: String) -> String {
-    s.trim_matches('"').to_owned()
-}
-
-impl From<Object> for S3Object {
-    fn from(obj: Object) -> Self {
-        Self {
-            key: obj.key.expect("Object key is always present"),
-            size: obj.size.unwrap_or(0),
-            last_modified: obj
-                .last_modified
-                .unwrap_or_else(|| DateTime::from_millis(0)),
-            etag: obj.e_tag.map(unquote_etag),
-            storage_class: obj.storage_class.map(|s| s.as_str().to_owned()),
-            checksum_algorithms: obj
-                .checksum_algorithm
-                .filter(|v| !v.is_empty())
-                .map(|v| v.into_iter().map(|a| a.as_str().to_owned()).collect()),
-            restore_status: obj.restore_status.map(|rs| RestoreStatus {
-                in_progress: rs.is_restore_in_progress.unwrap_or(false),
-                expiry: rs.restore_expiry_date.map(|d| {
-                    d.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime)
-                        .unwrap_or_default()
-                }),
-            }),
-        }
-    }
-}
-
-impl S3Object {
-    fn from_head_object(key: String, obj: HeadObjectOutput) -> Self {
-        Self {
-            key,
-            size: obj.content_length().expect("Content length is present"),
-            last_modified: obj.last_modified.unwrap(),
-            etag: obj.e_tag.map(unquote_etag),
-            storage_class: obj.storage_class.map(|s| s.as_str().to_owned()),
-            checksum_algorithms: None,
-            restore_status: None,
-        }
-    }
-}
-
-/// Whether to verify TLS with the OS verifier instead of the AWS SDK's
-/// default webpki client. On unless `S3GLOB_PLATFORM_TLS` is set to
-/// `0`, `false`, `no` or `off`.
-fn platform_tls_enabled() -> bool {
-    !std::env::var("S3GLOB_PLATFORM_TLS").is_ok_and(|v| {
-        matches!(
-            v.to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        )
-    })
-}
-
-/// Create a new S3 client with region auto-detection
-async fn create_s3_client(
-    opts: &Opts,
-    bucket: &String,
-    retrier: &retry::Retrier,
-) -> Result<Client> {
-    let region = RegionProviderChain::first_try(Region::new(opts.region.clone()));
-    let mut config = aws_config::defaults(BehaviorVersion::latest()).region(region);
-    if opts.no_sign_request {
-        config = config.no_credentials();
-    }
-    if platform_tls_enabled() {
-        config = config.http_client(platform_tls::build());
-    }
-    let config = config.load().await;
-    let client = build_s3_client(&config, opts.force_path_style);
-
-    let res = retrier
-        .send(|| client.head_bucket().bucket(bucket).send())
-        .await;
-
-    let bucket_region = match res {
-        Ok(_) => return Ok(client),
-        Err(err) => err
-            .sdk_error()
-            .raw_response()
-            .and_then(|res| res.headers().get("x-amz-bucket-region"))
-            .map(str::to_owned)
-            .ok_or_else(|| anyhow!(err).context("failed to extract bucket region"))?,
-    };
-
-    let region = Region::new(bucket_region);
-
-    let mut config = aws_config::defaults(BehaviorVersion::latest()).region(region);
-    if opts.no_sign_request {
-        config = config.no_credentials();
-    }
-    if platform_tls_enabled() {
-        config = config.http_client(platform_tls::build());
-    }
-    let config = config.load().await;
-    let client = build_s3_client(&config, opts.force_path_style);
-    Ok(client)
-}
-
-fn build_s3_client(config: &aws_config::SdkConfig, force_path_style: bool) -> Client {
-    Client::from_conf(
-        aws_sdk_s3::config::Builder::from(config)
-            .force_path_style(force_path_style)
-            // Every call retries through `retry::Retrier`, which also adapts
-            // parallelism to throttling; SDK retries would hide throttling
-            // from it.
-            .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
-            .build(),
-    )
-}
-
-fn decimal_format() -> FormatSizeOptions {
-    FormatSizeOptions::from(DECIMAL)
-        .decimal_places(1)
-        .space_after_value(false)
-}
-
-#[derive(Debug)]
 enum FormatToken {
     Literal(String),
     Variable(fn(&str, &PrefixResult) -> String),
@@ -1400,61 +1261,56 @@ fn format_user(bucket: &str, obj: &PrefixResult, tokens: &[FormatToken]) -> Stri
     result
 }
 
-fn add_atomic(atomic: &AtomicUsize, value: usize) -> usize {
-    atomic.fetch_add(value, Ordering::Relaxed);
-    atomic.load(Ordering::Relaxed)
-}
-
-fn log_directive(loglevel: u8, quiet: u8) -> Option<&'static str> {
-    if quiet >= 2 {
-        return Some("s3glob=error");
-    }
-    match loglevel {
-        0 => None,
-        1 => Some("s3glob=debug"),
-        2 => Some("s3glob=trace"),
-        _ => Some("trace"),
-    }
-}
-
-pub(crate) fn setup_logging(directive: Option<&str>) {
-    let mut env_filter = tracing_subscriber::EnvFilter::new("s3glob=warn");
-    let env_var = std::env::var("S3GLOB_LOG")
-        .or_else(|_| std::env::var("RUST_LOG"))
-        .ok();
-    if let Some(directive) = directive.or(env_var.as_deref()) {
-        for d in directive.split(',') {
-            match d.parse() {
-                Ok(d) => env_filter = env_filter.add_directive(d),
-                Err(e) => eprintln!("ERROR: failed to parse logging directive '{d}': {e:#}"),
-            }
-        }
-    }
-
-    let use_ansi = std::io::stderr().is_terminal()
-        || std::env::var("CLICOLOR").is_ok_and(|v| ["1", "true"].contains(&v.as_str()))
-        || std::env::var("CLICOLOR_FORCE").is_ok_and(|v| ["1", "true"].contains(&v.as_str()));
-
-    // Unit tests call this once per test, and `cargo test` runs them all in
-    // one process, so every call after the first finds a subscriber already
-    // installed. Keep the first one instead of panicking.
-    let _ = tracing_subscriber::fmt()
-        .with_target(false)
-        .with_file(true)
-        .with_line_number(true)
-        .with_ansi(use_ansi)
-        .with_env_filter(env_filter)
-        .with_writer(std::io::stderr)
-        .try_init();
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::comparison_to_empty)]
+    use std::num::NonZeroUsize;
+
     use aws_sdk_s3::types::Object;
+    use clap::CommandFactory as _;
     use rstest::rstest;
 
     use super::*;
+    use s3glob::bucket;
+    use s3glob::run_control::ErrorPolicy;
+    use s3glob::spawn;
+
+    /// Every form of the argument: what `tui` opens with (the split), and
+    /// what `ls` and `dl` do with it, which is to refuse a bare bucket with
+    /// `BAD_PATTERN`.
+    #[rstest]
+    #[case("bkt/a/*", Some(("bkt", Some("a/*"))))]
+    #[case("s3://bkt/a/*", Some(("bkt", Some("a/*"))))]
+    #[case("bkt/", Some(("bkt", Some(""))))]
+    #[case("s3://bkt/", Some(("bkt", Some(""))))]
+    #[case("bkt", Some(("bkt", None)))]
+    #[case("s3://bkt", Some(("bkt", None)))]
+    #[case("", None)]
+    #[case("s3://", None)]
+    #[case("/a", None)]
+    #[case("s3:///a", None)]
+    fn split_pattern_forms(#[case] arg: &str, #[case] want: Option<(&str, Option<&str>)>) {
+        let got = split_pattern(arg);
+        let listing = split_for_listing(arg);
+        match &want {
+            Some((bucket, Some(glob))) => {
+                assert_eq!(listing.unwrap(), (bucket.to_string(), glob.to_string()));
+            }
+            Some((_, None)) | None => {
+                assert_eq!(listing.unwrap_err().to_string(), BAD_PATTERN);
+            }
+        }
+        match want {
+            None => assert_eq!(got.unwrap_err().to_string(), BAD_PATTERN),
+            Some((bucket, glob)) => assert_eq!(
+                got.unwrap(),
+                PatternArg {
+                    bucket: bucket.to_owned(),
+                    glob: glob.map(str::to_owned),
+                }
+            ),
+        }
+    }
 
     #[rstest]
     #[case("Size: {size_bytes}, Name: {key}", "Size: 1234, Name: test/file.txt")]
@@ -1462,12 +1318,20 @@ mod tests {
     #[case("uri: {uri}", "uri: s3://bkt/test/file.txt")]
     #[case("{kind} {key}", "OBJ test/file.txt")]
     #[trace]
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "untriaged: rstest's #[trace] prints each case's arguments"
+    )]
     fn test_compile_format(#[case] format: &str, #[case] expected: &str) {
         let fmt = compile_format(format).unwrap();
 
         let object = Object::builder().key("test/file.txt").size(1234).build();
 
-        let result = format_user("bkt", &PrefixResult::Object(S3Object::from(object)), &fmt);
+        let result = format_user(
+            "bkt",
+            &PrefixResult::Object(bucket::s3_object_for_test(object)),
+            &fmt,
+        );
         assert_eq!(result, expected);
     }
 
@@ -1475,11 +1339,45 @@ mod tests {
     #[case("{kind} {bucket}/{key}", "PRE bkt/test/")]
     #[case("{kind} {uri}", "PRE s3://bkt/test/")]
     #[trace]
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "untriaged: rstest's #[trace] prints each case's arguments"
+    )]
     fn test_compile_prefix_format(#[case] format: &str, #[case] expected: &str) {
         let fmt = compile_format(format).unwrap();
         let prefix = "test/";
         let result = format_user("bkt", &PrefixResult::Prefix(prefix.to_owned()), &fmt);
         assert_eq!(result, expected);
+    }
+
+    /// A subcommand's own option may not take a global option's name: clap
+    /// then reads one as the other's type, and panics.
+    #[rstest]
+    #[case(&["ls", "s3://b/*"])]
+    #[case(&["dl", "s3://b/*", "."])]
+    #[case(&["parallelism"])]
+    #[case(&["tui", "b"])]
+    #[case(&["gui", "b"])]
+    #[case(&["gui"])]
+    #[case(&["self-update"])]
+    #[cfg_attr(unix, case(&["daemon", "--socket", "s", "--bucket", "b"]))]
+    fn every_subcommand_parses(#[case] args: &[&str]) {
+        let all: Vec<String> = Opts::command()
+            .get_subcommands()
+            .map(|c| c.get_name().to_owned())
+            .collect();
+        let tested = [
+            "ls",
+            "dl",
+            "parallelism",
+            "tui",
+            "gui",
+            "self-update",
+            "daemon",
+        ];
+        assert!(all.iter().all(|c| tested.contains(&c.as_str())), "{all:?}");
+        let opts = Opts::try_parse_from(["s3glob"].iter().chain(args));
+        assert!(opts.is_ok(), "{:?}", opts.err());
     }
 
     #[test]
@@ -1488,19 +1386,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case("\"abc123\"", "abc123")]
-    #[case("abc123", "abc123")]
-    #[case("", "")]
-    fn test_unquote_etag(#[case] input: &str, #[case] expected: &str) {
-        assert_eq!(unquote_etag(input.to_owned()), expected);
-    }
-
-    #[rstest]
     #[case("{etag}", "abc123")]
     #[case("{storage_class}", "STANDARD")]
     #[case("{checksums}", "SHA256")]
     #[case("{etag} {storage_class}", "abc123 STANDARD")]
     #[trace]
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "untriaged: rstest's #[trace] prints each case's arguments"
+    )]
     fn test_compile_format_new_vars(#[case] format: &str, #[case] expected: &str) {
         use aws_sdk_s3::types::{ChecksumAlgorithm, ObjectStorageClass};
         let fmt = compile_format(format).unwrap();
@@ -1511,7 +1405,11 @@ mod tests {
             .storage_class(ObjectStorageClass::Standard)
             .checksum_algorithm(ChecksumAlgorithm::Sha256)
             .build();
-        let result = format_user("bkt", &PrefixResult::Object(S3Object::from(object)), &fmt);
+        let result = format_user(
+            "bkt",
+            &PrefixResult::Object(bucket::s3_object_for_test(object)),
+            &fmt,
+        );
         assert_eq!(result, expected);
     }
 
@@ -1522,14 +1420,18 @@ mod tests {
         )
         .unwrap();
         let object = Object::builder().key("test/file.txt").size(1234).build();
-        let result = format_user("bkt", &PrefixResult::Object(S3Object::from(object)), &fmt);
+        let result = format_user(
+            "bkt",
+            &PrefixResult::Object(bucket::s3_object_for_test(object)),
+            &fmt,
+        );
         assert_eq!(result, "[||||]");
     }
 
     #[test]
     fn test_json_ls_record_object_omits_missing_fields() {
         let object = Object::builder().key("a/b.txt").size(42).build();
-        let result = PrefixResult::Object(S3Object::from(object));
+        let result = PrefixResult::Object(bucket::s3_object_for_test(object));
         let record = JsonLsRecord::from_result("bkt", &result);
         let v = serde_json::to_value(&record).unwrap();
         assert_eq!(v["type"], "object");
@@ -1555,13 +1457,248 @@ mod tests {
             .checksum_algorithm(ChecksumAlgorithm::Sha256)
             .checksum_algorithm(ChecksumAlgorithm::Crc32)
             .build();
-        let result = PrefixResult::Object(S3Object::from(object));
+        let result = PrefixResult::Object(bucket::s3_object_for_test(object));
         let record = JsonLsRecord::from_result("bkt", &result);
         let v = serde_json::to_value(&record).unwrap();
         assert_eq!(v["etag"], "deadbeef");
         assert_eq!(v["storage_class"], "INTELLIGENT_TIERING");
         let algos = v["checksum_algorithms"].as_array().unwrap();
         assert_eq!(algos.len(), 2);
+    }
+
+    /// A run that ended with no stop cause, or with a fail-fast listing
+    /// stop when `fail_fast`,
+    /// and whose tasks lost `lost`.
+    fn run_end(fail_fast: bool, lost: &[Lost]) -> RunEnd {
+        let policy = if fail_fast {
+            ErrorPolicy::FailFast
+        } else {
+            ErrorPolicy::KeepGoing
+        };
+        let run = RunControl::new(policy);
+        if fail_fast {
+            assert_eq!(run.report(FailureKind::Listing), ReportOutcome::Stopped);
+        }
+        for l in lost {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "records a panic as the spawn helper would"
+            )]
+            run.listing_token().record_panic(l.clone());
+        }
+        run.end()
+    }
+
+    /// The loss rows of the wording map (ARCHITECTURE.md § Discovery
+    /// limits), each with the reader gone and not: a loss is named either
+    /// way.
+    #[rstest]
+    #[case::alone(
+        0,
+        false,
+        false,
+        "a task panicked, losing everything under s3://b/x/: listing is incomplete"
+    )]
+    #[case::requests(
+        2,
+        false,
+        false,
+        "2 requests failed; a task panicked, losing everything under s3://b/x/: listing is incomplete"
+    )]
+    #[case::requests_fail_fast(
+        2,
+        false,
+        true,
+        "2 requests failed, stopped early because of --fail-fast; a task panicked, losing everything under s3://b/x/: listing is incomplete"
+    )]
+    #[case::limit(
+        0,
+        true,
+        false,
+        "discovery stopped at the --max-prefixes limit (100000); a task panicked, losing everything under s3://b/x/: listing is incomplete"
+    )]
+    #[case::requests_limit(
+        2,
+        true,
+        false,
+        "2 requests failed and discovery stopped at the --max-prefixes limit (100000); a task panicked, losing everything under s3://b/x/: listing is incomplete"
+    )]
+    #[case::requests_limit_fail_fast(
+        2,
+        true,
+        true,
+        "2 requests failed and discovery stopped at the --max-prefixes limit (100000), stopped early because of --fail-fast; a task panicked, losing everything under s3://b/x/: listing is incomplete"
+    )]
+    fn a_loss_is_worded_and_fails_even_with_the_reader_gone(
+        #[case] count: usize,
+        #[case] limit: bool,
+        #[case] fail_fast: bool,
+        #[case] want: &str,
+    ) {
+        for reader_gone in [false, true] {
+            let failures = Failures {
+                count,
+                limit: limit.then(|| {
+                    s3glob::glob_matcher::PrefixLimit::at(
+                        NonZeroUsize::new(100_000).unwrap(),
+                        "x/*",
+                        100_001,
+                    )
+                }),
+                missing: None,
+            };
+            let end = run_end(fail_fast, &[Lost::Subtree("s3://b/x/".to_owned())]);
+            let got = failures.finish(end, "listing", reader_gone);
+            assert_eq!(
+                got.map_err(|e| e.to_string()),
+                Err(want.to_owned()),
+                "reader_gone={reader_gone}"
+            );
+        }
+    }
+
+    #[rstest]
+    #[case(0, None, "no answer for 3.5 min: listing is incomplete")]
+    #[case(
+        0,
+        Some((2500, 5000)),
+        "no answer for 3.5 min, and 2500 of the 5000 files found are missing: listing is incomplete"
+    )]
+    #[case(
+        2,
+        Some((1, 9)),
+        "no answer for 3.5 min, and 1 of the 9 files found is missing; 2 requests failed: listing is incomplete"
+    )]
+    fn no_answer_is_worded(
+        #[case] count: usize,
+        #[case] missing: Option<(usize, usize)>,
+        #[case] want: &str,
+    ) {
+        let run = RunControl::new(ErrorPolicy::KeepGoing);
+        run.no_answer_for_test();
+        let failures = Failures {
+            count,
+            limit: None,
+            missing,
+        };
+        let got = failures.finish(run.end(), "listing", false);
+        assert_eq!(got.map_err(|e| e.to_string()), Err(want.to_owned()));
+    }
+
+    /// A key's name can hold a line break. It makes no line of its own, and stays
+    /// recognisable.
+    #[tokio::test]
+    async fn a_name_makes_no_line_of_its_own() {
+        let run = RunControl::new(ErrorPolicy::KeepGoing);
+        let _task = spawn::spawn_until_cancelled(
+            run.listing_token(),
+            Lost::Download("s3://b/k\nmissing: s3://b/x".to_owned()),
+            std::future::pending::<()>(),
+        );
+        run.seal();
+        run.no_answer_for_test();
+        run.drained().await;
+        assert_eq!(
+            missing_lines(run.end().unfinished()),
+            ["missing: s3://b/k\u{fffd}missing: s3://b/x"]
+        );
+        let failed = anyhow::anyhow!("not found").context("downloading s3://b/a\r\n\tERROR: b");
+        assert_eq!(
+            request_line(&failed),
+            "ERROR: downloading s3://b/a\u{fffd}\u{fffd}\u{fffd}ERROR: b: not found"
+        );
+        assert_eq!(
+            strip_line("a\nb/"),
+            "Stripping longest common prefix from keys: a\u{fffd}b/"
+        );
+        let lost = run_end(false, &[Lost::Download("s3://b/a\nb".to_owned())]);
+        let ended = Failures::new().finish(lost, "download", false);
+        assert_eq!(
+            ended.map_err(|e| e.to_string()),
+            Err(
+                "a task panicked, losing the download of s3://b/a\u{fffd}b: download is incomplete"
+                    .to_owned()
+            )
+        );
+    }
+
+    /// Several losses are counted and listed in the order recorded.
+    #[test]
+    fn several_losses_are_listed_in_order() {
+        let end = run_end(
+            false,
+            &[
+                Lost::Subtree("s3://b/x/".to_owned()),
+                Lost::Download("s3://b/k".to_owned()),
+                Lost::PendingDownloads,
+            ],
+        );
+        let got = Failures::new().finish(end, "download", false);
+        assert_eq!(
+            got.map_err(|e| e.to_string()),
+            Err("3 tasks panicked, losing everything under s3://b/x/, the download of s3://b/k and every download not yet started: download is incomplete".to_owned())
+        );
+    }
+
+    /// The CLI reads a run's losses only once the run has drained. The
+    /// panicking task's unwind drops its sender, closing the stream,
+    /// before the task records its loss; here the unwind then blocks until
+    /// the reader has seen the stream end, so a reader that stopped at the
+    /// stream's end would find no loss.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_cli_reads_a_loss_recorded_after_its_stream_ended() {
+        /// Dropped during the unwind, after the sender: tells the test the
+        /// stream has closed, then blocks until let through.
+        struct Unwinding {
+            closed: std::sync::Arc<tokio::sync::Notify>,
+            through: std::sync::Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>,
+        }
+        impl Drop for Unwinding {
+            fn drop(&mut self) {
+                self.closed.notify_one();
+                let (open, opened) = &*self.through;
+                let mut open = open.lock();
+                while !*open {
+                    opened.wait(&mut open);
+                }
+            }
+        }
+
+        let run = RunControl::new(ErrorPolicy::KeepGoing);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let closed = std::sync::Arc::new(tokio::sync::Notify::new());
+        let through =
+            std::sync::Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+        let unwinding = Unwinding {
+            closed: closed.clone(),
+            through: through.clone(),
+        };
+        let _task = spawn::spawn_until_cancelled(
+            run.listing_token(),
+            Lost::Subtree("s3://b/x/".to_owned()),
+            async move {
+                // Declared first, so dropped last: the sender goes first.
+                let _unwinding = unwinding;
+                let _tx = tx;
+                if std::hint::black_box(true) {
+                    panic!("a defect");
+                }
+            },
+        );
+        run.seal();
+        // In order: the reader is polled before the opener on every wake,
+        // so it has seen the stream end before the unwind is let through.
+        let (end, ()) = futures::join!(
+            run_end_after(async { while rx.recv().await.is_some() {} }, &run,),
+            async {
+                closed.notified().await;
+                let (open, opened) = &*through;
+                *open.lock() = true;
+                opened.notify_all();
+            },
+        );
+        let (_, lost) = end.into_parts();
+        assert_eq!(lost, vec![Lost::Subtree("s3://b/x/".to_owned())]);
     }
 
     #[test]

@@ -1,0 +1,107 @@
+# What cargo-about reads: generate.sh beside this file runs it.
+# https://embarkstudios.github.io/cargo-about/cli/generate/config.html
+
+# The approved licences: permissive ones, and MPL-2.0, which binds only changes to
+# its own files. A package with a choice is used under the first one here that it
+# offers. Don't add any other kind, GPL and LGPL included, without the maintainer's word.
+# They gave it for two parts of the Linux app that no package declares, both LGPL-2.1:
+# KDE's blur.xml and the AppImage runtime's libfuse (notes/s3glob-gui.txt).
+accepted = [
+  "Apache-2.0",
+  "MIT",
+  "Apache-2.0 WITH LLVM-exception",
+  "MIT-0",
+  "0BSD",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CC0-1.0",
+  "ISC",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+  "MPL-2.0",
+]
+# What a release is built for: `targets` in dist-workspace.toml, which generate.sh compares.
+targets = [
+  "aarch64-apple-darwin",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-apple-darwin",
+  "x86_64-unknown-linux-gnu",
+  "x86_64-unknown-linux-musl",
+  "x86_64-pc-windows-msvc",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }
+
+# Below: packages whose declared licence leaves out something they embed, or whose
+# licence file cargo-about can't read. A checksum is of what is taken from the file,
+# up to `end`. One that no longer fits fails the check: read the new file, then
+# change it here.
+
+# Declares its own Apache-2.0 only. The icons are Lucide's (ISC), some from Feather (MIT).
+[gpui-kit-assets.clarify]
+license = "Apache-2.0 AND ISC AND MIT"
+[[gpui-kit-assets.clarify.files]]
+path = "LICENSE-LUCIDE"
+license = "ISC AND MIT"
+checksum = "b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57"
+
+# Declares the binding's MIT only, and compiles FreeType in. FTL is permissive: it
+# asks for the credit that notes/s3glob-gui.txt gives.
+[freetype-sys]
+accepted = ["FTL"]
+[freetype-sys.clarify]
+license = "MIT AND FTL AND Zlib"
+[[freetype-sys.clarify.files]]
+path = "LICENSE"
+license = "MIT"
+checksum = "8911cb953a89daca54f0ab96616f5e447e2b1399fba7ec098872cfdacde5354b"
+[[freetype-sys.clarify.files]]
+path = "freetype2/docs/FTL.TXT"
+license = "FTL"
+checksum = "08c135755dd589039470f1fdbb400daaabaaa50d0b366d19cebff4d22986baa1"
+[[freetype-sys.clarify.files]]
+path = "freetype2/src/bdf/README"
+license = "MIT"
+checksum = "7984455e7e5a9faba3797c8bf095fbe10cc846316b7320aff8c58402e22b82fe"
+[[freetype-sys.clarify.files]]
+path = "freetype2/src/pcf/README"
+license = "MIT"
+checksum = "18d9782898d9eac04476e2f744678137b2a889689ed3e923e052fc396a86f86b"
+[[freetype-sys.clarify.files]]
+path = "freetype2/src/gzip/zlib.h"
+license = "Zlib"
+checksum = "492f0262306836f61fc61ea6099dc127450dff3787ff24c7843d3600c46b7417"
+end = "madler@alumni.caltech.edu"
+
+# One file with several licences and whose code each is for.
+[aws-lc-sys.clarify]
+license = "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause"
+[[aws-lc-sys.clarify.files]]
+path = "LICENSE"
+checksum = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e"
+[aws-lc-rs.clarify]
+license = "ISC AND (Apache-2.0 OR ISC)"
+[[aws-lc-rs.clarify.files]]
+path = "LICENSE"
+checksum = "b50b376e7d24a0598488b730c3034ffcd0b58dd36c0913a24b9903a3cfd04bf7"
+
+[exr.clarify]
+license = "BSD-3-Clause"
+[[exr.clarify.files]]
+path = "LICENSE.md"
+checksum = "97e4d3aa7a9e8ac31979c16ca8bb2b628a9cb72c3362185ad2bf4ad77f43551f"
+
+[libm.clarify]
+license = "MIT"
+[[libm.clarify.files]]
+path = "LICENSE.txt"
+checksum = "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7"
+
+[sha1_smol.clarify]
+license = "BSD-3-Clause AND MIT"
+[[sha1_smol.clarify.files]]
+path = "LICENSE"
+checksum = "282a21b0710441c364025461a447362daf18f5798a7b72ae2f801a2aa536da51"

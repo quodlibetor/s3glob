@@ -1,0 +1,66 @@
+# Every package that is made to be downloaded and clicked on, without a release:
+# each is an artifact at the end of the run's page. Nothing is published.
+#
+# Two ways to start it. The label `build-packages` on a pull request works before
+# this file is on the default branch, which GitHub asks for before it shows a
+# "Run workflow" button; to build again, take the label off and put it back.
+name: Try the packages
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+# No group with `cancel-in-progress`: any other label would cancel a build.
+jobs:
+  # `attest` in the two called workflows doesn't run without a plan, but GitHub
+  # refuses a call whose jobs ask for more than the caller gives. A fork's pull
+  # request can't give it, so the label builds nothing there, for Windows either.
+  macos:
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.label.name == 'build-packages' && github.event.pull_request.head.repo.full_name == github.repository) }}
+    uses: ./.github/workflows/package-macos.yml
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+
+  linux:
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.label.name == 'build-packages' && github.event.pull_request.head.repo.full_name == github.repository) }}
+    uses: ./.github/workflows/package-linux.yml
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+
+  # The release's own command, for the one target. Never signed.
+  windows:
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.label.name == 'build-packages' && github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.longpaths true
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # As the release does. The .sh installer needs `unzip`, which isn't there.
+      - name: Install dist
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -Path dist-workspace.toml -Pattern '^cargo-dist-version = "(.+)"$').Matches[0].Groups[1].Value
+          irm "https://github.com/axodotdev/cargo-dist/releases/download/v$version/cargo-dist-installer.ps1" | iex
+          dist --version
+      - name: Build
+        run: dist build --artifacts=local --target=x86_64-pc-windows-msvc --print=linkage
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: |
+            target/distrib/*.msi
+            target/distrib/*.zip
+          if-no-files-found: error

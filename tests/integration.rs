@@ -7,6 +7,7 @@ use assert_fs::TempDir;
 use assert_fs::prelude::*;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::primitives::ByteStream;
 use futures::{FutureExt, future::BoxFuture};
 use predicates::prelude::*;
@@ -23,7 +24,11 @@ const ACCESS_KEY: &str = "test-access-key";
 const SECRET_KEY: &str = "test-secret-key";
 
 mod common;
-use common::{Fault, FaultProxy};
+use common::{Fault, FaultProxy, KeyAlias};
+
+#[cfg(unix)]
+#[path = "integration/daemon.rs"]
+mod daemon;
 
 #[rstest]
 #[case("prefix/2024-*/file*.txt", &[
@@ -53,6 +58,10 @@ use common::{Fault, FaultProxy};
 ])]
 #[trace]
 #[tokio::test]
+#[expect(
+    clippy::disallowed_macros,
+    reason = "untriaged: rstest's #[trace] prints each case's arguments"
+)]
 async fn test_s3glob_pattern_matching(
     #[values("ls", "dl")] command: &str,
     #[case] glob: &str,
@@ -112,12 +121,21 @@ async fn test_s3glob_pattern_matching(
     Ok(())
 }
 
+/// Every file the default path mode writes under the destination, by its
+/// path there.
 #[rstest]
 #[case("prefix/2024-01/file1.txt", &["file1.txt"])]
 #[case("prefix/2024-01/file*.txt", &["file1.txt", "file2.txt"])]
-#[case("prefix/2024-*/file1.txt", &["2024-02/file1.txt"])]
+#[case("prefix/2024-*/file1.txt", &["2024-01/file1.txt"])]
 #[case("prefix/2024-*/nested/*3*", &["2024-02/nested/file3.txt"])]
-#[case("prefix/2024-0{1,3}/*", &["2024-01/file1.txt", "2024-03/file5.txt"])]
+#[case("prefix/2024-0{1,3}/*", &["2024-01/file1.txt", "2024-01/file2.txt", "2024-03/file5.txt"])]
+// A one-character class is that character, not the first glob.
+#[case("logs/we[*]rd/*", &["x"])]
+#[case("logs/[w]eird/*", &["x"])]
+#[case("logs/we*rd/*", &["we*rd/x", "weird/x"])]
+// With no directory before the first glob, the full name.
+#[case("top*", &["topfile.txt"])]
+#[case("topfile.txt", &["topfile.txt"])]
 #[tokio::test]
 async fn test_download_prefix_from_first_glob(
     #[case] glob: &str,
@@ -128,14 +146,16 @@ async fn test_download_prefix_from_first_glob(
     let bucket = "test-bucket";
     client.create_bucket().bucket(bucket).send().await?;
 
-    let test_objects = vec![
+    for key in [
         "prefix/2024-01/file1.txt",
         "prefix/2024-01/file2.txt",
         "prefix/2024-02/nested/file3.txt",
         "prefix/2024-02/nested/file4.txt",
         "prefix/2024-03/file5.txt",
-    ];
-    for key in &test_objects {
+        "logs/we*rd/x",
+        "logs/weird/x",
+        "topfile.txt",
+    ] {
         create_object(&client, bucket, key).await?;
     }
 
@@ -154,15 +174,26 @@ async fn test_download_prefix_from_first_glob(
 
     let _ = cmd.assert().success();
 
-    for object in test_objects {
-        if expected.contains(&object) {
-            tempdir.child(object).assert(predicate::path::exists());
-        } else {
-            tempdir.child(object).assert(predicate::path::missing());
+    assert_eq!(files_under(tempdir.path())?, expected);
+    Ok(())
+}
+
+/// Every file under `dir`, relative to it, sorted.
+fn files_under(dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
+    let mut found = Vec::new();
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(next) = dirs.pop() {
+        for entry in std::fs::read_dir(next)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                found.push(path.strip_prefix(dir)?.display().to_string());
+            }
         }
     }
-
-    Ok(())
+    found.sort();
+    Ok(found)
 }
 
 #[rstest]
@@ -190,15 +221,6 @@ async fn test_format_patterns(
 
     let key = "test/file.txt";
     create_object_with_size(&client, bucket, key, 1234).await?;
-
-    let objects = client.list_objects_v2().bucket(bucket).send().await?;
-    for obj in objects.contents() {
-        println!(
-            "created obj: {:?} size: {:?}",
-            obj.key().unwrap(),
-            obj.size()
-        );
-    }
 
     let pattern = format!("s3://{}/*/file.txt", bucket);
 
@@ -274,6 +296,10 @@ async fn test_patterns_in_file_not_path_component(
 #[case("prefix/2024*/*", &["prefix/2024-01-01/1.txt$", "prefix/2024-01-02/2.txt$", "prefix/2024-01-03/3.txt$"])]
 #[trace]
 #[tokio::test]
+#[expect(
+    clippy::disallowed_macros,
+    reason = "untriaged: rstest's #[trace] prints each case's arguments"
+)]
 async fn test_glob_prefixes(#[case] glob: &str, #[case] expected: &[&str]) -> anyhow::Result<()> {
     let (_node, port, client) = s3_server_and_client().await;
 
@@ -317,6 +343,10 @@ async fn test_glob_prefixes(#[case] glob: &str, #[case] expected: &[&str]) -> an
 #[case("SARS-CoV-1/*/*/*RUN0/*CLONE997", &["SARS-CoV-1/spike/PROJ14583/RUN0/CLONE997/$"])]
 #[trace]
 #[tokio::test]
+#[expect(
+    clippy::disallowed_macros,
+    reason = "untriaged: rstest's #[trace] prints each case's arguments"
+)]
 async fn test_glob_prefixes_specific(
     #[case] glob: &str,
     #[case] expected: &[&str],
@@ -359,8 +389,8 @@ async fn test_glob_prefixes_specific(
 
 /// Invariants for canonical `PrefixResult` output.
 #[rstest]
-// A pattern whose regex matches the empty string (e.g. `*`) must not
-// surface a blank `PRE` line for the empty initial prefix.
+// `*` alone must not surface a blank `PRE` line for the empty initial
+// prefix: a whole-component `*` matches at least one character.
 #[case::no_empty_pre_line(
     &["root.txt", "dir/file.txt"],
     "*",
@@ -394,6 +424,14 @@ async fn test_glob_prefixes_specific(
     &[],
     &[r"(?m)^PRE"],
 )]
+// A `*` that is a whole path component never matches an empty one, so
+// `foo/*` lists what is inside `foo/` and not `foo/` itself.
+#[case::star_component_skips_the_parent_prefix(
+    &["foo/a", "foo/b", "foo/c"],
+    "foo/*",
+    &[r"(?m) foo/a$", r"(?m) foo/b$", r"(?m) foo/c$"],
+    &[r"(?m)^PRE"],
+)]
 // In the Choice handler's filter+append branch, an empty alternative
 // must not short-circuit the non-empty alternatives. Pattern `*{,/y}`
 // against `[a/y]` must surface `Object("a/y")` via the `/y` alt.
@@ -405,6 +443,10 @@ async fn test_glob_prefixes_specific(
 )]
 #[trace]
 #[tokio::test]
+#[expect(
+    clippy::disallowed_macros,
+    reason = "untriaged: rstest's #[trace] prints each case's arguments"
+)]
 async fn test_canonical_prefix_output(
     #[case] source_files: &[&str],
     #[case] glob: &str,
@@ -446,10 +488,44 @@ async fn test_canonical_prefix_output(
     Ok(())
 }
 
+/// `ls` prints each match once when a discovered prefix is itself a key
+/// (`a`) or a directory (`b/`) that matches.
+#[tokio::test]
+async fn test_ls_prints_each_match_once() -> anyhow::Result<()> {
+    let (_node, port, client) = s3_server_and_client().await;
+    let bucket = "test-bucket";
+    client.create_bucket().bucket(bucket).send().await?;
+    // versitygw stores keys as files, so `a` and `a/x` can't both exist.
+    for key in ["a", "ab", "b/x"] {
+        create_object(&client, bucket, key).await?;
+    }
+
+    let pattern = format!("s3://{bucket}/{{a,b}}*");
+    let stdout = run_and_capture_stdout(run_s3glob(
+        port,
+        &["ls", "--output", "ndjson", pattern.as_str()],
+    )?)?;
+    let mut records: Vec<(String, String)> = parse_records(&stdout, "ndjson")?
+        .iter()
+        .map(|r| (r["type"].to_string(), r["key"].to_string()))
+        .collect();
+    records.sort();
+    assert_eq!(
+        records,
+        [
+            (r#""object""#, r#""a""#),
+            (r#""object""#, r#""ab""#),
+            (r#""prefix""#, r#""b/""#),
+        ]
+        .map(|(t, k)| (t.to_owned(), k.to_owned())),
+    );
+    Ok(())
+}
+
 /// The `ls` summary must count objects and logical prefixes
 /// (directories) separately. A pattern ending in `/*` matches the
-/// directories it descends into as well as their contents, so the
-/// summary must not lump the directories in with "objects" — that was
+/// directories inside the ones it descends into as well as their keys, so
+/// the summary must not lump the directories in with "objects" — that was
 /// the bug behind a run reporting thousands of "matched objects" when
 /// only a handful of real objects existed.
 #[tokio::test]
@@ -459,11 +535,11 @@ async fn test_summary_counts_objects_and_prefixes_separately() -> anyhow::Result
     let bucket = "test-bucket";
     client.create_bucket().bucket(bucket).send().await?;
 
-    // Pattern `p/*/RUN0/*CLONE997/*` against these keys matches six
-    // entities: the three `*CLONE997/` directories themselves (`*`
-    // matches the empty trailing segment), the two nested `results/`
-    // directories, and the one object sitting directly in a CLONE997
-    // dir. That's 1 object + 5 prefixes.
+    // Pattern `p/*/RUN0/*CLONE997/*` against these keys matches three
+    // entities: the two nested `results/` directories and the one object
+    // sitting directly in a CLONE997 dir. The `*CLONE997/` directories
+    // themselves don't match: the last `*` is a whole component, which
+    // never matches an empty one. That's 1 object + 2 prefixes.
     let test_objects = &[
         "p/a/RUN0/xCLONE997/results/frame.xtc",
         "p/b/RUN0/yCLONE997/results/frame.xtc",
@@ -479,12 +555,12 @@ async fn test_summary_counts_objects_and_prefixes_separately() -> anyhow::Result
     let stderr = std::str::from_utf8(&res.get_output().stderr).unwrap();
 
     assert!(
-        stderr.contains("Discovered matches:     6"),
-        "expected 'Discovered matches: 6' in stderr, got:\n{stderr}",
+        stderr.contains("Discovered matches:     3"),
+        "expected 'Discovered matches: 3' in stderr, got:\n{stderr}",
     );
     assert!(
-        stderr.contains("Matched 1 objects and 5 prefixes"),
-        "expected 'Matched 1 objects and 5 prefixes' in stderr, got:\n{stderr}",
+        stderr.contains("Matched 1 objects and 2 prefixes"),
+        "expected 'Matched 1 objects and 2 prefixes' in stderr, got:\n{stderr}",
     );
 
     Ok(())
@@ -690,38 +766,113 @@ async fn test_download_flatten() -> anyhow::Result<()> {
 // Helpers
 //
 
+#[expect(
+    clippy::disallowed_macros,
+    reason = "untriaged: prints the S3 container's log and startup diagnostics"
+)]
 async fn s3_server_and_client() -> (ContainerAsync<GenericImage>, u16, Client) {
-    // versitygw's posix backend serves every directory under its root as a
-    // bucket, so give it a fresh empty one.
-    let versitygw = GenericImage::new("versity/versitygw", "v1.8.0")
-        .with_exposed_port(7070.tcp())
-        .with_wait_for(WaitFor::message_on_stdout("Admin/S3 service listening on"))
-        .with_entrypoint("sh")
-        .with_env_var("ROOT_ACCESS_KEY", ACCESS_KEY)
-        .with_env_var("ROOT_SECRET_KEY", SECRET_KEY)
-        .with_cmd([
-            "-c",
-            "mkdir -p /tmp/vgw && exec versitygw --port :7070 posix /tmp/vgw",
-        ])
-        .with_log_consumer(LogPrinter::new());
-    let node = match versitygw.start().await {
-        Ok(node) => node,
-        Err(e) => {
-            panic!("can't start versitygw: {}", e);
-        }
-    };
-    let port = node.get_host_port_ipv4(7070).await.expect("can get port");
+    // Docker Desktop on macOS occasionally fails to set up the
+    // 127.0.0.1:<port> forward for a particular container — the server
+    // process inside logs its ready banner (which is what testcontainers
+    // waits on) but the host-side proxy never starts accepting connections.
+    // This happens more often after lots of container churn (later tests in
+    // a long run). Detect that case by polling list_buckets, and on timeout,
+    // or if the container reports no host port, drop the container and retry
+    // with a fresh one rather than failing the test. Use several short
+    // attempts rather than one long one, because the pathology is a stuck
+    // container — fresher attempts have a higher chance of getting a working
+    // port forward.
+    const ATTEMPTS: u32 = 5;
+    const PER_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+    let mut last_err: Option<String> = None;
+    for attempt in 1..=ATTEMPTS {
+        // versitygw's posix backend serves every directory under its root as a
+        // bucket, so give it a fresh empty one.
+        let node = GenericImage::new("versity/versitygw", "v1.8.0")
+            .with_exposed_port(7070.tcp())
+            .with_wait_for(WaitFor::message_on_stdout("Admin/S3 service listening on"))
+            .with_entrypoint("sh")
+            .with_env_var("ROOT_ACCESS_KEY", ACCESS_KEY)
+            .with_env_var("ROOT_SECRET_KEY", SECRET_KEY)
+            .with_cmd([
+                "-c",
+                "mkdir -p /tmp/vgw && exec versitygw --port :7070 posix /tmp/vgw",
+            ])
+            .with_log_consumer(LogPrinter::new())
+            .start()
+            .await
+            .unwrap_or_else(|e| panic!("can't start versitygw (attempt {attempt}): {e}"));
+        let port = match node.get_host_port_ipv4(7070).await {
+            Ok(port) => port,
+            Err(e) => {
+                eprintln!(
+                    "versitygw attempt {attempt} has no host port: {e} — restarting container"
+                );
+                last_err = Some(e.to_string());
+                drop(node);
+                continue;
+            }
+        };
+        let client = build_s3_client(port);
+
+        match try_wait_for_s3_ready(&client, PER_ATTEMPT_TIMEOUT).await {
+            Ok(()) => return (node, port, client),
+            Err(e) => {
+                eprintln!(
+                    "versitygw attempt {attempt} on port {port} did not become reachable: {e} — restarting container"
+                );
+                last_err = Some(e);
+                drop(node);
+            }
+        }
+    }
+    panic!(
+        "versitygw container never became reachable after {ATTEMPTS} attempts (last error: {})",
+        last_err.unwrap_or_default()
+    );
+}
+
+fn build_s3_client(port: u16) -> Client {
     let config = aws_sdk_s3::Config::builder()
         .behavior_version(BehaviorVersion::latest())
         .region(Region::new("us-east-1"))
         .endpoint_url(format!("http://127.0.0.1:{}", port))
         .credentials_provider(Credentials::new(ACCESS_KEY, SECRET_KEY, None, None, "test"))
         .build();
+    Client::from_conf(config)
+}
 
-    let client = Client::from_conf(config);
-
-    (node, port, client)
+/// Poll until the server answers, or `timeout` passes.
+///
+/// Every error except a parsed S3 service error is retried until the
+/// timeout. A service error means the server is up and misbehaving, which
+/// no restart fixes, so it panics at once instead of looking like a slow
+/// port forward.
+async fn try_wait_for_s3_ready(
+    client: &Client,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let start = std::time::Instant::now();
+    let mut delay = std::time::Duration::from_millis(25);
+    loop {
+        match client.list_buckets().send().await {
+            Ok(_) => return Ok(()),
+            Err(SdkError::ServiceError(e)) => {
+                panic!(
+                    "versitygw is reachable but list_buckets failed: {:?}",
+                    e.err()
+                )
+            }
+            Err(e) => {
+                if start.elapsed() >= timeout {
+                    return Err(format!("timed out after {timeout:?}: {e}"));
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_millis(500));
+            }
+        }
+    }
 }
 
 async fn create_object(client: &Client, bucket: &str, key: &str) -> anyhow::Result<()> {
@@ -1014,6 +1165,10 @@ impl Default for LogPrinter {
 }
 
 impl LogConsumer for LogPrinter {
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "untriaged: prints the S3 container's log and startup diagnostics"
+    )]
     fn accept<'a>(&'a self, record: &'a LogFrame) -> BoxFuture<'a, ()> {
         async move {
             match record {
@@ -1176,7 +1331,7 @@ async fn test_ls_format_with_explicit_text_output_is_allowed() -> anyhow::Result
 }
 
 /// Object sizes chosen to land in three different download pools
-/// (`DlPools::download_object`): the 50-byte object goes to the 200KB pool,
+/// (`DownloadQueue::push`): the 50-byte object goes to the 200KB pool,
 /// the 250 KB object to the 1 MB pool, and the 1.5 MB object to the 10 MB
 /// pool. This stresses the assertion that arrival order doesn't break the
 /// JSON / NDJSON contract (summary is always last; JSON wrapper is sorted).
@@ -1442,8 +1597,16 @@ async fn test_ls_discovery_failure_exits_nonzero(#[case] flags: &[&str]) -> anyh
     Ok(())
 }
 
+/// With `--max-parallelism=1` the per-prefix listings run one at a time
+/// in key order, so `prefix/0000/` to `prefix/0002/` are found, and handed
+/// to the downloader, before the listing of `prefix/0003/` fails.
+#[rstest]
+#[case::default(&[])]
+#[case::fail_fast(&["--fail-fast"])]
+// The fault proxy runs in this process, so the test's blocking wait on
+// s3glob must not starve it.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_dl_listing_failure_exits_nonzero() -> anyhow::Result<()> {
+async fn test_dl_listing_failure_exits_nonzero(#[case] flags: &[&str]) -> anyhow::Result<()> {
     let (_node, port, client) = s3_server_and_client().await;
     let bucket = "dl-failure";
     bucket_with_prefixes(&client, bucket, 5).await?;
@@ -1451,18 +1614,17 @@ async fn test_dl_listing_failure_exits_nonzero() -> anyhow::Result<()> {
 
     let tempdir = TempDir::new()?;
     let pattern = format!("s3://{bucket}/prefix/*/**");
-    let output = run_s3glob(
-        proxy.port,
-        &[
-            "dl",
-            "--no-recursive-auto-parallel",
-            "--max-retries=0",
-            "-pabs",
-            &pattern,
-            tempdir.path().to_str().unwrap(),
-        ],
-    )?
-    .output()?;
+    let mut args = vec![
+        "dl",
+        "--no-recursive-auto-parallel",
+        "--max-retries=0",
+        "--max-parallelism=1",
+        "-pabs",
+    ];
+    args.extend_from_slice(flags);
+    args.push(&pattern);
+    args.push(tempdir.path().to_str().unwrap());
+    let output = run_s3glob(proxy.port, &args)?.output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert!(
@@ -1476,10 +1638,342 @@ async fn test_dl_listing_failure_exits_nonzero() -> anyhow::Result<()> {
     tempdir
         .child("prefix/0003/file.txt")
         .assert(predicate::path::missing());
-    for i in [0, 1, 2, 4] {
+    // Found before the failure: downloaded in both modes.
+    for i in [0, 1, 2] {
         tempdir
             .child(format!("prefix/{i:04}/file.txt"))
             .assert(predicate::path::exists());
+    }
+    if flags.is_empty() {
+        tempdir
+            .child("prefix/0004/file.txt")
+            .assert(predicate::path::exists());
+    } else {
+        assert!(
+            stderr.contains("stopped early because of --fail-fast"),
+            "stderr:\n{stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// A pattern whose frontier expands past `--max-prefixes` before a step
+/// that spends requests on it stops discovery: `ls` prints what discovery
+/// found once each, then the limit error, and exits non-zero; `dl` misses
+/// what the full run downloads and exits non-zero. An `Any` with no
+/// request-spending step after it is not limited.
+#[tokio::test]
+async fn test_max_prefixes_limit_is_reported() -> anyhow::Result<()> {
+    let (_node, port, client) = s3_server_and_client().await;
+    let bucket = "prefix-limit";
+    bucket_with_prefixes(&client, bucket, 5).await?;
+    create_object(&client, bucket, "prefix/top1").await?;
+    create_object(&client, bucket, "prefix/top2").await?;
+
+    // `prefix/*` at the end: its five common prefixes cost no request, so
+    // the limit doesn't apply and every match is printed.
+    let last_any = format!("s3://{bucket}/prefix/*");
+    let full = run_s3glob(port, &["ls", &last_any])?.output()?;
+    let limited = run_s3glob(port, &["ls", "--max-prefixes=2", &last_any])?.output()?;
+    let stderr = String::from_utf8_lossy(&limited.stderr);
+    assert!(limited.status.success(), "stderr:\n{stderr}");
+    assert!(!stderr.contains("ERROR"), "stderr:\n{stderr}");
+    let full_stdout = String::from_utf8_lossy(&full.stdout);
+    let limited_stdout = String::from_utf8_lossy(&limited.stdout);
+    assert_eq!(limited_stdout, full_stdout);
+    for want in ["prefix/top1", "prefix/top2", "prefix/0004/"] {
+        assert!(limited_stdout.contains(want), "stdout:\n{limited_stdout}");
+    }
+
+    // `prefix/*/*`: the scan of `prefix/` finds five common prefixes, more
+    // than 2, and the second `*` would scan each of them.
+    let pattern = format!("s3://{bucket}/prefix/*/*");
+    let output = run_s3glob(port, &["ls", "--max-prefixes=2", &pattern])?.output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains(
+            "ERROR: discovery stopped: \"prefix/*\" expanded to more than 2 prefixes to search; \
+             the listing may be missing matches. Raise --max-prefixes or narrow the pattern."
+        ),
+        "stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "discovery stopped at the --max-prefixes limit (2): listing may be incomplete"
+        ),
+        "stderr:\n{stderr}"
+    );
+    assert!(!stdout.contains("file.txt"), "stdout:\n{stdout}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    let unique: std::collections::BTreeSet<&str> = lines.iter().copied().collect();
+    assert!(unique.len() == lines.len(), "repeated lines:\n{stdout}");
+
+    let full_dir = TempDir::new()?;
+    let output = run_s3glob(
+        port,
+        &["dl", "-pabs", &pattern, full_dir.path().to_str().unwrap()],
+    )?
+    .output()?;
+    assert!(
+        output.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    full_dir
+        .child("prefix/0000/file.txt")
+        .assert(predicate::path::exists());
+
+    let tempdir = TempDir::new()?;
+    let output = run_s3glob(
+        port,
+        &[
+            "dl",
+            "--max-prefixes=2",
+            "-pabs",
+            &pattern,
+            tempdir.path().to_str().unwrap(),
+        ],
+    )?
+    .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains(
+            "discovery stopped at the --max-prefixes limit (2): download may be incomplete"
+        ),
+        "stderr:\n{stderr}"
+    );
+    tempdir
+        .child("prefix/0000/file.txt")
+        .assert(predicate::path::missing());
+    Ok(())
+}
+
+/// The `*` after `prefix/NNNN/` is resolved by scanning each prefix
+/// during discovery, and those scans find the matches themselves. With
+/// `--max-parallelism=1` the scans run one at a time in key order, so
+/// the fault on `prefix/0003/` lands after three prefixes have produced
+/// matches.
+#[rstest]
+#[case::default(&[])]
+#[case::fail_fast(&["--fail-fast"])]
+// The fault proxy runs in this process, so the test's blocking wait on
+// s3glob must not starve it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ls_discovery_fail_fast_keeps_earlier_matches(
+    #[case] flags: &[&str],
+) -> anyhow::Result<()> {
+    let (_node, port, client) = s3_server_and_client().await;
+    let bucket = "discovery-earlier-matches";
+    bucket_with_prefixes(&client, bucket, 6).await?;
+    let proxy = FaultProxy::start(port, vec![Fault::always("prefix/0003/")]).await;
+
+    let pattern = format!("s3://{bucket}/prefix/*/*");
+    let mut args = vec!["ls", "--max-retries=0", "--max-parallelism=1"];
+    args.extend_from_slice(flags);
+    args.push(&pattern);
+    let output = run_s3glob(proxy.port, &args)?.output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        !output.status.success(),
+        "expected failure, stderr:\n{stderr}"
+    );
+    assert!(proxy.injected()[0] > 0, "fault never fired");
+    assert!(
+        stderr.contains("listing is incomplete"),
+        "stderr:\n{stderr}"
+    );
+    assert!(!stdout.contains("prefix/0003/file.txt"));
+    // Found before the fault: shown in both modes.
+    for i in 0..3 {
+        let key = format!("prefix/{i:04}/file.txt");
+        assert!(stdout.contains(&key), "missing {key} in:\n{stdout}");
+    }
+    let after_fault = ["prefix/0004/file.txt", "prefix/0005/file.txt"];
+    if flags.is_empty() {
+        assert!(!stderr.contains("--fail-fast"), "stderr:\n{stderr}");
+        for key in after_fault {
+            assert!(stdout.contains(key), "missing {key} in:\n{stdout}");
+        }
+    } else {
+        assert!(
+            stderr.contains("stopped early because of --fail-fast"),
+            "stderr:\n{stderr}"
+        );
+        for key in after_fault {
+            assert!(
+                !stdout.contains(key),
+                "{key} listed after the fault:\n{stdout}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Characterization of the CLI: one download fails.
+///
+/// `-p shortest` queues every download only after listing has ended, and
+/// the download notification loop runs straight away. With
+/// `--max-parallelism=1` the downloads run one at a time in listing
+/// order, and the failing key is the first one listed, so when the loop
+/// reads the failure at most one other download (the next one, which took
+/// the freed slot) can be in flight. With `--fail-fast` the loop stops
+/// there and the process exits, so at most that one other file exists.
+/// It is not exactly zero only because that download can finish before
+/// the process exits.
+///
+/// `listing_fault` adds a listing failure on `prefix/0006/`: under
+/// `--fail-fast` listing stops there, the matches found before it are
+/// queued, and the first failed download still stops the downloads.
+#[rstest]
+#[case::default(&[], false)]
+#[case::fail_fast(&["--fail-fast"], false)]
+#[case::fail_fast_after_listing_fault(&["--fail-fast"], true)]
+// The fault proxy runs in this process, so the test's blocking wait on
+// s3glob must not starve it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_dl_download_failure(
+    #[case] flags: &[&str],
+    #[case] listing_fault: bool,
+) -> anyhow::Result<()> {
+    let (_node, port, client) = s3_server_and_client().await;
+    let bucket = "dl-download-failure";
+    let count = 10;
+    bucket_with_prefixes(&client, bucket, count).await?;
+    let mut faults = vec![Fault::get_always("prefix/0000/file.txt")];
+    if listing_fault {
+        faults.push(Fault::always("prefix/0006/"));
+    }
+    let proxy = FaultProxy::start(port, faults).await;
+
+    let tempdir = TempDir::new()?;
+    let pattern = format!("s3://{bucket}/prefix/*/**");
+    let mut args = vec![
+        "dl",
+        "--no-recursive-auto-parallel",
+        "--max-retries=0",
+        "--max-parallelism=1",
+        "-pshortest",
+    ];
+    args.extend_from_slice(flags);
+    args.push(&pattern);
+    args.push(tempdir.path().to_str().unwrap());
+    let output = run_s3glob(proxy.port, &args)?.output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        !output.status.success(),
+        "expected failure, stderr:\n{stderr}"
+    );
+    assert!(proxy.injected()[0] > 0, "download fault never fired");
+    assert!(
+        stderr.contains(&format!("downloading s3://{bucket}/prefix/0000/file.txt")),
+        "stderr should name the failed download:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("download is incomplete"),
+        "stderr:\n{stderr}"
+    );
+    // `-p shortest` strips the common `prefix/`.
+    let exists = |i: usize| tempdir.child(format!("{i:04}/file.txt")).path().exists();
+    assert!(!exists(0), "the failed download left a file");
+    // Listed before the listing fault (if any); the rest were never found.
+    let listed = if listing_fault { 6 } else { count };
+    let downloaded = (1..listed).filter(|i| exists(*i)).count();
+    if listing_fault {
+        assert!(proxy.injected()[1] > 0, "listing fault never fired");
+        assert!(
+            stderr.contains(&format!("listing s3://{bucket}/prefix/0006/")),
+            "stderr:\n{stderr}"
+        );
+        assert!((listed..count).all(|i| !exists(i)), "stderr:\n{stderr}");
+    }
+    if flags.is_empty() {
+        assert!(!stderr.contains("--fail-fast"), "stderr:\n{stderr}");
+        assert_eq!(downloaded, listed - 1, "stderr:\n{stderr}");
+    } else {
+        assert!(
+            stderr.contains("stopped early because of --fail-fast"),
+            "stderr:\n{stderr}"
+        );
+        assert!(
+            downloaded <= 1,
+            "{downloaded} downloads finished after the failed one; stderr:\n{stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// A key whose local path would leave the destination is a failed
+/// download: nothing is requested or created for it, and the ordinary key
+/// is still downloaded.
+// The proxy runs in this process, so the test's blocking wait on s3glob
+// must not starve it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_dl_refuses_keys_outside_the_destination() -> anyhow::Result<()> {
+    let (_node, port, client) = s3_server_and_client().await;
+    let bucket = "dl-hostile-keys";
+    client.create_bucket().bucket(bucket).send().await?;
+    for key in ["a/ok.txt", "a/stored-parent", "a/stored-absolute"] {
+        create_object(&client, bucket, key).await?;
+    }
+
+    // Everything a hostile key could reach is inside `tempdir`.
+    let tempdir = TempDir::new()?;
+    let dest = tempdir.child("dest");
+    let absolute_target = tempdir.child("absolute/x");
+    let parent_key = "a/../parent/x".to_owned();
+    let absolute_key = format!("a/{}", absolute_target.path().display());
+    assert!(absolute_key.starts_with("a//"), "{absolute_key}");
+    let proxy = FaultProxy::start_with_aliases(
+        port,
+        Vec::new(),
+        vec![
+            KeyAlias {
+                stored: "a/stored-parent".to_owned(),
+                shown: parent_key.clone(),
+            },
+            KeyAlias {
+                stored: "a/stored-absolute".to_owned(),
+                shown: absolute_key.clone(),
+            },
+        ],
+    )
+    .await;
+
+    let output = run_s3glob(
+        proxy.port,
+        &[
+            "dl",
+            &format!("s3://{bucket}/a/**"),
+            dest.path().to_str().unwrap(),
+        ],
+    )?
+    .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let entries = |dir: &std::path::Path| -> anyhow::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            names.push(entry?.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        Ok(names)
+    };
+    assert_eq!(entries(tempdir.path())?, ["dest"], "stderr:\n{stderr}");
+    assert_eq!(entries(dest.path())?, ["ok.txt"], "stderr:\n{stderr}");
+    assert_eq!(proxy.alias_gets(), Vec::<String>::new());
+    assert!(!output.status.success(), "stderr:\n{stderr}");
+    for (key, reason) in [
+        (&parent_key, "its local path contains `..`"),
+        (&absolute_key, "its local path is absolute"),
+    ] {
+        let message = format!("downloading s3://{bucket}/{key}: refused: {reason}");
+        assert!(stderr.contains(&message), "no {message:?} in:\n{stderr}");
     }
     Ok(())
 }
@@ -1657,5 +2151,235 @@ async fn test_ls_gives_up_after_max_retries() -> anyhow::Result<()> {
         stderr.contains("still throttled after 2 retries"),
         "stderr:\n{stderr}"
     );
+    Ok(())
+}
+
+/// Known-answer cases where versitygw differs from AWS's documented
+/// ListObjectsV2 behaviour, each with its reason. The fake's unit tests pin
+/// AWS's answer for every case, these included. A case listed here must
+/// still differ, so the list shrinks when versitygw catches up.
+const VERSITYGW_EXCEPTIONS: &[(&str, &str)] = &[];
+
+/// One listed page: its keys, common prefixes, `KeyCount` and
+/// `IsTruncated`.
+type ListedPage = (Vec<String>, Vec<String>, i32, bool);
+
+/// The fake keyspace's known-answer cases, run against versitygw as an
+/// S3-compatible reference with a small `max-keys`.
+#[tokio::test]
+async fn test_listing_known_answers_match_versitygw() -> anyhow::Result<()> {
+    use common::listing_cases::CASES;
+
+    let (_node, _port, client) = s3_server_and_client().await;
+    assert!(!CASES.is_empty());
+    let mut mismatches = Vec::new();
+    for (i, case) in CASES.iter().enumerate() {
+        let bucket = format!("known-answer-{i}");
+        client.create_bucket().bucket(&bucket).send().await?;
+        for key in case.keys {
+            // Empty, because versitygw refuses a folder marker (`a/`) with
+            // a body.
+            create_object_with_size(&client, &bucket, key, 0).await?;
+        }
+        let want: Vec<ListedPage> = case
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(n, page)| {
+                (
+                    page.objects.iter().map(|k| k.to_string()).collect(),
+                    page.common_prefixes.iter().map(|p| p.to_string()).collect(),
+                    i32::try_from(page.objects.len() + page.common_prefixes.len()).unwrap(),
+                    n + 1 < case.pages.len(),
+                )
+            })
+            .collect();
+        let got = list_known_answer_case(&client, &bucket, case, want.len() + 2).await?;
+        let exception = VERSITYGW_EXCEPTIONS
+            .iter()
+            .find(|(name, _)| *name == case.name);
+        match exception {
+            None if got != want => mismatches.push(format!(
+                "{}:\n  versitygw: {got:?}\n  AWS:       {want:?}",
+                case.name
+            )),
+            Some((name, _)) if got == want => mismatches.push(format!(
+                "{name}: listed as an exception but versitygw now agrees with AWS; remove it"
+            )),
+            None | Some(_) => {}
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    Ok(())
+}
+
+/// Follow continuation tokens from the case's first request, stopping
+/// after `max_pages` so a token that doesn't advance can't loop forever.
+async fn list_known_answer_case(
+    client: &Client,
+    bucket: &str,
+    case: &common::listing_cases::ListingCase,
+    max_pages: usize,
+) -> anyhow::Result<Vec<ListedPage>> {
+    let mut pages = Vec::new();
+    let mut token: Option<String> = None;
+    while pages.len() < max_pages {
+        let mut request = client
+            .list_objects_v2()
+            .bucket(bucket)
+            .prefix(case.prefix)
+            .set_delimiter(case.delimiter.map(str::to_owned))
+            .max_keys(case.max_keys)
+            .set_continuation_token(token.clone());
+        if token.is_none() {
+            request = request.set_start_after(case.start_after.map(str::to_owned));
+        }
+        let output = request.send().await?;
+        let truncated = output.is_truncated == Some(true);
+        pages.push((
+            output
+                .contents()
+                .iter()
+                .filter_map(|o| o.key().map(str::to_owned))
+                .collect(),
+            output
+                .common_prefixes()
+                .iter()
+                .filter_map(|p| p.prefix().map(str::to_owned))
+                .collect(),
+            output.key_count.unwrap_or(0),
+            truncated,
+        ));
+        token = output.next_continuation_token;
+        if !truncated {
+            break;
+        }
+    }
+    Ok(pages)
+}
+
+/// A `*` after a filter matches within the level an earlier scan returned:
+/// `*d*/a/c` finds `xdy/a/c`, three levels down, and nothing else.
+#[tokio::test]
+async fn test_any_after_filter_finds_deep_literal() -> anyhow::Result<()> {
+    let (_node, port, client) = s3_server_and_client().await;
+    let bucket = "any-after-filter";
+    client.create_bucket().bucket(bucket).send().await?;
+    for key in ["xdy/a/c", "xdy/b/c", "zzz/a/c"] {
+        create_object(&client, bucket, key).await?;
+    }
+
+    let pattern = format!("s3://{bucket}/*d*/a/c");
+    let output = run_s3glob(port, &["ls", &pattern])?.output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr:\n{stderr}");
+    assert!(stdout.contains("xdy/a/c"), "stdout:\n{stdout}");
+    assert!(!stdout.contains("xdy/b/c"), "stdout:\n{stdout}");
+    assert!(!stdout.contains("zzz/a/c"), "stdout:\n{stdout}");
+    assert_eq!(stdout.matches("xdy/a/c").count(), 1, "stdout:\n{stdout}");
+    Ok(())
+}
+
+/// With `cross_delim` on (the default), `[!x]` can match the delimiter
+/// that ends the level `a` was listed into, so `a[!x]b*` goes on beneath
+/// `a/` and finds `a/bc`. With it off, the class stays within a level.
+#[tokio::test]
+async fn test_cross_delim_part_goes_on_beneath_the_level() -> anyhow::Result<()> {
+    let (_node, port, client) = s3_server_and_client().await;
+    let bucket = "cross-delim-beneath";
+    client.create_bucket().bucket(bucket).send().await?;
+    // No key at the top level: a match there would keep `a/` alive past
+    // the `b` filter by another path.
+    for key in ["a/bc", "a/cb"] {
+        create_object(&client, bucket, key).await?;
+    }
+
+    let pattern = format!("s3://{bucket}/a[!x]b*");
+    for (mode, expect_beneath) in [("--cross-delim=true", true), ("--no-cross-delim", false)] {
+        let output = run_s3glob(port, &["ls", mode, &pattern])?.output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{mode} stderr:\n{stderr}");
+        assert_eq!(
+            stdout.matches("a/bc").count(),
+            usize::from(expect_beneath),
+            "{mode} stdout:\n{stdout}"
+        );
+        assert!(!stdout.contains("a/cb"), "{mode} stdout:\n{stdout}");
+    }
+    Ok(())
+}
+
+/// `S3GLOB_CROSS_DELIM` is only the default: either flag wins over it, and the
+/// later flag wins over the earlier one. What was in force shows in whether
+/// `a[!x]b*` finds `a/bc`.
+#[tokio::test]
+async fn test_cross_delim_flags_win_over_the_variable() -> anyhow::Result<()> {
+    let (_node, port, client) = s3_server_and_client().await;
+    let bucket = "cross-delim-variable";
+    client.create_bucket().bucket(bucket).send().await?;
+    create_object(&client, bucket, "a/bc").await?;
+
+    let pattern = format!("s3://{bucket}/a[!x]b*");
+    const ON: &str = "--cross-delim=true";
+    const OFF: &str = "--no-cross-delim";
+    for variable in [None, Some("true"), Some("false")] {
+        for (flags, set) in [
+            (&[][..], None),
+            (&[ON], Some(true)),
+            (&["--cross-delim=false"], Some(false)),
+            (&[OFF], Some(false)),
+            (&[ON, OFF], Some(false)),
+            (&[OFF, ON], Some(true)),
+        ] {
+            let case = format!("{variable:?} {flags:?}");
+            let mut command = run_s3glob(port, &[&["ls"], flags, &[&pattern]].concat())?;
+            match variable {
+                Some(value) => command.env("S3GLOB_CROSS_DELIM", value),
+                None => command.env_remove("S3GLOB_CROSS_DELIM"),
+            };
+            let output = command.output()?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{case} stderr:\n{stderr}");
+            let on = set.unwrap_or(variable != Some("false"));
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(stdout.contains("a/bc"), on, "{case} stdout:\n{stdout}");
+        }
+    }
+
+    let output = run_s3glob(port, &["ls", &pattern])?
+        .env("S3GLOB_CROSS_DELIM", "nope")
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && stderr.contains("S3GLOB_CROSS_DELIM"));
+    Ok(())
+}
+
+/// A literal after a level the second `*` listed is anchored where the
+/// pattern before it ends: `*{d,d/e}*/q/r` lists beneath `xd/` (viable
+/// through `d/e`) and still finds `xd/q/r`, in both `cross_delim` modes.
+#[tokio::test]
+async fn test_choice_anchored_where_pattern_before_ends() -> anyhow::Result<()> {
+    let (_node, port, client) = s3_server_and_client().await;
+    let bucket = "choice-anchored";
+    client.create_bucket().bucket(bucket).send().await?;
+    for key in ["xd/q/r", "xd/z/r"] {
+        create_object(&client, bucket, key).await?;
+    }
+
+    let pattern = format!("s3://{bucket}/*{{d,d/e}}*/q/r");
+    for mode in ["--cross-delim=true", "--no-cross-delim"] {
+        let output = run_s3glob(port, &["ls", mode, &pattern])?.output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{mode} stderr:\n{stderr}");
+        assert_eq!(
+            stdout.matches("xd/q/r").count(),
+            1,
+            "{mode} stdout:\n{stdout}"
+        );
+        assert!(!stdout.contains("xd/z/r"), "{mode} stdout:\n{stdout}");
+    }
     Ok(())
 }

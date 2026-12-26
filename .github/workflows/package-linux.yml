@@ -1,0 +1,69 @@
+# The AppImage with the desktop app, for x86_64. The release calls this
+# (`local-artifacts-jobs` in dist-workspace.toml); run it by hand to try it
+# without a release: the image is then an artifact of the run.
+name: Package for Linux
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      # dist gives it to every job of ours. packages.yml, which releases nothing, doesn't.
+      plan:
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  appimage:
+    # Its glibc is the oldest that the image runs with: package-linux.sh checks it.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install what the toolkit links to
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libfontconfig-dev libfreetype-dev libwayland-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+
+      # The program looks for libraries beside itself first: package-linux.sh says why.
+      - name: Build
+        run: |
+          # shellcheck disable=SC2016 # the loader's word, not ours
+          cargo rustc --locked --profile dist -p s3glob-gui --features x11 -- \
+            -C 'link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/../lib'
+
+      - name: Package
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "s3glob-gui").version')
+          .github/scripts/package-linux.sh target/dist/s3glob-gui "$version" out/s3glob-gui-linux-x86_64.AppImage
+
+      # dist puts every file of an `artifacts-` artifact in the release.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: artifacts-build-local-linux-app
+          path: out/
+          if-no-files-found: error
+
+  # Says that this repository's release built the files, as dist does for its own.
+  # A job of its own: with `id-token` a step can prove to others that it is this
+  # repository, so no code of a dependency runs beside it.
+  attest:
+    needs: appimage
+    if: ${{ inputs.plan }}
+    runs-on: ubuntu-latest
+    permissions:
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: artifacts-build-local-linux-app
+          path: app
+      - uses: actions/attest@v4
+        with:
+          subject-path: app/*

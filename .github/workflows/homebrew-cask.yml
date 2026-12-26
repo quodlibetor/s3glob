@@ -1,0 +1,52 @@
+# Publishes the Mac app as the cask `s3glob-gui` in the Homebrew tap. The release
+# runs this when everything else is published (`post-announce-jobs` in
+# dist-workspace.toml), and so after dist has pushed the formula to the same tap,
+# which it tries only once.
+name: Homebrew cask
+
+on:
+  workflow_call:
+    inputs:
+      # dist gives it to every job of ours.
+      plan:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  # Only while the Mac app is signed: macOS refuses an unsigned one that Homebrew
+  # installed. No prerelease, as for the formula.
+  publish:
+    if: ${{ contains(fromJSON('["macos", "all"]'), vars.SIGN_RELEASES) && !fromJSON(inputs.plan).announcement_is_prerelease }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: artifacts-build-local-macos-app
+          path: built
+
+      # The variable can have changed since the image was made.
+      - name: Check that the disk image is notarized
+        run: xcrun stapler validate built/s3glob-gui-macos.dmg
+
+      - uses: actions/checkout@v7
+        with:
+          repository: quodlibetor/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+          persist-credentials: true
+
+      - name: Publish the cask
+        env:
+          TAG: ${{ fromJSON(inputs.plan).announcement_tag }}
+        run: |
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          [[ $TAG == v* ]] || { echo "::error::the cask's URL needs a tag with a v, not '$TAG'"; exit 1; }
+          .github/scripts/publish-cask.sh "${TAG#v}" built/s3glob-gui-macos.dmg tap

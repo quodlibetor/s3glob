@@ -26,7 +26,132 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      # The tests turn on s3glob-core's `test-support`, so only a run
+      # without them sees the program use it.
+      - name: Clippy (without the tests' features)
         run: cargo clippy -- -D warnings
+
+  # The crate builds on Windows too (only the daemon is unix-only); a
+  # unix-only dependency used by cross-platform code fails here.
+  lint-windows:
+    name: Lint (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      # The tests turn on s3glob-core's `test-support`, so only a run
+      # without them sees the program use it.
+      - name: Clippy (without the tests' features)
+        run: cargo clippy -- -D warnings
+
+      # Whether an append is whole and the open log can be renamed is the
+      # system's to say, and so is what a path's separators are.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Test the query log's files and the local paths
+        run: cargo nextest run -p s3glob-core -E 'test(query_log) or test(local_path)'
+
+  # That every dependency's licence is approved, and that the files with their
+  # texts, which go in the downloads, are up to date. Nothing is compiled.
+  licences:
+    name: Licences
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: stable
+
+      - name: Install cargo-about
+        uses: jdx/mise-action@v5
+        with:
+          install_args: github:EmbarkStudios/cargo-about
+
+      - name: Check
+        run: licences/generate.sh --check
+
+  # The GUI is outside the workspace's default members, so no other job builds
+  # it or its toolkit. Its tests need no display.
+  gui:
+    name: GUI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            features: --features x11
+          - os: macos-latest
+          - os: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install what the toolkit links to
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libfontconfig-dev libfreetype-dev libwayland-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Clippy
+        run: cargo clippy -p s3glob-gui --all-targets ${{ matrix.features }} -- -D warnings
+
+      # As for the command line: without the tests' features.
+      - name: Clippy (without the tests' features)
+        run: cargo clippy -p s3glob-gui ${{ matrix.features }} -- -D warnings
+
+      - name: Test
+        run: cargo nextest run -p s3glob-gui --no-fail-fast ${{ matrix.features }}
+
+      - name: Build
+        run: cargo build -p s3glob-gui ${{ matrix.features }}
+
+  # The cask a release would publish, with a made-up version and checksum: the
+  # audit downloads nothing without `--online`. Its script, against local taps.
+  cask:
+    name: Homebrew cask
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Audit
+        run: |
+          brew update --quiet
+          brew tap-new --no-git s3glob/check
+          sha256=$(printf 'no image' | shasum -a 256 | cut -d ' ' -f 1)
+          .github/scripts/homebrew-cask.sh 1.2.3 "$sha256" > "$(brew --repository s3glob/check)/Casks/s3glob-gui.rb"
+          brew trust --cask s3glob/check/s3glob-gui
+          brew style s3glob/check/s3glob-gui
+          brew audit --cask --strict s3glob/check/s3glob-gui
+
+      - name: Publish to a local tap
+        run: .github/scripts/test-publish-cask.sh
 
   # Compile the instrumented tests once. The archive holds every binary that
   # running the tests and reporting their coverage need, so no job has to know
@@ -140,7 +265,11 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: proptest-regressions
-          path: proptest-regressions/
+          # Unpacks at the repository's root: with several paths the
+          # artifact keeps them relative to the directory they share.
+          path: |
+            proptest-regressions/
+            crates/s3glob-core/proptest-regressions/
           if-no-files-found: ignore
 
   coverage:
@@ -175,10 +304,11 @@ jobs:
 
       - name: Generate coverage report
         run: |
-          # `report` reads the binaries from here, it doesn't unpack the archive
+          # `report` reads the binaries from here, it doesn't unpack the archive.
+          # It leaves out every member that isn't named.
           tar -xf tests.tar.zst -C target/llvm-cov-target
-          cargo llvm-cov report --color=always --nextest-archive-file tests.tar.zst --ignore-filename-regex 'tests/'
-          cargo llvm-cov report --html --nextest-archive-file tests.tar.zst --ignore-filename-regex 'tests/'
+          cargo llvm-cov report -p s3glob -p s3glob-core --color=always --nextest-archive-file tests.tar.zst --ignore-filename-regex 'tests/'
+          cargo llvm-cov report -p s3glob -p s3glob-core --html --nextest-archive-file tests.tar.zst --ignore-filename-regex 'tests/'
 
       - name: Upload coverage report
         uses: actions/upload-artifact@v7
