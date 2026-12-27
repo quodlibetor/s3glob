@@ -5,7 +5,7 @@ members = ["crates/s3glob-core", "crates/s3glob-gui"]
 default-members = [".", "crates/s3glob-core"]
 
 [workspace.package]
-version = "0.4.19"
+version = "0.5.0"
 edition = "2024"
 authors = ["Brandon W Maister <quodlibetor@gmail.com>"]
 license = "MIT, APACHE-2.0"

@@ -7818,7 +7818,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "s3glob"
-version = "0.4.19"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "assert2",
@@ -7859,7 +7859,7 @@ dependencies = [
 
 [[package]]
 name = "s3glob-core"
-version = "0.4.19"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "assert2",
@@ -7914,7 +7914,7 @@ dependencies = [
 
 [[package]]
 name = "s3glob-gui"
-version = "0.4.19"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "assert_fs",
